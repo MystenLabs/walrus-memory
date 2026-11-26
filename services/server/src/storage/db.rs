@@ -168,6 +168,7 @@ const MIGRATIONS_AFTER_INDEX_RECOVERY: &[Migration] = &[
     migration!("026_drop_owner_idempotency_key_index.sql"),
     migration!("027_owner_rate_limits.sql"),
     migration!("028_marketing_consent.sql"),
+    migration!("029_marketing_consent_verification.sql"),
 ];
 
 /// Every migration the pipeline applies, in the order it applies them.
