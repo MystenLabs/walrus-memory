@@ -147,11 +147,13 @@ The legacy positional form `recall(query, limit=10, namespace=None, max_distance
 ```python
 RecallResult(
     results: list[RecallMemory],  # RecallMemory(blob_id, text, distance)
-    total: int,
+    total: int,  # Memories the relayer returned (≤ limit); max_distance doesn't lower it
     dropped_count: int = 0,
     degraded: bool = False,
 )
 ```
+
+`total` is the relayer's returned count for this call, not a namespace-wide count. Client-side `max_distance` can make `len(results)` smaller than `total`.
 
 `distance` is cosine distance — lower is more similar.
 

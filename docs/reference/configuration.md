@@ -111,7 +111,7 @@ Walrus and network fields:
 ## Rules That Matter
 
 - `namespace` defaults to `"default"` when omitted.
-- A blown deadline throws a `TimeoutError` whose `phase` names the round-trip that stalled; `isTimeoutError()` distinguishes it from a transport failure.
+- A blown `recall()` deadline throws `MemWalRequestTimeout` (`status` 504); preflight deadlines throw a `TimeoutError` whose `phase` names the stalled round-trip. `isTimeoutError()` matches both.
 - `MemWal` is the default relayer-handled path.
 - `MemWalManual` is the manual client path, but it still uses the relayer for registration, search, and restore.
 - `withMemWal` builds on top of `MemWal`, so it uses the same relayer-backed config shape.

@@ -147,11 +147,13 @@ Search for memories matching a natural language query, scoped to `owner + namesp
     distance: number;    // Cosine distance (lower = more similar)
     created_at?: string; // RFC3339 write-time; absent on older relayers
   }>;
-  total: number;
+  total: number;          // Memories the relayer returned (≤ limit); maxDistance/maxTokens don't lower it
   dropped_count?: number; // Matches omitted due to download or decrypt failure
   degraded?: boolean;     // True whenever one or more matches were dropped
 }
 ```
+
+`total` is the relayer's returned count for this call, not a namespace-wide count. Client-side `maxDistance` / `maxTokens` can make `results.length` smaller than `total`.
 
 `distance` is cosine distance. Lower is more similar.
 
