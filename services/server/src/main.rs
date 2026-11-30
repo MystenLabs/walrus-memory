@@ -672,7 +672,7 @@ mod mcp_rate_limit_tests {
             read_api_rate_limit: types::ReadApiRateLimitConfig::default(),
             accounts_rate_limit: types::AccountsRateLimitConfig::default(),
             mcp_rate_limit: types::McpRateLimitConfig::default(),
-            trusted_proxy_hops: 0,
+            client_ip: crate::client_ip::ClientIpSource::default(),
             allowed_origins: String::new(),
             benchmark_mode: false,
             writes_paused: false,
@@ -2099,6 +2099,35 @@ async fn stop_sidecar_child(child: &mut tokio::process::Child) {
         child.kill().await.ok();
         let _ = child.wait().await;
         let _ = pid;
+    }
+}
+
+/// Resolves on SIGINT, or on SIGTERM on Unix. Kubernetes stops a pod with
+/// SIGTERM, and as PID 1 the relayer ignores any signal it has no handler for,
+/// so without this the pod is SIGKILLed after its grace period and skips the
+/// drain and the sidecar shutdown.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c().await.ok();
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not install the SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
     }
 }
 
@@ -3775,9 +3804,9 @@ async fn main() {
         config.port
     );
 
-    // Graceful shutdown: kill sidecar when server stops
+    // Graceful shutdown on SIGINT or SIGTERM: drain, then stop the sidecar.
     let shutdown = async {
-        tokio::signal::ctrl_c().await.ok();
+        shutdown_signal().await;
         tracing::info!("shutting down...");
     };
 

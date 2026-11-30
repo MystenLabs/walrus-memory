@@ -3063,7 +3063,7 @@ mod tests {
             read_api_rate_limit: crate::types::ReadApiRateLimitConfig::default(),
             accounts_rate_limit: crate::types::AccountsRateLimitConfig::default(),
             mcp_rate_limit: crate::types::McpRateLimitConfig::default(),
-            trusted_proxy_hops: 0,
+            client_ip: crate::client_ip::ClientIpSource::default(),
             allowed_origins: String::new(),
             benchmark_mode: false,
             writes_paused: false,

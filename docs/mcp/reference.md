@@ -427,6 +427,7 @@ Self-hosted relayers expose the same public MCP routes as the hosted relayer. Th
 | `MCP_MAX_TOTAL_SESSIONS` | `1000` | Cap on concurrent MCP sessions across SSE and Streamable HTTP |
 | `MCP_MAX_SESSIONS_PER_IP` | `16` | Cap on concurrent sessions from one source IP |
 | `MCP_MAX_NEW_SESSIONS_PER_IP_PER_MIN` | `30` | Rate cap on new sessions per source IP per minute |
+| `TRUSTED_CLIENT_IP_HEADER` | unset | Trusted edge header holding the client IP (e.g. `CF-Connecting-IP`); wins over `TRUSTED_PROXY_HOPS` when valid. Only safe when the origin accepts that edge alone |
 | `TRUSTED_PROXY_HOPS` | `0` | Trusted reverse-proxy hops used to resolve the canonical client IP; keep `0` for direct deployments |
 
 See [Environment Variables](/reference/environment-variables) for the full list including `@mysten/seal` encryption, Walrus, embeddings, and database settings.

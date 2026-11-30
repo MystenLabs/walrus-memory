@@ -92,9 +92,9 @@ fn set_forwarded_client_ip(
     headers: &mut reqwest::header::HeaderMap,
     inbound: &HeaderMap,
     peer: SocketAddr,
-    trusted_proxy_hops: usize,
+    client_ip_source: &crate::client_ip::ClientIpSource,
 ) {
-    let client_ip = canonical_client_ip(inbound, peer, trusted_proxy_hops);
+    let client_ip = canonical_client_ip(inbound, peer, client_ip_source);
     if let Ok(v) = reqwest::header::HeaderValue::from_str(&client_ip.to_string()) {
         out_set(headers, "x-forwarded-for", v);
     }
@@ -799,12 +799,7 @@ pub async fn sse_proxy(
     // open until the client itself closes it. `read_timeout` keeps a
     // per-chunk watchdog (heartbeats fire every 3s, so 60s is plenty).
     let mut forwarded = build_forwarded_headers(&headers);
-    set_forwarded_client_ip(
-        &mut forwarded,
-        &headers,
-        peer,
-        state.config.trusted_proxy_hops,
-    );
+    set_forwarded_client_ip(&mut forwarded, &headers, peer, &state.config.client_ip);
     note_connect_attempt(&state, &headers).await;
     let identity = match classify_and_resolve(&state, &headers, ROUTE_SSE).await {
         McpAuthOutcome::Passthrough => {
@@ -925,12 +920,7 @@ pub async fn messages_proxy(
     );
 
     let mut forwarded = build_forwarded_headers(&headers);
-    set_forwarded_client_ip(
-        &mut forwarded,
-        &headers,
-        peer,
-        state.config.trusted_proxy_hops,
-    );
+    set_forwarded_client_ip(&mut forwarded, &headers, peer, &state.config.client_ip);
     note_connect_attempt(&state, &headers).await;
     let identity = match classify_and_resolve(&state, &headers, ROUTE_MESSAGES).await {
         McpAuthOutcome::Passthrough => {
@@ -1065,12 +1055,7 @@ pub async fn streamable_proxy(
         req = req.body(body.to_vec());
     }
     let mut forwarded = build_forwarded_headers(&headers);
-    set_forwarded_client_ip(
-        &mut forwarded,
-        &headers,
-        peer,
-        state.config.trusted_proxy_hops,
-    );
+    set_forwarded_client_ip(&mut forwarded, &headers, peer, &state.config.client_ip);
     note_connect_attempt(&state, &headers).await;
     let identity = match classify_and_resolve(&state, &headers, ROUTE_STREAMABLE).await {
         McpAuthOutcome::Passthrough => {
@@ -1364,7 +1349,12 @@ mod tests {
         let inbound = axum_headers(&[]);
         let peer: SocketAddr = "203.0.113.7:54321".parse().unwrap();
 
-        set_forwarded_client_ip(&mut out, &inbound, peer, 0);
+        set_forwarded_client_ip(
+            &mut out,
+            &inbound,
+            peer,
+            &crate::client_ip::ClientIpSource::with_hops(0),
+        );
 
         assert_eq!(xff(&out).as_deref(), Some("203.0.113.7"));
     }
@@ -1375,7 +1365,12 @@ mod tests {
         let inbound = axum_headers(&[("x-forwarded-for", "198.51.100.4, 10.0.0.1")]);
         let peer: SocketAddr = "127.0.0.1:9000".parse().unwrap();
 
-        set_forwarded_client_ip(&mut out, &inbound, peer, 0);
+        set_forwarded_client_ip(
+            &mut out,
+            &inbound,
+            peer,
+            &crate::client_ip::ClientIpSource::with_hops(0),
+        );
 
         assert_eq!(xff(&out).as_deref(), Some("127.0.0.1"));
     }
@@ -1386,7 +1381,12 @@ mod tests {
         let inbound = axum_headers(&[("x-forwarded-for", "192.0.2.66, 203.0.113.7")]);
         let peer: SocketAddr = "10.0.0.2:1".parse().unwrap();
 
-        set_forwarded_client_ip(&mut out, &inbound, peer, 1);
+        set_forwarded_client_ip(
+            &mut out,
+            &inbound,
+            peer,
+            &crate::client_ip::ClientIpSource::with_hops(1),
+        );
 
         assert_eq!(xff(&out).as_deref(), Some("203.0.113.7"));
     }
@@ -1397,7 +1397,12 @@ mod tests {
         let inbound = axum_headers(&[]);
         let peer: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
 
-        set_forwarded_client_ip(&mut out, &inbound, peer, 0);
+        set_forwarded_client_ip(
+            &mut out,
+            &inbound,
+            peer,
+            &crate::client_ip::ClientIpSource::with_hops(0),
+        );
 
         assert_eq!(xff(&out).as_deref(), Some("2001:db8::1"));
     }
