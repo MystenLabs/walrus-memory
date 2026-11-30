@@ -481,7 +481,9 @@ export class MemWalMock {
                 options.truncationStrategy,
                 options.countTokens
             );
-            return { results, total: ranked.length, meta };
+            // Match MemWal: keep the pre-filter page size as `total` so
+            // maxDistance / maxTokens trimming does not lower it.
+            return { results, total: page.length, meta };
         }
 
         return { results: ranked, total: page.length };
