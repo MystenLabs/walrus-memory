@@ -12,6 +12,13 @@ pub const MIN_TYPESCRIPT_SDK_VERSION: &str = "0.0.4";
 pub const MIN_PYTHON_SDK_VERSION: &str = "0.1.0";
 pub const MIN_MCP_PACKAGE_VERSION: &str = "0.0.1";
 
+/// Maintained TypeScript SDK package name. Named in the legacy-SDK 426 body.
+pub const TYPESCRIPT_SDK_PACKAGE: &str = "@mysten-incubation/memwal";
+/// Maintained Python SDK package name. Named in the legacy-SDK 426 body.
+pub const PYTHON_SDK_PACKAGE: &str = "memwal";
+/// Legacy TypeScript package that the relayer rejects for missing `x-nonce`.
+pub const LEGACY_TYPESCRIPT_SDK_PACKAGE: &str = "@mysten/memwal";
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VersionResponse {
     #[serde(rename = "relayerVersion")]

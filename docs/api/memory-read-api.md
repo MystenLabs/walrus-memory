@@ -131,9 +131,11 @@ distinguishing failure reasons):
 - Public key not found among the resolved account's onchain delegate keys,
   or the account is deactivated.
 
-A request missing `x-nonce` entirely gets `426 Upgrade Required` instead of
-`401`, signaling an unsupported legacy SDK version rather than an auth
-failure.
+A request missing `x-nonce` entirely gets `426 Upgrade Required` with a
+plain-text body instead of `401`, signaling an unsupported legacy SDK
+version rather than an auth failure. The body names the minimum TypeScript
+(`@mysten-incubation/memwal`) and Python (`memwal`) SDK versions and notes
+that `@mysten/memwal` is no longer maintained.
 
 **Bearer-token path** (`Authorization: Bearer <token>` present), also a
 bare `401`, with no distinction in the response between causes, for:
@@ -341,7 +343,7 @@ Response:
 ## Errors
 
 All errors from these three endpoints (except the shared auth middleware's
-bare `401`/`426`, and the shared rate limiter's `429`/`503`, see
+bare `401`, plain-text `426`, and the shared rate limiter's `429`/`503`, see
 Authentication and Rate limiting above) use the envelope
 `{ "error": "<message>" }`:
 

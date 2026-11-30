@@ -889,6 +889,60 @@ mod mcp_rate_limit_tests {
             assert!(json.get("tools").is_none());
         }
     }
+
+    #[tokio::test]
+    async fn missing_nonce_gets_legacy_sdk_426_body() {
+        let state = test_state(denying_redis().await).await;
+        let app = Router::new()
+            .route("/api/recall", post(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(
+                Arc::clone(&state),
+                auth::verify_signature,
+            ))
+            .with_state(state);
+
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/recall")
+                    .header("content-type", "application/json")
+                    .header("x-public-key", "00")
+                    .header("x-signature", "00")
+                    .header("x-timestamp", "0")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::UPGRADE_REQUIRED);
+        assert!(missing.headers().get("x-auth-error").is_none());
+        let body = axum::body::to_bytes(missing.into_body(), 1024)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&body).unwrap();
+        assert_eq!(text, auth::unsupported_legacy_sdk_message());
+
+        // A present but non-UUID nonce is an auth failure, not the legacy gate.
+        let bad_nonce = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/recall")
+                    .header("content-type", "application/json")
+                    .header("x-public-key", "00")
+                    .header("x-signature", "00")
+                    .header("x-timestamp", "0")
+                    .header("x-nonce", "not-a-uuid")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_nonce.status(), StatusCode::UNAUTHORIZED);
+    }
+
     #[tokio::test]
     async fn owner_policy_admin_requires_operator_key_on_every_method() {
         let state = test_state(denying_redis().await).await;
