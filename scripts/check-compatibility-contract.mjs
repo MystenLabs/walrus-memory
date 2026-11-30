@@ -91,8 +91,19 @@ const minMcp = capture(
     serverCompatibility,
     /MIN_MCP_PACKAGE_VERSION:\s*&str\s*=\s*"([^"]+)"/,
 );
+const typescriptSdkPackage = capture(
+    "TYPESCRIPT_SDK_PACKAGE",
+    serverCompatibility,
+    /TYPESCRIPT_SDK_PACKAGE:\s*&str\s*=\s*"([^"]+)"/,
+);
+const pythonSdkPackage = capture(
+    "PYTHON_SDK_PACKAGE",
+    serverCompatibility,
+    /PYTHON_SDK_PACKAGE:\s*&str\s*=\s*"([^"]+)"/,
+);
 
 const pythonVersion = capture("Python package version", pythonProject, /^version\s*=\s*"([^"]+)"/m);
+const pythonPackageName = capture("Python package name", pythonProject, /^name\s*=\s*"([^"]+)"/m);
 const tsSdkVersion = capture(
     "MEMWAL_TYPESCRIPT_COMPATIBILITY_VERSION",
     sdkCompatibility,
@@ -112,6 +123,8 @@ const mcpSdkVersion = capture(
 assertEqual("Rust min TypeScript SDK", minTypescript, tsSdkVersion);
 assertEqual("Rust min Python SDK", minPython, pythonSdkVersion);
 assertEqual("Rust min MCP package", minMcp, mcpSdkVersion);
+assertEqual("Rust TypeScript SDK package", typescriptSdkPackage, tsPackage.name);
+assertEqual("Rust Python SDK package", pythonSdkPackage, pythonPackageName);
 assertLessOrEqualSemver("TypeScript compatibility baseline", tsSdkVersion, tsPackage.version);
 assertLessOrEqualSemver("Python compatibility baseline", pythonSdkVersion, pythonVersion);
 assertLessOrEqualSemver("MCP compatibility baseline", mcpSdkVersion, mcpPackage.version);
