@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `memwal_restore` tool description and reply hints advise raising `limit` only when `source_capped=true` and `limit < 20`. A finished page with `source_capped=true` tells the agent not to retry. (WALM-451)
+- Cold-start `memwal_restore` tool description: raising `limit` only lets restore see more blobs when `source_capped=true` and `limit < 20`; `source_capped=true` with `truncated=false` means blobs past the owner-wide candidate cap are not reachable by retry.
 
 ## 0.2.0
 

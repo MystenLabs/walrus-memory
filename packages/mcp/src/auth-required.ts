@@ -180,7 +180,7 @@ function buildToolDefinitions(proactive: boolean) {
         title: "Restore Memory Index",
         annotations: { readOnlyHint: false, destructiveHint: false },
         description:
-            "Recovery tool. Re-index a namespace from Walrus blobs back into the relayer's search index. Use it when memwal_recall unexpectedly returns nothing even though facts were saved before (for example on a new machine, a fresh relayer, or after switching servers). Returns restored/skipped/failed/total plus truncated and source_capped; it does not return memory texts. truncated=true means this call's result is incomplete: follow the reply's hint. Raise limit only when source_capped=true and limit < 20. source_capped=true with truncated=false means blobs past the owner-wide candidate cap were not visible, and retrying cannot reach them. Call memwal_recall afterwards to query the rebuilt index.",
+            "Recovery tool. Re-index a namespace from Walrus blobs back into the relayer's search index. Use it when memwal_recall unexpectedly returns nothing even though facts were saved before (for example on a new machine, a fresh relayer, or after switching servers). Returns restored/skipped/failed/total plus truncated and source_capped; it does not return memory texts. truncated=true means this call's result is incomplete: follow the reply's hint. Raising limit only lets restore see more blobs when source_capped=true and limit < 20. source_capped=true with truncated=false means blobs past the owner-wide candidate cap were not visible, and retrying cannot reach them. Call memwal_recall afterwards to query the rebuilt index.",
         inputSchema: {
             type: "object",
             properties: {

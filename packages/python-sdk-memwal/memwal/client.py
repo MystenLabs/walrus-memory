@@ -1523,12 +1523,12 @@ class MemWal:
             :class:`RestoreResult`.
 
         Notes:
-            * **No pagination cursor** — restore is single-shot. Raise
-              ``limit`` only when ``source_capped`` is true and ``limit < 20``
-              (that expands the candidate fetch up to 100). When
-              ``source_capped`` is true and ``truncated`` is false, blobs
-              past the owner-wide cap stay out of reach; retrying cannot
-              surface them.
+            * **No pagination cursor** — restore is single-shot. Raising
+              ``limit`` only lets restore see more blobs when
+              ``source_capped`` is true and ``limit < 20`` (that expands the
+              candidate fetch up to 100). When ``source_capped`` is true and
+              ``truncated`` is false, blobs past the owner-wide cap stay out
+              of reach; retrying cannot surface them.
             * **Performance** scales linearly in ``limit``: up to 10 Walrus
               downloads in parallel, then 3 SEAL decrypts in parallel, then
               embeddings. Expect seconds-per-blob on cold caches.

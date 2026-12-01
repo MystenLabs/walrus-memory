@@ -191,7 +191,7 @@ Rebuild missing indexed entries for one namespace from Walrus. Incremental.
 
 - `limit` defaults to `10` and caps the inspected blob set, in unspecified order
 - `restored` counts blobs re-indexed in this call; `skipped` counts onchain blobs already in the local success index; `failed` counts permanent decrypt/UTF-8 failures (defaults to `0`)
-- There is no pagination cursor; raise `limit` only when `source_capped=true` and `limit < 20`
+- There is no pagination cursor; raising `limit` only lets restore see more blobs when `source_capped=true` and `limit < 20`
 
 ```python
 RestoreResult(restored: int, skipped: int, total: int, namespace: str, owner: str, truncated: bool = False, failed: int = 0, source_capped: bool = False)

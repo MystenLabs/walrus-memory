@@ -581,7 +581,7 @@ Rebuild missing vector entries for one namespace. Queries onchain blobs by owner
 }
 ```
 
-`limit` defaults to `10` and caps how many missing blobs this call inspects, in unspecified order. Raise it only when `source_capped=true` and `limit < 20` (that expands the sidecar's owner-wide candidate fetch up to 100).
+`limit` defaults to `10` and caps how many missing blobs this call inspects, in unspecified order. Raising `limit` only lets restore see more blobs when `source_capped=true` and `limit < 20` (that expands the sidecar's owner-wide candidate fetch up to 100). A bigger `limit` can still restore more blobs per call when the page is cut off without a cap, but that is not required for completeness.
 
 **Response:**
 

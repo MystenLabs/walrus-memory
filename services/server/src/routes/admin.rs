@@ -904,6 +904,34 @@ fn restore_truncated_after_page(
     truncated || (restored == 0 && newly_failed == 0 && transient_unresolved > 0)
 }
 
+/// Build a restore response after discovery, before any download work.
+///
+/// Used by the empty-namespace and all-indexed early returns so `truncated`
+/// and `source_capped` stay independent and share one construction path.
+fn restore_discovery_response(
+    restored: usize,
+    skipped: usize,
+    failed: usize,
+    total: usize,
+    namespace: String,
+    owner: String,
+    limit_truncated: bool,
+    source_capped: bool,
+    page_len: usize,
+    limit: usize,
+) -> RestoreResponse {
+    RestoreResponse {
+        restored,
+        skipped,
+        failed,
+        total,
+        namespace,
+        owner,
+        truncated: restore_is_truncated(limit_truncated, source_capped, page_len, limit),
+        source_capped,
+    }
+}
+
 enum RestoreDecrypt {
     Ok(String, String),
     PermanentFail,
@@ -1042,16 +1070,18 @@ async fn restore_unbounded(
         // Empty for *this* namespace. `source_capped` can still be true when
         // other namespaces ate the owner-wide candidate cap; restore_is_truncated
         // keeps that signal only while raising `limit` still expands discovery.
-        return Ok(Json(RestoreResponse {
-            restored: 0,
-            skipped: 0,
-            failed: 0,
-            total: 0,
-            namespace: namespace.clone(),
-            owner: owner.clone(),
-            truncated: restore_is_truncated(false, source_capped, 0, limit),
+        return Ok(Json(restore_discovery_response(
+            0,
+            0,
+            0,
+            0,
+            namespace.clone(),
+            owner.clone(),
+            false,
             source_capped,
-        }));
+            0,
+            limit,
+        )));
     }
 
     // Step 2: Check which blobs already exist in local DB → only restore missing ones.
@@ -1108,16 +1138,20 @@ async fn restore_unbounded(
     );
 
     if missing_blob_ids.is_empty() {
-        return Ok(Json(RestoreResponse {
-            restored: 0,
+        // All discovered blobs already indexed (or negative-cached). Cap can
+        // still hide blobs past the owner-wide candidate fetch.
+        return Ok(Json(restore_discovery_response(
+            0,
             skipped,
             failed,
             total,
-            namespace: namespace.clone(),
-            owner: owner.clone(),
-            truncated,
+            namespace.clone(),
+            owner.clone(),
+            limit_truncated,
             source_capped,
-        }));
+            missing_blob_ids.len(),
+            limit,
+        )));
     }
 
     // Step 3: Download all missing blobs from Walrus concurrently
@@ -1757,19 +1791,45 @@ mod tests {
     }
 
     #[test]
-    fn restore_response_serializes_source_capped_independent_of_truncated() {
-        // AC3: cap hit, page not full / already indexed → truncated=false, source_capped=true.
-        assert!(!super::restore_is_truncated(false, true, 0, 100));
-        let resp = RestoreResponse {
-            restored: 0,
-            skipped: 3,
-            failed: 0,
-            total: 3,
-            namespace: "work".to_string(),
-            owner: "0xabc".to_string(),
-            truncated: false,
-            source_capped: true,
-        };
+    fn restore_discovery_response_reports_cap_when_all_indexed_under_saturated_cap() {
+        // Cap hit, three blobs already indexed, forty more past the owner-wide
+        // candidate fetch: truncated=false, source_capped=true.
+        let resp = super::restore_discovery_response(
+            0,
+            3,
+            0,
+            3,
+            "work".to_string(),
+            "0xabc".to_string(),
+            false,
+            true,
+            0,
+            100,
+        );
+        assert!(!resp.truncated);
+        assert!(resp.source_capped);
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["truncated"], false);
+        assert_eq!(json["source_capped"], true);
+    }
+
+    #[test]
+    fn restore_discovery_response_reports_cap_on_empty_namespace_under_saturated_cap() {
+        // Empty for this namespace while other namespaces ate the candidate cap.
+        let resp = super::restore_discovery_response(
+            0,
+            0,
+            0,
+            0,
+            "empty".to_string(),
+            "0xabc".to_string(),
+            false,
+            true,
+            0,
+            100,
+        );
+        assert!(!resp.truncated);
+        assert!(resp.source_capped);
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["truncated"], false);
         assert_eq!(json["source_capped"], true);

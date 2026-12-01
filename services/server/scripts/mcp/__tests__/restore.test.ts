@@ -40,6 +40,25 @@ test("memwal_restore raises limit only when source_capped and limit < 20", () =>
     assert.doesNotMatch(text, /download\/embed blip/);
 });
 
+test("memwal_restore mentions raise-limit after a transient page when the cap can still grow", () => {
+    const text = formatRestoreResult(
+        {
+            namespace: "my-app",
+            total: 10,
+            restored: 0,
+            skipped: 0,
+            failed: 0,
+            truncated: true,
+            source_capped: true,
+        },
+        10,
+    );
+
+    assert.match(text, /download\/embed blip/);
+    assert.match(text, /retry the same limit/);
+    assert.match(text, /raise limit to 20 or more/i);
+});
+
 test("memwal_restore page slice at saturated limit notes the cap when source_capped", () => {
     const text = formatRestoreResult(
         {
@@ -141,7 +160,7 @@ test("memwal_restore hints retry not raise-limit when the page is only transient
     assert.doesNotMatch(text, /raise limit|increase limit/i);
 });
 
-test("memwal_restore AC3: truncated=false source_capped=true says do not retry", () => {
+test("memwal_restore finished page while owner-wide cap hit says do not retry", () => {
     const text = formatRestoreResult(
         {
             namespace: "work",
@@ -163,7 +182,7 @@ test("memwal_restore AC3: truncated=false source_capped=true says do not retry",
     assert.doesNotMatch(text, /raise limit|increase limit|call again/i);
 });
 
-test("memwal_restore empty namespace with source_capped notes the cap", () => {
+test("memwal_restore empty namespace with source_capped notes the cap once", () => {
     const text = formatRestoreResult(
         {
             namespace: "pcl301",
@@ -185,6 +204,9 @@ test("memwal_restore empty namespace with source_capped notes the cap", () => {
     assert.match(text, /Did you mean namespace "pcl302" \(15 memories\)\?/);
     assert.match(text, /owner-wide candidate cap/);
     assert.match(text, /do not retry/);
+    const note =
+        "Blobs past the owner-wide candidate cap aren't visible to restore, so the namespace may hold more than total.";
+    assert.equal(text.split(note).length - 1, 1, "cap note must appear once");
 });
 
 test("memwal_restore states 0 on-chain blobs and suggests close namespaces when namespace is empty", () => {
@@ -212,6 +234,9 @@ test("memwal_restore states 0 on-chain blobs and suggests close namespaces when 
 
 test("memwal_restore description names source_capped and has no WALM- id", () => {
     assert.match(MEMWAL_RESTORE_DESCRIPTION, /source_capped/);
-    assert.match(MEMWAL_RESTORE_DESCRIPTION, /Raise limit only when source_capped=true/);
+    assert.match(
+        MEMWAL_RESTORE_DESCRIPTION,
+        /Raising limit only lets restore see more blobs when source_capped=true/,
+    );
     assert.doesNotMatch(MEMWAL_RESTORE_DESCRIPTION, /WALM-/);
 });

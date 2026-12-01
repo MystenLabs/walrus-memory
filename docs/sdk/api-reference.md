@@ -281,7 +281,7 @@ Use `analyzeAndWait(text, namespace?, opts?)` to wait for every extracted fact j
 Rebuild missing indexed entries for one namespace from Walrus. Incremental — only re-indexes blobs that aren't already in the local database.
 
 - `limit` defaults to `10` (relayer clamps to `[1, 100]`), in unspecified order
-- Raise `limit` only when `source_capped` is true and `limit < 20`
+- Raising `limit` only lets restore see more blobs when `source_capped` is true and `limit < 20`
 
 **Returns:**
 

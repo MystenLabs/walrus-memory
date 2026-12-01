@@ -27,7 +27,7 @@ const RESTORE_INPUT = {
 const SIDECAR_CAP_SATURATES_AT_LIMIT = 20;
 
 export const MEMWAL_RESTORE_DESCRIPTION =
-    "Recovery tool. Re-index a namespace from Walrus blobs back into the relayer's search index. Use it when memwal_recall unexpectedly returns nothing even though facts were saved before (for example on a new machine, a fresh relayer, or after switching servers). Returns restored/skipped/failed/total plus truncated and source_capped; it does not return memory texts. truncated=true means this call's result is incomplete: follow the reply's hint. Raise limit only when source_capped=true and limit < 20. source_capped=true with truncated=false means blobs past the owner-wide candidate cap were not visible, and retrying cannot reach them. Call memwal_recall afterwards to query the rebuilt index.";
+    "Recovery tool. Re-index a namespace from Walrus blobs back into the relayer's search index. Use it when memwal_recall unexpectedly returns nothing even though facts were saved before (for example on a new machine, a fresh relayer, or after switching servers). Returns restored/skipped/failed/total plus truncated and source_capped; it does not return memory texts. truncated=true means this call's result is incomplete: follow the reply's hint. Raising limit only lets restore see more blobs when source_capped=true and limit < 20. source_capped=true with truncated=false means blobs past the owner-wide candidate cap were not visible, and retrying cannot reach them. Call memwal_recall afterwards to query the rebuilt index.";
 
 /**
  * memwal_restore — re-index a namespace by re-downloading every blob from
@@ -72,28 +72,34 @@ export function formatRestoreResult(
             : "";
     const cappedNote =
         " Blobs past the owner-wide candidate cap aren't visible to restore, so the namespace may hold more than total.";
+    // Cap note is added by the source_capped finished-page branch, not here,
+    // so an empty capped namespace does not print it twice.
     const emptyLine = isEmpty
-        ? `\n  This restore query discovered 0 matching blobs in namespace "${result.namespace}".${suggestionHint ? ` ${suggestionHint}` : ""}${sourceCapped ? cappedNote : ""}`
+        ? `\n  This restore query discovered 0 matching blobs in namespace "${result.namespace}".${suggestionHint ? ` ${suggestionHint}` : ""}`
         : "";
+    const canWidenCap = sourceCapped && limit < SIDECAR_CAP_SATURATES_AT_LIMIT;
 
     let hint: string;
     if (transientPage) {
-        // Row 1: retry the same limit.
-        hint = "\n  ⚠️ This page did not restore (download/embed blip) — retry the same limit.";
-    } else if (truncated && sourceCapped && limit < SIDECAR_CAP_SATURATES_AT_LIMIT) {
-        // Row 2: raise limit so the candidate fetch can still grow.
+        // Transient-only page: retry first. If the candidate fetch can still
+        // grow, mention raising limit once the blip clears.
+        hint = canWidenCap
+            ? "\n  ⚠️ This page did not restore (download/embed blip) — retry the same limit; after the blip clears, raise limit to 20 or more (candidate fetch was capped)."
+            : "\n  ⚠️ This page did not restore (download/embed blip) — retry the same limit.";
+    } else if (truncated && canWidenCap) {
+        // Cap hit while raising limit still expands the candidate fetch.
         hint =
             "\n  ⚠️ Candidate fetch was capped — raise limit to 20 or more (full 100-candidate fetch), then call again.";
     } else if (truncated) {
-        // Row 3: page slice (and optionally still capped).
+        // Page slice (and optionally still capped at limit >= 20).
         hint = sourceCapped
             ? `\n  ⚠️ More blobs remain on this page — call again; restored blobs are skipped next time.${cappedNote}`
             : "\n  ⚠️ More blobs remain to restore — call again; restored blobs are skipped next time.";
     } else if (sourceCapped) {
-        // Row 4: AC3 — do not retry; cap hid blobs.
+        // Finished page while owner-wide cap hit: do not retry.
         hint = `${emptyLine}\n  source_capped=true — do not retry.${cappedNote}`;
     } else {
-        // Row 5: page finished; fetch was complete.
+        // Page finished; sidecar fetch was complete.
         hint = emptyLine;
     }
 

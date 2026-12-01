@@ -197,7 +197,7 @@ test("cold-start memwal_restore description names source_capped and has no WALM-
     for (const list of [TOOL_DEFINITIONS, SIGNED_OUT_TOOL_DEFINITIONS, ALL_TOOL_DEFINITIONS]) {
         const d = desc(list, "memwal_restore");
         assert.match(d, /source_capped/);
-        assert.match(d, /Raise limit only when source_capped=true/);
+        assert.match(d, /Raising limit only lets restore see more blobs when source_capped=true/);
         assert.doesNotMatch(d, /WALM-/);
     }
 });

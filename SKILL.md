@@ -386,7 +386,7 @@ Cross-namespace and cross-owner reads are not just filtered out of results — t
 
 `truncated` is true when this call's result is incomplete: more missing blobs than `limit` allowed this call to restore, or the sidecar's owner-wide candidate fetch hit its cap (`min(limit*5, 100)`) and raising `limit` can still expand that fetch (`limit < 20`). Once the sidecar cap is saturated (`limit >= 20`), truncation follows this call's missing-blob page length, not onchain `total`. `truncated` is also true when the inspected page restored nothing, newly failed nothing, and at least one blob hit a transient download, decrypt or embed error — retry the same `limit`. Any other page outcome leaves `truncated` as the limit and cap rules set it. A mixed page that isn't otherwise truncated returns `truncated=false`, and its transient blobs aren't counted (`restored + skipped + failed < total`). An all-permanent page returns `truncated=false` with its failures in `failed`.
 
-`source_capped` is true when the sidecar's owner-wide candidate fetch hit its cap. When `source_capped=true` and `truncated=false`, blobs past the cap were not visible; retrying cannot reach them. Raise `limit` only when `source_capped=true` and `limit < 20`. Relayers that omit either field: SDKs default both to `false`.
+`source_capped` is true when the sidecar's owner-wide candidate fetch hit its cap. When `source_capped=true` and `truncated=false`, blobs past the cap were not visible; retrying cannot reach them. Raising `limit` only lets restore see more blobs when `source_capped=true` and `limit < 20`. Relayers that omit either field: SDKs default both to `false`.
 
 Permanent decrypt or invalid-UTF-8 failures count in `failed`, not `skipped`. Transient download/decrypt/embed errors are still not counted in `restored`, `skipped`, or `failed`. `restored + skipped + failed` therefore never exceeds `total`, and falls short of it whenever transient errors leave blobs uncounted.
 
@@ -398,7 +398,7 @@ Permanent decrypt or invalid-UTF-8 failures count in `failed`, not `skipped`. Tr
 
 #### Pagination
 
-**Restore is single-shot — there is no cursor.** Call again while `truncated=true` (restored blobs are skipped next time). Raise `limit` only when `source_capped=true` and `limit < 20`. When `source_capped=true` and `truncated=false`, blobs past the owner-wide candidate cap stay out of reach until cursor paging lands.
+**Restore is single-shot — there is no cursor.** Call again while `truncated=true` (restored blobs are skipped next time). Raising `limit` only lets restore see more blobs when `source_capped=true` and `limit < 20`. When `source_capped=true` and `truncated=false`, blobs past the owner-wide candidate cap stay out of reach until cursor paging lands.
 
 #### Performance
 
