@@ -86,6 +86,7 @@ import {
     DEFAULT_PREFLIGHT_TIMEOUT_MS,
     DEFAULT_RECALL_TIMEOUT_MS,
     RESTORE_REQUEST_TIMEOUT_MS,
+    withDeadline,
 } from "./utils.js";
 import {
     assertCompatibleRelayer,
@@ -1987,65 +1988,40 @@ export class MemWal {
         // SessionKey accepts either transport through the shared core client
         // interface. Candidates are ordered by the server's preferred
         // transport, with JSON-RPC retained as a compatibility fallback.
-        // Bound the Sui read by this.preflightTimeoutMs so a stalled endpoint
-        // cannot block recall or relayer-mode calls indefinitely (#1367).
-        const deadline = deadlineSignal(this.preflightTimeoutMs);
-        const timeoutPromise = new Promise<never>((_, reject) => {
-            if (deadline.signal.aborted) {
-                reject(
-                    requestTimeoutError(
-                        "Sui RPC",
-                        "SessionKey.create",
-                        this.preflightTimeoutMs,
-                        "preflight SessionKey.create",
-                    ),
-                );
-                return;
-            }
-            deadline.signal.addEventListener(
-                "abort",
-                () => {
-                    reject(
-                        requestTimeoutError(
-                            "Sui RPC",
-                            "SessionKey.create",
-                            this.preflightTimeoutMs,
-                            "preflight SessionKey.create",
-                        ),
-                    );
-                },
-                { once: true },
-            );
-        });
-
-        const buildSessionPromise = (async () => {
-            let s: any = undefined;
-            let lastErr: unknown;
-            for (const candidate of clientCandidates) {
-                try {
-                    s = await SessionKey.create({
+        // Bound each candidate against the remaining preflight budget, and
+        // leave a share for later candidates so a stalled preferred gRPC
+        // client fails over to JSON-RPC instead of 504'ing the whole build
+        // (#1367).
+        const phase = "preflight SessionKey.create";
+        const started = Date.now();
+        let session: any = undefined;
+        let lastErr: unknown;
+        for (let i = 0; i < clientCandidates.length; i++) {
+            const remaining = this.preflightTimeoutMs - (Date.now() - started);
+            if (remaining <= 0) break;
+            const left = clientCandidates.length - i;
+            // Do not let one stalled transport consume the entire budget when
+            // a compatibility fallback is still queued.
+            const budget = left > 1 ? Math.max(1, Math.floor(remaining / left)) : remaining;
+            try {
+                session = await withDeadline(
+                    SessionKey.create({
                         address: keypair.getPublicKey().toSuiAddress(),
                         packageId: cfg.packageId,
                         ttlMin: SEAL_SESSION_TTL_MIN,
                         signer: keypair,
-                        suiClient: candidate.client as any,
-                    });
-                    break;
-                } catch (err) {
-                    lastErr = err;
-                }
+                        suiClient: clientCandidates[i]!.client as any,
+                    }),
+                    budget,
+                    phase,
+                );
+                break;
+            } catch (err) {
+                lastErr = err;
             }
-            if (!s) {
-                throw lastErr;
-            }
-            return s;
-        })();
-
-        let session: any;
-        try {
-            session = await Promise.race([buildSessionPromise, timeoutPromise]);
-        } finally {
-            deadline.dispose();
+        }
+        if (!session) {
+            throw lastErr;
         }
 
         if (this.destroyed) throw destroyedClientError();

@@ -339,6 +339,20 @@ test("a short recall budget is sent whole instead of floored at 1", async () => 
     assert.equal(body.deadline_ms, 400);
 });
 
+const fakeSealSession = () => ({
+    getPersonalMessage: () => new Uint8Array([1, 2, 3]),
+    setPersonalMessageSignature: async () => {},
+    export: () => ({
+        address: "0xabc",
+        packageId: "0x123",
+        mvrName: null,
+        creationTimeMs: 1,
+        ttlMin: 10,
+        personalMessageSignature: "sig",
+        sessionKey: "fake-seal-session",
+    }),
+});
+
 test("a stalled SessionKey.create rejects within preflightTimeoutMs with classified MemWalRequestTimeout (#1367)", async () => {
     const seen = [];
     globalThis.fetch = async (url, init = {}) => {
@@ -373,7 +387,7 @@ test("a stalled SessionKey.create rejects within preflightTimeoutMs with classif
         (err) => {
             assert.ok(isRequestTimeout(err));
             assert.equal(err.phase, "preflight SessionKey.create");
-            assert.equal(err.timeoutMs, 35);
+            assert.ok(err.timeoutMs > 0 && err.timeoutMs <= 35);
             assert.equal(err.status, 504);
             return true;
         },
@@ -399,7 +413,7 @@ test("MemWalManual buildSealSession rejects within preflightTimeoutMs when Sessi
         (err) => {
             assert.ok(isRequestTimeout(err));
             assert.equal(err.phase, "preflight SessionKey.create");
-            assert.equal(err.timeoutMs, 40);
+            assert.ok(err.timeoutMs > 0 && err.timeoutMs <= 40);
             assert.equal(err.status, 504);
             return true;
         },
@@ -435,11 +449,7 @@ test("SessionKey.create timeout clears single-flight state and allows recovery (
         if (callCount === 1) {
             return new Promise((resolve) => setTimeout(resolve, 500));
         }
-        return {
-            getPersonalMessage: () => new Uint8Array([1, 2, 3]),
-            setPersonalMessageSignature: async () => {},
-            export: () => ({ version: 1, bytes: "fake-seal-session" }),
-        };
+        return fakeSealSession();
     };
 
     // First call rejects with timeout
@@ -447,7 +457,7 @@ test("SessionKey.create timeout clears single-flight state and allows recovery (
         assert.ok(isRequestTimeout(err));
         assert.equal(err.phase, "preflight SessionKey.create");
         assert.equal(err.status, 504);
-        assert.equal(err.timeoutMs, 30);
+        assert.ok(err.timeoutMs > 0 && err.timeoutMs <= 30);
         return true;
     });
 
@@ -455,6 +465,50 @@ test("SessionKey.create timeout clears single-flight state and allows recovery (
     const recovered = await c.recall({ query: "second" });
     assert.equal(recovered.total, 1);
     assert.equal(recovered.results[0].id, "mem1");
+});
+
+test("a stalled preferred gRPC SessionKey.create falls back to JSON-RPC within the budget (#1367)", async () => {
+    const clients = [];
+    globalThis.fetch = async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/version") return Response.json(VERSION_BODY);
+        if (path === "/config") {
+            return Response.json({
+                packageId: "0x123",
+                network: "testnet",
+                suiGrpcUrl: "http://127.0.0.1:9999",
+                suiRpcUrl: "http://127.0.0.1:9000",
+                suiTransport: "grpc",
+            });
+        }
+        if (path === "/api/recall") return Response.json({ results: [{ id: "mem1" }], total: 1 });
+        throw new Error(path);
+    };
+
+    SessionKey.create = async ({ suiClient }) => {
+        clients.push(suiClient);
+        // First candidate (preferred gRPC) hangs; second (JSON-RPC) succeeds.
+        if (clients.length === 1) {
+            return new Promise((resolve) => setTimeout(resolve, 500));
+        }
+        return fakeSealSession();
+    };
+
+    const c = MemWal.create({
+        key: new Uint8Array(32).fill(1),
+        accountId: "0x1",
+        serverUrl: "https://relayer.example",
+        preflightTimeoutMs: 80,
+    });
+
+    const started = Date.now();
+    const result = await c.recall({ query: "fallback" });
+    const elapsed = Date.now() - started;
+
+    assert.equal(result.total, 1);
+    assert.equal(clients.length, 2);
+    assert.notEqual(clients[0], clients[1]);
+    assert.ok(elapsed < 80, `fallback should finish inside the budget, took ${elapsed}ms`);
 });
 
 test("RecallOptions and MemWalConfig declare the timeout knobs", () => {

@@ -58,6 +58,7 @@ import {
     RESTORE_REQUEST_TIMEOUT_MS,
     deadlineSignal,
     requestTimeoutError,
+    withDeadline,
 } from "./utils.js";
 import { assertCompatibleRelayer, compatibilityErrorFromStatus } from "./compatibility.js";
 import { resolveLimitOrOptions } from "./recall-args.js";
@@ -356,49 +357,17 @@ export class MemWalManual {
         const { SessionKey } = await import("@mysten/seal");
         if (this.destroyed) throw destroyedClientError();
 
-        const deadline = deadlineSignal(this.preflightTimeoutMs);
-        const timeoutPromise = new Promise<never>((_, reject) => {
-            if (deadline.signal.aborted) {
-                reject(
-                    requestTimeoutError(
-                        "Sui RPC",
-                        "SessionKey.create",
-                        this.preflightTimeoutMs,
-                        "preflight SessionKey.create",
-                    ),
-                );
-                return;
-            }
-            deadline.signal.addEventListener(
-                "abort",
-                () => {
-                    reject(
-                        requestTimeoutError(
-                            "Sui RPC",
-                            "SessionKey.create",
-                            this.preflightTimeoutMs,
-                            "preflight SessionKey.create",
-                        ),
-                    );
-                },
-                { once: true },
-            );
-        });
-
-        const createPromise = SessionKey.create({
-            address: keypair.getPublicKey().toSuiAddress(),
-            packageId: this.config.packageId,
-            ttlMin: SEAL_SESSION_TTL_MIN,
-            signer: keypair,
-            suiClient,
-        });
-
-        let session: any;
-        try {
-            session = await Promise.race([createPromise, timeoutPromise]);
-        } finally {
-            deadline.dispose();
-        }
+        const session = await withDeadline(
+            SessionKey.create({
+                address: keypair.getPublicKey().toSuiAddress(),
+                packageId: this.config.packageId,
+                ttlMin: SEAL_SESSION_TTL_MIN,
+                signer: keypair,
+                suiClient,
+            }),
+            this.preflightTimeoutMs,
+            "preflight SessionKey.create",
+        );
         if (this.destroyed) throw destroyedClientError();
 
         const personalMessage = session.getPersonalMessage();
@@ -691,13 +660,17 @@ export class MemWalManual {
         // HIGH-7 / LOW-13: Reduced from 30 to 5 minutes to limit the exposure
         // window if a session token is compromised.
         try {
-            sessionKey = await SessionKey.create({
-                address: callerAddress,
-                packageId: this.config.packageId,
-                ttlMin: 5,
-                signer,
-                suiClient,
-            });
+            sessionKey = await withDeadline(
+                SessionKey.create({
+                    address: callerAddress,
+                    packageId: this.config.packageId,
+                    ttlMin: 5,
+                    signer,
+                    suiClient,
+                }),
+                this.preflightTimeoutMs,
+                "preflight SessionKey.create",
+            );
         } catch (err) {
             console.error("[MemWalManual] SessionKey.create failed:", err);
             return { results: [], total: 0 };
