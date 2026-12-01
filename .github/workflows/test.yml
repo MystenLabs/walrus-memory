@@ -95,6 +95,35 @@ jobs:
       - name: Typecheck, build and unit tests
         run: pnpm --filter @mysten-incubation/memwal test
 
+  # WALM-151 close-out: the SDK already guards its own dist against Node
+  # builtins; only deploy-app-walrus builds the Vite dashboard today. Catch a
+  # silent Vite externalise on PRs before it reaches a browser claim/signed path.
+  dashboard-browser-bundle:
+    name: Dashboard / Vite browser bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup JS
+        uses: ./.github/actions/setup-js
+
+      - name: Build SDK
+        run: pnpm build:sdk
+
+      - name: Build dashboard
+        run: |
+          pnpm --filter @memwal/app build 2>&1 | tee /tmp/walm-dashboard-vite.log
+        env:
+          # Placeholders satisfy requiredMemwalIds; this job only checks the
+          # bundle for Vite Node-builtin stubs, not a live network deploy.
+          VITE_MEMWAL_PACKAGE_ID: "0x1"
+          VITE_MEMWAL_REGISTRY_ID: "0x1"
+
+      - name: Fail on Vite Node-builtin externals
+        run: node scripts/check-dashboard-no-node-externals.mjs --log /tmp/walm-dashboard-vite.log
+
   chatbot-e2e:
     name: Chatbot / Playwright E2E
     # Playwright 1.58.x does not support ubuntu-26.04 (ubuntu-latest).
