@@ -119,3 +119,43 @@ test("MemWalManual.restore() defaults failed to 0 when an older relayer omits it
 
     assert.equal(result.failed, 0);
 });
+
+test("MemWal.restore() preserves source_capped=true from the relayer response", async () => {
+    const memwal = client();
+    memwal.signedRequest = async () => baseResponse({ source_capped: true });
+
+    const result = await memwal.restore("demo");
+
+    assert.equal(result.source_capped, true);
+});
+
+test("MemWal.restore() defaults source_capped to false when an older relayer omits it", async () => {
+    const memwal = client();
+    const raw = baseResponse();
+    delete raw.source_capped;
+    memwal.signedRequest = async () => raw;
+
+    const result = await memwal.restore("demo");
+
+    assert.equal(result.source_capped, false);
+});
+
+test("MemWalManual.restore() preserves source_capped=true from the relayer response", async () => {
+    const manual = manualClient();
+    manual.signedRequest = async () => baseResponse({ source_capped: true });
+
+    const result = await manual.restore("demo");
+
+    assert.equal(result.source_capped, true);
+});
+
+test("MemWalManual.restore() defaults source_capped to false when an older relayer omits it", async () => {
+    const manual = manualClient();
+    const raw = baseResponse();
+    delete raw.source_capped;
+    manual.signedRequest = async () => raw;
+
+    const result = await manual.restore("demo");
+
+    assert.equal(result.source_capped, false);
+});

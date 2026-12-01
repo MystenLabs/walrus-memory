@@ -635,14 +635,20 @@ export interface RestoreResult {
      * (WALM-431 / GH #762). Also true when an inspected page produced only
      * transients (download/decrypt/embed) so the caller retries (WALM-480).
      *
-     * `truncated=false` is not proof the sidecar saw every on-chain blob.
-     * Blobs beyond the owner-wide sidecar candidate cap can still be
-     * missing. Follow-up field: WALM-451 (`sourceCapped`).
+     * Independent of `source_capped`: a saturated cap with a non-full missing
+     * page yields `truncated=false` while `source_capped=true`.
      *
      * Relayers older than WALM-319 don't send this field at all; the SDK
      * defaults it to `false` in that case rather than requiring it.
      */
     truncated: boolean;
+    /**
+     * True when the sidecar's owner-wide candidate fetch hit its cap
+     * (`min(limit * 5, 100)`). Independent of `truncated`. When true, `total`
+     * counts only blobs inside that fetch; blobs past the cap are not visible
+     * to this restore call. Relayers that omit the field default to `false`.
+     */
+    source_capped: boolean;
 }
 
 // ============================================================

@@ -1543,18 +1543,20 @@ export class MemWal {
      *   Transient download/decrypt/embed errors are not counted here; when
      *   a page yields only those, `truncated` is true so the caller retries.
      * - `total` — on-chain blobs the relayer saw for `(owner, namespace)`
-     *   before the limit was applied.
+     *   before the limit was applied (only blobs inside the sidecar fetch).
+     * - `source_capped` — the sidecar's owner-wide candidate fetch hit its
+     *   cap (`min(limit * 5, 100)`). Independent of `truncated`.
      *
      * **`limit`** caps the *number of missing blobs the relayer selects* from
      * the candidates it sees, in unspecified order. It is not a cap on
      * `restored` directly. The server default is `10` (matches the SDK
      * default).
      *
-     * **No pagination cursor** — restore is single-shot. A larger `limit` may
-     * help when `truncated` is caused by the request limit, but candidate
-     * discovery also has a per-owner source cap shared across namespaces.
-     * Hitting that cap requires cursor/pagination support for guaranteed full
-     * recovery; increasing `limit` or retrying cannot guarantee it.
+     * **No pagination cursor** — restore is single-shot. Raise `limit` only
+     * when `source_capped` is true and `limit < 20` (that expands the
+     * candidate fetch up to 100). When `source_capped` is true and
+     * `truncated` is false, blobs past the owner-wide cap stay out of reach;
+     * retrying cannot surface them.
      *
      * **Performance** scales linearly in `limit`: up to 10 Walrus downloads
      * in parallel, then 3 SEAL decrypts in parallel, then embeddings.
@@ -1584,10 +1586,12 @@ export class MemWal {
         // "not present" as "not known to be truncated" rather than drop
         // the field or require every relayer version to send it.
         // Relayers older than COMG-719 omit `failed`; default to 0.
+        // Relayers older than WALM-451 omit `source_capped`; default to false.
         return {
             ...result,
             truncated: result.truncated ?? false,
             failed: result.failed ?? 0,
+            source_capped: result.source_capped ?? false,
         };
     }
 
