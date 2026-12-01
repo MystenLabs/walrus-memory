@@ -116,9 +116,11 @@ Returns:
     text: string;      // Decrypted plaintext
     distance: number;  // Cosine distance (lower = more similar)
   }>;
-  total: number;
+  total: number; // Memories the relayer returned (≤ limit); maxDistance/maxTokens don't lower it
 }
 ```
+
+`total` is the relayer's returned count for this call, not a namespace-wide count.
 
 ### `analyze(text, namespace?): Promise<AnalyzeResult>`
 

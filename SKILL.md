@@ -200,7 +200,7 @@ interface RecallMemory {
 
 interface RecallResult {
   results: RecallMemory[];
-  total: number;
+  total: number; // Memories the relayer returned (≤ limit); maxDistance/maxTokens don't lower it
 }
 
 interface RecallOptions {

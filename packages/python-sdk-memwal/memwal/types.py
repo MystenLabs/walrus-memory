@@ -129,6 +129,9 @@ class RecallResult:
     """Result from recall()."""
 
     results: List[RecallMemory]
+    # Memories the relayer returned for this call (≤ limit, capped at 100).
+    # Not a namespace-wide count. Client-side max_distance does not lower it, so
+    # len(results) can be smaller than total.
     total: int
     # Matches omitted because download or decrypt failed. 0 also means the
     # relayer omitted the field (older servers).

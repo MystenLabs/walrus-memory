@@ -134,8 +134,9 @@ Search for memories matching a natural language query, scoped to `owner + namesp
 - `scoringWeights` blends recency and importance into the ranking (see [Ordering](#ordering) below)
 - `onDropped` controls how `recall()` handles an all-dropped response where matched blobs failed download or decryption: `"ignore"` (default) returns the degraded `RecallResult` with `results: []`, `degraded: true`, and `dropped_count`; `"throw"` throws `MemWalRecallAllDroppedError` (`code = "RECALL_ALL_DROPPED"`).
 - `timeoutMs` overrides the client's `recallTimeoutMs` for this call. `0` disables the deadline. On expiry
-  recall throws `MemWalRequestTimeout` (status 504). `isTimeoutError(err)` is true for that error
-  and for a preflight `TimeoutError` whose `phase` names the stalled round-trip.
+  recall throws `MemWalRequestTimeout` (status 504). On `MemWal`, preflight deadlines also throw
+  `MemWalRequestTimeout` with `phase` `"preflight GET /..."`; only `MemWalManual`'s compatibility
+  preflight throws `TimeoutError`. `isTimeoutError(err)` matches both.
 
 **Returns:**
 
@@ -147,11 +148,13 @@ Search for memories matching a natural language query, scoped to `owner + namesp
     distance: number;    // Cosine distance (lower = more similar)
     created_at?: string; // RFC3339 write-time; absent on older relayers
   }>;
-  total: number;
+  total: number;          // Memories the relayer returned (≤ limit); maxDistance/maxTokens don't lower it
   dropped_count?: number; // Matches omitted due to download or decrypt failure
   degraded?: boolean;     // True whenever one or more matches were dropped
 }
 ```
+
+`total` is the relayer's returned count for this call, not a namespace-wide count. Client-side `maxDistance` / `maxTokens` can make `results.length` smaller than `total`.
 
 `distance` is cosine distance. Lower is more similar.
 
