@@ -269,9 +269,11 @@ export interface RecallOptions {
      * Pass `0` (or `Infinity`) to opt out of the deadline entirely.
      *
      * On expiry recall throws `MemWalRequestTimeout` (`status` 504, `phase`
-     * `"POST /api/recall"`). `isTimeoutError(err)` matches it. A preflight that
-     * blows its own budget throws a `TimeoutError` naming that preflight
-     * instead.
+     * `"POST /api/recall"`). On `MemWal`, preflight round-trips
+     * (`GET /version`, `GET /health`, `GET /config`) also throw
+     * `MemWalRequestTimeout` with `phase` `"preflight GET /..."`. Only
+     * `MemWalManual`'s compatibility preflight throws `TimeoutError`.
+     * `isTimeoutError(err)` matches both.
      */
     timeoutMs?: number;
     /**
