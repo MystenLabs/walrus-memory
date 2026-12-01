@@ -2531,7 +2531,14 @@ pub struct RestoreResponse {
     /// not on-chain `total`, so a fully restored namespace does not loop
     /// (WALM-431 / GH #762). Also true when an inspected page produced only
     /// transients (download/decrypt/embed) so the caller retries (WALM-480).
+    /// Independent of [`Self::source_capped`]: a saturated cap with a non-full
+    /// missing page yields `truncated=false` while `source_capped=true`.
     pub truncated: bool,
+    /// True when the sidecar's owner-wide candidate fetch hit its cap
+    /// (`min(limit * 5, 100)`). Independent of [`Self::truncated`]. When true,
+    /// `total` counts only blobs inside that fetch; blobs past the cap are
+    /// not visible to this restore call.
+    pub source_capped: bool,
 }
 
 /// POST /api/forget — delete the vector index rows for a namespace

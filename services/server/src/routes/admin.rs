@@ -1050,6 +1050,7 @@ async fn restore_unbounded(
             namespace: namespace.clone(),
             owner: owner.clone(),
             truncated: restore_is_truncated(false, source_capped, 0, limit),
+            source_capped,
         }));
     }
 
@@ -1115,6 +1116,7 @@ async fn restore_unbounded(
             namespace: namespace.clone(),
             owner: owner.clone(),
             truncated,
+            source_capped,
         }));
     }
 
@@ -1196,6 +1198,7 @@ async fn restore_unbounded(
             namespace: namespace.clone(),
             owner: owner.clone(),
             truncated,
+            source_capped,
         }));
     }
 
@@ -1434,6 +1437,7 @@ async fn restore_unbounded(
         namespace: namespace.clone(),
         owner: owner.clone(),
         truncated,
+        source_capped,
     }))
 }
 
@@ -1728,8 +1732,10 @@ mod tests {
             namespace: "ns".to_string(),
             owner: "0xabc".to_string(),
             truncated: true,
+            source_capped: false,
         };
         assert!(resp.truncated);
+        assert!(!resp.source_capped);
     }
 
     #[test]
@@ -1742,11 +1748,31 @@ mod tests {
             namespace: "ns".to_string(),
             owner: "0xabc".to_string(),
             truncated: false,
+            source_capped: false,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["failed"], 3);
         assert_eq!(json["skipped"], 2);
         assert!(json.get("failed").is_some());
+    }
+
+    #[test]
+    fn restore_response_serializes_source_capped_independent_of_truncated() {
+        // AC3: cap hit, page not full / already indexed → truncated=false, source_capped=true.
+        assert!(!super::restore_is_truncated(false, true, 0, 100));
+        let resp = RestoreResponse {
+            restored: 0,
+            skipped: 3,
+            failed: 0,
+            total: 3,
+            namespace: "work".to_string(),
+            owner: "0xabc".to_string(),
+            truncated: false,
+            source_capped: true,
+        };
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["truncated"], false);
+        assert_eq!(json["source_capped"], true);
     }
 
     #[test]
