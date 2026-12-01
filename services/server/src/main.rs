@@ -617,7 +617,7 @@ mod mcp_rate_limit_tests {
         }
     }
 
-    async fn denying_redis() -> redis::aio::ConnectionManager {
+    pub(super) async fn denying_redis() -> redis::aio::ConnectionManager {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -715,12 +715,15 @@ mod mcp_rate_limit_tests {
         }
     }
 
-    async fn test_state(redis: redis::aio::ConnectionManager) -> Arc<AppState> {
+    pub(super) async fn test_state_with_config(
+        redis: redis::aio::ConnectionManager,
+        config: Config,
+    ) -> Arc<AppState> {
         let pool = sqlx::postgres::PgPool::connect_lazy("postgres://memwal@127.0.0.1/memwal")
             .expect("lazy pool");
         let db = Arc::new(VectorDb::from_pool(pool.clone()));
         let http_client = reqwest::Client::new();
-        let config = Arc::new(rate_limit_test_config());
+        let config = Arc::new(config);
         let alerts = Arc::new(AlertManager::from_env(http_client.clone()));
         Arc::new(AppState {
             db: Arc::clone(&db),
@@ -769,6 +772,10 @@ mod mcp_rate_limit_tests {
             blob_cache_max_bytes: DEFAULT_BLOB_CACHE_MAX_BYTES,
             embedding_cache_ttl: std::time::Duration::from_secs(DEFAULT_EMBEDDING_CACHE_TTL_SECS),
         })
+    }
+
+    async fn test_state(redis: redis::aio::ConnectionManager) -> Arc<AppState> {
+        test_state_with_config(redis, rate_limit_test_config()).await
     }
 
     async fn expect_mcp_ip_burst(app: &Router, method: Method, uri: &str, bearer: bool) {
