@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * WALM-151 / WALM-136 — fail if a Vite dashboard build silently externalised a
- * Node builtin. Vite can stub `crypto`/`Buffer` without failing the build; the
- * browser then crashes the first time the path runs. The SDK already guards its
- * own `dist/` (`packages/sdk/test/no-node-builtins.test.mjs`); this check covers
- * the in-repo Vite consumer (`apps/app`) after `pnpm --filter @memwal/app build`.
+ * Fail if a Vite dashboard build silently externalised a Node builtin (#322).
+ * Vite can stub `crypto`/`Buffer` without failing the build; the browser then
+ * crashes the first time the path runs. The SDK already guards its own `dist/`
+ * (`packages/sdk/test/no-node-builtins.test.mjs`); this check covers the in-repo
+ * Vite consumer (`apps/app`) after `pnpm --filter @memwal/app build`.
  *
  * Usage:
  *   node scripts/check-dashboard-no-node-externals.mjs [--log path/to/vite-build.log]
@@ -35,7 +35,7 @@ if (!existsSync(dist) || !statSync(dist).isDirectory()) {
 
 const files = walk(dist);
 for (const file of files) {
-  if (file.includes("browser-external")) {
+  if (relative(dist, file).includes("browser-external")) {
     failures.push(`browser-external artifact: ${relative(root, file)}`);
   }
   if (!/\.(js|mjs|cjs|html|map)$/.test(file)) continue;
@@ -66,7 +66,7 @@ if (logIdx !== -1) {
 
 if (failures.length) {
   console.error(
-    "Dashboard Vite build externalised a Node builtin (WALM-151 / GH #322):\n" +
+    "Dashboard Vite build externalised a Node builtin (#322):\n" +
       failures.map((f) => `  - ${f}`).join("\n"),
   );
   process.exit(1);

@@ -95,9 +95,9 @@ jobs:
       - name: Typecheck, build and unit tests
         run: pnpm --filter @mysten-incubation/memwal test
 
-  # WALM-151 close-out: the SDK already guards its own dist against Node
-  # builtins; only deploy-app-walrus builds the Vite dashboard today. Catch a
-  # silent Vite externalise on PRs before it reaches a browser claim/signed path.
+  # The SDK already guards its own dist against Node builtins; only
+  # deploy-app-walrus builds the Vite dashboard today. Catch a silent Vite
+  # externalise on PRs before it reaches a browser claim/signed path (#322).
   dashboard-browser-bundle:
     name: Dashboard / Vite browser bundle
     runs-on: ubuntu-latest
