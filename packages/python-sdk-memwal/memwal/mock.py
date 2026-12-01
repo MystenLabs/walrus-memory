@@ -405,6 +405,7 @@ class MemWalMock:
             owner=self._owner,
             truncated=False,
             failed=0,
+            source_capped=False,
         )
 
     async def list_namespaces(

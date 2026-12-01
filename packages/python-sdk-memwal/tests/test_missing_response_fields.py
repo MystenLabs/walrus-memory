@@ -122,4 +122,4 @@ async def test_well_formed_bodies_still_parse() -> None:
     restore = await _client(
         {"restored": 1, "skipped": 0, "total": 1, "namespace": "ns", "owner": "0xo"}
     ).restore("ns")
-    assert restore.truncated is False and restore.failed == 0
+    assert restore.truncated is False and restore.failed == 0 and restore.source_capped is False
