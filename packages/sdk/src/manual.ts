@@ -58,6 +58,7 @@ import {
     RESTORE_REQUEST_TIMEOUT_MS,
     deadlineSignal,
     requestTimeoutError,
+    isTimeoutError,
     withDeadline,
 } from "./utils.js";
 import { assertCompatibleRelayer, compatibilityErrorFromStatus } from "./compatibility.js";
@@ -247,7 +248,12 @@ export class MemWalManual {
             throw new Error("namespace cannot be empty");
         }
         this.namespace = config.namespace ?? "default";
-        this.preflightTimeoutMs = config.preflightTimeoutMs ?? DEFAULT_PREFLIGHT_TIMEOUT_MS;
+        // Same backstop rule as MemWal.requestTimeoutMs: 0 / negative / NaN
+        // must not disable SEAL-session preflight bounds.
+        this.preflightTimeoutMs =
+            Number.isFinite(config.preflightTimeoutMs) && (config.preflightTimeoutMs as number) > 0
+                ? (config.preflightTimeoutMs as number)
+                : DEFAULT_PREFLIGHT_TIMEOUT_MS;
     }
 
     /**
@@ -672,6 +678,9 @@ export class MemWalManual {
                 "preflight SessionKey.create",
             );
         } catch (err) {
+            // Classified preflight timeout must surface so callers can retry;
+            // hard SEAL init failures still degrade to an empty recall page.
+            if (isTimeoutError(err)) throw err;
             console.error("[MemWalManual] SessionKey.create failed:", err);
             return { results: [], total: 0 };
         }

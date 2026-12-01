@@ -779,6 +779,8 @@ function memWalRequestTimeout(phase: string, ms: number): Error {
  */
 export async function withDeadline<T>(work: Promise<T>, ms: number, phase: string): Promise<T> {
     if (!(Number.isFinite(ms) && ms > 0)) {
+        // Opt-out: caller is the sole awaiter. Do not attach work.catch here —
+        // that would swallow rejections on the unbounded path.
         return work;
     }
 

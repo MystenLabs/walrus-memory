@@ -444,9 +444,10 @@ test("SessionKey.create timeout clears single-flight state and allows recovery (
         throw new Error(path);
     };
 
+    // First recall tries gRPC then GraphQL — stall both. Later recalls succeed.
     SessionKey.create = async () => {
         callCount++;
-        if (callCount === 1) {
+        if (callCount <= 2) {
             return new Promise((resolve) => setTimeout(resolve, 500));
         }
         return fakeSealSession();
@@ -467,7 +468,7 @@ test("SessionKey.create timeout clears single-flight state and allows recovery (
     assert.equal(recovered.results[0].id, "mem1");
 });
 
-test("a stalled preferred gRPC SessionKey.create falls back to JSON-RPC within the budget (#1367)", async () => {
+test("a stalled preferred gRPC SessionKey.create falls back to GraphQL within the budget (#1367)", async () => {
     const clients = [];
     globalThis.fetch = async (url) => {
         const path = new URL(url).pathname;
@@ -477,7 +478,6 @@ test("a stalled preferred gRPC SessionKey.create falls back to JSON-RPC within t
                 packageId: "0x123",
                 network: "testnet",
                 suiGrpcUrl: "http://127.0.0.1:9999",
-                suiRpcUrl: "http://127.0.0.1:9000",
                 suiTransport: "grpc",
             });
         }
@@ -487,7 +487,7 @@ test("a stalled preferred gRPC SessionKey.create falls back to JSON-RPC within t
 
     SessionKey.create = async ({ suiClient }) => {
         clients.push(suiClient);
-        // First candidate (preferred gRPC) hangs; second (JSON-RPC) succeeds.
+        // First candidate (preferred gRPC) hangs; second (GraphQL) succeeds.
         if (clients.length === 1) {
             return new Promise((resolve) => setTimeout(resolve, 500));
         }
@@ -507,8 +507,84 @@ test("a stalled preferred gRPC SessionKey.create falls back to JSON-RPC within t
 
     assert.equal(result.total, 1);
     assert.equal(clients.length, 2);
-    assert.notEqual(clients[0], clients[1]);
+    assert.equal(clients[0]?.constructor?.name, "SuiGrpcClient");
+    assert.equal(clients[1]?.constructor?.name, "SuiGraphQLClient");
+    assert.equal(clients[1]?.network, "testnet");
     assert.ok(elapsed < 80, `fallback should finish inside the budget, took ${elapsed}ms`);
+});
+
+test("preflightTimeoutMs 0 is normalized and never throws undefined (#1367)", async () => {
+    globalThis.fetch = async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/version") return Response.json(VERSION_BODY);
+        if (path === "/config") {
+            return Response.json({
+                packageId: "0x123",
+                network: "testnet",
+                suiGrpcUrl: "http://127.0.0.1:9999",
+                suiTransport: "grpc",
+            });
+        }
+        throw new Error(path);
+    };
+
+    SessionKey.create = async () => {
+        throw new Error("grpc down");
+    };
+
+    const c = MemWal.create({
+        key: new Uint8Array(32).fill(1),
+        accountId: "0x1",
+        serverUrl: "https://relayer.example",
+        preflightTimeoutMs: 0,
+    });
+
+    await assert.rejects(c.recall({ query: "normalized" }), (err) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.message, "grpc down");
+        return true;
+    });
+});
+
+test("a hard preferred-gRPC failure is preserved when GraphQL later times out (#1367)", async () => {
+    const clients = [];
+    globalThis.fetch = async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/version") return Response.json(VERSION_BODY);
+        if (path === "/config") {
+            return Response.json({
+                packageId: "0x123",
+                network: "testnet",
+                suiGrpcUrl: "http://127.0.0.1:9999",
+                suiTransport: "grpc",
+            });
+        }
+        throw new Error(path);
+    };
+
+    SessionKey.create = async ({ suiClient }) => {
+        clients.push(suiClient);
+        if (clients.length === 1) {
+            throw new Error("grpc down");
+        }
+        return new Promise((resolve) => setTimeout(resolve, 500));
+    };
+
+    const c = MemWal.create({
+        key: new Uint8Array(32).fill(1),
+        accountId: "0x1",
+        serverUrl: "https://relayer.example",
+        preflightTimeoutMs: 40,
+    });
+
+    await assert.rejects(c.recall({ query: "prefer-hard" }), (err) => {
+        assert.equal(err.message, "grpc down");
+        assert.equal(isRequestTimeout(err), false);
+        return true;
+    });
+    assert.equal(clients.length, 2);
+    assert.equal(clients[0]?.constructor?.name, "SuiGrpcClient");
+    assert.equal(clients[1]?.constructor?.name, "SuiGraphQLClient");
 });
 
 test("RecallOptions and MemWalConfig declare the timeout knobs", () => {
