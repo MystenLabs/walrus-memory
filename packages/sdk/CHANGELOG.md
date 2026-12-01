@@ -1,5 +1,11 @@
 # @mysten-incubation/memwal
 
+## Unreleased
+
+### Added
+
+- `RestoreResult` includes additive `source_capped` (defaults to `false` when an older relayer omits it). Raising `limit` only lets restore see more blobs when `source_capped` is true and `limit < 20`; when `source_capped` is true and `truncated` is false, blobs past the owner-wide candidate cap are not reachable by retry.
+
 ## 0.1.14
 
 ### Added

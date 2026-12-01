@@ -192,3 +192,12 @@ test("initialize instructions do not name a tool cold start does not advertise",
     );
     assert.doesNotMatch(PROACTIVE_INSTRUCTIONS, /memwal_remember_status/);
 });
+
+test("cold-start memwal_restore description names source_capped and has no WALM- id", () => {
+    for (const list of [TOOL_DEFINITIONS, SIGNED_OUT_TOOL_DEFINITIONS, ALL_TOOL_DEFINITIONS]) {
+        const d = desc(list, "memwal_restore");
+        assert.match(d, /source_capped/);
+        assert.match(d, /Raising limit only lets restore see more blobs when source_capped=true/);
+        assert.doesNotMatch(d, /WALM-/);
+    }
+});

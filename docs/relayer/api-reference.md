@@ -581,7 +581,7 @@ Rebuild missing vector entries for one namespace. Queries onchain blobs by owner
 }
 ```
 
-`limit` defaults to `10` and caps the onchain query itself, newest blobs first. Raise it to cover a larger namespace.
+`limit` defaults to `10` and caps how many missing blobs this call inspects, in unspecified order. Raising `limit` only lets restore see more blobs when `source_capped=true` and `limit < 20` (that expands the sidecar's owner-wide candidate fetch up to 100). A bigger `limit` can still restore more blobs per call when the page is cut off without a cap, but that is not required for completeness.
 
 **Response:**
 
@@ -593,13 +593,16 @@ Rebuild missing vector entries for one namespace. Queries onchain blobs by owner
   "total": 10,
   "namespace": "demo",
   "owner": "0x...",
-  "truncated": false
+  "truncated": false,
+  "source_capped": false
 }
 ```
 
-`skipped` is onchain blobs already in the local success index. `failed` is permanent decrypt/UTF-8 failures on this onchain page (negative-cache hits plus new permanent failures this call), so it never exceeds `total`. Transient download, decrypt, or embed errors are not counted in `failed`; when a page yields only those, `truncated` is true so the caller retries.
+`skipped` is onchain blobs already in the local success index. `failed` is permanent decrypt/UTF-8 failures on this onchain page (negative-cache hits plus new permanent failures this call), so it never exceeds `total`. Transient download, decrypt, or embed errors are not counted in `failed`.
 
-`truncated=true` means this restore is **known-retryable-incomplete**: more missing blobs than `limit` allowed this call to restore, **or** the sidecar's owner-wide candidate fetch hit its cap **and** raising `limit` can still expand that fetch (`limit < 20`). Once the sidecar cap is saturated (`limit >= 20`, cap pinned at 100), truncation follows this call's missing-blob page length, not onchain `total`. A fully restored namespace does not loop. `truncated=false` is **not** proof the sidecar saw every onchain blob; blobs beyond the owner-wide sidecar candidate cap can still be missing. A `sourceCapped` field for that case is planned as a follow-up. Relayers that predate the `truncated` field omit it; SDKs default it to `false`.
+`truncated` is true when this call's result is incomplete: more missing blobs than `limit` allowed this call to restore, or the sidecar's owner-wide candidate fetch hit its cap (`min(limit*5, 100)`) and raising `limit` can still expand that fetch (`limit < 20`). Once the sidecar cap is saturated (`limit >= 20`), truncation follows this call's missing-blob page length, not onchain `total`. `truncated` is also true when the inspected page restored nothing, newly failed nothing, and at least one blob hit a transient download, decrypt or embed error — retry the same `limit`. Any other page outcome leaves `truncated` as the limit and cap rules set it. A mixed page that isn't otherwise truncated returns `truncated=false`, and its transient blobs aren't counted (`restored + skipped + failed < total`). An all-permanent page returns `truncated=false` with its failures in `failed`.
+
+`source_capped` is true when the sidecar's owner-wide candidate fetch hit its cap. It is independent of `truncated`. When `source_capped=true` and `truncated=false`, blobs past the owner-wide candidate cap were not visible to this call; retrying cannot reach them. Relayers that omit either field: SDKs default `truncated` and `source_capped` to `false`.
 
 ### `POST /api/forget`
 

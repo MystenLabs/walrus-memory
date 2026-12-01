@@ -1495,14 +1495,20 @@ class MemWal:
           negative-cache hits plus any new permanent failures this call.
           Transient download/decrypt/embed errors are not counted here; when
           a page yields only those, ``truncated`` is true so the caller
-          retries. Defaults to ``0`` when talking to a relayer older than
-          COMG-719 that omits the field.
+          retries. A mixed or all-permanent page leaves ``truncated`` as the
+          limit/cap rules set it. Defaults to ``0`` when talking to a
+          relayer older than COMG-719 that omits the field.
         * ``total`` — count of on-chain blobs the relayer saw for
-          ``(owner, namespace)`` before the limit was applied.
+          ``(owner, namespace)`` before the limit was applied (only blobs
+          inside the sidecar fetch).
         * ``truncated`` — True when this restore is known-incomplete (limit
           truncation or an upstream on-chain candidate-fetch cap; see
           :class:`~memwal.types.RestoreResult`). Defaults to ``False`` when
           talking to a relayer older than WALM-319 that omits the field.
+        * ``source_capped`` — the sidecar's owner-wide candidate fetch hit
+          its cap (``min(limit * 5, 100)``). Independent of ``truncated``.
+          Defaults to ``False`` when talking to a relayer older than
+          WALM-451 that omits the field.
 
         Args:
             namespace: Namespace to restore. Exact match — no prefix or
@@ -1517,12 +1523,12 @@ class MemWal:
             :class:`RestoreResult`.
 
         Notes:
-            * **No pagination cursor** — restore is single-shot. A larger
-              ``limit`` may help when ``truncated`` is caused by the request
-              limit, but candidate discovery also has a per-owner source cap
-              shared across namespaces. Hitting that cap requires cursor/
-              pagination support for guaranteed full recovery; increasing
-              ``limit`` or retrying cannot guarantee it.
+            * **No pagination cursor** — restore is single-shot. Raising
+              ``limit`` only lets restore see more blobs when
+              ``source_capped`` is true and ``limit < 20`` (that expands the
+              candidate fetch up to 100). When ``source_capped`` is true and
+              ``truncated`` is false, blobs past the owner-wide cap stay out
+              of reach; retrying cannot surface them.
             * **Performance** scales linearly in ``limit``: up to 10 Walrus
               downloads in parallel, then 3 SEAL decrypts in parallel, then
               embeddings. Expect seconds-per-blob on cold caches.
@@ -1545,6 +1551,8 @@ class MemWal:
             truncated=data.get("truncated", False),
             # Relayers older than COMG-719 omit `failed`; default to 0.
             failed=data.get("failed", 0),
+            # Relayers older than WALM-451 omit `source_capped`; default to False.
+            source_capped=data.get("source_capped", False),
         )
 
     async def list_namespaces(

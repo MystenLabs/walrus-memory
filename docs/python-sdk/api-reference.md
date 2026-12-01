@@ -191,15 +191,17 @@ AskResult(
 
 Rebuild missing indexed entries for one namespace from Walrus. Incremental.
 
-- `limit` defaults to `10` and caps the inspected blob set, newest-first
+- `limit` defaults to `10` and caps the inspected blob set, in unspecified order
 - `restored` counts blobs re-indexed in this call; `skipped` counts onchain blobs already in the local success index; `failed` counts permanent decrypt/UTF-8 failures (defaults to `0`)
-- There is no pagination cursor; use a larger `limit` for larger one-shot restores
+- There is no pagination cursor; raising `limit` only lets restore see more blobs when `source_capped=true` and `limit < 20`
 
 ```python
-RestoreResult(restored: int, skipped: int, total: int, namespace: str, owner: str, truncated: bool = False, failed: int = 0)
+RestoreResult(restored: int, skipped: int, total: int, namespace: str, owner: str, truncated: bool = False, failed: int = 0, source_capped: bool = False)
 ```
 
-`truncated=true` is known-retryable-incomplete (this call's `limit`, or a still-expandable sidecar candidate fetch); `truncated=false` is not proof the sidecar saw every onchain blob (a `sourceCapped` field is planned as a follow-up).
+`truncated` is true when this call's result is incomplete (page slice, still-expandable sidecar cap, or an all-transient page). It is also true when the inspected page restored nothing, newly failed nothing, and at least one blob hit a transient download, decrypt or embed error — retry the same `limit`. Any other page outcome leaves `truncated` as the limit and cap rules set it. A mixed page that isn't otherwise truncated returns `truncated=false`; an all-permanent page returns `truncated=false` with its failures in `failed`.
+
+`source_capped` is true when the sidecar's owner-wide candidate fetch hit its cap (`min(limit*5, 100)`). Independent of `truncated`. When `source_capped=true` and `truncated=false`, blobs past the cap were not visible; retrying cannot reach them.
 
 ### `list_namespaces(cursor=None, limit=None) -> NamespacesResult`
 

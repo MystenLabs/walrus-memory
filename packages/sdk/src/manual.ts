@@ -1134,10 +1134,12 @@ export class MemWalManual {
         // "not present" as "not known to be truncated" rather than drop
         // the field or require every relayer version to send it.
         // Relayers older than COMG-719 omit `failed`; default to 0.
+        // Relayers older than WALM-451 omit `source_capped`; default to false.
         return {
             ...result,
             truncated: result.truncated ?? false,
             failed: result.failed ?? 0,
+            source_capped: result.source_capped ?? false,
         };
     }
 }

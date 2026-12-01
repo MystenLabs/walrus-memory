@@ -1,5 +1,11 @@
 # @mysten-incubation/memwal-mcp
 
+## Unreleased
+
+### Fixed
+
+- Cold-start `memwal_restore` tool description: raising `limit` only lets restore see more blobs when `source_capped=true` and `limit < 20`; `source_capped=true` with `truncated=false` means blobs past the owner-wide candidate cap are not reachable by retry.
+
 ## 0.2.0
 
 ### Added

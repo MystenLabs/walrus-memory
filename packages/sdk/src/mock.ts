@@ -569,6 +569,7 @@ export class MemWalMock {
             namespace,
             owner: this.owner,
             truncated: false,
+            source_capped: false,
         };
     }
 

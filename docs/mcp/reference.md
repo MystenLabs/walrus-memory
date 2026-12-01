@@ -108,9 +108,11 @@ Extract memorable facts from a longer passage of text (preferences, habits, biog
 
 ### memwal_restore
 
-Re-index a namespace from Walrus blobs back into the relayer's search index. Returns counts (`restored` / `skipped` / `total`) plus `truncated`, and does **not** return memory texts. Call `memwal_recall` afterwards to query the rebuilt index.
+Re-index a namespace from Walrus blobs back into the relayer's search index. Returns counts (`restored` / `skipped` / `failed` / `total`) plus `truncated` and `source_capped`, and does **not** return memory texts. Call `memwal_recall` afterwards to query the rebuilt index.
 
-`truncated=true` means this restore is **known-retryable-incomplete**: more missing blobs than `limit` allowed this call to restore, **or** the sidecar's owner-wide candidate fetch hit its cap **and** raising `limit` can still expand that fetch (`limit < 20`). Once the sidecar cap is saturated (`limit >= 20`, cap pinned at 100), truncation follows this call's missing-blob page length, not onchain `total`. A fully restored namespace does not loop. `truncated=false` is **not** proof the sidecar saw every onchain blob; blobs beyond the owner-wide sidecar candidate cap can still be missing. A `sourceCapped` field for that case is planned as a follow-up. Relayers that predate the `truncated` field omit it; SDKs default it to `false`.
+`truncated` is true when this call's result is incomplete: more missing blobs than `limit` allowed this call to restore, or the sidecar's owner-wide candidate fetch hit its cap (`min(limit*5, 100)`) and raising `limit` can still expand that fetch (`limit < 20`). Once the sidecar cap is saturated (`limit >= 20`), truncation follows this call's missing-blob page length, not onchain `total`. `truncated` is also true when the inspected page restored nothing, newly failed nothing, and at least one blob hit a transient download, decrypt or embed error — retry the same `limit`. Any other page outcome leaves `truncated` as the limit and cap rules set it. A mixed page that isn't otherwise truncated returns `truncated=false`, and its transient blobs aren't counted (`restored + skipped + failed < total`). An all-permanent page returns `truncated=false` with its failures in `failed`.
+
+`source_capped` is true when the sidecar's owner-wide candidate fetch hit its cap. It is independent of `truncated`. Raising `limit` only lets restore see more blobs when `source_capped=true` and `limit < 20`. When `source_capped=true` and `truncated=false`, blobs past the owner-wide candidate cap were not visible; retrying cannot reach them. Relayers that omit either field: SDKs default both to `false`.
 
 | **Parameter** | **Type** | **Required** | **Description** |
 | --- | --- | --- | --- |
