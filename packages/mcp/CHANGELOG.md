@@ -1,5 +1,11 @@
 # @mysten-incubation/memwal-mcp
 
+## Unreleased
+
+### Fixed
+
+- `memwal_restore` tool description and reply hints advise raising `limit` only when `source_capped=true` and `limit < 20`. A finished page with `source_capped=true` tells the agent not to retry. (WALM-451)
+
 ## 0.2.0
 
 ### Added

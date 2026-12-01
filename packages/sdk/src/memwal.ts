@@ -1542,6 +1542,8 @@ export class MemWal {
      *   negative-cache hits plus any new permanent failures this call.
      *   Transient download/decrypt/embed errors are not counted here; when
      *   a page yields only those, `truncated` is true so the caller retries.
+     *   A mixed or all-permanent page leaves `truncated` as the limit/cap
+     *   rules set it (it does not clear a prior page/cap truncation).
      * - `total` — on-chain blobs the relayer saw for `(owner, namespace)`
      *   before the limit was applied (only blobs inside the sidecar fetch).
      * - `source_capped` — the sidecar's owner-wide candidate fetch hit its

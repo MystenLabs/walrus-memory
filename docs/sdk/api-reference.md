@@ -280,20 +280,25 @@ Use `analyzeAndWait(text, namespace?, opts?)` to wait for every extracted fact j
 
 Rebuild missing indexed entries for one namespace from Walrus. Incremental — only re-indexes blobs that aren't already in the local database.
 
-- `limit` defaults to `10` (relayer clamps to `[1, 100]`)
+- `limit` defaults to `10` (relayer clamps to `[1, 100]`), in unspecified order
+- Raise `limit` only when `source_capped` is true and `limit < 20`
 
 **Returns:**
 
 ```ts
 {
-  restored: number;   // Entries newly indexed
-  skipped: number;    // On-chain blobs already in the local success index
-  failed: number;     // Permanent decrypt/UTF-8 failures (defaults to 0)
-  total: number;      // Total blobs found on-chain
+  restored: number;      // Entries newly indexed
+  skipped: number;       // On-chain blobs already in the local success index
+  failed: number;        // Permanent decrypt/UTF-8 failures (defaults to 0)
+  total: number;         // Blobs inside the sidecar fetch for (owner, namespace)
   namespace: string;
   owner: string;
+  truncated: boolean;    // This call's result is incomplete (defaults to false)
+  source_capped: boolean; // Sidecar owner-wide candidate cap hit (defaults to false)
 }
 ```
+
+`truncated` is true for a page slice, a still-expandable sidecar cap (`limit < 20`), or an all-transient page (retry the same `limit`). Mixed and all-permanent pages leave `truncated` as the limit/cap rules set it. `source_capped` is independent: when true with `truncated=false`, blobs past the owner-wide candidate cap were not visible and retrying cannot reach them.
 
 ### `listNamespaces(options?): Promise<NamespacesResult>`
 

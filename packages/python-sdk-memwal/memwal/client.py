@@ -1495,8 +1495,9 @@ class MemWal:
           negative-cache hits plus any new permanent failures this call.
           Transient download/decrypt/embed errors are not counted here; when
           a page yields only those, ``truncated`` is true so the caller
-          retries. Defaults to ``0`` when talking to a relayer older than
-          COMG-719 that omits the field.
+          retries. A mixed or all-permanent page leaves ``truncated`` as the
+          limit/cap rules set it. Defaults to ``0`` when talking to a
+          relayer older than COMG-719 that omits the field.
         * ``total`` — count of on-chain blobs the relayer saw for
           ``(owner, namespace)`` before the limit was applied (only blobs
           inside the sidecar fetch).
