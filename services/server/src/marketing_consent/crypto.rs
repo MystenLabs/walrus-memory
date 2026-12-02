@@ -39,6 +39,8 @@ pub(crate) struct MarketingConsentConfig {
 }
 
 impl MarketingConsentConfig {
+    // Reserved for the stacked verification / unsubscribe lookup path.
+    #[allow(dead_code)]
     pub(super) fn hash_key_bytes(&self) -> &[u8] {
         self.hash_key.0.as_ref()
     }

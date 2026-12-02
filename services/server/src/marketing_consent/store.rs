@@ -257,6 +257,8 @@ pub(super) async fn erase(pool: &PgPool, owner: &str) -> Result<bool> {
     Ok(observe("marketing_consent.erase", start, result)?.rows_affected() > 0)
 }
 
+// Reserved for the stacked verification PR's transactional issue/confirm path.
+#[allow(dead_code)]
 pub(super) async fn lock_owner(tx: &mut Transaction<'_, Postgres>, owner: &str) -> Result<bool> {
     let owner = owner_address(owner)?;
     let start = Instant::now();
