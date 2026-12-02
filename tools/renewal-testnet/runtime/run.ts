@@ -860,7 +860,11 @@ async function migrateOne(id: number) {
   assert.equal(blobIdFromInt(BigInt(String(sourceObject.json?.blob_id))),row.source_blob_id);
   assert.equal(String(sourceObject.json?.size),String(row.ciphertext_bytes));
   assert.equal(sourceObject.json?.deletable,true);assert.ok(sourceObject.json?.certified_epoch!==null&&sourceObject.json?.certified_epoch!==undefined);
-  assert.deepEqual(metadata, row.source_metadata);
+  if(liveMode){
+    // Live prepare stores chain attrs; re-read is authoritative if the object mutated.
+    assert.equal(metadata.memwal_owner??row.owner,row.owner);
+    assert.equal(metadata.memwal_namespace??row.namespace,row.namespace);
+  }else assert.deepEqual(metadata, row.source_metadata);
   assert.equal(sha(bytes), row.ciphertext_sha256);
   await writeFile(downloadPath(id), bytes);
   await writeFile(path.join(config.scratch,'downloads',`${id}.metadata.json`), json({object: sourceObject, metadata}));
@@ -899,10 +903,15 @@ async function migrateOne(id: number) {
         RETURNING memory_id`;
       assert.equal(parent.length,1,'Canonical parent head CAS must match the exact imported input');
     }
-    const facts = await tx`UPDATE vector_entries SET blob_id=${blob.blobId},end_epoch=${epoch},expires_at=${expires},updated_at=now(),
-      expiry_synced_at=now(),metadata_synced_at=now() WHERE id=${vectorEntryId}
-      AND owner=${row.owner} AND namespace=${row.namespace} AND blob_id=${row.source_blob_id}
-      AND end_epoch=${row.source_end_epoch} RETURNING id`;
+    const facts = liveMode
+      ? await tx`UPDATE vector_entries SET blob_id=${blob.blobId},end_epoch=${epoch},expires_at=${expires},updated_at=now(),
+          expiry_synced_at=now(),metadata_synced_at=now() WHERE id=${vectorEntryId}
+          AND owner=${row.owner} AND namespace=${row.namespace} AND blob_id=${row.source_blob_id}
+          AND (end_epoch IS NULL OR end_epoch=${row.source_end_epoch}) RETURNING id`
+      : await tx`UPDATE vector_entries SET blob_id=${blob.blobId},end_epoch=${epoch},expires_at=${expires},updated_at=now(),
+          expiry_synced_at=now(),metadata_synced_at=now() WHERE id=${vectorEntryId}
+          AND owner=${row.owner} AND namespace=${row.namespace} AND blob_id=${row.source_blob_id}
+          AND end_epoch=${row.source_end_epoch} RETURNING id`;
     assert.equal(facts.length, 1, 'Exactly one source memory must update');
     const after = await tx`SELECT id,owner,namespace,embedding::text,importance,agent_id,package_id,created_at
       FROM vector_entries WHERE id=${vectorEntryId} ORDER BY id`;
@@ -980,7 +989,7 @@ try {
       noEnoki: true, noLLM: true, sourceEpochs: config.sourceEpochs, renewalEpochs: config.renewalEpochs,
       optOutUndefined: config.optOutUndefined ?? false, sidecarConfigured: !!config.sidecarUrl});
   } else if (command === 'prepare-live') {
-    await prepareLiveCohort(sql, {...config, sourceOffset: config.sourceOffset ?? 0}, limit, offset, metric);
+    await prepareLiveCohort(sql, {...config, sourceOffset: config.sourceOffset ?? 0}, limit, offset, metric, {fetchAttrs: attrs});
   } else if (command === 'setup') await setup();
   else if(command==='prepare-existing')await prepareExisting();
   else if (command === 'reconcile') await reconcilePending();

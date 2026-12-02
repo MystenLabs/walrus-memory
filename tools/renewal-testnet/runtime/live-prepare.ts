@@ -16,6 +16,10 @@ type LiveConfig = {
   optOutUndefined?: boolean;
 };
 
+type LiveHelpers = {
+  fetchAttrs: (objectId: string) => Promise<Record<string, string>>;
+};
+
 const sha = (bytes: Uint8Array | string) =>
   createHash('sha256').update(bytes).digest('hex');
 
@@ -25,6 +29,7 @@ export async function prepareLiveCohort(
   limit: number,
   offset: number,
   metric: (event: string, data: Record<string, unknown>) => void,
+  helpers: LiveHelpers,
 ) {
   const baseOffset = (config.sourceOffset ?? 0) + offset;
   const pageSize = Math.max(limit * 3, limit + 50);
@@ -47,6 +52,7 @@ export async function prepareLiveCohort(
   let seeded = 0;
   let scanned = 0;
   let cursor = baseOffset;
+  let currentEpoch: number | null = null;
 
   while (seeded < limit) {
     const batch = await sql`
@@ -62,7 +68,7 @@ export async function prepareLiveCohort(
     cursor += batch.length;
     scanned += batch.length;
 
-    const byOwner = new Map<string, { row: (typeof batch)[0]; blobIds: Set<string> }>();
+    const byOwner = new Map<string, Set<string>>();
     for (const row of batch) {
       if (deleteSet.has(`${row.owner}\0${row.blob_id}`)) {
         skips.push({ vectorEntryId: row.id, reason: 'delete_blobs_tracking' });
@@ -72,13 +78,13 @@ export async function prepareLiveCohort(
         skips.push({ vectorEntryId: row.id, reason: 'no_account' });
         continue;
       }
-      const bucket = byOwner.get(row.owner) ?? { row, blobIds: new Set<string>() };
-      bucket.blobIds.add(row.blob_id);
+      const bucket = byOwner.get(row.owner) ?? new Set<string>();
+      bucket.add(row.blob_id);
       byOwner.set(row.owner, bucket);
     }
 
     const leaseByBlob = new Map<string, { objectId: string; storageEndEpoch: number | null }>();
-    for (const [owner, { blobIds }] of byOwner) {
+    for (const [owner, blobIds] of byOwner) {
       const ids = [...blobIds];
       const headers: Record<string, string> = { 'content-type': 'application/json' };
       if (config.sidecarAuthToken) headers.authorization = `Bearer ${config.sidecarAuthToken}`;
@@ -92,7 +98,9 @@ export async function prepareLiveCohort(
       const body = (await response.json()) as {
         blobs?: Array<{ blobId: string; objectId: string; storageEndEpoch: number }>;
         nonexistentBlobIds?: string[];
+        currentEpoch?: number;
       };
+      if (typeof body.currentEpoch === 'number') currentEpoch = body.currentEpoch;
       for (const blob of body.blobs ?? []) {
         leaseByBlob.set(blob.blobId, { objectId: blob.objectId, storageEndEpoch: blob.storageEndEpoch });
       }
@@ -109,23 +117,32 @@ export async function prepareLiveCohort(
         skips.push({ vectorEntryId: row.id, reason: 'missing_object', blobId: row.blob_id });
         continue;
       }
-      const endEpoch = lease.storageEndEpoch ?? row.end_epoch;
+      const chainEnd = lease.storageEndEpoch;
+      if (chainEnd === null || chainEnd === undefined) {
+        skips.push({ vectorEntryId: row.id, reason: 'missing_object', detail: 'no_end_epoch' });
+        continue;
+      }
+      if (currentEpoch !== null && currentEpoch >= chainEnd) {
+        skips.push({ vectorEntryId: row.id, reason: 'expired', currentEpoch, endEpoch: chainEnd });
+        continue;
+      }
+      if (row.end_epoch !== null && Number(row.end_epoch) !== Number(chainEnd)) {
+        skips.push({
+          vectorEntryId: row.id,
+          reason: 'lease_desync',
+          vectorEndEpoch: row.end_epoch,
+          chainEndEpoch: chainEnd,
+        });
+        continue;
+      }
       const response = await fetch(`${aggregator}/v1/blobs/${row.blob_id}`, { signal: AbortSignal.timeout(120_000) });
       if (response.status !== 200) {
-        skips.push({ vectorEntryId: row.id, reason: 'missing_object', status: response.status });
+        skips.push({ vectorEntryId: row.id, reason: 'unavailable', status: response.status });
         continue;
       }
       const bytes = new Uint8Array(await response.arrayBuffer());
       const ciphertextSha = sha(bytes);
-      const metadata = {
-        memwal_namespace: row.namespace,
-        memwal_owner: row.owner,
-        memwal_package_id: config.immutablePackageId,
-        memwal_job_id: `${config.runId}-live-${seeded}`,
-        exercise_run: config.runId,
-        exercise_memory: String(seeded),
-        vector_entry_id: row.id,
-      };
+      const metadata = await helpers.fetchAttrs(lease.objectId);
       const inserted = await sql`
         INSERT INTO exercise_renewal_memories(
           run_id, memory_id, owner_index, owner, account_id, namespace,
@@ -135,7 +152,7 @@ export async function prepareLiveCohort(
         VALUES(
           ${config.runId}, ${seeded}, ${seeded % 2}, ${row.owner}, ${row.account_id}, ${row.namespace},
           ${'live-unknown'}, ${ciphertextSha}, ${0}, ${bytes.length},
-          ${row.blob_id}, ${lease.objectId}, ${endEpoch}, ${lease.objectId}, ${endEpoch},
+          ${row.blob_id}, ${lease.objectId}, ${chainEnd}, ${lease.objectId}, ${chainEnd},
           ${sql.json(metadata)}, 'seeded', ${row.id})
         ON CONFLICT (run_id, memory_id) DO NOTHING
         RETURNING memory_id`;
@@ -148,8 +165,8 @@ export async function prepareLiveCohort(
   }
 
   const skipPath = path.join(config.scratch, 'skips', 'cohort.json');
-  await writeFile(skipPath, JSON.stringify({ skipped: skips, seeded, scanned }, null, 2));
-  metric('live_cohort_prepared', { seeded, skipped: skips.length, scanned, skipPath });
+  await writeFile(skipPath, JSON.stringify({ skipped: skips, seeded, scanned, currentEpoch }, null, 2));
+  metric('live_cohort_prepared', { seeded, skipped: skips.length, scanned, skipPath, currentEpoch });
   assert.ok(seeded > 0, 'Live cohort selection produced no seeded rows');
   return { seeded, skipped: skips.length, skips };
 }

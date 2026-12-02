@@ -339,18 +339,8 @@ def safe_link(link, target):
     link.symlink_to(target, target_is_directory=True)
 
 
-def ensure_source_and_dependencies(cache):
-    source = cache / ('source-' + SOURCE_COMMIT[:8])
-    if source.exists():
-        head = invoke(['git', '-C', str(source), 'rev-parse', 'HEAD'], quiet=True).stdout.strip()
-        if head != SOURCE_COMMIT:
-            raise Failure('Cached source is not the pinned commit; refusing to reset it.')
-        if invoke(['git', '-C', str(source), 'status', '--porcelain', '--untracked-files=no'], quiet=True).stdout.strip():
-            raise Failure('Cached source has tracked edits; refusing to overwrite them.')
-    else:
-        invoke(['git', '-C', str(ROOT), 'cat-file', '-e', SOURCE_COMMIT + '^{commit}'], quiet=True)
-        invoke(['git', '-C', str(ROOT), 'worktree', 'add', '--detach', str(source), SOURCE_COMMIT], quiet=True)
-    dependencies = dict(load_json(source / 'services' / 'server' / 'scripts' / 'package.json')['dependencies'])
+def _install_pinned_dependencies(cache, scripts_package_json):
+    dependencies = dict(load_json(scripts_package_json)['dependencies'])
     dependencies.update(PINNED)
     dependencies['zod'] = '3.25.76'
     package = {'name': 'memwal-renewal-local-dependencies', 'private': True, 'type': 'module', 'dependencies': dependencies}
@@ -374,6 +364,41 @@ def ensure_source_and_dependencies(cache):
             raise Failure('Pinned public dependency installation failed.')
     invoke(['node', '--input-type=module', '-e',
             "await Promise.all(['tsx','postgres','@mysten/sui/grpc','@mysten/walrus','@mysten/seal'].map(x=>import(x)));"], cwd=deps, quiet=True)
+    return deps
+
+
+def ensure_live_runtime(cache):
+    """Live mode uses the current checkout for sidecar scripts and tool runtime."""
+    source = ROOT
+    deps = _install_pinned_dependencies(cache, source / 'services' / 'server' / 'scripts' / 'package.json')
+    safe_link(source / 'node_modules', deps / 'node_modules')
+    safe_link(source / 'services' / 'server' / 'scripts' / 'node_modules', deps / 'node_modules')
+    live_root = cache / 'live-runtime'
+    runtime = live_root / 'tools' / 'renewal-testnet'
+    runtime.mkdir(parents=True, exist_ok=True)
+    for name in RUNTIME_FILES:
+        shutil.copy2(ASSETS / 'runtime' / name, runtime / name)
+    if (ASSETS / 'audit').is_dir():
+        shutil.copytree(str(ASSETS / 'audit'), str(runtime / 'audit'), dirs_exist_ok=True)
+    # run.ts imports ../../services/... from tools/renewal-testnet/, so mirror checkout layout.
+    scripts_link = live_root / 'services' / 'server' / 'scripts'
+    scripts_link.parent.mkdir(parents=True, exist_ok=True)
+    safe_link(scripts_link, source / 'services' / 'server' / 'scripts')
+    return source, runtime, deps
+
+
+def ensure_source_and_dependencies(cache):
+    source = cache / ('source-' + SOURCE_COMMIT[:8])
+    if source.exists():
+        head = invoke(['git', '-C', str(source), 'rev-parse', 'HEAD'], quiet=True).stdout.strip()
+        if head != SOURCE_COMMIT:
+            raise Failure('Cached source is not the pinned commit; refusing to reset it.')
+        if invoke(['git', '-C', str(source), 'status', '--porcelain', '--untracked-files=no'], quiet=True).stdout.strip():
+            raise Failure('Cached source has tracked edits; refusing to overwrite them.')
+    else:
+        invoke(['git', '-C', str(ROOT), 'cat-file', '-e', SOURCE_COMMIT + '^{commit}'], quiet=True)
+        invoke(['git', '-C', str(ROOT), 'worktree', 'add', '--detach', str(source), SOURCE_COMMIT], quiet=True)
+    deps = _install_pinned_dependencies(cache, source / 'services' / 'server' / 'scripts' / 'package.json')
     safe_link(source / 'node_modules', deps / 'node_modules')
     safe_link(source / 'services' / 'server' / 'scripts' / 'node_modules', deps / 'node_modules')
     runtime = source / 'tools' / 'renewal-testnet'
@@ -895,7 +920,7 @@ def run_live_pipeline(args, digest, hashes, writers):
     save_state(state, run_dir)
     cache = STATE_ROOT / 'cache'
     cache.mkdir(parents=True, exist_ok=True)
-    source, runtime, _deps = ensure_source_and_dependencies(cache)
+    source, runtime, _deps = ensure_live_runtime(cache)
     config_path = run_dir / 'config.json'
     defaults = load_json(ASSETS / 'testnet-defaults.json')
     defaults.pop('sourceCommit', None)
