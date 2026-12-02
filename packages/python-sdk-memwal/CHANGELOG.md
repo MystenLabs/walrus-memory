@@ -6,6 +6,10 @@
 
 - `RestoreResult` includes additive `source_capped` (defaults to `False` when an older relayer omits it). Raising `limit` only lets restore see more blobs when `source_capped` is true and `limit < 20`; when `source_capped` is true and `truncated` is false, blobs past the owner-wide candidate cap are not reachable by retry.
 
+### Fixed
+
+- `remember_and_wait` removes `_pending_remember_keys` on terminal job failures (`MemWalRememberJobFailed` and `MemWalRememberJobNotFound`) while preserving pending keys across polling timeouts. (#1001)
+
 ## 0.2.3
 
 ### Added

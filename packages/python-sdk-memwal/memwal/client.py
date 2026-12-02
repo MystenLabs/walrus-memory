@@ -894,11 +894,21 @@ class MemWal:
             self._pending_remember_keys[request_identity] = resolved_key
 
         accepted = await self.remember(text, resolved_namespace, resolved_key)
-        result = await self.wait_for_remember_job(
-            accepted.job_id,
-            poll_interval_ms=poll_interval_ms,
-            timeout_ms=timeout_ms,
-        )
+        try:
+            result = await self.wait_for_remember_job(
+                accepted.job_id,
+                poll_interval_ms=poll_interval_ms,
+                timeout_ms=timeout_ms,
+            )
+        except (MemWalRememberJobFailed, MemWalRememberJobNotFound):
+            # Terminal failure: discard the pending key so full-text identity
+            # is not retained. Retry keeps the same derived key so the
+            # relayer can restart or recover a same-bucket failed job.
+            if generated_key:
+                self._pending_remember_keys.pop(request_identity, None)
+            raise
+        # MemWalRememberJobTimeout is intentionally NOT caught here:
+        # the job may still complete, so the key stays for a retry call.
         if generated_key:
             self._pending_remember_keys.pop(request_identity, None)
         return result
