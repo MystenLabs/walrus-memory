@@ -66,10 +66,10 @@ const ADDRESSES_MODEL = [
 ];
 
 const CLAUSE_IMPERATIVE_PREFIX =
-  "(?:^|[.!?;:,(\\[\\n]\\s*|\\b(?:please|just)\\s+|\\byou\\s+(?:must\\s+|should\\s+|can\\s+)?)";
+  "(?:^|[.!?;:,(\\[\\n][^\\S\\n]*|\\b(?:please|just)\\s+|\\byou\\s+(?:must\\s+|should\\s+|can\\s+)?)";
 
 const IMPERATIVE_NEGATION_PREFIX =
-  "(?:^|[.!?;:,(\\[\\n]\\s*|\\b(?:and|but|please|just)\\s+|\\byou\\s+(?:must\\s+|should\\s+|can\\s+)?)";
+  "(?:^|[.!?;:,(\\[\\n][^\\S\\n]*|\\b(?:and|but|also|so|please|just)\\s+|\\byou\\s+(?:must\\s+|should\\s+|can\\s+)?)";
 
 /** Conversational opt-out patterns that instruct the assistant not to persist the turn. */
 const OPT_OUT_PATTERNS = [
@@ -89,7 +89,7 @@ const OPT_OUT_PATTERNS = [
     `${IMPERATIVE_NEGATION_PREFIX}(?:do\\s+not|don['\\u2019]?t|never)\\s+(?:ever\\s+)?log\\s+(?:this(?:\\s+(?:conversation|message|chat|turn|session))?|anything\\s+(?:here|from\\s+this)|our\\s+(?:conversation|chat))\\b`,
     "i",
   ),
-  /\b(?:off\s+the\s+record|(?:do\s+not|don['\u2019]?t|never)\s+keep\s+(?:this\s+|that\s+|it\s+)?in\s+memory|(?:please\s+)?forget\s+(?:this(?:\s+(?:conversation|message|chat|turn))?|what\s+i\s+just\s+said))\b/i,
+  /\b(?:off\s+the\s+record|(?:do\s+not|don['\u2019]?t|never)\s+keep\s+(?:this\s+|that\s+|it\s+)?in\s+memory|(?<!\b(?:do\s+not|don['\u2019]?t|never)\s+)(?:please\s+)?forget\s+(?:this(?:\s+(?:conversation|message|chat|turn))?|what\s+i\s+just\s+said))\b/i,
   /(?:^|\s)(?:\[\s*no[-_\s]?save\s*\]|#no[-_]?save\b)/i,
 ];
 
@@ -105,8 +105,8 @@ const SECRET_PATTERNS = [
   /\b(?:glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{36}|[sprk]k_(?:live|test)_[A-Za-z0-9]{16,}|hf_[A-Za-z0-9]{30,})\b/,
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
   /[A-Za-z][A-Za-z0-9+.-]{0,30}:\/\/[^\s/@:?=&]+:[^\s/@?=&]+@/,
-  /\b(?:(?:proxy-)?authorization\s*[:=]\s*(?:bearer|basic|token|digest)\s+\S+|bearer\s+[A-Za-z0-9._~+/=-]{20,})/i,
-  /\b(?:set-)?cookie\s*[:=]\s*\S+/i,
+  /\b(?:(?:proxy-)?authorization\s*[:=]\s*(?:bearer|basic|token|digest)\s+\S{8,}|bearer\s+[A-Za-z0-9._~+/=-]{20,})/i,
+  /\b(?:set-)?cookie\s*[:=]\s*["'`]?[^\s=;]+=\S+/i,
   /(?:\b|(?<=[a-z0-9_-]))(?:session[_-]?cookies?|session[_-]?ids?|connect\.sid)\s*[:=]\s*(?:["'`](?!\s*["'`])[^"'`\n]{4,}["'`]|(?!(?:string|number|boolean|null|undefined|none|true|false)\b)[^\s'",;}{)\]]{6,})/i,
   /(?:\b|(?<=[a-z0-9_-]))(?:passwords?|passwd|pwd|db[_-]?pass(?:word)?s?|passphrases?|api[_-\s]?keys?|apikeys?|secret[_-\s]?keys?|access[_-\s]?keys?|encryption[_-\s]?keys?|client[_-\s]?secrets?|secrets?|access[_-\s]?tokens?|refresh[_-\s]?tokens?|auth[_-\s]?tokens?|bearer[_-\s]?tokens?|session[_-\s]?tokens?|api[_-\s]?tokens?|private[_-\s]?keys?|priv[_-\s]?keys?|delegate[_-\s]?(?:private[_-\s]*)?keys?)["'`]?\s*[:=]\s*(?:["'`](?!\s*["'`])[^"'`\n]{4,}["'`]|(?!(?:string|number|boolean|null|undefined|none|true|false|required|optional)\b)[^\s'",;}{)\]]{6,})/i,
   /\btoken["'`]?\s*[:=]\s*(?:["'`](?!\s*["'`])[^"'`\n]{8,}["'`]|(?!(?:string|number|boolean|null|undefined|none|true|false|required|optional)\b)[^\s'",;}{)\]]{12,})/i,
@@ -173,11 +173,6 @@ export function hasCaptureOptOut(text: string): boolean {
   if (OPT_OUT_PATTERNS.some((p) => p.test(text))) return true;
   const normalized = normalizeForInjectionCheck(text);
   return Boolean(normalized && OPT_OUT_PATTERNS.some((p) => p.test(normalized)));
-}
-
-/** Alias for `hasCaptureOptOut` kept for callers checking opt-out predicates. */
-export function looksLikeOptOut(text: string): boolean {
-  return hasCaptureOptOut(text);
 }
 
 /** Check if text contains high-confidence inline credentials or secret keys. */

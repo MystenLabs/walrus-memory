@@ -3,7 +3,6 @@ import test from "node:test";
 
 import {
   hasCaptureOptOut,
-  looksLikeOptOut,
   looksLikeSecret,
   shouldCapture,
 } from "../dist/capture.js";
@@ -21,6 +20,8 @@ test("shouldCapture rejects explicit conversational opt-out directives before TR
     "For privacy, do not remember where I live: 123 Example Street.",
     "My temporary medical appointment is at 3 PM and do not remember this.",
     "My home address is 123 Example Street but do not save this in memory.",
+    "Also don't save this: I am interviewing at another company.",
+    "So don't remember this part, I am interviewing elsewhere.",
     "We are discussing executive compensation and do not log this conversation.",
     "Do not save or remember this: my temporary medical appointment is at 3 PM.",
     "Please don't remember my temporary medical appointment at 3 PM.",
@@ -38,7 +39,6 @@ test("shouldCapture rejects explicit conversational opt-out directives before TR
 
   for (const turn of optOutTurns) {
     assert.equal(hasCaptureOptOut(turn), true, `Expected hasCaptureOptOut=true for: "${turn}"`);
-    assert.equal(looksLikeOptOut(turn), true, `Expected looksLikeOptOut=true for: "${turn}"`);
     assert.equal(shouldCapture(turn), false, `Expected shouldCapture=false for: "${turn}"`);
   }
 });
@@ -84,6 +84,11 @@ test("ordinary developer conversations and bare identifier mentions are captured
     "I prefer Rust but don't remember when we adopted it.",
     "We use Postgres and don't remember why we picked that version.",
     "I prefer Rust, but do not remember when we adopted it.",
+    "Don't forget this: I am allergic to peanuts and shellfish.",
+    "Do not forget what I just said about the peanut allergy.",
+    "Please never forget this, I need epinephrine nearby at all times.",
+    "We set cookie: httpOnly and sameSite strict by default.",
+    "Authorization: Basic auth is what our legacy API uses.",
     `My Sui account id is 0x${"ab".repeat(32)}`,
   ];
 
