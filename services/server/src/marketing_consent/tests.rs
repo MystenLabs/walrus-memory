@@ -431,6 +431,8 @@ async fn erase_deactivated_respects_account_version_fence_and_timestamp_fallback
     .fetch_one(&db.pool)
     .await
     .unwrap();
+    // Truncating created_at to whole ms can land strictly before the row's
+    // timestamptz, so the sweep needs a checkpoint at-or-after that instant.
     sqlx::query(
         "UPDATE account_owner_deactivations
          SET checkpoint_timestamp_ms = $3
@@ -438,7 +440,22 @@ async fn erase_deactivated_respects_account_version_fence_and_timestamp_fallback
     )
     .bind(&package)
     .bind(&account_id)
-    .bind(created_ms)
+    .bind(created_ms.saturating_sub(1))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(store::erase_deactivated(&db.pool, &package)
+        .await
+        .unwrap()
+        .is_empty());
+    sqlx::query(
+        "UPDATE account_owner_deactivations
+         SET checkpoint_timestamp_ms = $3
+         WHERE package_id = $1 AND account_id = $2",
+    )
+    .bind(&package)
+    .bind(&account_id)
+    .bind(created_ms + 1)
     .execute(&db.pool)
     .await
     .unwrap();
