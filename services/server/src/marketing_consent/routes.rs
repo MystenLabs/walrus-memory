@@ -87,7 +87,7 @@ async fn limit_auth(State(state): State<Arc<AppState>>, request: Request, next: 
             crate::client_ip::canonical_client_ip(
                 request.headers(),
                 peer.0,
-                state.config.trusted_proxy_hops,
+                &state.config.client_ip,
             )
             .to_string()
         })
