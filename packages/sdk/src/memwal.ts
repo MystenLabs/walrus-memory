@@ -86,6 +86,9 @@ import {
     DEFAULT_PREFLIGHT_TIMEOUT_MS,
     DEFAULT_RECALL_TIMEOUT_MS,
     RESTORE_REQUEST_TIMEOUT_MS,
+    isTimeoutError,
+    requestTimeoutError,
+    withDeadline,
 } from "./utils.js";
 import {
     assertCompatibleRelayer,
@@ -283,32 +286,6 @@ function deadlineSignal(
 }
 
 /**
- * The error a request deadline produces.
- *
- * `status: 504` is load-bearing, not decoration: `isTransientPollingStatus`
- * treats it as retryable, so one stalled poll inside a wait loop is abandoned
- * and retried against the remaining budget instead of failing the whole wait.
- *
- * `phase` names the round-trip that actually stalled — `"preflight GET
- * /version"`, `"POST /api/recall"` — so WALM-598's diagnostic question ("which
- * step ate the budget?") is answerable from the error alone. The name stays
- * `MemWalRequestTimeout`: that is the shipped contract callers and
- * `isTransientPollingStatus` already key off (WALM-648).
- */
-function requestTimeoutError(method: string, path: string, ms: number, phase?: string): Error {
-    const stage = phase ?? `${method} ${path}`;
-    const err = new Error(
-        `Walrus Memory request timed out after ${ms}ms during ${stage}. The relayer ` +
-            `accepted the connection but did not answer in time.`,
-    );
-    err.name = "MemWalRequestTimeout";
-    (err as Error & { status?: number; phase?: string; timeoutMs?: number }).status = 504;
-    (err as Error & { phase?: string }).phase = stage;
-    (err as Error & { timeoutMs?: number }).timeoutMs = ms;
-    return err;
-}
-
-/**
  * The 504 a remember wait raises when its budget runs out.
  *
  * Under upload congestion the relayer keeps a job `running` for tens of
@@ -483,6 +460,65 @@ function normalizeSuiNetworkForGrpc(network: string): string {
     return network === "local" ? "localnet" : network;
 }
 
+/** Public GraphQL hosts exist for mainnet/testnet only (sidecar default shape). */
+function suiGraphqlUrlForNetwork(network: string): string | undefined {
+    const normalized = normalizeSuiNetworkForGrpc(network);
+    if (normalized !== "mainnet" && normalized !== "testnet") return undefined;
+    return `https://graphql.${normalized}.sui.io/graphql`;
+}
+
+const SESSION_KEY_CREATE_PHASE = "preflight SessionKey.create";
+
+/**
+ * Try SessionKey.create against each Sui transport candidate under a shared
+ * preflight budget. Continues after any failure so a stalled/broken preferred
+ * client can still use a fallback transport; when throwing, prefers a hard
+ * failure over a later timeout so root cause is not rewritten as 504.
+ */
+async function createSessionWithCandidates(args: {
+    SessionKey: { create: (input: Record<string, unknown>) => Promise<unknown> };
+    keypair: { getPublicKey: () => { toSuiAddress: () => string } };
+    packageId: string;
+    clientCandidates: Array<{ name: string; client: unknown }>;
+    preflightTimeoutMs: number;
+}): Promise<unknown> {
+    const phase = SESSION_KEY_CREATE_PHASE;
+    const started = Date.now();
+    let lastErr: unknown;
+    let lastHardErr: unknown;
+
+    for (let i = 0; i < args.clientCandidates.length; i++) {
+        const remaining = args.preflightTimeoutMs - (Date.now() - started);
+        if (remaining <= 0) break;
+        const left = args.clientCandidates.length - i;
+        // Do not let one stalled transport consume the entire budget when a
+        // compatibility fallback is still queued.
+        const budget = left > 1 ? Math.max(1, Math.floor(remaining / left)) : remaining;
+        try {
+            return await withDeadline(
+                args.SessionKey.create({
+                    address: args.keypair.getPublicKey().toSuiAddress(),
+                    packageId: args.packageId,
+                    ttlMin: SEAL_SESSION_TTL_MIN,
+                    signer: args.keypair,
+                    suiClient: args.clientCandidates[i]!.client as any,
+                }),
+                budget,
+                phase,
+            );
+        } catch (err) {
+            lastErr = err;
+            if (!isTimeoutError(err)) lastHardErr = err;
+        }
+    }
+
+    throw (
+        lastHardErr ??
+        lastErr ??
+        requestTimeoutError("Sui RPC", "SessionKey.create", args.preflightTimeoutMs, phase)
+    );
+}
+
 export class MemWal {
     private privateKey: Uint8Array;
     private publicKey: Uint8Array | null = null;
@@ -557,7 +593,12 @@ export class MemWal {
                 ? (config.requestTimeoutMs as number)
                 : DEFAULT_REQUEST_TIMEOUT_MS;
         this.recallTimeoutMs = config.recallTimeoutMs ?? DEFAULT_RECALL_TIMEOUT_MS;
-        this.preflightTimeoutMs = config.preflightTimeoutMs ?? DEFAULT_PREFLIGHT_TIMEOUT_MS;
+        // Same backstop rule as requestTimeoutMs: 0 / negative / NaN must not
+        // disable SEAL-session preflight bounds (would throw undefined later).
+        this.preflightTimeoutMs =
+            Number.isFinite(config.preflightTimeoutMs) && (config.preflightTimeoutMs as number) > 0
+                ? (config.preflightTimeoutMs as number)
+                : DEFAULT_PREFLIGHT_TIMEOUT_MS;
     }
 
     /**
@@ -1928,6 +1969,8 @@ export class MemWal {
         const Ed25519Keypair = ed25519Mod.Ed25519Keypair;
 
         const clientCandidates: Array<{ name: string; client: any }> = [];
+        const network = normalizeSuiNetworkForGrpc(cfg.network);
+        const graphqlUrl = suiGraphqlUrlForNetwork(cfg.network);
 
         if (cfg.suiTransport === "grpc" && cfg.suiGrpcUrl) {
             try {
@@ -1936,40 +1979,58 @@ export class MemWal {
                     clientCandidates.push({
                         name: "SuiGrpcClient",
                         client: new mod.SuiGrpcClient({
-                            network: normalizeSuiNetworkForGrpc(cfg.network),
+                            network,
                             baseUrl: cfg.suiGrpcUrl,
                         }),
                     });
                 }
             } catch {
-                /* Try the legacy JSON-RPC client below. */
+                /* Try the GraphQL / JSON-RPC fallbacks below. */
             }
         }
 
-        // Keep JSON-RPC as a runtime fallback when gRPC is preferred. This is
-        // required for rolling SDK/server deployments and prevents a transient
-        // gRPC outage from breaking every relayer-mode request while the
-        // advertised JSON-RPC endpoint remains healthy.
-        if (cfg.suiRpcUrl) {
+        // GraphQL is the mainnet/testnet compatibility fallback when preferred
+        // gRPC stalls or fails. Skip it for explicit JSON-RPC configs so a
+        // custom `suiRpcUrl` is not silently replaced by Mysten's public host.
+        if (graphqlUrl && cfg.suiTransport !== "jsonrpc") {
+            try {
+                const mod = (await import("@mysten/sui/graphql")) as any;
+                if (typeof mod.SuiGraphQLClient === "function") {
+                    clientCandidates.push({
+                        name: "SuiGraphQLClient",
+                        client: new mod.SuiGraphQLClient({
+                            network,
+                            url: graphqlUrl,
+                        }),
+                    });
+                }
+            } catch {
+                /* optional peer; reported below if nothing else loaded */
+            }
+        }
+
+        // Keep the advertised JSON-RPC endpoint when the relayer asked for it
+        // explicitly, or when GraphQL is unavailable (localnet / devnet).
+        if (cfg.suiRpcUrl && (cfg.suiTransport === "jsonrpc" || !graphqlUrl)) {
             let SuiClient: any = undefined;
             try {
-                const mod = (await import("@mysten/sui/client")) as any;
-                SuiClient = mod.SuiClient;
+                const mod = (await import("@mysten/sui/jsonRpc")) as any;
+                SuiClient = mod.SuiJsonRpcClient ?? mod.SuiClient;
             } catch {
                 /* not present on this version */
             }
             if (typeof SuiClient !== "function") {
                 try {
-                    const mod = (await import("@mysten/sui/jsonRpc")) as any;
-                    SuiClient = mod.SuiJsonRpcClient ?? mod.SuiClient;
+                    const mod = (await import("@mysten/sui/client")) as any;
+                    SuiClient = mod.SuiClient;
                 } catch {
                     /* not present on this version either */
                 }
             }
             if (typeof SuiClient === "function") {
                 clientCandidates.push({
-                    name: "SuiClient",
-                    client: new SuiClient({ url: cfg.suiRpcUrl }),
+                    name: SuiClient.name || "SuiJsonRpcClient",
+                    client: new SuiClient({ url: cfg.suiRpcUrl, network }),
                 });
             }
         }
@@ -1985,27 +2046,17 @@ export class MemWal {
         const keypair = Ed25519Keypair.fromSecretKey(this.privateKey);
 
         // SessionKey accepts either transport through the shared core client
-        // interface. Candidates are ordered by the server's preferred
-        // transport, with JSON-RPC retained as a compatibility fallback.
-        let session: any = undefined;
-        let lastClientError: unknown;
-        for (const candidate of clientCandidates) {
-            try {
-                session = await SessionKey.create({
-                    address: keypair.getPublicKey().toSuiAddress(),
-                    packageId: cfg.packageId,
-                    ttlMin: SEAL_SESSION_TTL_MIN,
-                    signer: keypair,
-                    suiClient: candidate.client as any,
-                });
-                break;
-            } catch (err) {
-                lastClientError = err;
-            }
-        }
-        if (!session) {
-            throw lastClientError;
-        }
+        // interface. Candidates are ordered preferred-gRPC, then GraphQL
+        // (mainnet/testnet), then explicit/local JSON-RPC.
+        // createSessionWithCandidates bounds each attempt and fails over on
+        // stall or hard error within the preflight budget (#1367).
+        const session: any = await createSessionWithCandidates({
+            SessionKey,
+            keypair,
+            packageId: cfg.packageId,
+            clientCandidates,
+            preflightTimeoutMs: this.preflightTimeoutMs,
+        });
 
         if (this.destroyed) throw destroyedClientError();
         // Eagerly sign the personal message so the exported envelope is

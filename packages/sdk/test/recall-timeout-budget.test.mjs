@@ -4,6 +4,8 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import { MemWal } from "../dist/memwal.js";
+import { MemWalManual } from "../dist/manual.js";
+import { SessionKey } from "@mysten/seal";
 import { fetchWithDeadline, isTimeoutError, DEFAULT_RECALL_TIMEOUT_MS } from "../dist/utils.js";
 
 // The shipped deadline contract (WALM-648): name `MemWalRequestTimeout`, status
@@ -26,9 +28,11 @@ const isRequestTimeout = (err) =>
 // their own independent deadlines.
 
 const originalFetch = globalThis.fetch;
+const originalSessionKeyCreate = SessionKey.create;
 
 test.afterEach(() => {
     globalThis.fetch = originalFetch;
+    SessionKey.create = originalSessionKeyCreate;
 });
 
 /**
@@ -333,6 +337,326 @@ test("a short recall budget is sent whole instead of floored at 1", async () => 
     };
     await client().recall({ query: "x", timeoutMs: 400 });
     assert.equal(body.deadline_ms, 400);
+});
+
+const fakeSealSession = () => ({
+    getPersonalMessage: () => new Uint8Array([1, 2, 3]),
+    setPersonalMessageSignature: async () => {},
+    export: () => ({
+        address: "0xabc",
+        packageId: "0x123",
+        mvrName: null,
+        creationTimeMs: 1,
+        ttlMin: 10,
+        personalMessageSignature: "sig",
+        sessionKey: "fake-seal-session",
+    }),
+});
+
+test("a stalled SessionKey.create rejects within preflightTimeoutMs with classified MemWalRequestTimeout (#1367)", async () => {
+    const seen = [];
+    globalThis.fetch = async (url, init = {}) => {
+        const path = new URL(url).pathname;
+        seen.push(path);
+        if (path === "/version") return Response.json(VERSION_BODY);
+        if (path === "/config") {
+            return Response.json({
+                packageId: "0x123",
+                network: "testnet",
+                suiGrpcUrl: "http://127.0.0.1:9999",
+                suiTransport: "grpc",
+            });
+        }
+        if (path === "/api/recall") {
+            return Response.json({ results: [], total: 0 });
+        }
+        throw new Error(path);
+    };
+
+    SessionKey.create = () => new Promise((resolve) => setTimeout(resolve, 500));
+
+    const c = MemWal.create({
+        key: new Uint8Array(32).fill(1),
+        accountId: "0x1",
+        serverUrl: "https://relayer.example",
+        preflightTimeoutMs: 35,
+    });
+
+    await assert.rejects(
+        c.recall({ query: "allergies" }),
+        (err) => {
+            assert.ok(isRequestTimeout(err));
+            assert.equal(err.phase, "preflight SessionKey.create");
+            assert.ok(err.timeoutMs > 0 && err.timeoutMs <= 35);
+            assert.equal(err.status, 504);
+            return true;
+        },
+    );
+    assert.deepEqual(seen, ["/version", "/config"]);
+});
+
+test("MemWalManual buildSealSession rejects within preflightTimeoutMs when SessionKey.create stalls (#1367)", async () => {
+    SessionKey.create = () => new Promise((resolve) => setTimeout(resolve, 500));
+
+    const m = MemWalManual.create({
+        key: new Uint8Array(32).fill(1),
+        suiPrivateKey: new Uint8Array(32).fill(2),
+        accountId: "0x1",
+        serverUrl: "https://relayer.example",
+        packageId: "0x123",
+        suiRpcUrl: "http://127.0.0.1:9999",
+        preflightTimeoutMs: 40,
+    });
+
+    await assert.rejects(
+        m.buildSealSession(),
+        (err) => {
+            assert.ok(isRequestTimeout(err));
+            assert.equal(err.phase, "preflight SessionKey.create");
+            assert.ok(err.timeoutMs > 0 && err.timeoutMs <= 40);
+            assert.equal(err.status, 504);
+            return true;
+        },
+    );
+});
+
+test("SessionKey.create timeout clears single-flight state and allows recovery (#1367)", async () => {
+    let callCount = 0;
+    const c = MemWal.create({
+        key: new Uint8Array(32).fill(1),
+        accountId: "0x1",
+        serverUrl: "https://relayer.example",
+        preflightTimeoutMs: 30,
+    });
+
+    globalThis.fetch = async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/version") return Response.json(VERSION_BODY);
+        if (path === "/config") {
+            return Response.json({
+                packageId: "0x123",
+                network: "testnet",
+                suiGrpcUrl: "http://127.0.0.1:9999",
+                suiTransport: "grpc",
+            });
+        }
+        if (path === "/api/recall") return Response.json({ results: [{ id: "mem1" }], total: 1 });
+        throw new Error(path);
+    };
+
+    // First recall tries gRPC then GraphQL — stall both. Later recalls succeed.
+    SessionKey.create = async () => {
+        callCount++;
+        if (callCount <= 2) {
+            return new Promise((resolve) => setTimeout(resolve, 500));
+        }
+        return fakeSealSession();
+    };
+
+    // First call rejects with timeout
+    await assert.rejects(c.recall({ query: "first" }), (err) => {
+        assert.ok(isRequestTimeout(err));
+        assert.equal(err.phase, "preflight SessionKey.create");
+        assert.equal(err.status, 504);
+        assert.ok(err.timeoutMs > 0 && err.timeoutMs <= 30);
+        return true;
+    });
+
+    // Single-flight state must be cleared: second call succeeds
+    const recovered = await c.recall({ query: "second" });
+    assert.equal(recovered.total, 1);
+    assert.equal(recovered.results[0].id, "mem1");
+});
+
+test("a stalled preferred gRPC SessionKey.create falls back to GraphQL within the budget (#1367)", async () => {
+    const clients = [];
+    globalThis.fetch = async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/version") return Response.json(VERSION_BODY);
+        if (path === "/config") {
+            return Response.json({
+                packageId: "0x123",
+                network: "testnet",
+                suiGrpcUrl: "http://127.0.0.1:9999",
+                suiTransport: "grpc",
+            });
+        }
+        if (path === "/api/recall") return Response.json({ results: [{ id: "mem1" }], total: 1 });
+        throw new Error(path);
+    };
+
+    SessionKey.create = async ({ suiClient }) => {
+        clients.push(suiClient);
+        // First candidate (preferred gRPC) hangs; second (GraphQL) succeeds.
+        if (clients.length === 1) {
+            return new Promise((resolve) => setTimeout(resolve, 500));
+        }
+        return fakeSealSession();
+    };
+
+    const c = MemWal.create({
+        key: new Uint8Array(32).fill(1),
+        accountId: "0x1",
+        serverUrl: "https://relayer.example",
+        preflightTimeoutMs: 80,
+    });
+
+    const started = Date.now();
+    const result = await c.recall({ query: "fallback" });
+    const elapsed = Date.now() - started;
+
+    assert.equal(result.total, 1);
+    assert.equal(clients.length, 2);
+    assert.equal(clients[0]?.constructor?.name, "SuiGrpcClient");
+    assert.equal(clients[1]?.constructor?.name, "SuiGraphQLClient");
+    assert.equal(clients[1]?.network, "testnet");
+    assert.ok(elapsed < 80, `fallback should finish inside the budget, took ${elapsed}ms`);
+});
+
+test("preflightTimeoutMs 0 is normalized and never throws undefined (#1367)", async () => {
+    globalThis.fetch = async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/version") return Response.json(VERSION_BODY);
+        if (path === "/config") {
+            return Response.json({
+                packageId: "0x123",
+                network: "testnet",
+                suiGrpcUrl: "http://127.0.0.1:9999",
+                suiTransport: "grpc",
+            });
+        }
+        throw new Error(path);
+    };
+
+    SessionKey.create = async () => {
+        throw new Error("grpc down");
+    };
+
+    const c = MemWal.create({
+        key: new Uint8Array(32).fill(1),
+        accountId: "0x1",
+        serverUrl: "https://relayer.example",
+        preflightTimeoutMs: 0,
+    });
+
+    await assert.rejects(c.recall({ query: "normalized" }), (err) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.message, "grpc down");
+        return true;
+    });
+});
+
+test("localnet JSON-RPC config uses suiRpcUrl (no public GraphQL host) (#1367)", async () => {
+    const clients = [];
+    globalThis.fetch = async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/version") return Response.json(VERSION_BODY);
+        if (path === "/config") {
+            return Response.json({
+                packageId: "0x123",
+                network: "localnet",
+                suiRpcUrl: "http://127.0.0.1:9000",
+                suiTransport: "jsonrpc",
+            });
+        }
+        if (path === "/api/recall") return Response.json({ results: [{ id: "mem1" }], total: 1 });
+        throw new Error(path);
+    };
+
+    SessionKey.create = async ({ suiClient }) => {
+        clients.push(suiClient);
+        return fakeSealSession();
+    };
+
+    const c = MemWal.create({
+        key: new Uint8Array(32).fill(1),
+        accountId: "0x1",
+        serverUrl: "https://relayer.example",
+        preflightTimeoutMs: 80,
+    });
+
+    const result = await c.recall({ query: "localnet-jsonrpc" });
+    assert.equal(result.total, 1);
+    assert.equal(clients.length, 1);
+    assert.equal(clients[0]?.constructor?.name, "SuiJsonRpcClient");
+    assert.equal(clients[0]?.network, "localnet");
+});
+
+test("explicit mainnet jsonrpc uses suiRpcUrl instead of public GraphQL (#1367)", async () => {
+    const clients = [];
+    globalThis.fetch = async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/version") return Response.json(VERSION_BODY);
+        if (path === "/config") {
+            return Response.json({
+                packageId: "0x123",
+                network: "mainnet",
+                suiRpcUrl: "https://custom-rpc.example",
+                suiTransport: "jsonrpc",
+            });
+        }
+        if (path === "/api/recall") return Response.json({ results: [{ id: "mem1" }], total: 1 });
+        throw new Error(path);
+    };
+
+    SessionKey.create = async ({ suiClient }) => {
+        clients.push(suiClient);
+        return fakeSealSession();
+    };
+
+    const c = MemWal.create({
+        key: new Uint8Array(32).fill(1),
+        accountId: "0x1",
+        serverUrl: "https://relayer.example",
+        preflightTimeoutMs: 80,
+    });
+
+    const result = await c.recall({ query: "mainnet-jsonrpc" });
+    assert.equal(result.total, 1);
+    assert.equal(clients.length, 1);
+    assert.equal(clients[0]?.constructor?.name, "SuiJsonRpcClient");
+    assert.notEqual(clients[0]?.constructor?.name, "SuiGraphQLClient");
+});
+
+test("a hard preferred-gRPC failure is preserved when GraphQL later times out (#1367)", async () => {
+    const clients = [];
+    globalThis.fetch = async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/version") return Response.json(VERSION_BODY);
+        if (path === "/config") {
+            return Response.json({
+                packageId: "0x123",
+                network: "testnet",
+                suiGrpcUrl: "http://127.0.0.1:9999",
+                suiTransport: "grpc",
+            });
+        }
+        throw new Error(path);
+    };
+
+    SessionKey.create = async ({ suiClient }) => {
+        clients.push(suiClient);
+        if (clients.length === 1) {
+            throw new Error("grpc down");
+        }
+        return new Promise((resolve) => setTimeout(resolve, 500));
+    };
+
+    const c = MemWal.create({
+        key: new Uint8Array(32).fill(1),
+        accountId: "0x1",
+        serverUrl: "https://relayer.example",
+        preflightTimeoutMs: 40,
+    });
+
+    await assert.rejects(c.recall({ query: "prefer-hard" }), (err) => {
+        assert.equal(err.message, "grpc down");
+        assert.equal(isRequestTimeout(err), false);
+        return true;
+    });
+    assert.equal(clients.length, 2);
+    assert.equal(clients[0]?.constructor?.name, "SuiGrpcClient");
+    assert.equal(clients[1]?.constructor?.name, "SuiGraphQLClient");
 });
 
 test("RecallOptions and MemWalConfig declare the timeout knobs", () => {

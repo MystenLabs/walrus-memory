@@ -746,14 +746,69 @@ export function deadlineSignal(
 
 /**
  * The error a request deadline produces.
+ *
+ * Prefer `withDeadline(work, ms, phase)` for non-fetch work: it owns the
+ * race + error construction. Keep this for fetch paths that already know
+ * method/path, or pass `phase` when the stage is not an HTTP round-trip.
  */
-export function requestTimeoutError(method: string, path: string, ms: number): Error {
+export function requestTimeoutError(method: string, path: string, ms: number, phase?: string): Error {
+    return memWalRequestTimeout(phase ?? `${method} ${path}`, ms);
+}
+
+function memWalRequestTimeout(phase: string, ms: number): Error {
     const err = new Error(
-        `Walrus Memory request timed out after ${ms}ms (${method} ${path}). The relayer ` +
+        `Walrus Memory request timed out after ${ms}ms during ${phase}. The relayer ` +
             `accepted the connection but did not answer in time.`,
     );
     err.name = "MemWalRequestTimeout";
-    (err as Error & { status?: number }).status = 504;
+    (err as Error & { status?: number; phase?: string; timeoutMs?: number }).status = 504;
+    (err as Error & { phase?: string }).phase = phase;
+    (err as Error & { timeoutMs?: number }).timeoutMs = ms;
     return err;
+}
+
+/**
+ * Race `work` against a wall-clock deadline. On timeout, rejects with
+ * `MemWalRequestTimeout` tagged by `phase` / `timeoutMs`, disposes the
+ * timer, and detaches from `work` so a late rejection from abandoned peer
+ * I/O (e.g. a stalled Sui read inside `SessionKey.create`) cannot surface
+ * as an unhandled rejection on a path the caller has already left.
+ *
+ * A non-finite or non-positive `ms` disables the deadline and awaits `work`
+ * directly — same opt-out as `fetchWithDeadline`.
+ */
+export async function withDeadline<T>(work: Promise<T>, ms: number, phase: string): Promise<T> {
+    if (!(Number.isFinite(ms) && ms > 0)) {
+        // Opt-out: caller is the sole awaiter. Do not attach work.catch here —
+        // that would swallow rejections on the unbounded path.
+        return work;
+    }
+
+    // Detach late failures from the caller's await path once we time out.
+    // SessionKey.create / Sui clients do not take AbortSignal, so the peer
+    // read may keep running; absorbing its rejection is the ownership we can
+    // take without a cancellation API.
+    work.catch(() => {});
+
+    const deadline = deadlineSignal(ms);
+    try {
+        if (deadline.signal.aborted) {
+            throw memWalRequestTimeout(phase, ms);
+        }
+        return await Promise.race([
+            work,
+            new Promise<never>((_, reject) => {
+                deadline.signal.addEventListener(
+                    "abort",
+                    () => {
+                        reject(memWalRequestTimeout(phase, ms));
+                    },
+                    { once: true },
+                );
+            }),
+        ]);
+    } finally {
+        deadline.dispose();
+    }
 }
 
