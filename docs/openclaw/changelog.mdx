@@ -31,6 +31,13 @@ answer: >-
   Version 0.0.9 prevents sub-agent namespaces and legacy aliases from colliding with the main agent's defaultNamespace, rejects sub-agent memory_search and memory_store requests for the main namespace, and updates the MemWal SDK dependency to 0.1.13. Version 0.0.8 bounds and expires idle capture-session state, watermarks auto-capture per session and preserves message timestamps for occurredAt, aborts timed-out analyze requests without blind retries, distinguishes accepted async remember jobs from completed storage in memory_store, updates the MemWal SDK dependency to 0.1.10, and detects letter-spaced prompt injection keywords.
 ---
 
+## Unreleased
+
+### Fixed
+
+- Skip automatic capture for conversational opt-out directives (`do not remember`, `don't save`, `off the record`, `forget this`, `[no-save]`, `#nosave`) and suppress trailing assistant replies on opted-out or secret-bearing user turns until the next normal user turn. Phrase matching is best-effort; use `[no-save]` / `#nosave` when you need a reliable marker. Suppression does not carry across later turns that restate a secret without matching secret patterns.
+- Exclude turns containing inline credentials, vendor API keys, PEM private keys, labelled 64-hex keys, seed phrases, and `key=value` or `key: value` secret assignments from automatic capture while keeping ordinary developer prose (`We never log request bodies in production`, `Our api_key is configured via Railway`) capturable.
+
 ## 0.0.9
 
 ### Fixed
