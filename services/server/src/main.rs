@@ -2030,22 +2030,18 @@ async fn init_apalis_pool(
             ));
         }
     };
-    let setup_result = match tokio::time::timeout(
-        startup_timeout,
-        PostgresStorage::<()>::setup(&setup_pool),
-    )
-    .await
-    {
-        Ok(Ok(())) => {
-            tracing::info!("  Apalis: PostgreSQL migrations applied");
-            Ok(pool)
-        }
-        Ok(Err(err)) => Err(format!("run Apalis PostgreSQL migrations: {err}")),
-        Err(_) => Err(format!(
-            "timed out after {}s running Apalis PostgreSQL migrations",
-            startup_timeout.as_secs()
-        )),
-    };
+    let setup_result =
+        match tokio::time::timeout(startup_timeout, run_apalis_migrations(&setup_pool)).await {
+            Ok(Ok(())) => {
+                tracing::info!("  Apalis: PostgreSQL migrations applied");
+                Ok(pool)
+            }
+            Ok(Err(err)) => Err(format!("run Apalis PostgreSQL migrations: {err}")),
+            Err(_) => Err(format!(
+                "timed out after {}s running Apalis PostgreSQL migrations",
+                startup_timeout.as_secs()
+            )),
+        };
     // If setup already timed out because the connection is wedged, a graceful
     // close can block boot indefinitely. Keep the same outer bound as the rest
     // of this function and surface `setup_result` either way.
@@ -2059,6 +2055,95 @@ async fn init_apalis_pool(
         );
     }
     setup_result
+}
+
+/// Apply Apalis's own migrations, ignoring rows in `_sqlx_migrations` it does
+/// not know. The table is shared when LEGACY_DB_URL points at this database:
+/// it also holds the security-delete migrations (legacy_db.rs), which run
+/// first. `PostgresStorage::setup` rejects those rows ("migration 1 was
+/// previously applied but is missing"), so a fresh database never got the
+/// Apalis schema and the relayer could not start. legacy_db.rs ignores
+/// Apalis's rows the same way.
+async fn run_apalis_migrations(pool: &sqlx::PgPool) -> Result<(), sqlx::migrate::MigrateError> {
+    let mut migrator = PostgresStorage::<()>::migrations();
+    migrator.set_ignore_missing(true);
+    migrator.run(pool).await
+}
+
+#[cfg(test)]
+mod apalis_migration_tests {
+    use super::*;
+    use sqlx::postgres::PgPoolOptions;
+
+    /// A fresh database where the security-delete migrations ran first, as
+    /// on a new deployment with LEGACY_DB_URL == DATABASE_URL.
+    #[tokio::test]
+    async fn apalis_migrations_tolerate_legacy_rows_on_a_shared_database() {
+        let Ok(admin_url) = std::env::var("MIGRATIONS_TEST_DATABASE_URL") else {
+            eprintln!("skipping: MIGRATIONS_TEST_DATABASE_URL is not configured");
+            return;
+        };
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&admin_url)
+            .await
+            .expect("connect to the test server");
+        let name = format!("apalis_shared_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&admin)
+            .await
+            .expect("create scratch database");
+
+        let mut url = url::Url::parse(&admin_url).expect("valid test database URL");
+        url.set_path(&name);
+        let url = url.to_string();
+
+        // Boot order: the main schema, then the security-delete migrations on
+        // the same database, then Apalis.
+        let vector_db = crate::storage::db::test_vector_db(&url).await;
+        crate::storage::legacy_db::LegacyDb::new(&url)
+            .await
+            .expect("security-delete migrations");
+        // The old path fails exactly as the testnet relayer did. It fails while
+        // holding the migration advisory lock, so run it on its own connection
+        // and close that, which releases the lock (the relayer exited instead).
+        let old_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .expect("connect to the scratch database");
+        let old = PostgresStorage::<()>::setup(&old_pool).await;
+        assert!(
+            old.is_err(),
+            "PostgresStorage::setup should reject the legacy rows"
+        );
+        old_pool.close().await;
+
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect to the scratch database");
+
+        run_apalis_migrations(&pool)
+            .await
+            .expect("Apalis migrations");
+        assert!(apalis_schema_ready(&pool).await.expect("schema check"));
+        // A second boot: Apalis is a no-op and the legacy set still validates.
+        run_apalis_migrations(&pool)
+            .await
+            .expect("Apalis migrations rerun");
+        crate::storage::legacy_db::LegacyDb::new(&url)
+            .await
+            .expect("security-delete migrations rerun");
+
+        pool.close().await;
+        drop(vector_db);
+        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+            .execute(&admin)
+            .await
+            .expect("drop scratch database");
+    }
 }
 
 async fn apalis_schema_ready(pool: &sqlx::PgPool) -> Result<bool, sqlx::Error> {
