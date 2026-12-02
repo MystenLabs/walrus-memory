@@ -6,6 +6,8 @@ SKIP_TOMBSTONE = 'tombstoned'
 SKIP_DELETE_TRACKING = 'delete_blobs_tracking'
 SKIP_EXPIRED = 'expired'
 SKIP_MISSING_OBJECT = 'missing_object'
+SKIP_UNAVAILABLE = 'unavailable'
+SKIP_LEASE_DESYNC = 'lease_desync'
 SKIP_OPT_OUT = 'opted_out'
 SKIP_NO_ACCOUNT = 'no_account'
 
