@@ -254,8 +254,8 @@ def test_sync_client_uses_derived_key():
 
 # ------------------------------------------------------------------
 # Regression tests for GH #1001: terminal job failure must pop the
-# pending key so a future retry with the same text derives a fresh
-# idempotency key instead of re-sending the poisoned one.
+# pending key (full-text leak) while same-bucket retries keep the
+# derived key so the relayer can restart or recover the failed job.
 # ------------------------------------------------------------------
 
 
@@ -263,7 +263,7 @@ def test_sync_client_uses_derived_key():
 @pytest.mark.asyncio
 async def test_remember_and_wait_pops_key_on_terminal_job_failure():
     """_pending_remember_keys is cleaned up when the job fails terminally,
-    and a subsequent retry of the same text sends a fresh idempotency key.
+    and a subsequent retry of the same text keeps the same derived key.
     """
     _mock_version_and_config()
     posted_bodies = []
@@ -307,11 +307,11 @@ async def test_remember_and_wait_pops_key_on_terminal_job_failure():
     assert request_identity not in client._pending_remember_keys
     assert len(client._pending_remember_keys) == 0
 
-    # Retrying the same text and namespace sends a fresh idempotency key and succeeds.
+    # Retrying the same text keeps the derived key for same-bucket recovery.
     result = await client.remember_and_wait("doomed fact")
     assert result.blob_id == "blob-ok"
     assert len(posted_bodies) == 2
-    assert posted_bodies[0]["idempotency_key"] != posted_bodies[1]["idempotency_key"]
+    assert posted_bodies[0]["idempotency_key"] == posted_bodies[1]["idempotency_key"]
     assert posted_bodies[1]["idempotency_key"].startswith("r1-")
 
 
@@ -320,8 +320,8 @@ async def test_remember_and_wait_pops_key_on_terminal_job_failure():
 async def test_remember_and_wait_pops_key_on_job_not_found():
     """_pending_remember_keys is cleaned up when the job is not found.
 
-    MemWalRememberJobNotFound is also terminal: the relayer lost track of
-    the job so keeping the key around only blocks fresh retries.
+    MemWalRememberJobNotFound is terminal for the wait path: pop the
+    pending key so full-text identity is not retained after failure.
     """
     _mock_version_and_config()
 
