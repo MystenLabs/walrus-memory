@@ -12,6 +12,7 @@ impl EmailAddress {
             || local.is_empty()
             || domain.contains('@')
             || !domain.contains('.')
+            || !domain.split('.').all(|label| !label.is_empty())
             || normalized
                 .chars()
                 .any(|c| c.is_whitespace() || c.is_control())

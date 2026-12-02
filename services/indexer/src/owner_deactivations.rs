@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
-use diesel::{prelude::*, upsert::excluded};
+use diesel::{prelude::*, query_dsl::methods::FilterDsl, upsert::excluded};
 use diesel_async::RunQueryDsl;
 use move_core_types::account_address::AccountAddress;
 use serde::Deserialize;
@@ -131,6 +131,9 @@ impl Handler for OwnerDeactivationPipeline {
             }
         }
         let rows: Vec<_> = latest.into_values().collect();
+        // Concurrent checkpoint batches can commit out of order. Keep the
+        // highest account_version so an older deactivation cannot rewind the
+        // erasure fence below a later reactivation opt-in.
         let updated = diesel::insert_into(table::table)
             .values(rows)
             .on_conflict((table::package_id, table::account_id))
@@ -140,6 +143,7 @@ impl Handler for OwnerDeactivationPipeline {
                 table::account_version.eq(excluded(table::account_version)),
                 table::checkpoint_timestamp_ms.eq(excluded(table::checkpoint_timestamp_ms)),
             ))
+            .filter(table::account_version.lt(excluded(table::account_version)))
             .execute(conn)
             .await?;
         Ok(updated)

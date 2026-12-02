@@ -59,6 +59,12 @@ impl TestDb {
                 .await
                 .unwrap();
         }
+        sqlx::raw_sql(include_str!(
+            "../../../indexer/migrations/0002_owner_deactivations/up.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
         Some(Self {
             pool,
             setup,
@@ -132,7 +138,17 @@ fn addresses_and_keys_are_redacted_and_ciphertext_is_owner_bound() {
         crypto::address_hash(&config.hash_key, &email),
         crypto::address_hash(&config.encryption_key, &email)
     );
-    for invalid in ["a@@b.com", "@b.com", "a@", "a@b", "a @b.com", "a\0@b.com"] {
+    for invalid in [
+        "a@@b.com",
+        "@b.com",
+        "a@",
+        "a@b",
+        "a @b.com",
+        "a\0@b.com",
+        "a@.",
+        "a@.com",
+        "a@b.",
+    ] {
         assert!(EmailAddress::parse(invalid).is_none());
     }
 }
@@ -334,5 +350,106 @@ async fn consent_lifecycle_admin_and_log_privacy() {
     assert!(!captured.contains(ADDRESS));
     assert!(!captured.contains("consent-test-unique"));
     assert!(!captured.contains(&hash));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn erase_deactivated_respects_account_version_fence_and_timestamp_fallback() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let config = MarketingConsentConfig::for_test();
+    let email = EmailAddress::parse(ADDRESS).unwrap();
+    let package = store::owner_address("0xabc").unwrap();
+    let owner = store::owner_address("0x1").unwrap();
+    let account = store::AccountRevision {
+        id: "0x2".into(),
+        version: 12,
+    };
+    let account_id = store::owner_address(&account.id).unwrap();
+
+    store::set_pending(
+        &db.pool,
+        &config,
+        &owner,
+        &email,
+        "v1",
+        SourceSurface::Prompt,
+        Some(&account),
+    )
+    .await
+    .unwrap();
+
+    // Older-or-equal deactivation must preserve post-reactivation consent.
+    sqlx::query(
+        "INSERT INTO account_owner_deactivations
+            (package_id, account_id, owner, account_version, checkpoint_timestamp_ms)
+         VALUES ($1, $2, $3, 12, 1)",
+    )
+    .bind(&package)
+    .bind(&account_id)
+    .bind(&owner)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(store::erase_deactivated(&db.pool, &package)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(store::get_state(&db.pool, &config, &owner)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Newer deactivation on the same account erases consent.
+    sqlx::query(
+        "UPDATE account_owner_deactivations
+         SET account_version = 15, checkpoint_timestamp_ms = 2
+         WHERE package_id = $1 AND account_id = $2",
+    )
+    .bind(&package)
+    .bind(&account_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        store::erase_deactivated(&db.pool, &package).await.unwrap(),
+        vec![owner.clone()]
+    );
+    assert!(store::get_state(&db.pool, &config, &owner)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Address-less rows fall back to the deactivation checkpoint timestamp.
+    store::mark_prompt_dismissed(&db.pool, &owner).await.unwrap();
+    let created_ms: i64 = sqlx::query_scalar(
+        "SELECT (EXTRACT(EPOCH FROM COALESCE(consented_at, created_at)) * 1000)::bigint
+         FROM marketing_consent WHERE owner = $1",
+    )
+    .bind(&owner)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE account_owner_deactivations
+         SET checkpoint_timestamp_ms = $3
+         WHERE package_id = $1 AND account_id = $2",
+    )
+    .bind(&package)
+    .bind(&account_id)
+    .bind(created_ms)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        store::erase_deactivated(&db.pool, &package).await.unwrap(),
+        vec![owner.clone()]
+    );
+    assert!(store::get_state(&db.pool, &config, &owner)
+        .await
+        .unwrap()
+        .is_none());
+
     db.close().await;
 }

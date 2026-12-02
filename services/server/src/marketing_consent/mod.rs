@@ -5,7 +5,6 @@ mod erasure;
 mod store;
 #[cfg(test)]
 mod tests;
-mod verification;
 
 pub(crate) use admin::{admin_routes, ADMIN_PATH};
 pub(crate) use crypto::MarketingConsentConfig;

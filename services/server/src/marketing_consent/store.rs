@@ -163,6 +163,17 @@ pub(super) async fn set_pending<'e>(
     if !policy_version_valid(policy_version) {
         return Err(AppError::BadRequest("Invalid policy version".into()));
     }
+    let account = account
+        .map(|account| {
+            if account.version < 0 {
+                return Err(AppError::BadRequest("Invalid account version".into()));
+            }
+            Ok(AccountRevision {
+                id: owner_address(&account.id)?,
+                version: account.version,
+            })
+        })
+        .transpose()?;
     let ciphertext = crypto::encrypt(&config.encryption_key, &owner, email)
         .map_err(|_| AppError::Internal("Marketing consent encryption failed".into()))?;
     let hash = crypto::address_hash(&config.hash_key, email);
@@ -180,7 +191,8 @@ pub(super) async fn set_pending<'e>(
             verified_at = NULL, withdrawn_at = NULL, withdrawal_reason = NULL,
             sendgrid_synced_at = NULL, sendgrid_contact_id = NULL, updated_at = now()")
         .bind(owner).bind(ciphertext).bind(&hash).bind(policy_version).bind(surface)
-        .bind(account.map(|account| account.id.as_str())).bind(account.map(|account| account.version))
+        .bind(account.as_ref().map(|account| account.id.as_str()))
+        .bind(account.as_ref().map(|account| account.version))
         .execute(db).await)?;
     Ok(hash)
 }
