@@ -719,3 +719,33 @@ test("decryptBatchSealItems isolates higher-threshold fetch and extraction failu
         ],
     );
 });
+
+test("decryptBonehFranklinSlice preserves InvalidCiphertextError class name in per-item error strings", async () => {
+    const committee = makeCommittee([1, 1]);
+    const id = "0000000000000000000000000000000000000000000000000000000000000001";
+    const { fullIdHex, fastKeys } = committee.deriveUserSecretKeys(id);
+    const bytes = await committee.encryptPayload(id, Buffer.from("secret"), 2, "aes");
+    const encryptedObject = EncryptedObject.parse(bytes);
+    const bf = encryptedObject.encryptedShares.BonehFranklinBLS12381;
+    const corruptedRandomness = new Uint8Array(bf.encryptedRandomness);
+    corruptedRandomness[0] ^= 0xff; // triggers InvalidCiphertextError("Invalid randomness")
+    const corrupted = {
+        ...encryptedObject,
+        encryptedShares: {
+            ...encryptedObject.encryptedShares,
+            BonehFranklinBLS12381: {
+                ...bf,
+                encryptedRandomness: corruptedRandomness,
+            },
+        },
+    };
+    const corruptedBytes = EncryptedObject.serialize(corrupted).toBytes();
+    const out = decryptBonehFranklinSlice({
+        items: [{ index: 0, fullId: fullIdHex, encryptedData: corruptedBytes }],
+        derivedKeysById: [[fullIdHex, Array.from(fastKeys.entries())]],
+        totalServerWeight: committee.totalWeight,
+    });
+    assert.equal(out.results.length, 0);
+    assert.equal(out.errors.length, 1);
+    assert.match(out.errors[0].error, /InvalidCiphertextError:/);
+});

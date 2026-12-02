@@ -1479,7 +1479,7 @@ class TestRestore:
     async def test_restore_source_capped_defaults_false_when_omitted(
         self, memwal_client: MemWal
     ) -> None:
-        """Relayers older than WALM-451 omit `source_capped` — the SDK must
+        """Older relayers may omit `source_capped` — the SDK must
         default it to False rather than requiring the field."""
         mock_seal_session_prereqs()
         respx.post(f"{_TEST_SERVER}/api/restore").mock(

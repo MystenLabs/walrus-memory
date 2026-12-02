@@ -91,7 +91,7 @@ This section covers problems that appear before the memory tools work.
 
 **Cause:** Before asking your wallet to sign, the `/connect/mcp` page sends a preflight request to `http://127.0.0.1:<port>/preflight` to confirm that the local `memwal-mcp` listener is running on the same device as your browser. The browser reports the same network error for three distinct situations:
 
-1. **Remote host, container, or bot:** `memwal-mcp` is running on a different machine, SSH server, container, or hosted bot (such as Grok Bot) than the computer where you opened the browser link. Because `127.0.0.1` always points to the device running the browser, the browser checks its own localhost instead of the remote host.
+1. **Remote host, container, or bot:** `memwal-mcp` is running on a different machine, SSH server, container, or hosted bot (such as a cloud chat bot) than the computer where you opened the browser link. Because `127.0.0.1` always points to the device running the browser, the browser checks its own localhost instead of the remote host.
 2. **Expired or stopped listener:** More than 5 minutes passed after `memwal_login` generated the link, or the MCP client process stopped or restarted before you opened the page.
 3. **Browser or firewall block:** A browser shield, extension, or local firewall blocked a public HTTPS page from making requests to `http://127.0.0.1`.
 

@@ -1625,11 +1625,8 @@ export class MemWal {
             [200],
             { timeoutMs: RESTORE_REQUEST_TIMEOUT_MS },
         );
-        // Relayers older than WALM-319 omit `truncated` entirely — treat
-        // "not present" as "not known to be truncated" rather than drop
-        // the field or require every relayer version to send it.
-        // Relayers older than COMG-719 omit `failed`; default to 0.
-        // Relayers older than WALM-451 omit `source_capped`; default to false.
+        // Older relayers may omit `truncated`, `failed`, or `source_capped`;
+        // default them instead of dropping the response or requiring newer servers.
         return {
             ...result,
             truncated: result.truncated ?? false,
@@ -2010,8 +2007,9 @@ export class MemWal {
         }
 
         // Keep the advertised JSON-RPC endpoint when the relayer asked for it
-        // explicitly, or when GraphQL is unavailable (localnet / devnet).
-        if (cfg.suiRpcUrl && (cfg.suiTransport === "jsonrpc" || !graphqlUrl)) {
+        // explicitly, when GraphQL is unavailable (localnet / devnet), or as a
+        // final fallback if preferred gRPC/GraphQL candidates fail.
+        if (cfg.suiRpcUrl) {
             let SuiClient: any = undefined;
             try {
                 const mod = (await import("@mysten/sui/jsonRpc")) as any;

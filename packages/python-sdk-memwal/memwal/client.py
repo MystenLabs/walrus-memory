@@ -1506,19 +1506,19 @@ class MemWal:
           Transient download/decrypt/embed errors are not counted here; when
           a page yields only those, ``truncated`` is true so the caller
           retries. A mixed or all-permanent page leaves ``truncated`` as the
-          limit/cap rules set it. Defaults to ``0`` when talking to a
-          relayer older than COMG-719 that omits the field.
+          limit/cap rules set it. Defaults to ``0`` when talking to an
+          older relayer that omits the field.
         * ``total`` — count of on-chain blobs the relayer saw for
           ``(owner, namespace)`` before the limit was applied (only blobs
           inside the sidecar fetch).
         * ``truncated`` — True when this restore is known-incomplete (limit
           truncation or an upstream on-chain candidate-fetch cap; see
           :class:`~memwal.types.RestoreResult`). Defaults to ``False`` when
-          talking to a relayer older than WALM-319 that omits the field.
+          talking to an older relayer that omits the field.
         * ``source_capped`` — the sidecar's owner-wide candidate fetch hit
           its cap (``min(limit * 5, 100)``). Independent of ``truncated``.
-          Defaults to ``False`` when talking to a relayer older than
-          WALM-451 that omits the field.
+          Defaults to ``False`` when talking to an older relayer that omits
+          the field.
 
         Args:
             namespace: Namespace to restore. Exact match — no prefix or
@@ -1555,13 +1555,10 @@ class MemWal:
             total=_require(data, "total", endpoint),
             namespace=_require(data, "namespace", endpoint),
             owner=_require(data, "owner", endpoint),
-            # Relayers older than WALM-319 omit `truncated` entirely --
-            # treat "not present" as "not known to be truncated" rather
-            # than require every relayer version to send it.
+            # Older relayers may omit `truncated`, `failed`, or `source_capped`;
+            # default them rather than requiring every relayer version to send them.
             truncated=data.get("truncated", False),
-            # Relayers older than COMG-719 omit `failed`; default to 0.
             failed=data.get("failed", 0),
-            # Relayers older than WALM-451 omit `source_capped`; default to False.
             source_capped=data.get("source_capped", False),
         )
 
