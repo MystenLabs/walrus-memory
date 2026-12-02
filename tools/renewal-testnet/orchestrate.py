@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One entry point for the synthetic, testnet-only MemWal renewal exercise."""
+"""One entry point for the synthetic or live MemWal renewal exercise."""
 import argparse
 import base64
 import binascii
@@ -29,6 +29,8 @@ DB_USER = 'renewal'
 LABEL = 'com.memwal.renewal-tool'
 ROOT = Path(__file__).resolve().parents[2]
 ASSETS = Path(__file__).resolve().parent
+if str(ASSETS) not in sys.path:
+    sys.path.insert(0, str(ASSETS))
 STATE_ROOT = ROOT / '.grok' / 'renewal-testnet'
 PINNED = {'@mysten/sui': '2.17.0', '@mysten/walrus': '1.1.7', '@mysten/walrus-wasm': '0.2.2',
           '@mysten/seal': '1.1.0', '@noble/hashes': '2.4.0', 'tsx': '4.21.0', 'postgres': '3.4.8'}
@@ -46,7 +48,7 @@ PUBLIC_CONFIG = {
     'committeeId': '0xb012378c9f3799fb5b1a7083da74a4069e3c3f1c93de0b27212a5799ce1e1e98',
     'sourceEpochs': 2, 'renewalEpochs': 4, 'payloadBytes': 4096,
 }
-RUNTIME_FILES = ('run.ts', 'cli-signer.ts', 'metadata-cache.ts', 'metadata-worker.mjs', 'package.json')
+RUNTIME_FILES = ('run.ts', 'cli-signer.ts', 'metadata-cache.ts', 'metadata-worker.mjs', 'live-prepare.ts', 'package.json')
 LOCK_FD = None
 
 
@@ -81,6 +83,12 @@ def atomic_json(path, value):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+from live_cohort import (  # noqa: E402
+    parse_database_host, production_memwal_host_refused, rough_cost_estimate, rough_eta_minutes,
+)
+from writers import persist_writers, resolve_writers, writers_fingerprint  # noqa: E402
 
 
 def operator_from_values(alias, public_key):
@@ -137,6 +145,16 @@ def bind_operator(state, operator):
         raise Failure('This run is bound to another operator. Resume with its original alias/public key or use --new-run for a distinct experiment.')
 
 
+def bind_writers(state, writers):
+    try:
+        from writers import bind_writers as _bind
+        _bind(state, writers)
+    except RuntimeError as error:
+        if str(error) == 'BIND_WRITER_MISMATCH':
+            raise Failure('This run is bound to another operator/writer set. Resume with the original credentials or use --new-run.') from None
+        raise
+
+
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
@@ -162,16 +180,17 @@ def invoke(command, cwd=None, input_text=None, check=True, quiet=False, env=None
     return result
 
 
-def require_tools():
-    for name in ('git', 'node', 'npm', 'docker', 'sui'):
+def require_tools(network='testnet', synthetic=True):
+    tools = ('git', 'node', 'npm', 'sui') if not synthetic else ('git', 'node', 'npm', 'docker', 'sui')
+    for name in tools:
         if not shutil.which(name):
             raise Failure('Required local tool not found: ' + name)
     major = int(invoke(['node', '--version'], quiet=True).stdout.lstrip('v').split('.')[0])
     if major < 22:
         raise Failure('Node.js 22 or newer is required.')
     active = invoke(['sui', 'client', 'active-env'], quiet=True).stdout.strip()
-    if active != 'testnet':
-        raise Failure('Sui active environment must already be testnet; this script will not change it.')
+    if active != network:
+        raise Failure('Sui active environment must already be %s; this script will not change it.' % network)
 
 
 def ensure_docker():
@@ -259,7 +278,7 @@ def ensure_database(cache, source):
     version = json.loads(psql(CONTAINER, "SELECT json_build_object('version_num',current_setting('server_version_num')::int,'version',version());"))
     if not 170012 <= int(version['version_num']) < 180000:
         raise Failure('The exercise database must run PostgreSQL 17.12 or newer within major 17.')
-    migrate_database(CONTAINER, source / 'services' / 'server' / 'migrations')
+    migrate_database(CONTAINER, migration_directory(source))
     database.update({'container': CONTAINER, 'port': int(bindings[0]['HostPort']), 'version': version})
     atomic_json(database_file, database)
     return database
@@ -273,10 +292,18 @@ def requires_autocommit(sql):
     return bool(re.search(r'\b(?:' + commands + r')\s+CONCURRENTLY\b', executable, re.I))
 
 
+def migration_directory(source):
+    pinned = source / 'services' / 'server' / 'migrations'
+    checkout = ROOT / 'services' / 'server' / 'migrations'
+    if pinned.is_dir() and list(pinned.glob('*.sql')):
+        return pinned
+    return checkout
+
+
 def migrate_database(container, directory):
     files = sorted(directory.glob('*.sql'))
-    if len(files) != 28:
-        raise Failure('The pinned source must contain exactly 28 product SQL migrations.')
+    if not files:
+        raise Failure('No SQL migrations found in ' + str(directory))
     psql(container, '''CREATE TABLE IF NOT EXISTS _renewal_tool_migrations
         (name text PRIMARY KEY, sha256 text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now());''')
     existing = json.loads(psql(container, "SELECT coalesce(json_object_agg(name,sha256),'{}'::json) FROM _renewal_tool_migrations;"))
@@ -468,7 +495,19 @@ def save_state(state, run_dir):
 
 
 def requested_mode(args):
+    if getattr(args, 'live', False):
+        return 'live'
     return 'full' if getattr(args, 'full', False) else 'migration-only'
+
+
+def exercise_network(args):
+    if getattr(args, 'network', None) in ('testnet', 'mainnet'):
+        return args.network
+    return 'testnet'
+
+
+def is_live_mode(args):
+    return requested_mode(args) == 'live'
 
 
 def saved_mode(state):
@@ -536,7 +575,7 @@ def completed_report(args):
     return report
 
 
-def select_run(args, digest, operator=None):
+def select_run(args, digest, writers=None):
     runs = STATE_ROOT / 'runs'
     runs.mkdir(parents=True, exist_ok=True)
     mode = requested_mode(args)
@@ -561,10 +600,11 @@ def select_run(args, digest, operator=None):
             raise Failure('Saved run mode differs; use --full to resume data creation, or --migration-only for an existing-source migration.')
         if state.get('runtimeHash') != digest or state.get('sourceCommit') != SOURCE_COMMIT:
             raise Failure('Runtime changed since this run started; keep its original files or use --new-run.')
-        bind_operator(state, operator)
+        bind_writers(state, writers)
         for key, value in [('count', args.count), ('workers', args.workers), ('chainConcurrency', args.chain_concurrency),
                            ('sourceOffset', getattr(args, 'source_offset', None)),
-                           ('parentSourceRunId', getattr(args, 'source_run_id', None))]:
+                           ('parentSourceRunId', getattr(args, 'source_run_id', None)),
+                           ('network', getattr(args, 'network', None))]:
             if value is not None and value != state.get(key):
                 raise Failure('Resume option differs from the saved run (%s); use --new-run for another experiment.' % key)
         if args.benchmark_concurrency and not state.get('benchmarkConcurrency'):
@@ -576,9 +616,11 @@ def select_run(args, digest, operator=None):
         save_state(state, requested)
         say('Resuming ' + state['runId'])
         return requested, state
-    if operator is None:
-        raise Failure('Live runs require explicit public operator configuration.')
-    fingerprint = operator_fingerprint(operator)
+    if writers is None:
+        raise Failure('Runs require explicit public writer configuration.')
+    if mode == 'live' and len(writers) < 2:
+        raise Failure('Live demo runs require at least two public writers (round-robin funding).')
+    fingerprint = writers_fingerprint(writers)
     workers, chain = 16, 8
     recommendation = STATE_ROOT / 'recommended-concurrency.json'
     if recommendation.exists():
@@ -596,17 +638,23 @@ def select_run(args, digest, operator=None):
         count = args.count if args.count is not None else (180 if args.benchmark_concurrency else available)
         if offset < 0 or count > available:
             raise Failure('The requested source offset/count exceeds the existing source cohort.')
+    elif mode == 'live':
+        if getattr(args, 'source_run_id', None) or getattr(args, 'source_offset', None) is not None:
+            raise Failure('--source-run-id is synthetic-only; live mode uses vector_entries directly.')
+        count = args.count if args.count is not None else 6
     else:
         if getattr(args, 'source_run_id', None) or getattr(args, 'source_offset', None) is not None:
             raise Failure('--source-run-id/--source-offset are migration-only options.')
         count = args.count if args.count is not None else (180 if args.benchmark_concurrency else 1000)
-    validate_options(count, workers, chain, args.benchmark_concurrency)
+    validate_options(count, workers, chain, args.benchmark_concurrency, live=(mode == 'live'))
     run_id = 'renewal-%s-%s' % (dt.datetime.now().strftime('%Y%m%d-%H%M%S'), secrets.token_hex(3))
     run_dir = runs / run_id
     run_dir.mkdir(mode=0o700)
-    state = {'schemaVersion': 2, 'runId': run_id, 'createdAt': stamp(), 'status': 'running', 'mode': mode,
-             'sourceCommit': SOURCE_COMMIT, 'runtimeHash': digest, 'operatorFingerprint': fingerprint,
-             'fundingAddress': operator['fundingAddress'], 'count': count,
+    state = {'schemaVersion': 3, 'runId': run_id, 'createdAt': stamp(), 'status': 'running', 'mode': mode,
+             'sourceCommit': SOURCE_COMMIT, 'runtimeHash': digest, 'writersFingerprint': fingerprint,
+             'operatorFingerprint': fingerprint, 'writerCount': len(writers),
+             'fundingAddress': writers[0]['fundingAddress'], 'count': count,
+             'network': exercise_network(args),
              'workers': workers, 'chainConcurrency': chain,
              'renewMode': 'unfused' if mode == 'full' or getattr(args, 'unfused', False) else 'fused',
              'metadataThreads': 4 if mode == 'migration-only' and not getattr(args, 'unfused', False) else 0,
@@ -616,11 +664,25 @@ def select_run(args, digest, operator=None):
     return run_dir, state
 
 
-def validate_options(count, workers, chain, benchmark):
-    if not 1 <= count <= 1000 or not 1 <= workers <= 16 or not 1 <= chain <= min(8, workers):
-        raise Failure('Use count 1–1000, workers 1–16, chain-concurrency 1–8 and no greater than workers.')
+def validate_options(count, workers, chain, benchmark, live=False):
+    max_count = 100000 if live else 1000
+    if not 1 <= count <= max_count or not 1 <= workers <= 16 or not 1 <= chain <= min(8, workers):
+        raise Failure('Use count 1–%d, workers 1–16, chain-concurrency 1–8 and no greater than workers.' % max_count)
     if benchmark and (count < 24 or count % 3):
         raise Failure('Concurrency benchmark count must be divisible by 3 and at least 24 (default 180).')
+    if live and benchmark:
+        raise Failure('Concurrency benchmark is not supported in live mode.')
+
+
+def resolve_live_database_url(args):
+    url = os.environ.get('DATABASE_URL', '').strip()
+    if not url:
+        raise Failure('Live mode requires DATABASE_URL in the environment (Neon/staging Postgres).')
+    host = parse_database_host(url)
+    refused = production_memwal_host_refused(host, getattr(args, 'allow_production', False), exercise_network(args))
+    if refused:
+        raise Failure(refused)
+    return url
 
 
 def runner_command(runtime, config, command, limit=None, offset=0, workers=None, chain=None):
@@ -629,7 +691,7 @@ def runner_command(runtime, config, command, limit=None, offset=0, workers=None,
         result += ['--limit', str(limit), '--offset', str(offset)]
     if workers is not None:
         result += ['--concurrency', str(workers), '--chain-concurrency', str(chain)]
-    if command in ('setup', 'reconcile', 'create-accounts', 'seed', 'migrate'):
+    if command in ('setup', 'reconcile', 'create-accounts', 'seed', 'migrate', 'prepare-live'):
         result.append('--execute')
     return result
 
@@ -819,6 +881,60 @@ def write_report(state, run_dir, config, passed, error=None):
     return run_dir / 'report.md'
 
 
+def run_live_pipeline(args, digest, hashes, writers):
+    global LOCK_FD
+    network = exercise_network(args)
+    require_tools(network=network, synthetic=False)
+    database_url = resolve_live_database_url(args)
+    run_dir, state = select_run(args, digest, writers=writers)
+    persist_writers(writers)
+    if state.get('status') == 'complete':
+        say('This run is already complete: ' + str(run_dir / 'report.md'))
+        return run_dir / 'report.md'
+    state['runtimeFiles'] = hashes
+    save_state(state, run_dir)
+    cache = STATE_ROOT / 'cache'
+    cache.mkdir(parents=True, exist_ok=True)
+    source, runtime, _deps = ensure_source_and_dependencies(cache)
+    config_path = run_dir / 'config.json'
+    defaults = load_json(ASSETS / 'testnet-defaults.json')
+    defaults.pop('sourceCommit', None)
+    for key in ('fundingAlias', 'fundingPublicKey', 'fundingAddress', 'writerAddress'):
+        defaults.pop(key, None)
+    sidecar = os.environ.get('SIDECAR_URL', '').strip()
+    if not config_path.exists():
+        primary = writers[0]
+        config = dict(defaults, runId=state['runId'], count=state['count'], network=network,
+                      scratch=str(run_dir / 'data'), databaseUrl=database_url, mode='live',
+                      writers=writers, **primary,
+                      walrusAggregatorUrl=PUBLIC_CONFIG.get('walrusAggregatorUrl') or defaults.get('walrusAggregatorUrl'),
+                      sidecarUrl=sidecar or None,
+                      sidecarAuthToken=os.environ.get('SIDECAR_AUTH_TOKEN', '').strip() or None,
+                      optOutUndefined=True, renewMode=state.get('renewMode', 'fused'),
+                      metadataThreads=state.get('metadataThreads', 4),
+                      metadataCacheDir=str(STATE_ROOT / 'cache' / 'blob-metadata-v1'),
+                      ownerFile=str(run_dir / 'data' / 'owners.live-stub.json'))
+        atomic_json(config_path, config)
+    config = load_json(config_path)
+    if writers_fingerprint(config.get('writers') or [config]) != state['writersFingerprint']:
+        raise Failure('Saved run writer configuration differs from its bound writer set.')
+    atomic_json(run_dir / 'config.public.json', {**{k: v for k, v in config.items() if k not in ('sidecarAuthToken',)},
+                                                 'databaseUrl': 'REDACTED', 'writers': config.get('writers', [])})
+    run_stage(state, 'preflight', runner_command(runtime, config_path, 'preflight'), run_dir, cwd=runtime, expect_complete=True)
+    reconcile_name = 'reconcile-%d' % (1 + sum(key.startswith('reconcile-') for key in state['stages']))
+    run_stage(state, reconcile_name, runner_command(runtime, config_path, 'reconcile'), run_dir, cwd=runtime, expect_complete=True)
+    run_stage(state, 'prepare-live', runner_command(runtime, config_path, 'prepare-live', state['count']), run_dir, cwd=runtime, expect_complete=True)
+    run_stage(state, 'migrate', runner_command(runtime, config_path, 'migrate', state['count'],
+                                               workers=state['workers'], chain=state['chainConcurrency']),
+              run_dir, cwd=runtime, expect_complete=True)
+    state['completedAt'] = stamp()
+    state['status'] = 'complete'
+    save_state(state, run_dir)
+    report = write_report(state, run_dir, config, True)
+    say('PASS: %d live memories. Report: %s' % (state['count'], report))
+    return report
+
+
 def run_pipeline(args):
     global LOCK_FD
     historic_report = completed_report(args)
@@ -836,10 +952,13 @@ def run_pipeline(args):
     run_dir = None
     state = None
     try:
-        operator = resolve_operator(args)
+        writers = resolve_writers(args)
+        if is_live_mode(args):
+            return run_live_pipeline(args, digest, hashes, writers)
         require_tools()
-        run_dir, state = select_run(args, digest, operator=operator)
-        atomic_json(STATE_ROOT / 'operator.json', dict(operator, schemaVersion=1))
+        run_dir, state = select_run(args, digest, writers=writers)
+        atomic_json(STATE_ROOT / 'operator.json', dict(writers[0], schemaVersion=1))
+        persist_writers(writers)
         if state.get('status') == 'complete':
             say('This run is already complete: ' + str(run_dir / 'report.md'))
             return run_dir / 'report.md'
@@ -868,7 +987,8 @@ def run_pipeline(args):
                           scratch=str(run_dir / 'data'), ownerFile=str(run_dir / 'data' / 'owners.private.json'),
                           databaseUrl='postgresql://%s:%s@127.0.0.1:%d/%s' %
                           (DB_USER, quote(database['password'], safe=''), database['port'], DB_NAME))
-            config.update(operator)
+            config.update(writers[0])
+            config['writers'] = writers
             config.update({'mode': saved_mode(state), 'renewMode': state.get('renewMode', 'unfused'),
                            'metadataThreads': state.get('metadataThreads', 4),
                            'metadataCacheDir': str(STATE_ROOT / 'cache' / 'blob-metadata-v1')})
@@ -882,8 +1002,9 @@ def run_pipeline(args):
                                'sourceOwnerFile': parent_config['ownerFile'],
                                'sourceCipherDir': str(Path(parent_config['scratch']) / 'ciphertext')})
             atomic_json(config_path, config)
-        if operator_fingerprint(config) != state['operatorFingerprint']:
-            raise Failure('Saved run funding configuration differs from its bound operator.')
+        bound = writers_fingerprint(config.get('writers') or [config])
+        if bound != state.get('writersFingerprint', state.get('operatorFingerprint')):
+            raise Failure('Saved run funding configuration differs from its bound writer set.')
         # A changed port is safe after Docker recreation; the DB identity/name remain fixed.
         expected_url = 'postgresql://%s:%s@127.0.0.1:%d/%s' % (DB_USER, quote(database['password'], safe=''), database['port'], DB_NAME)
         if config['databaseUrl'] != expected_url:
@@ -987,12 +1108,19 @@ def plan(args):
             pass
     workers = args.workers if args.workers is not None else recommended_workers
     chain = args.chain_concurrency if args.chain_concurrency is not None else recommended_chain
-    validate_options(count, workers, chain, args.benchmark_concurrency)
+    live = is_live_mode(args)
+    validate_options(count, workers, chain, args.benchmark_concurrency, live=live)
     if offset < 0 or (parent_id and count > source_count):
         raise Failure('The requested offset/count exceeds the existing source cohort.')
+    renewal_epochs = PUBLIC_CONFIG.get('renewalEpochs', 4)
+    payload_bytes = PUBLIC_CONFIG.get('payloadBytes', 4096)
+    cost = rough_cost_estimate(count, count * payload_bytes, renewal_epochs)
+    eta = rough_eta_minutes(count, workers, max(1, len(getattr(args, 'funding_aliases', None) or []) or 1))
     stages = ['bootstrap pinned source/dependencies', 'start isolated local PostgreSQL',
               'apply checksummed product migrations', 'read-only preflight', 'reconcile saved transactions']
-    if mode == 'migration-only':
+    if mode == 'live':
+        stages += ['prepare live vector_entries cohort via sidecar + aggregator download']
+    elif mode == 'migration-only':
         stages += ['prepare existing-source references and original-vector CAS snapshots']
     else:
         stages += ['setup synthetic owners/accounts', 'seed fresh synthetic source data']
@@ -1000,18 +1128,25 @@ def plan(args):
                'migrate' if not args.benchmark_concurrency else 'compare 8/4,16/4,16/8 on disjoint equal arms',
                'SQL + stable fields + downloaded artifacts', 'sample owner decryption',
                'fresh onchain audit', 'exact cost audit', 'report']
-    print(json.dumps({'mode': 'plan-only', 'operation': mode, 'network': 'testnet', 'count': count,
+    production_refusal = None
+    if live:
+        try:
+            resolve_live_database_url(args)
+        except Failure as error:
+            production_refusal = str(error)
+    print(json.dumps({'mode': 'plan-only', 'operation': mode, 'network': exercise_network(args), 'count': count,
                       'workers': workers, 'chainConcurrency': chain, 'sourceCommit': SOURCE_COMMIT,
                       'stateRoot': str(STATE_ROOT),
-                      'fundingConfiguration': 'Explicit --funding-alias and --funding-public-key, or local operator.json, required only for live use.',
+                      'fundingConfiguration': 'Explicit --funding-alias/--writers-file required for mutating runs.',
                       'parentSourceRunId': parent_id,
                       'sourceOffset': offset, 'sourceSelectionError': source_error,
                       'createsSourceData': mode == 'full', 'setupFunding': mode == 'full',
                       'renewMode': 'unfused' if mode == 'full' or getattr(args, 'unfused', False) else 'fused',
-                      'metadataThreads': 4 if mode == 'migration-only' and not getattr(args, 'unfused', False) else 0,
+                      'metadataThreads': 4 if mode in ('migration-only', 'live') and not getattr(args, 'unfused', False) else 0,
                       'metadataCachePolicy': 'verified ciphertext + shard count + codec fingerprint; cold misses computed in worker pool',
-                      'sourceEpochs': 2 if mode == 'full' else None, 'minimumRenewalEpochs': 4,
+                      'sourceEpochs': 2 if mode == 'full' else None, 'minimumRenewalEpochs': renewal_epochs,
                       'leaseStrategy': 'per item: max(minimum lease, source end epoch + 1 - fresh system epoch)',
+                      'projectedCost': cost, 'projectedEta': eta, 'productionDatabaseRefusal': production_refusal,
                       'stages': stages, 'sideEffects': False}, indent=2))
 
 
@@ -1056,11 +1191,17 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--full', action='store_true', help='Explicitly create fresh synthetic source data before migration.')
     modes.add_argument('--migration-only', action='store_true', help='Migrate already-existing source data (default).')
+    modes.add_argument('--live', action='store_true', help='Use DATABASE_URL cohort from staging/production (read opt-out rules).')
+    parser.add_argument('--allow-production', action='store_true', help='Allow DATABASE_URL hosts that look like production memwal.')
+    parser.add_argument('--network', choices=('testnet', 'mainnet'), help='Sui/Walrus network (default testnet).')
+    parser.add_argument('--writers-file', help='JSON file with an array of public writer objects.')
     parser.add_argument('--source-run-id', help='Completed canonical full-data source run; latest 1000-item source is selected by default.')
     parser.add_argument('--source-offset', type=int, help='Starting memory ID within the existing canonical source.')
     parser.add_argument('--unfused', action='store_true', help='Use the diagnostic three-transaction renewal path.')
-    parser.add_argument('--funding-alias', help='Sui CLI alias for the explicit testnet funding operator (first live use).')
-    parser.add_argument('--funding-public-key', help='33-byte flagged Ed25519 public key in base64; never a private key.')
+    parser.add_argument('--funding-alias', action='append', dest='funding_aliases',
+                        help='Sui CLI alias for a funding writer (repeat for multiple).')
+    parser.add_argument('--funding-public-key', action='append', dest='funding_public_keys',
+                        help='Flagged Ed25519 public key in base64 (pair with each --funding-alias).')
     parser.add_argument('--count', type=int)
     parser.add_argument('--workers', type=int)
     parser.add_argument('--chain-concurrency', type=int)

@@ -17,15 +17,17 @@ import { WalrusClient, blobIdFromInt } from '@mysten/walrus';
 import { SealClient, SessionKey, EncryptedObject } from '@mysten/seal';
 import { CliSigner } from './cli-signer.js';
 import { createMetadataComputer, deriveMetadataBlobId } from './metadata-cache.js';
+import { prepareLiveCohort } from './live-prepare.js';
 
+type Writer = {fundingAlias: string; fundingPublicKey: string; fundingAddress: string};
 type Owner = {name: string; address: string; privateKey: string; accountId?: string};
-type Config = {network: 'testnet'; runId: string; databaseUrl: string; scratch: string;
+type Config = {network: 'testnet'|'mainnet'; runId: string; databaseUrl: string; scratch: string;
   suiGrpcUrl: string; immutablePackageId: string; policyPackageId: string; policyVerified: boolean;
   registryId: string; walrusPackageId: string; relayUrl: string; sourceEpochs: number;
   renewalEpochs: number; fundingAlias: string; fundingPublicKey: string; fundingAddress: string;
   committeeId: string; aggregatorUrl: string; walrusAggregatorUrl?: string; ownerFile: string; count: number; payloadBytes: number;
-  mode?:'full'|'migration-only';parentSourceRunId?:string;sourceOffset?:number;sourceOwnerFile?:string;sourceCipherDir?:string;renewMode?:'fused'|'unfused';
-  metadataCacheDir?:string;metadataThreads?:number};
+  mode?:'full'|'migration-only'|'live';parentSourceRunId?:string;sourceOffset?:number;sourceOwnerFile?:string;sourceCipherDir?:string;renewMode?:'fused'|'unfused';
+  metadataCacheDir?:string;metadataThreads?:number;writers?:Writer[];sidecarUrl?:string;sidecarAuthToken?:string;optOutUndefined?:boolean};
 const exec = promisify(execFile);
 const command = process.argv[2] ?? 'preflight';
 const args = process.argv.slice(3);
@@ -38,35 +40,51 @@ const execute = args.includes('--execute');
 const configPath = flag('--config', '');
 assert.ok(configPath, 'Pass --config with this run’s local config');
 const config: Config = JSON.parse(await readFile(configPath, 'utf8'));
-assert.ok(typeof config.fundingAlias==='string'&&config.fundingAlias.trim(),'Configure an explicit Sui CLI funding alias');
-assert.ok(typeof config.fundingPublicKey==='string','Configure an explicit flagged Ed25519 funding public key');
-const fundingKeyBytes=Buffer.from(config.fundingPublicKey,'base64');
-assert.ok(fundingKeyBytes.length===33&&fundingKeyBytes[0]===0&&fundingKeyBytes.toString('base64')===config.fundingPublicKey,
-  'Funding public key must be canonical base64 containing Ed25519 flag 0 plus 32 public-key bytes');
-const expectedFundingAddress=new Ed25519PublicKey(fundingKeyBytes.subarray(1)).toSuiAddress();
-assert.equal(config.fundingAddress,expectedFundingAddress,'Configured funding address must match its public key');
-assert.equal(config.network, 'testnet');
+const liveMode = config.mode === 'live';
+const writerList: Writer[] = (config.writers?.length ? config.writers : [{
+  fundingAlias: config.fundingAlias, fundingPublicKey: config.fundingPublicKey, fundingAddress: config.fundingAddress,
+}]).map(w => {
+  assert.ok(typeof w.fundingAlias==='string'&&w.fundingAlias.trim(),'Configure an explicit Sui CLI funding alias');
+  assert.ok(typeof w.fundingPublicKey==='string','Configure an explicit flagged Ed25519 funding public key');
+  const fundingKeyBytes=Buffer.from(w.fundingPublicKey,'base64');
+  assert.ok(fundingKeyBytes.length===33&&fundingKeyBytes[0]===0&&fundingKeyBytes.toString('base64')===w.fundingPublicKey,
+    'Funding public key must be canonical base64 containing Ed25519 flag 0 plus 32 public-key bytes');
+  const expectedFundingAddress=new Ed25519PublicKey(fundingKeyBytes.subarray(1)).toSuiAddress();
+  assert.equal(w.fundingAddress,expectedFundingAddress,'Configured funding address must match its public key');
+  return w;
+});
+assert.ok(['testnet','mainnet'].includes(config.network));
 assert.ok(config.policyVerified, 'Executable MemWal policy package must be verified before use');
-assert.ok(/testnet/.test(config.suiGrpcUrl) && /testnet/.test(config.relayUrl));
+if(config.network==='testnet')assert.ok(/testnet/.test(config.suiGrpcUrl) && /testnet/.test(config.relayUrl));
 const dbUrl = new URL(config.databaseUrl);
-assert.ok(['127.0.0.1', 'localhost'].includes(dbUrl.hostname));
-assert.equal(dbUrl.pathname, '/renewal_e2e');
-assert.ok(Number.isInteger(limit) && limit > 0 && limit <= 1000);
+if(!liveMode){
+  assert.ok(['127.0.0.1', 'localhost'].includes(dbUrl.hostname));
+  assert.equal(dbUrl.pathname, '/renewal_e2e');
+}
+const maxLimit = liveMode ? 100000 : 1000;
+assert.ok(Number.isInteger(limit) && limit > 0 && limit <= maxLimit);
 assert.ok(Number.isInteger(offset) && offset >= 0);
-assert.ok(offset + limit <= config.count, 'Requested range exceeds synthetic cohort');
+assert.ok(offset + limit <= config.count, 'Requested range exceeds cohort');
 assert.ok(Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= 16);
 assert.ok(Number.isInteger(chainConcurrency) && chainConcurrency >= 1 && chainConcurrency <= 8);
-assert.ok(config.sourceEpochs > 0 && config.renewalEpochs > config.sourceEpochs);
-assert.ok(Number.isInteger(config.count)&&config.count>0&&config.count<=1000);
-assert.ok(!config.mode||['full','migration-only'].includes(config.mode));
+if(!liveMode)assert.ok(config.sourceEpochs > 0 && config.renewalEpochs > config.sourceEpochs);
+assert.ok(Number.isInteger(config.count)&&config.count>0&&config.count<=maxLimit);
+assert.ok(!config.mode||['full','migration-only','live'].includes(config.mode));
 assert.ok(!config.renewMode||['fused','unfused'].includes(config.renewMode));
-assert.ok(config.metadataThreads===undefined||(Number.isInteger(config.metadataThreads)&&config.metadataThreads>=(config.mode==='migration-only'&&config.renewMode!=='unfused'?1:0)&&config.metadataThreads<=4));
-if(config.mode==='migration-only')assert.ok(!['seed','setup','create-accounts'].includes(command),'Migration-only reuses existing contents/accounts; no seeding or funding');
-assert.ok(path.resolve(config.ownerFile).startsWith(path.resolve(config.scratch)+path.sep), 'Fixture keys must stay inside this run scratch');
-if (['setup', 'create-accounts', 'seed', 'migrate'].includes(command)) assert.ok(execute, 'Explicit --execute required');
+assert.ok(config.metadataThreads===undefined||(Number.isInteger(config.metadataThreads)&&config.metadataThreads>=((config.mode==='migration-only'||liveMode)&&config.renewMode!=='unfused'?1:0)&&config.metadataThreads<=4));
+if(config.mode==='migration-only'||liveMode)assert.ok(!['seed','setup','create-accounts'].includes(command),'Only synthetic full mode seeds or funds accounts');
+if(!liveMode)assert.ok(path.resolve(config.ownerFile).startsWith(path.resolve(config.scratch)+path.sep), 'Fixture keys must stay inside this run scratch');
+if (['setup', 'create-accounts', 'seed', 'migrate', 'prepare-live'].includes(command)) assert.ok(execute, 'Explicit --execute required');
+function fetchForbidden(url:string){
+  const host=new URL(url).hostname.toLowerCase();
+  if(/enoki|openai|openrouter/i.test(url)) return true;
+  if(liveMode && config.network==='mainnet') return /railway/i.test(host);
+  if(liveMode) return /railway/i.test(host);
+  return /neon\.tech|mainnet/i.test(url);
+}
 
 // Configure actual product helpers before their module-level clients initialize.
-process.env.SUI_NETWORK = 'testnet';
+process.env.SUI_NETWORK = config.network;
 process.env.SUI_GRPC_URL = config.suiGrpcUrl;
 process.env.MEMWAL_SEAL_POLICY_PACKAGE_ID = config.policyPackageId;
 process.env.WALRUS_PACKAGE_ID = config.walrusPackageId;
@@ -81,8 +99,8 @@ const transport: Record<string, {requests:number; bytes:number}> = {};
 const transportTiming:Record<string,number[]>={};
 globalThis.fetch = async (input: any, init?: any) => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-  if (/enoki|openai|openrouter|railway|neon\.tech|mainnet/i.test(url)) {
-    throw new Error(`Forbidden service in testnet exercise: ${new URL(url).hostname}`);
+  if (fetchForbidden(url)) {
+    throw new Error(`Forbidden service in renewal exercise: ${new URL(url).hostname}`);
   }
   const method = init?.method ?? (typeof input === 'object' ? input.method : undefined) ?? 'GET';
   let relayLog:Record<string,unknown>|undefined;
@@ -123,20 +141,24 @@ const { fetchBlobMetadataEntries, assertCompletionBlobObject } = await import('.
 const { buildSealApproveTx } = await import('../../services/server/scripts/sidecar/seal-ptb.js');
 
 const sql = postgres(config.databaseUrl, { max: Math.max(2, concurrency), idle_timeout: 20 });
-const sui = new SuiGrpcClient({ network: 'testnet', baseUrl: config.suiGrpcUrl });
-const walrus = new WalrusClient({ network: 'testnet', suiClient: sui,
+const sui = new SuiGrpcClient({ network: config.network, baseUrl: config.suiGrpcUrl });
+const walrus = new WalrusClient({ network: config.network, suiClient: sui,
   uploadRelay: { host: config.relayUrl, sendTip: { max: 10_000_000 }, timeout: 120_000 },
   storageNodeClientOptions: { timeout: 30_000 } });
 const seal = new SealClient({ suiClient: sui as any,
   serverConfigs: [{objectId: config.committeeId, weight: 1, aggregatorUrl: config.aggregatorUrl}],
   verifyKeyServers: true, timeout: 30_000 });
-const writer = new CliSigner(config.fundingAlias, config.fundingPublicKey);
+const writers = writerList.map(w => new CliSigner(w.fundingAlias, w.fundingPublicKey));
+const writerFor = (memoryId: number) => writers[((memoryId % writers.length) + writers.length) % writers.length];
+const primaryWriter = writers[0];
+const fundingAddresses = new Set(writers.map(w => w.toSuiAddress()));
+const isFundingWriter = (signer: {toSuiAddress: () => string}) => fundingAddresses.has(signer.toSuiAddress());
 let owners: Owner[]=[];
 if(existsSync(config.ownerFile)){
   try{owners=JSON.parse(await readFile(config.ownerFile,'utf8'));}
   catch{throw new Error('Invalid fixture owner file; contents are private and were not logged');}
 }
-if(owners.length) assert.equal(owners.length,2);
+if(owners.length && !liveMode) assert.equal(owners.length,2);
 let ownerKeys = owners.map(o => {
   try{const k=Ed25519Keypair.fromSecretKey(decodeSuiPrivateKey(o.privateKey).secretKey);
     assert.equal(k.toSuiAddress(),o.address);return k;}
@@ -161,7 +183,7 @@ const chainQueueWaitMs:number[]=[];
 const addressReservations=new Map<string,bigint>();
 let reservationQueue:Promise<unknown>=Promise.resolve();
 async function reserveWriterFunds(data:any,prefix='funds'):Promise<()=>void>{
-  assert.equal(data.sender,writer.toSuiAddress());assert.equal(data.gasData.owner,data.sender);assert.deepEqual(data.gasData.payment,[]);
+  assert.ok(fundingAddresses.has(data.sender));assert.equal(data.gasData.owner,data.sender);assert.deepEqual(data.gasData.payment,[]);
   const suiType=normalizeStructTag('0x2::sui::SUI');
   const required=new Map<string,bigint>([[suiType,BigInt(data.gasData.budget)]]);
   for(const input of data.inputs){
@@ -203,7 +225,7 @@ async function journal(id: number, phase: string, state: string, payload: unknow
   await sql`INSERT INTO exercise_renewal_journal(run_id,memory_id,phase,state,payload)
     VALUES(${config.runId},${id},${phase},${state},${sql.json(JSON.parse(json(payload)))})`;
 }
-async function submit(id: number, phase: string, tx: Transaction, signer: any = writer, purpose?:Record<string,unknown>) {
+async function submit(id: number, phase: string, tx: Transaction, signer: any = writerFor(id), purpose?:Record<string,unknown>) {
   return boundedChain(async () => timed(phase, async () => {
     const pending=await timed(`${phase}.pending_check`,()=>sql`SELECT payload FROM exercise_renewal_journal WHERE run_id=${config.runId}
       AND memory_id=${id} AND phase=${phase} AND state='prepared'
@@ -212,13 +234,13 @@ async function submit(id: number, phase: string, tx: Transaction, signer: any = 
         AND done.payload->>'digest'=exercise_renewal_journal.payload->>'digest') LIMIT 1`);
     if(pending.length)throw new Error(`Unreconciled prepared transaction for ${id}/${phase}; inspect saved digest before retry`);
     tx.setSenderIfNotSet(signer.toSuiAddress());
-    if (signer === writer) { enforceAddressBalanceCoinIntents(tx); tx.setGasPayment([]); }
+    if (isFundingWriter(signer)) { enforceAddressBalanceCoinIntents(tx); tx.setGasPayment([]); }
     const bytes = await timed(`${phase}.build`,()=>tx.build({client:sui}));
     const built = Transaction.from(bytes);
     const digest = await timed(`${phase}.digest`,()=>built.getDigest({client:sui}));
     const data = built.getData();
-    if (signer === writer) assert.deepEqual(data.gasData.payment,[],'Writer must use address-balance gas');
-    const release=signer===writer?await timed(`${phase}.reservation`,()=>reserveWriterFunds(data,phase)):()=>{};
+    if (isFundingWriter(signer)) assert.deepEqual(data.gasData.payment,[],'Writer must use address-balance gas');
+    const release=isFundingWriter(signer)?await timed(`${phase}.reservation`,()=>reserveWriterFunds(data,phase)):()=>{};
     try{
     await timed(`${phase}.prepared_journal`,()=>journal(id, phase, 'prepared', {digest,bytes:Buffer.from(bytes).toString('base64'),
       gasPayment:data.gasData.payment,expiration:data.expiration,
@@ -304,7 +326,7 @@ function expiryAt(endEpoch:number, schedule:Awaited<ReturnType<typeof epochSched
 }
 async function readCiphertext(blobId:string, phase:string) {
   const base = config.walrusAggregatorUrl ?? 'https://aggregator.walrus-testnet.walrus.space';
-  assert.ok(/testnet/.test(base));
+  if(config.network==='testnet')assert.ok(/testnet/.test(base));
   const response = await fetch(`${base}/v1/blobs/${blobId}`, {signal:AbortSignal.timeout(120_000)});
   assert.equal(response.status,200,`Walrus aggregator download ${phase}`);
   const bytes = new Uint8Array(await response.arrayBuffer());
@@ -315,7 +337,7 @@ async function readCiphertext(blobId:string, phase:string) {
 async function balances() {
   const result:Record<string,unknown> = {};
   for (const [name,coinType] of Object.entries({SUI:'0x2::sui::SUI',WAL:'0x8270feb7375eee355e64fdb69c50abb6b5f9393a722883c1cf45f8e26048810a::wal::WAL'})) {
-    result[name] = (await sui.core.getBalance({owner:writer.toSuiAddress(),coinType})).balance;
+    result[name] = (await sui.core.getBalance({owner:primaryWriter.toSuiAddress(),coinType})).balance;
   }
   return result;
 }
@@ -357,7 +379,7 @@ async function assertReplayNotExpired(data:any) {
 }
 async function reconcilePending() {
   const pending=await pendingTransactions();
-  if(pending.length)assert.equal(owners.length,2,'Pending chain work requires the original fixture owner file; never create replacement keys');
+  if(pending.length && !liveMode)assert.equal(owners.length,2,'Pending chain work requires the original fixture owner file; never create replacement keys');
   for(const row of pending){
     assert.ok((row.phase==='fund_owners'&&row.memory_id===-100)||(row.phase==='create_account'&&[-1,-2].includes(row.memory_id))||
       (/^(seed|renew)\.(register|certify|certify_transfer|metadata_transfer)$/.test(row.phase)&&row.memory_id>=0&&row.memory_id<config.count),'Unknown saved transaction phase; refusing replay');
@@ -372,10 +394,10 @@ async function reconcilePending() {
       assert.equal(await saved.getDigest(),digest,'Saved BCS bytes/digest mismatch');
       assert.equal(data.gasData.owner,data.sender,'Unexpected sponsored replay');
       await assertReplayNotExpired(data);
-      const signer=data.sender===writer.toSuiAddress()?writer:ownerKeys.find(key=>key.toSuiAddress()===data.sender);
+      const signer=writers.find(w=>w.toSuiAddress()===data.sender)??ownerKeys.find(key=>key.toSuiAddress()===data.sender);
       assert.ok(signer,'No controlled signer matches the saved transaction sender');
-      if(signer===writer)assert.deepEqual(data.gasData.payment,[],'Writer replay must retain address-balance gas');
-      const release=signer===writer?await reserveWriterFunds(data):()=>{};
+      if(isFundingWriter(signer))assert.deepEqual(data.gasData.payment,[],'Writer replay must retain address-balance gas');
+      const release=isFundingWriter(signer)?await reserveWriterFunds(data):()=>{};
       try{
         const signature=(await signer.signTransaction(bytes)).signature;
         metric('reconcile_exact_replay',{id:row.memory_id,phase:row.phase,digest});
@@ -423,7 +445,7 @@ async function setup() {
     const tx=new Transaction();
     for(const recipient of recipients)tx.transferObjects([coinWithBalance({balance:BigInt(recipient.amountMist)})],recipient.owner);
     const principalMist=String(recipients.reduce((total,r)=>total+BigInt(r.amountMist),0n));
-    const result=await submit(-100,'fund_owners',tx,writer,{principalMist,recipients});
+    const result=await submit(-100,'fund_owners',tx,primaryWriter,{principalMist,recipients});
     metric('fixture_owners_funded',{digest:result.digest,principalMist,recipients});
   }
   await createAccounts();
@@ -538,7 +560,7 @@ async function prepareOne(id: number) {
     VALUES(${config.runId},${id},${ownerIndex},${owner.address},${owner.accountId},${`renewal/${config.runId}/${id % 5}`},
       ${sha(plain)},${sha(ciphertext)},${plain.length},${ciphertext.length})`;
 }
-const fusedRenewal=config.mode==='migration-only'&&config.renewMode!=='unfused';
+const fusedRenewal=(config.mode==='migration-only'||liveMode)&&config.renewMode!=='unfused';
 let metadataComputer:Awaited<ReturnType<typeof createMetadataComputer>>|undefined;
 let metadataComputerPromise:Promise<Awaited<ReturnType<typeof createMetadataComputer>>>|undefined;
 async function getMetadataComputer(){
@@ -568,7 +590,7 @@ async function appendFusedTail(tx:Transaction,id:number,row:any,objectId:string,
   const [object,registeredMetadata]=await timed('renew.certify_transfer.precert_reads',()=>Promise.all([
     timed('renew.certify_transfer.precert_object',()=>currentObject(objectId)),
     timed('renew.certify_transfer.precert_metadata',()=>attrs(objectId))]));
-  assert.equal(addressOwner(object),writer.toSuiAddress());assert.equal(String(object.json?.size),String(bytes.length));
+  assert.ok(fundingAddresses.has(addressOwner(object)??''));assert.equal(String(object.json?.size),String(bytes.length));
   assert.equal(object.json?.deletable,true);
   assert.equal(blobIdFromInt(BigInt(String(object.json?.blob_id))),row.source_blob_id);
   assert.ok(objectEpoch(object)>=plan.targetEndEpoch&&objectEpoch(object)>row.source_end_epoch);
@@ -647,7 +669,7 @@ async function uploadExplicitFused(id:number,bytes:Uint8Array,metadata:Record<st
     tx.add(walrus.sendUploadRelayTip({size:bytes.length,blobDigest:new Uint8Array(Buffer.from(row.ciphertext_sha256,'hex')),nonce}));
     const blob=tx.add(walrus.registerBlob({size:bytes.length,epochs:plan.requestedEpochs,blobId:encoded.blobId,
       rootHash,deletable:true,attributes:metadata}));
-    tx.transferObjects([blob],writer.toSuiAddress());
+    tx.transferObjects([blob],writerFor(id).toSuiAddress());
     const result=await submit(id,'renew.register',tx);
     const objectId=createdBlobId(result.transaction);assert.notEqual(objectId,row.source_object_id);
     registered={step:'registered',blobId:encoded.blobId,blobObjectId:objectId,txDigest:result.digest,nonce:encoded.nonce};
@@ -719,13 +741,14 @@ async function uploadOne(id: number, phase: 'seed'|'renew', bytes: Uint8Array, m
   if (resume?.step === 'certified') return {objectId: String(resume.blobObjectId), blobId: String(resume.blobId)};
   const flow = walrus.writeBlobFlow({blob: bytes, ...(resume ? {resume: resume as any} : {})});
   let last:any=resume;
-  const flowSigner = {toSuiAddress: () => writer.toSuiAddress(),
+  const activeWriter = writerFor(id);
+  const flowSigner = {toSuiAddress: () => activeWriter.toSuiAddress(),
     signAndExecuteTransaction: async ({transaction}: {transaction: Transaction}) => {
       const op = resume?.step === 'uploaded' || await hasFinalized(id, `${phase}.register`) ? 'certify' : 'register';
       if(op==='certify'&&phase==='renew'&&fusedRenewal){
         assert.ok(row&&plan&&last?.blobObjectId,'Fused certification requires persisted upload/lease checkpoints');
         const objectId=String(last.blobObjectId),object=await currentObject(objectId);
-        assert.equal(addressOwner(object),writer.toSuiAddress());assert.equal(String(object.json?.size),String(bytes.length));
+        assert.ok(fundingAddresses.has(addressOwner(object)??''));assert.equal(String(object.json?.size),String(bytes.length));
         assert.equal(object.json?.deletable,true);
         assert.equal(blobIdFromInt(BigInt(String(object.json?.blob_id))),String(last.blobId));
         assert.ok(objectEpoch(object)>=plan.targetEndEpoch&&objectEpoch(object)>row.source_end_epoch);
@@ -741,7 +764,7 @@ async function uploadOne(id: number, phase: 'seed'|'renew', bytes: Uint8Array, m
   let tick = now();
   for await (const step of flow.run({signer: flowSigner as any,
     epochs: phase === 'seed' ? config.sourceEpochs : plan.requestedEpochs,
-    owner: writer.toSuiAddress(), deletable: true, attributes: metadata})) {
+    owner: activeWriter.toSuiAddress(), deletable: true, attributes: metadata})) {
     (phaseTimes[`${phase}.flow.${step.step}`] ??= []).push(now() - tick); tick = now();
     await journal(id, `${phase}.flow`, step.step, step);
     last = step;
@@ -757,7 +780,7 @@ async function transferOne(id: number, phase: string, row: any, blobObjectId: st
   metadata: Record<string,string>) {
   const object = await currentObject(blobObjectId);
   if (addressOwner(object) === row.owner) return;
-  assert.equal(addressOwner(object), writer.toSuiAddress());
+  assert.ok(fundingAddresses.has(addressOwner(object) ?? ''));
   const fence = parseSealPersistenceFence({sealAbi: 'v1-new', accountId: row.account_id,
     registryId: config.registryId, policyPackageId: config.policyPackageId, data: Buffer.from(bytes).toString('base64')},
     config.immutablePackageId, {allowLegacySealAbi: false, policyPackageId: config.policyPackageId});
@@ -938,12 +961,11 @@ function distribution(values:number[]){
 const eventLoop=monitorEventLoopDelay({resolution:20});
 try {
   const activeEnv = (await exec('sui', ['client', 'active-env'])).stdout.trim();
-  assert.equal(activeEnv, 'testnet');
+  assert.equal(activeEnv, config.network);
   const chain=await sui.core.getChainIdentifier();
   const shortChainId=Buffer.from(fromBase58(chain.chainIdentifier)).subarray(0,4).toString('hex');
-  assert.equal(shortChainId,'4c78adac','Every command must use the verified Sui testnet chain');
-  assert.equal(writer.toSuiAddress(),expectedFundingAddress,'Runtime signer must match the explicitly configured operator');
-  metric('testnet_guard',{command,activeEnv,shortChainId,chainIdentifier:chain.chainIdentifier});
+  if(config.network==='testnet')assert.equal(shortChainId,'4c78adac','Every command must use the verified Sui testnet chain');
+  metric('network_guard',{command,activeEnv,shortChainId,chainIdentifier:chain.chainIdentifier,network:config.network,writers:writers.map(w=>w.toSuiAddress())});
   await auditSchema();
   const balanceBefore = await balances();
   metric('wallet_balance_before',{command,balances:balanceBefore});
@@ -952,10 +974,13 @@ try {
   if (command === 'preflight') {
     const version = await sql`SELECT version()`;
     const state = await epochSchedule();
-    metric('preflight', {databaseVersion: version[0].version, writer: writer.toSuiAddress(),
+    metric('preflight', {databaseVersion: version[0].version, writers: writers.map(w=>w.toSuiAddress()),
       owners: owners.map(({privateKey,...safe}) => safe), walrusEpoch: state.epoch, epochDurationMs:state.durationMs,
-      chainIdentifier:chain.chainIdentifier,shortChainId,count: config.count,
-      noEnoki: true, noLLM: true, sourceEpochs: config.sourceEpochs, renewalEpochs: config.renewalEpochs});
+      chainIdentifier:chain.chainIdentifier,shortChainId,count: config.count, mode: config.mode ?? 'full',
+      noEnoki: true, noLLM: true, sourceEpochs: config.sourceEpochs, renewalEpochs: config.renewalEpochs,
+      optOutUndefined: config.optOutUndefined ?? false, sidecarConfigured: !!config.sidecarUrl});
+  } else if (command === 'prepare-live') {
+    await prepareLiveCohort(sql, {...config, sourceOffset: config.sourceOffset ?? 0}, limit, offset, metric);
   } else if (command === 'setup') await setup();
   else if(command==='prepare-existing')await prepareExisting();
   else if (command === 'reconcile') await reconcilePending();
