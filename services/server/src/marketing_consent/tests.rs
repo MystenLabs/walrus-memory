@@ -428,7 +428,9 @@ async fn erase_deactivated_respects_account_version_fence_and_timestamp_fallback
         .is_none());
 
     // Address-less rows fall back to the deactivation checkpoint timestamp.
-    store::mark_prompt_dismissed(&db.pool, &owner).await.unwrap();
+    store::mark_prompt_dismissed(&db.pool, &owner)
+        .await
+        .unwrap();
     let created_ms: i64 = sqlx::query_scalar(
         "SELECT (EXTRACT(EPOCH FROM COALESCE(consented_at, created_at)) * 1000)::bigint
          FROM marketing_consent WHERE owner = $1",
