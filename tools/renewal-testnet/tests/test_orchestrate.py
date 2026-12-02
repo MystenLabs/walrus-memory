@@ -70,8 +70,8 @@ class OneClickTests(unittest.TestCase):
             tool.atomic_json(run / 'state.json', state)
             args = SimpleNamespace(run_id='pending', new_run=False, full=True)
             with patch.object(tool, 'STATE_ROOT', state_root):
-                with self.assertRaisesRegex(tool.Failure, 'bound to another operator'):
-                    tool.select_run(args, 'same-code', operator=changed)
+                with self.assertRaisesRegex(tool.Failure, 'bound to another'):
+                    tool.select_run(args, 'same-code', writers=[changed])
             self.assertEqual(tool.load_json(run / 'state.json'), state)
             self.assertFalse((state_root / 'operator.json').exists())
 
@@ -105,7 +105,9 @@ class OneClickTests(unittest.TestCase):
                     configuration = tool.load_json(run_dir / 'config.json')
                     expected = tool.operator_from_values('synthetic-operator', SYNTHETIC_PUBLIC_KEY)
                     self.assertEqual({key: configuration[key] for key in expected}, expected)
-                    self.assertEqual(tool.operator_fingerprint(configuration), state['operatorFingerprint'])
+                    from writers import writers_fingerprint
+                    expected = state.get('writersFingerprint', state['operatorFingerprint'])
+                    self.assertEqual(writers_fingerprint(configuration.get('writers', [configuration])), expected)
                     self.assertEqual(configuration['mode'], mode)
                     self.assertEqual((run_dir / 'config.json').stat().st_mode & 0o777, 0o600)
                     reached.append(name)
@@ -161,6 +163,46 @@ class OneClickTests(unittest.TestCase):
             self.assertNotIn('setup synthetic owners/accounts', result['stages'])
             self.assertFalse(any(stage.startswith('seed') for stage in result['stages']))
             self.assertFalse(state_root.exists())
+            self.assertIn('projectedCost', result)
+            self.assertIn('projectedEta', result)
+
+    def test_live_plan_refuses_production_database_without_flag(self):
+        import os
+        with tempfile.TemporaryDirectory() as directory:
+            state_root = Path(directory)
+            output = io.StringIO()
+            previous = os.environ.get('DATABASE_URL')
+            os.environ['DATABASE_URL'] = 'postgresql://u:p@ep-memwal-prod-123.neon.tech/db'
+            try:
+                with patch.object(tool, 'STATE_ROOT', state_root), \
+                        patch.object(sys, 'argv', ['one-click', '--plan', '--live', '--count', '6']), \
+                        contextlib.redirect_stdout(output):
+                    self.assertEqual(tool.main(), 0)
+                result = json.loads(output.getvalue())
+                self.assertIsNotNone(result.get('productionDatabaseRefusal'))
+            finally:
+                if previous is None:
+                    os.environ.pop('DATABASE_URL', None)
+                else:
+                    os.environ['DATABASE_URL'] = previous
+
+    def test_multi_writer_fingerprint_binds_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_root = Path(directory)
+            run = state_root / 'runs' / 'pending'
+            first = tool.operator_from_values('writer-a', SYNTHETIC_PUBLIC_KEY)
+            second = tool.operator_from_values('writer-b', SYNTHETIC_PUBLIC_KEY)
+            from writers import writers_fingerprint
+            fp = writers_fingerprint([first, second])
+            tool.atomic_json(run / 'state.json', {
+                'runId': 'pending', 'mode': 'live', 'status': 'failed',
+                'runtimeHash': 'same-code', 'sourceCommit': tool.SOURCE_COMMIT,
+                'writersFingerprint': fp})
+            args = SimpleNamespace(run_id='pending', new_run=False, live=True,
+                                   full=False, migration_only=False)
+            with patch.object(tool, 'STATE_ROOT', state_root):
+                with self.assertRaisesRegex(tool.Failure, 'bound to another'):
+                    tool.select_run(args, 'same-code', writers=[first])
 
     def test_source_creation_requires_explicit_full_flag(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -307,7 +349,7 @@ class OneClickTests(unittest.TestCase):
     def test_drop_index_concurrently_is_not_wrapped_in_transaction(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for number in range(28):
+            for number in range(31):
                 text = ('DROP INDEX CONCURRENTLY IF EXISTS synthetic_index;'
                         if number == 26 else 'SELECT 1;')
                 (root / ('%03d_fixture.sql' % number)).write_text(text)

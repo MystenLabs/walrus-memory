@@ -97,8 +97,9 @@ function harness(options={}){
   const appendFusedTail=async(tx,id,r,objectId,b,m,p)=>{state.calls.tail++;record('fused_tail',{});
     assert.deepEqual(b,bytes);assert.deepEqual(m,metadata);assert.equal(p.targetEndEpoch,589);
     tx.moveCall({target:'0x2::test::seal_fence',arguments:[]});tx.transferObjects([tx.object(objectId)],r.owner);};
+  const writerFor=()=>writer;
   const adapter=compiled(adapterCode,{assert,bcs,config,sql,normalizeStructTag,Transaction,WalrusClient,walrus,sui:{},
-    writer,submit,journal,json:JSON.stringify,vectorId:r=>r.vector_entry_id,now:()=>performance.now(),phaseTimes:{},
+    writer,writerFor,submit,journal,json:JSON.stringify,vectorId:r=>r.vector_entry_id,now:()=>performance.now(),phaseTimes:{},
     timed:async(_name,fn)=>fn(),getMetadataComputer:async()=>computer,metric:()=>{},sha:digest,randomBytes,fromBase64,
     deriveMetadataBlobId,appendFusedTail});
   state.run=()=>adapter.uploadExplicitFused(0,bytes,metadata,row,plan);state.adapter=adapter;
@@ -165,8 +166,10 @@ await test('created object recovery rejects ambiguous/unsuccessful effects',asyn
 });
 await test('unresolved prepared submit stops before build, funds, signing or execution',async()=>{
   const submitCode=source.slice(source.indexOf('async function submit('),source.indexOf('async function auditSchema'));
-  const actual=compiled(submitCode+'\nreturn submit;',{assert,writer:{},boundedChain:async fn=>fn(),timed:async(_n,fn)=>fn(),
-    sql:async()=>[{payload:{digest:'unresolved-public-digest'}}],config:{runId:'child'}});
+  const writer={toSuiAddress:()=>publicAddress(1)};
+  const actual=compiled(submitCode+'\nreturn submit;',{assert,writer,writerFor:()=>writer,
+    isFundingWriter:()=>true,fundingAddresses:new Set([publicAddress(1)]),boundedChain:async fn=>fn(),timed:async(_n,fn)=>fn(),
+    sql:async()=>[{payload:{digest:'unresolved-public-digest'}}],config:{runId:'child'},journal:async()=>{}});
   const tx=new Proxy({},{get(){throw new Error('Must not build or mutate transaction');}});
   await assert.rejects(actual(0,'renew.register',tx),/Unreconciled prepared transaction/);
 });

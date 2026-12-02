@@ -13,7 +13,28 @@ ciphertext and metadata, registers and uploads a new Blob, certifies and transfe
 it to the original owner, then atomically updates the existing database mapping.
 It does not create source data, wallets, accounts or vector rows in migration mode.
 
-## First live run
+## Live staging / Neon (WALM-984)
+
+Live mode attaches to `DATABASE_URL` (no local Docker database). It refuses
+production-looking memwal hosts unless `--allow-production` is set. Provide at
+least two public writers for round-robin funding:
+
+```sh
+export DATABASE_URL='postgresql://…'   # from your secret store, never commit
+export SIDECAR_URL='https://…'         # staging sidecar base URL
+# optional: export SIDECAR_AUTH_TOKEN='…'
+
+./run-renewal-testnet.command --live --count 10 --plan
+./run-renewal-testnet.command --live --count 10 \
+  --writers-file ./my-writers.public.json \
+  --workers 16 --chain-concurrency 8
+```
+
+`my-writers.public.json` is a JSON array of `{fundingAlias,fundingPublicKey,fundingAddress}`
+objects (public metadata only). Live runs skip owner-decrypt samples and synthetic
+fixture keys; ciphertext is downloaded from the Walrus aggregator by `blob_id`.
+
+## First synthetic live run
 
 Requirements: Node.js 22+, Python 3.9+, Git, Docker/OrbStack, and Sui CLI already
 configured for testnet. The harness checks the network and never switches the

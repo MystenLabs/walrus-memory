@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - "codex/renewal-*"
+      - "toan-ng-ext/walm-984-*"
+      - "toan-ng-ext/walm-984**"
     paths:
       - "tools/renewal-testnet/**"
       - "run-renewal-testnet.command"
