@@ -28,10 +28,10 @@ questions:
   - What changed in the MemWal OpenClaw plugin changelog?
   - When was the MemWal OpenClaw plugin first released?
 answer: >-
-  Version 0.0.9 prevents sub-agent namespaces and legacy aliases from colliding with the main agent's defaultNamespace, rejects sub-agent memory_search and memory_store requests for the main namespace, and updates the MemWal SDK dependency to 0.1.13. Version 0.0.8 bounds and expires idle capture-session state, watermarks auto-capture per session and preserves message timestamps for occurredAt, aborts timed-out analyze requests without blind retries, distinguishes accepted async remember jobs from completed storage in memory_store, updates the MemWal SDK dependency to 0.1.10, and detects letter-spaced prompt injection keywords.
+  Version 0.0.10 skips automatic capture for conversational opt-out directives and inline credentials or secrets and suppresses trailing assistant echoes on opted-out or secret-bearing turns. Version 0.0.9 prevents sub-agent namespaces and legacy aliases from colliding with the main agent's defaultNamespace, rejects sub-agent memory_search and memory_store requests for the main namespace, and updates the MemWal SDK dependency to 0.1.13. Version 0.0.8 bounds and expires idle capture-session state, watermarks auto-capture per session and preserves message timestamps for occurredAt, aborts timed-out analyze requests without blind retries, distinguishes accepted async remember jobs from completed storage in memory_store, updates the MemWal SDK dependency to 0.1.10, and detects letter-spaced prompt injection keywords.
 ---
 
-## Unreleased
+## 0.0.10
 
 ### Fixed
 

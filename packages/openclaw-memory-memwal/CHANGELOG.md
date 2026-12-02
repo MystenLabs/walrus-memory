@@ -1,6 +1,6 @@
 # @mysten-incubation/oc-memwal
 
-## Unreleased
+## 0.0.10
 
 ### Fixed
 

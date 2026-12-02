@@ -1,6 +1,6 @@
 # @mysten-incubation/memwal
 
-## Unreleased
+## 0.1.15
 
 ### Added
 
