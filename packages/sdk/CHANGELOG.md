@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Bound `SessionKey.create` during SEAL session construction to `preflightTimeoutMs` with classified `MemWalRequestTimeout` (504, phase: `"preflight SessionKey.create"`), applying the deadline per transport candidate so a stalled preferred gRPC client still falls back to network-derived GraphQL within the remaining budget. (#1367)
+- Bound `SessionKey.create` during SEAL session construction to `preflightTimeoutMs` with classified `MemWalRequestTimeout` (504, phase: `"preflight SessionKey.create"`), applying the deadline per transport candidate so a stalled preferred gRPC client still falls back to network-derived GraphQL within the remaining budget, while retaining `suiRpcUrl` JSON-RPC candidates for explicit `suiTransport: "jsonrpc"` and for networks without a public GraphQL host (localnet/devnet). (#1367)
 
 ## 0.1.14
 

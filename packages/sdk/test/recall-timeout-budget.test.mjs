@@ -546,6 +546,78 @@ test("preflightTimeoutMs 0 is normalized and never throws undefined (#1367)", as
     });
 });
 
+test("localnet JSON-RPC config uses suiRpcUrl (no public GraphQL host) (#1367)", async () => {
+    const clients = [];
+    globalThis.fetch = async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/version") return Response.json(VERSION_BODY);
+        if (path === "/config") {
+            return Response.json({
+                packageId: "0x123",
+                network: "localnet",
+                suiRpcUrl: "http://127.0.0.1:9000",
+                suiTransport: "jsonrpc",
+            });
+        }
+        if (path === "/api/recall") return Response.json({ results: [{ id: "mem1" }], total: 1 });
+        throw new Error(path);
+    };
+
+    SessionKey.create = async ({ suiClient }) => {
+        clients.push(suiClient);
+        return fakeSealSession();
+    };
+
+    const c = MemWal.create({
+        key: new Uint8Array(32).fill(1),
+        accountId: "0x1",
+        serverUrl: "https://relayer.example",
+        preflightTimeoutMs: 80,
+    });
+
+    const result = await c.recall({ query: "localnet-jsonrpc" });
+    assert.equal(result.total, 1);
+    assert.equal(clients.length, 1);
+    assert.equal(clients[0]?.constructor?.name, "SuiJsonRpcClient");
+    assert.equal(clients[0]?.network, "localnet");
+});
+
+test("explicit mainnet jsonrpc uses suiRpcUrl instead of public GraphQL (#1367)", async () => {
+    const clients = [];
+    globalThis.fetch = async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/version") return Response.json(VERSION_BODY);
+        if (path === "/config") {
+            return Response.json({
+                packageId: "0x123",
+                network: "mainnet",
+                suiRpcUrl: "https://custom-rpc.example",
+                suiTransport: "jsonrpc",
+            });
+        }
+        if (path === "/api/recall") return Response.json({ results: [{ id: "mem1" }], total: 1 });
+        throw new Error(path);
+    };
+
+    SessionKey.create = async ({ suiClient }) => {
+        clients.push(suiClient);
+        return fakeSealSession();
+    };
+
+    const c = MemWal.create({
+        key: new Uint8Array(32).fill(1),
+        accountId: "0x1",
+        serverUrl: "https://relayer.example",
+        preflightTimeoutMs: 80,
+    });
+
+    const result = await c.recall({ query: "mainnet-jsonrpc" });
+    assert.equal(result.total, 1);
+    assert.equal(clients.length, 1);
+    assert.equal(clients[0]?.constructor?.name, "SuiJsonRpcClient");
+    assert.notEqual(clients[0]?.constructor?.name, "SuiGraphQLClient");
+});
+
 test("a hard preferred-gRPC failure is preserved when GraphQL later times out (#1367)", async () => {
     const clients = [];
     globalThis.fetch = async (url) => {
