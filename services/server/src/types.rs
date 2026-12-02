@@ -523,9 +523,10 @@ pub struct Config {
     /// Hosted MCP (`/api/mcp`, `/api/mcp/sse`, `/api/mcp/messages`).
     /// Separate Redis keys from `accounts_rate_limit`.
     pub mcp_rate_limit: McpRateLimitConfig,
-    /// Reverse-proxy hops trusted to append/sanitize X-Forwarded-For. Zero
-    /// ignores caller-supplied XFF and uses the direct peer address.
-    pub trusted_proxy_hops: usize,
+    /// Where the client IP comes from: a trusted edge header
+    /// (`TRUSTED_CLIENT_IP_HEADER`) or X-Forwarded-For hops
+    /// (`TRUSTED_PROXY_HOPS`). The default trusts neither and uses the peer.
+    pub client_ip: crate::client_ip::ClientIpSource,
     /// Allowed CORS origins (comma-separated, e.g. "http://localhost:3000,https://memwal.ai")
     pub allowed_origins: String,
     /// when true, select `PlaintextEngine` instead of
@@ -1091,11 +1092,7 @@ impl Config {
             read_api_rate_limit: ReadApiRateLimitConfig::from_env(),
             accounts_rate_limit: AccountsRateLimitConfig::from_env(),
             mcp_rate_limit: McpRateLimitConfig::from_env(),
-            trusted_proxy_hops: std::env::var("TRUSTED_PROXY_HOPS")
-                .ok()
-                .and_then(|value| value.trim().parse::<usize>().ok())
-                .filter(|hops| *hops <= 32)
-                .unwrap_or(0),
+            client_ip: crate::client_ip::ClientIpSource::from_env(),
             allowed_origins: std::env::var("ALLOWED_ORIGINS")
                 .unwrap_or_default(),
             benchmark_mode: std::env::var("BENCHMARK_MODE")
@@ -3321,7 +3318,7 @@ mod tests {
             read_api_rate_limit: ReadApiRateLimitConfig::default(),
             accounts_rate_limit: AccountsRateLimitConfig::default(),
             mcp_rate_limit: McpRateLimitConfig::default(),
-            trusted_proxy_hops: 0,
+            client_ip: crate::client_ip::ClientIpSource::default(),
             allowed_origins: String::new(),
             benchmark_mode: false,
             marketing_consent: None,

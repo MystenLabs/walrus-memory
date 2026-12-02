@@ -673,7 +673,7 @@ mod mcp_rate_limit_tests {
             read_api_rate_limit: types::ReadApiRateLimitConfig::default(),
             accounts_rate_limit: types::AccountsRateLimitConfig::default(),
             mcp_rate_limit: types::McpRateLimitConfig::default(),
-            trusted_proxy_hops: 0,
+            client_ip: crate::client_ip::ClientIpSource::default(),
             allowed_origins: String::new(),
             benchmark_mode: false,
             marketing_consent: None,
@@ -2162,6 +2162,82 @@ async fn stop_sidecar_child(child: &mut tokio::process::Child) {
         child.kill().await.ok();
         let _ = child.wait().await;
         let _ = pid;
+    }
+}
+
+/// Resolves on SIGINT, or on SIGTERM on Unix. Kubernetes stops a pod with
+/// SIGTERM, and as PID 1 the relayer ignores any signal it has no handler for,
+/// so without this the pod is SIGKILLed after its grace period and skips the
+/// drain and the sidecar shutdown.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c().await.ok();
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not install the SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS: u64 = 30;
+const MAX_SHUTDOWN_DRAIN_TIMEOUT_SECS: u64 = 600;
+
+/// How long a graceful shutdown waits for open connections before it stops
+/// waiting and runs the sidecar cleanup (`SHUTDOWN_DRAIN_TIMEOUT_SECS`). MCP
+/// SSE and streamable responses may stay open for 24h, so an uncapped drain
+/// outlasts the pod's termination grace period and Kubernetes SIGKILLs the pod
+/// before the sidecar and SEAL worker are stopped. Keep it below the grace
+/// period. Missing, zero or invalid values use the default.
+fn shutdown_drain_timeout(value: Option<&str>) -> std::time::Duration {
+    let secs = value
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(|secs| secs.min(MAX_SHUTDOWN_DRAIN_TIMEOUT_SECS))
+        .unwrap_or(DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
+#[cfg(test)]
+mod shutdown_drain_timeout_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn defaults_when_unset_zero_or_invalid() {
+        for value in [None, Some(""), Some("0"), Some("-5"), Some("soon")] {
+            assert_eq!(
+                shutdown_drain_timeout(value),
+                Duration::from_secs(DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_and_clamps_the_value() {
+        assert_eq!(
+            shutdown_drain_timeout(Some(" 45 ")),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            shutdown_drain_timeout(Some("86400")),
+            Duration::from_secs(MAX_SHUTDOWN_DRAIN_TIMEOUT_SECS)
+        );
     }
 }
 
@@ -3843,19 +3919,45 @@ async fn main() {
         config.port
     );
 
-    // Graceful shutdown: kill sidecar when server stops
-    let shutdown = async {
-        tokio::signal::ctrl_c().await.ok();
-        tracing::info!("shutting down...");
+    // Graceful shutdown on SIGINT or SIGTERM: drain, then stop the sidecar.
+    // The drain is capped, because long-lived MCP streams would otherwise hold
+    // it open until Kubernetes SIGKILLs the pod and the cleanup below never runs.
+    let drain_timeout =
+        shutdown_drain_timeout(std::env::var("SHUTDOWN_DRAIN_TIMEOUT_SECS").ok().as_deref());
+    let (shutdown_started_tx, mut shutdown_started_rx) = tokio::sync::watch::channel(false);
+    let shutdown = async move {
+        shutdown_signal().await;
+        tracing::info!(
+            drain_timeout_secs = drain_timeout.as_secs(),
+            "shutting down..."
+        );
+        let _ = shutdown_started_tx.send(true);
     };
-
-    axum::serve(
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown)
-    .await
-    .expect("Server failed");
+    .with_graceful_shutdown(shutdown);
+    let drain_deadline = async move {
+        // A closed channel without a signal means the server already stopped
+        // on its own; that branch wins, so never fire here.
+        if shutdown_started_rx
+            .wait_for(|started| *started)
+            .await
+            .is_err()
+        {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(drain_timeout).await;
+    };
+
+    tokio::select! {
+        result = std::future::IntoFuture::into_future(server) => result.expect("Server failed"),
+        _ = drain_deadline => tracing::warn!(
+            drain_timeout_secs = drain_timeout.as_secs(),
+            "open connections did not drain in time; stopping without them",
+        ),
+    }
 
     // Cleanup sidecar after shutdown. SIGTERM lets it stop the seal child;
     // SIGKILL would leave that child listening.

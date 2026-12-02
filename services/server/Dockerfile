@@ -36,9 +36,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl3 \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# Add non-root user
-RUN useradd -ms /bin/bash appuser
-USER appuser
+# Add non-root user. USER is numeric so Kubernetes runAsNonRoot can verify it
+# (a name cannot be checked, and Pod Security "restricted" refuses the pod).
+RUN useradd -ms /bin/bash -u 10001 appuser
+USER 10001
 WORKDIR /app
 
 # Copy Rust binary

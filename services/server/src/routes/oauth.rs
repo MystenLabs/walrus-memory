@@ -125,11 +125,7 @@ pub async fn register_client(
     // one per-IP bucket. Exempt it; throttle everything else per-IP via the
     // existing Redis rate limiter, backed by the global unconsumed-client
     // cap below regardless of source.
-    let ip = crate::client_ip::canonical_client_ip(
-        &headers,
-        connect_addr,
-        state.config.trusted_proxy_hops,
-    );
+    let ip = crate::client_ip::canonical_client_ip(&headers, connect_addr, &state.config.client_ip);
     let is_trusted = oauth::ip_is_trusted(ip, &cfg.registration_trusted_cidrs);
     if !is_trusted {
         let mut redis = state.redis.clone();
@@ -306,11 +302,7 @@ pub async fn authorize(
         Err(err) => return err.into_response(),
     };
 
-    let ip = crate::client_ip::canonical_client_ip(
-        &headers,
-        connect_addr,
-        state.config.trusted_proxy_hops,
-    );
+    let ip = crate::client_ip::canonical_client_ip(&headers, connect_addr, &state.config.client_ip);
     let is_trusted = oauth::ip_is_trusted(ip, &cfg.registration_trusted_cidrs);
     if !is_trusted {
         let mut redis = state.redis.clone();

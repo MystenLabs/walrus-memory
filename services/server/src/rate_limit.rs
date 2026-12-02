@@ -1353,13 +1353,16 @@ pub async fn charge_explicit_weight(
 
 /// Resolve the rate-limit client IP. Missing `ConnectInfo` uses `0.0.0.0`
 /// so hops=0 still shares one unknown bucket and hops>0 still read XFF.
-fn rate_limit_peer_addr(request: &Request, trusted_proxy_hops: usize) -> std::net::IpAddr {
+fn rate_limit_peer_addr(
+    request: &Request,
+    client_ip_source: &crate::client_ip::ClientIpSource,
+) -> std::net::IpAddr {
     let peer = request
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|ci| ci.0)
         .unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
-    crate::client_ip::canonical_client_ip(request.headers(), peer, trusted_proxy_hops)
+    crate::client_ip::canonical_client_ip(request.headers(), peer, client_ip_source)
 }
 
 // ============================================================
@@ -1388,7 +1391,7 @@ pub async fn sponsor_rate_limit_middleware(
     // XFF is ignored by default. Only walk back through the explicitly
     // configured number of trusted proxy hops, using the same resolver as
     // the MCP proxy path.
-    let ip = rate_limit_peer_addr(&request, state.config.trusted_proxy_hops).to_string();
+    let ip = rate_limit_peer_addr(&request, &state.config.client_ip).to_string();
 
     let config = &state.config.sponsor_rate_limit;
     let mut redis = state.redis.clone();
@@ -1619,7 +1622,7 @@ pub async fn accounts_rate_limit_middleware(
     // XFF is ignored by default. Only walk back through the explicitly
     // configured number of trusted proxy hops, using the same resolver as
     // the sponsor and MCP proxy paths.
-    let ip = rate_limit_peer_addr(&request, state.config.trusted_proxy_hops).to_string();
+    let ip = rate_limit_peer_addr(&request, &state.config.client_ip).to_string();
 
     let config = &state.config.accounts_rate_limit;
     let mut redis = state.redis.clone();
@@ -1968,10 +1971,8 @@ pub async fn mcp_rate_limit_middleware(
         return next.run(request).await;
     }
 
-    let ip = McpRateLimitConfig::normalize_ip(rate_limit_peer_addr(
-        &request,
-        state.config.trusted_proxy_hops,
-    ));
+    let ip =
+        McpRateLimitConfig::normalize_ip(rate_limit_peer_addr(&request, &state.config.client_ip));
     let config = &state.config.mcp_rate_limit;
 
     let mut redis = state.redis.clone();
@@ -2109,7 +2110,7 @@ pub async fn owner_token_ip_rate_limit_middleware(
         return next.run(request).await;
     }
 
-    let ip = rate_limit_peer_addr(&request, state.config.trusted_proxy_hops).to_string();
+    let ip = rate_limit_peer_addr(&request, &state.config.client_ip).to_string();
 
     let config = &state.config.owner_token_rate_limit;
     let mut redis = state.redis.clone();
@@ -2513,7 +2514,7 @@ mod tests {
     fn missing_connect_info_with_zero_hops_uses_unspecified_peer() {
         let request = rate_limit_request(None, Some("198.51.100.7"));
         assert_eq!(
-            rate_limit_peer_addr(&request, 0),
+            rate_limit_peer_addr(&request, &crate::client_ip::ClientIpSource::with_hops(0)),
             "0.0.0.0".parse::<std::net::IpAddr>().unwrap()
         );
     }
@@ -2523,7 +2524,7 @@ mod tests {
         let peer = "203.0.113.9:443".parse().unwrap();
         let request = rate_limit_request(Some(peer), Some("198.51.100.7"));
         assert_eq!(
-            rate_limit_peer_addr(&request, 0),
+            rate_limit_peer_addr(&request, &crate::client_ip::ClientIpSource::with_hops(0)),
             "203.0.113.9".parse::<std::net::IpAddr>().unwrap()
         );
     }
@@ -2532,7 +2533,7 @@ mod tests {
     fn missing_connect_info_with_trusted_hop_uses_xff() {
         let request = rate_limit_request(None, Some("198.51.100.7"));
         assert_eq!(
-            rate_limit_peer_addr(&request, 1),
+            rate_limit_peer_addr(&request, &crate::client_ip::ClientIpSource::with_hops(1)),
             "198.51.100.7".parse::<std::net::IpAddr>().unwrap()
         );
     }
@@ -2542,11 +2543,11 @@ mod tests {
         let no_xff = rate_limit_request(None, None);
         let malformed = rate_limit_request(None, Some("not-an-ip"));
         assert_eq!(
-            rate_limit_peer_addr(&no_xff, 1),
+            rate_limit_peer_addr(&no_xff, &crate::client_ip::ClientIpSource::with_hops(1)),
             "0.0.0.0".parse::<std::net::IpAddr>().unwrap()
         );
         assert_eq!(
-            rate_limit_peer_addr(&malformed, 1),
+            rate_limit_peer_addr(&malformed, &crate::client_ip::ClientIpSource::with_hops(1)),
             "0.0.0.0".parse::<std::net::IpAddr>().unwrap()
         );
     }
