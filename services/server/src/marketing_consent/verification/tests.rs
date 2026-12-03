@@ -22,9 +22,10 @@ async fn replacement_expiry_attempts_and_single_use() {
         return;
     };
     let cfg = MarketingConsentConfig::for_test();
-    let owner = store::owner_address("0x12").unwrap();
+    // Unique owner so parallel CI tests do not share the marketing_consent row.
+    let owner = store::owner_address(&format!("0x{}", uuid::Uuid::new_v4().simple())).unwrap();
     let revision = store::AccountRevision {
-        id: store::owner_address("0x90").unwrap(),
+        id: store::owner_address(&format!("0x{}", uuid::Uuid::new_v4().simple())).unwrap(),
         version: 2,
     };
     let email = EmailAddress::parse("test@example.test").unwrap();
@@ -104,9 +105,15 @@ async fn replacement_expiry_attempts_and_single_use() {
         confirm(&db.pool, &cfg, &owner, &code),
         confirm(&db.pool, &cfg, &owner, &code)
     );
-    assert!(
-        matches!(results, (Ok(ConfirmOutcome::Verified), Err(AppError::BadRequest(code))) | (Err(AppError::BadRequest(code)), Ok(ConfirmOutcome::Verified)) if code == "code_used")
+    // Loser may see consumed_at (`code_used`) or the post-verify status fence
+    // (`no_pending_code`) depending on lock interleaving.
+    let ok = matches!(
+        &results,
+        (Ok(ConfirmOutcome::Verified), Err(AppError::BadRequest(code)))
+            | (Err(AppError::BadRequest(code)), Ok(ConfirmOutcome::Verified))
+            if code == "code_used" || code == "no_pending_code"
     );
+    assert!(ok, "unexpected concurrent confirm outcome: {results:?}");
     let view = store::get_state(&db.pool, &cfg, &owner)
         .await
         .unwrap()

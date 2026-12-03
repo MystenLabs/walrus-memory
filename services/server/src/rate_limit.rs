@@ -2731,14 +2731,30 @@ mod tests {
             .get_connection_manager()
             .await
             .unwrap();
-        let owner = format!("0x{}", Uuid::new_v4().as_simple());
-        let address_hash = format!("{:064x}", 1u128);
+        let run = Uuid::new_v4().as_simple().to_string();
+        let owner = format!("0xtest-rl-{run}");
+        let address_hash = format!("test-address-{run}");
         let limits = VerificationSendLimits {
             resend_secs: 60,
             per_owner_hour: 2,
             per_address_day: 2,
-            global_minute: 100,
+            // Keep well above shared CI traffic on the process-wide global key.
+            global_minute: 10_000,
         };
+        let cooldown = format!("rate:marketing_consent:cooldown:{owner}");
+        let owner_key = format!("rate:marketing_consent:owner:{owner}");
+        let address_key = format!("rate:marketing_consent:address:{address_hash}");
+        let request_key = format!("rate:marketing_consent:route:request:{owner}");
+        let confirm_key = format!("rate:marketing_consent:route:confirm:{owner}");
+        let _: () = redis::cmd("DEL")
+            .arg(&cooldown)
+            .arg(&owner_key)
+            .arg(&address_key)
+            .arg(&request_key)
+            .arg(&confirm_key)
+            .query_async(&mut redis.clone())
+            .await
+            .unwrap();
         assert_eq!(
             check_verification_send_limits(&redis, &limits, &owner, &address_hash)
                 .await
@@ -2767,6 +2783,15 @@ mod tests {
                 .unwrap(),
             0
         );
+        let _: () = redis::cmd("DEL")
+            .arg(&cooldown)
+            .arg(&owner_key)
+            .arg(&address_key)
+            .arg(&request_key)
+            .arg(&confirm_key)
+            .query_async(&mut redis.clone())
+            .await
+            .unwrap();
     }
 
     // ---- Read API rate limit config + response shape ----
