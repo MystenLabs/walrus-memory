@@ -1353,7 +1353,7 @@ pub async fn charge_explicit_weight(
 
 /// Resolve the rate-limit client IP. Missing `ConnectInfo` uses `0.0.0.0`
 /// so hops=0 still shares one unknown bucket and hops>0 still read XFF.
-fn rate_limit_peer_addr(
+pub(crate) fn rate_limit_peer_addr(
     request: &Request,
     client_ip_source: &crate::client_ip::ClientIpSource,
 ) -> std::net::IpAddr {
@@ -2397,15 +2397,20 @@ impl Default for VerificationSendLimits {
 impl VerificationSendLimits {
     pub(crate) fn from_env() -> Self {
         fn positive(name: &str, default: u32) -> u32 {
-            std::env::var(name)
-                .map(|value| {
+            match std::env::var(name) {
+                Ok(value) => {
+                    let value = value.trim();
+                    if value.is_empty() {
+                        return default;
+                    }
                     value
                         .parse()
                         .ok()
                         .filter(|value| *value > 0)
                         .unwrap_or_else(|| panic!("{name} must be a positive integer"))
-                })
-                .unwrap_or(default)
+                }
+                Err(_) => default,
+            }
         }
         let defaults = Self::default();
         Self {
@@ -2485,6 +2490,26 @@ pub(crate) async fn check_owner_session_rate_limit(
         .arg(Uuid::new_v4().to_string())
         .arg(60)
         .arg(20)
+        .invoke_async(&mut redis.clone())
+        .await
+}
+
+/// Per-owner request budget for verification issue/confirm before heavier work
+/// (Sui RPC or a Postgres transaction) runs.
+pub(crate) async fn check_marketing_consent_route_limit(
+    redis: &redis::aio::ConnectionManager,
+    owner: &str,
+    route: &str,
+) -> Result<u64, redis::RedisError> {
+    let per_minute = match route {
+        "confirm" => 60,
+        _ => 30,
+    };
+    redis::Script::new(VERIFICATION_WINDOWS_LUA)
+        .key(format!("rate:marketing_consent:route:{route}:{owner}"))
+        .arg(Uuid::new_v4().to_string())
+        .arg(60)
+        .arg(per_minute)
         .invoke_async(&mut redis.clone())
         .await
 }
@@ -2663,6 +2688,84 @@ mod tests {
         assert_eq!(
             rate_limit_peer_addr(&malformed, &crate::client_ip::ClientIpSource::with_hops(1)),
             "0.0.0.0".parse::<std::net::IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn verification_send_limits_from_env_trims_and_treats_empty_as_unset() {
+        std::env::set_var("MARKETING_CONSENT_CODE_RESEND_SECS", "  ");
+        std::env::set_var("MARKETING_CONSENT_CODE_SENDS_PER_HOUR", " 7 ");
+        std::env::remove_var("MARKETING_CONSENT_CODE_SENDS_PER_ADDRESS_PER_DAY");
+        std::env::remove_var("MARKETING_CONSENT_CODE_GLOBAL_SENDS_PER_MINUTE");
+        let limits = VerificationSendLimits::from_env();
+        assert_eq!(
+            limits.resend_secs,
+            VerificationSendLimits::default().resend_secs
+        );
+        assert_eq!(limits.per_owner_hour, 7);
+        assert_eq!(
+            limits.per_address_day,
+            VerificationSendLimits::default().per_address_day
+        );
+        assert_eq!(
+            limits.global_minute,
+            VerificationSendLimits::default().global_minute
+        );
+        std::env::remove_var("MARKETING_CONSENT_CODE_RESEND_SECS");
+        std::env::remove_var("MARKETING_CONSENT_CODE_SENDS_PER_HOUR");
+    }
+
+    #[tokio::test]
+    async fn verification_windows_lua_covers_all_four_send_buckets() {
+        let Ok(redis_url) = std::env::var("TEST_REDIS_URL").or_else(|_| std::env::var("REDIS_URL"))
+        else {
+            eprintln!("skipping verification windows lua test: REDIS_URL unset");
+            return;
+        };
+        assert!(matches!(
+            url::Url::parse(&redis_url).ok().and_then(|url| url.host_str().map(str::to_owned)),
+            Some(host) if matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+        ));
+        let redis = redis::Client::open(redis_url)
+            .unwrap()
+            .get_connection_manager()
+            .await
+            .unwrap();
+        let owner = format!("0x{}", Uuid::new_v4().as_simple());
+        let address_hash = format!("{:064x}", 1u128);
+        let limits = VerificationSendLimits {
+            resend_secs: 60,
+            per_owner_hour: 2,
+            per_address_day: 2,
+            global_minute: 100,
+        };
+        assert_eq!(
+            check_verification_send_limits(&redis, &limits, &owner, &address_hash)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            check_verification_send_limits(&redis, &limits, &owner, &address_hash)
+                .await
+                .unwrap(),
+            0
+        );
+        let retry = check_verification_send_limits(&redis, &limits, &owner, &address_hash)
+            .await
+            .unwrap();
+        assert!(retry > 0, "owner/address buckets must deny the third send");
+        assert_eq!(
+            check_marketing_consent_route_limit(&redis, &owner, "request")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            check_marketing_consent_route_limit(&redis, &owner, "confirm")
+                .await
+                .unwrap(),
+            0
         );
     }
 

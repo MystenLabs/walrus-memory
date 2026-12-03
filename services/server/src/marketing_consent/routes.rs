@@ -1,7 +1,7 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::sync::Arc;
 
 use axum::{
-    extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State},
+    extract::{DefaultBodyLimit, Path, Request, State},
     http::{header, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -80,22 +80,14 @@ async fn require_delivery(
 }
 
 async fn limit_auth(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
-    let ip = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|peer| {
-            crate::client_ip::canonical_client_ip(
-                request.headers(),
-                peer.0,
-                &state.config.client_ip,
-            )
-            .to_string()
-        })
-        .unwrap_or_else(|| "unknown".into());
+    let ip = rate_limit::rate_limit_peer_addr(&request, &state.config.client_ip).to_string();
     match rate_limit::check_owner_session_rate_limit(&state.redis, &ip).await {
         Ok(0) => next.run(request).await,
-        Ok(retry_after) => limited(retry_after),
-        Err(_) => unavailable("owner_session_unavailable"),
+        Ok(retry_after) => limited("owner_session", retry_after),
+        Err(error) => {
+            tracing::warn!(%error, "marketing consent owner-session rate limiter unavailable");
+            unavailable("owner_session_unavailable")
+        }
     }
 }
 
@@ -107,7 +99,8 @@ pub(super) fn unavailable(error: &'static str) -> Response {
         .into_response()
 }
 
-fn limited(seconds: u64) -> Response {
+fn limited(bucket: &'static str, seconds: u64) -> Response {
+    crate::observability::record_rate_limit_denial(bucket);
     (
         StatusCode::TOO_MANY_REQUESTS,
         [(header::RETRY_AFTER, seconds.to_string())],
@@ -144,6 +137,14 @@ async fn request(
     else {
         return Ok(unavailable("email_delivery_disabled"));
     };
+    match rate_limit::check_marketing_consent_route_limit(&state.redis, &owner, "request").await {
+        Ok(0) => {}
+        Ok(retry_after) => return Ok(limited("marketing_consent_request", retry_after)),
+        Err(error) => {
+            tracing::warn!(%error, "marketing consent request rate limiter unavailable");
+            return Ok(unavailable("rate_limiter_unavailable"));
+        }
+    }
     let account = crate::storage::sui::load_owner_account_onchain(
         &state.http_client,
         &state.config.sui_rpc_url,
@@ -156,7 +157,10 @@ async fn request(
     let account = match account {
         Ok(Some(account)) if account.active && !account.admin_quarantined => account,
         Ok(_) => return Err(AppError::Forbidden("inactive_owner_account".into())),
-        Err(_) => return Ok(unavailable("account_state_unavailable")),
+        Err(error) => {
+            tracing::warn!(%error, "marketing consent account lookup unavailable");
+            return Ok(unavailable("account_state_unavailable"));
+        }
     };
     let Some(version) = account
         .object_version
@@ -178,8 +182,11 @@ async fn request(
     .await
     {
         Ok(0) => {}
-        Ok(retry_after) => return Ok(limited(retry_after)),
-        Err(_) => return Ok(unavailable("rate_limiter_unavailable")),
+        Ok(retry_after) => return Ok(limited("marketing_consent_send", retry_after)),
+        Err(error) => {
+            tracing::warn!(%error, "marketing consent send rate limiter unavailable");
+            return Ok(unavailable("rate_limiter_unavailable"));
+        }
     }
     let (pending, code) = verification::issue(
         state.db.pool(),
@@ -212,6 +219,14 @@ async fn confirm(
     let Some(config) = state.config.marketing_consent.as_ref() else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
+    match rate_limit::check_marketing_consent_route_limit(&state.redis, &owner, "confirm").await {
+        Ok(0) => {}
+        Ok(retry_after) => return Ok(limited("marketing_consent_confirm", retry_after)),
+        Err(error) => {
+            tracing::warn!(%error, "marketing consent confirm rate limiter unavailable");
+            return Ok(unavailable("rate_limiter_unavailable"));
+        }
+    }
     match verification::confirm(state.db.pool(), config, &owner, &body.code).await? {
         ConfirmOutcome::Verified => Ok(Json(json!({"status": "opted_in"})).into_response()),
         ConfirmOutcome::InvalidCode { attempts_left } => Ok((
@@ -222,7 +237,7 @@ async fn confirm(
     }
 }
 
-fn invalid_body(error: axum::extract::rejection::JsonRejection) -> Response {
+pub(super) fn invalid_body(error: axum::extract::rejection::JsonRejection) -> Response {
     let status = match error.status() {
         StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
         status => status,

@@ -72,9 +72,12 @@ async fn wallet_session_requests_and_confirms_email() {
     let Some(db) = TestDb::new().await else {
         return;
     };
-    let Ok(redis_url) = std::env::var("TEST_REDIS_URL") else {
+    let Some(redis_url) = std::env::var("TEST_REDIS_URL")
+        .or_else(|_| std::env::var("REDIS_URL"))
+        .ok()
+    else {
         db.close().await;
-        eprintln!("skipping marketing consent HTTP flow: TEST_REDIS_URL is unset");
+        eprintln!("skipping marketing consent HTTP flow: REDIS_URL is unset");
         return;
     };
     assert!(matches!(

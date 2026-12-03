@@ -727,7 +727,7 @@ mod mcp_rate_limit_tests {
     ) -> Arc<AppState> {
         let pool = sqlx::postgres::PgPool::connect_lazy("postgres://memwal@127.0.0.1/memwal")
             .expect("lazy pool");
-        test_state_with(redis, pool, rate_limit_test_config())
+        test_state_with(redis, pool, config)
     }
 
     pub(crate) fn test_state_with(

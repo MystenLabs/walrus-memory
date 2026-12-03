@@ -9,10 +9,10 @@ use super::{crypto, email::EmailAddress, store, MarketingConsentConfig};
 use crate::{oauth::constant_time_eq, types::AppError};
 
 #[derive(FromRow)]
-struct CodeRow {
+struct ConfirmRow {
     address_hash: String,
     code_hash: String,
-    expires_at: DateTime<Utc>,
+    expired: bool,
     attempts: i16,
     consumed_at: Option<DateTime<Utc>>,
 }
@@ -123,20 +123,43 @@ pub(super) async fn confirm(
         return Err(AppError::BadRequest("invalid_code".into()));
     }
     let owner = store::owner_address(owner)?;
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|_| AppError::Internal("Marketing consent verification unavailable".into()))?;
+    let mut tx = store::observe(
+        "marketing_consent.begin_confirm",
+        Instant::now(),
+        pool.begin().await,
+    )?;
     if !store::lock_owner(&mut tx, &owner).await? {
         return Err(AppError::BadRequest("no_pending_code".into()));
     }
-    let row = sqlx::query_as::<_, CodeRow>("SELECT address_hash, code_hash, expires_at, attempts, consumed_at FROM marketing_consent_verification WHERE owner = $1 FOR UPDATE")
-        .bind(&owner).fetch_optional(&mut *tx).await.map_err(|_| AppError::Internal("Marketing consent verification unavailable".into()))?
-        .ok_or(AppError::BadRequest("no_pending_code".into()))?;
+    let consent_status = store::observe(
+        "marketing_consent.confirm_status",
+        Instant::now(),
+        sqlx::query_scalar::<_, String>(
+            "SELECT status FROM marketing_consent WHERE owner = $1 FOR UPDATE",
+        )
+        .bind(&owner)
+        .fetch_optional(&mut *tx)
+        .await,
+    )?;
+    if consent_status.as_deref() != Some("pending_verification") {
+        return Err(AppError::BadRequest("no_pending_code".into()));
+    }
+    let row = store::observe(
+        "marketing_consent.confirm_load",
+        Instant::now(),
+        sqlx::query_as::<_, ConfirmRow>(
+            "SELECT address_hash, code_hash, expires_at <= now() AS expired, attempts, consumed_at
+             FROM marketing_consent_verification WHERE owner = $1 FOR UPDATE",
+        )
+        .bind(&owner)
+        .fetch_optional(&mut *tx)
+        .await,
+    )?
+    .ok_or(AppError::BadRequest("no_pending_code".into()))?;
     if row.consumed_at.is_some() {
         return Err(AppError::BadRequest("code_used".into()));
     }
-    if row.expires_at <= Utc::now() {
+    if row.expired {
         return Err(AppError::BadRequest("code_expired".into()));
     }
     if row.attempts >= 3 {
@@ -144,31 +167,43 @@ pub(super) async fn confirm(
     }
     let computed = code_hash(&config.hash_key, &owner, &row.address_hash, code);
     if !constant_time_eq(computed.as_bytes(), row.code_hash.as_bytes()) {
-        sqlx::query(
-            "UPDATE marketing_consent_verification SET attempts = attempts + 1 WHERE owner = $1",
-        )
-        .bind(&owner)
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| AppError::Internal("Marketing consent verification unavailable".into()))?;
-        tx.commit()
-            .await
-            .map_err(|_| AppError::Internal("Marketing consent verification unavailable".into()))?;
+        store::observe(
+            "marketing_consent.confirm_attempt",
+            Instant::now(),
+            sqlx::query(
+                "UPDATE marketing_consent_verification SET attempts = attempts + 1 WHERE owner = $1",
+            )
+            .bind(&owner)
+            .execute(&mut *tx)
+            .await,
+        )?;
+        store::observe(
+            "marketing_consent.commit_confirm",
+            Instant::now(),
+            tx.commit().await,
+        )?;
         return Ok(ConfirmOutcome::InvalidCode {
             attempts_left: 2 - row.attempts,
         });
     }
-    sqlx::query("UPDATE marketing_consent_verification SET consumed_at = now() WHERE owner = $1")
+    store::observe(
+        "marketing_consent.confirm_consume",
+        Instant::now(),
+        sqlx::query(
+            "UPDATE marketing_consent_verification SET consumed_at = now() WHERE owner = $1",
+        )
         .bind(&owner)
         .execute(&mut *tx)
-        .await
-        .map_err(|_| AppError::Internal("Marketing consent verification unavailable".into()))?;
+        .await,
+    )?;
     if !store::mark_verified(&mut tx, &owner, &row.address_hash).await? {
         return Err(AppError::BadRequest("no_pending_code".into()));
     }
-    tx.commit()
-        .await
-        .map_err(|_| AppError::Internal("Marketing consent verification unavailable".into()))?;
+    store::observe(
+        "marketing_consent.commit_confirm",
+        Instant::now(),
+        tx.commit().await,
+    )?;
     Ok(ConfirmOutcome::Verified)
 }
 

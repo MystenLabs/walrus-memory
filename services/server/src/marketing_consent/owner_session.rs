@@ -78,8 +78,9 @@ fn unavailable() -> Response {
 
 pub(super) async fn challenge(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<ChallengeRequest>,
+    body: Result<Json<ChallengeRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<ChallengeResponse>, Response> {
+    let Json(body) = body.map_err(super::routes::invalid_body)?;
     let owner = store::owner_address(&body.address).map_err(IntoResponse::into_response)?;
     let id = Uuid::new_v4();
     let record = ChallengeRecord {
@@ -94,7 +95,10 @@ pub(super) async fn challenge(
             CHALLENGE_TTL_SECS,
         )
         .await
-        .map_err(|_| unavailable())?;
+        .map_err(|error| {
+            tracing::warn!(?error, "marketing consent challenge store unavailable");
+            unavailable()
+        })?;
     Ok(Json(ChallengeResponse {
         challenge_id: id.to_string(),
         challenge: challenge_message(&state.config.sui_network, &record, id),
@@ -104,16 +108,23 @@ pub(super) async fn challenge(
 
 pub(super) async fn verify(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<VerifyRequest>,
+    body: Result<Json<VerifyRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<VerifyResponse>, Response> {
+    let Json(body) = body.map_err(super::routes::invalid_body)?;
     let owner = store::owner_address(&body.address).map_err(IntoResponse::into_response)?;
     let store = RedisNonceStore::namespaced(state.redis.clone(), NONCE_NAMESPACE);
     let raw = store
         .take(&body.challenge_id.to_string())
         .await
-        .map_err(|_| unavailable())?
+        .map_err(|error| {
+            tracing::warn!(?error, "marketing consent challenge take unavailable");
+            unavailable()
+        })?
         .ok_or_else(|| AppError::Unauthorized("invalid_challenge".into()).into_response())?;
-    let record: ChallengeRecord = serde_json::from_str(&raw).map_err(|_| unavailable())?;
+    let record: ChallengeRecord = serde_json::from_str(&raw).map_err(|error| {
+        tracing::warn!(%error, "marketing consent challenge record corrupt");
+        unavailable()
+    })?;
     if record.owner != owner || record.expires <= Utc::now().timestamp() {
         return Err(AppError::Unauthorized("invalid_challenge".into()).into_response());
     }
@@ -122,7 +133,14 @@ pub(super) async fn verify(
         .security_delete_wallet_verifier
         .verify_personal(&owner, message.as_bytes(), &body.signature)
         .await
-        .map_err(|_| AppError::Unauthorized("invalid_signature".into()).into_response())?;
+        .map_err(|error| match error.code {
+            crate::security_delete_error::SdCode::RpcUnavailable
+            | crate::security_delete_error::SdCode::InternalError => {
+                tracing::warn!(code = ?error.code, "marketing consent wallet verification unavailable");
+                unavailable()
+            }
+            _ => AppError::Unauthorized("invalid_signature".into()).into_response(),
+        })?;
     let key = session_key(&state).ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
     Ok(Json(VerifyResponse {
         token: mint_token(
@@ -135,7 +153,7 @@ pub(super) async fn verify(
     }))
 }
 
-/// Owner credential for WALM-901 and the email verification routes.
+/// Owner credential for marketing consent routes.
 pub(crate) struct MarketingConsentOwner(pub String);
 
 impl<S> FromRequestParts<S> for MarketingConsentOwner
