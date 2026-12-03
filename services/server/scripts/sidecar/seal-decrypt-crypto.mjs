@@ -496,7 +496,12 @@ export function decryptBonehFranklinItem({
 }
 
 function formatDecryptError(err) {
-    if (err instanceof Error) return err.message || err.name;
+    if (err instanceof Error) {
+        const ctor = err.constructor?.name;
+        const name = err.name && err.name !== "Error" ? err.name : ctor;
+        const msg = err.message || name || "Error";
+        return name && name !== "Error" && msg !== name ? `${name}: ${msg}` : msg;
+    }
     return String(err);
 }
 

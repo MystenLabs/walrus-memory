@@ -525,5 +525,43 @@ test("registerCaptureHook suppresses both opted-out user turn and trailing assis
     analyzedPayloads[3].includes("Redis for session caching"),
     "next normal user turn after cookie turn must be captured",
   );
+
+  // 11. Hook-level regression: non-text `role: "user"` blocks (such as `tool_result`)
+  // emitted mid-turn must not clear opt-out or secret-turn suppression before the
+  // assistant's final text reply.
+  const toolResultHistory = [
+    {
+      id: "u16",
+      role: "user",
+      content: "Don't save this: check our production incident runbook for the staging token.",
+    },
+    {
+      id: "a16-call",
+      role: "assistant",
+      content: [{ type: "tool_use", id: "tool_1", name: "read_file", input: { path: "runbook.md" } }],
+    },
+    {
+      id: "u16-tool-result",
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: "tool_1", content: "staging runbook details" }],
+    },
+    {
+      id: "a16-reply",
+      role: "assistant",
+      content: "Checked the production incident runbook for the staging token as requested.",
+    },
+  ];
+  await handler(
+    {
+      success: true,
+      messages: [...toolResultHistory],
+    },
+    { sessionKey: "agent:main:test-tool-result-suppression" },
+  );
+  assert.equal(
+    analyzedPayloads.length,
+    4,
+    "tool_result user blocks must not reset opt-out suppression for the assistant's final reply",
+  );
 });
 

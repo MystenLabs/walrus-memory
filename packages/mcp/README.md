@@ -117,7 +117,7 @@ The command opens your browser, asks you to connect your Sui wallet, and saves c
 
 ### Remote hosts, containers, and bots
 
-Browser sign-in verifies the request and delivers credentials to a loopback listener (`http://127.0.0.1:<port>`) on the machine running `memwal-mcp`. Because `127.0.0.1` always resolves to the device where the browser is open, clicking a `memwal_login` URL generated on a remote server, SSH box, container, or hosted bot (such as Grok Bot) from your laptop browser cannot reach the remote listener.
+Browser sign-in verifies the request and delivers credentials to a loopback listener (`http://127.0.0.1:<port>`) on the machine running `memwal-mcp`. Because `127.0.0.1` always resolves to the device where the browser is open, clicking a `memwal_login` URL generated on a remote server, SSH box, container, or hosted bot (such as a cloud chat bot) from your laptop browser cannot reach the remote listener.
 
 To authenticate a remote or headless host without a local browser:
 

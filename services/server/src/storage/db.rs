@@ -2801,9 +2801,12 @@ async fn release_orphaned_concurrent_index_lock(
                 a.state,
                 left(a.query, 120),
                 a.state_change,
-                ((a.application_name = 'pgbouncer' AND a.state = 'idle')
-                 OR (a.state IN ('idle', 'idle in transaction')
-                     AND a.state_change <= NOW() - ($3::bigint * INTERVAL '1 millisecond')))
+                COALESCE(
+                    (a.application_name = 'pgbouncer' AND a.state = 'idle')
+                    OR (a.state IN ('idle', 'idle in transaction')
+                        AND a.state_change <= NOW() - ($3::bigint * INTERVAL '1 millisecond')),
+                    false
+                )
          FROM pg_locks l
          JOIN pg_stat_activity a ON a.pid = l.pid AND a.datid = l.database
          WHERE l.locktype = 'advisory'
