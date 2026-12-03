@@ -5,6 +5,7 @@ mod compatibility;
 mod engine;
 mod jobs;
 mod jobs_security_delete;
+mod marketing_consent;
 mod mcp_proxy;
 mod oauth;
 mod observability;
@@ -617,7 +618,7 @@ mod mcp_rate_limit_tests {
         }
     }
 
-    async fn denying_redis() -> redis::aio::ConnectionManager {
+    pub(super) async fn denying_redis() -> redis::aio::ConnectionManager {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -672,9 +673,10 @@ mod mcp_rate_limit_tests {
             read_api_rate_limit: types::ReadApiRateLimitConfig::default(),
             accounts_rate_limit: types::AccountsRateLimitConfig::default(),
             mcp_rate_limit: types::McpRateLimitConfig::default(),
-            trusted_proxy_hops: 0,
+            client_ip: crate::client_ip::ClientIpSource::default(),
             allowed_origins: String::new(),
             benchmark_mode: false,
+            marketing_consent: None,
             writes_paused: false,
             enable_memory_deletion: false,
             enable_security_delete: false,
@@ -715,12 +717,15 @@ mod mcp_rate_limit_tests {
         }
     }
 
-    async fn test_state(redis: redis::aio::ConnectionManager) -> Arc<AppState> {
+    pub(super) async fn test_state_with_config(
+        redis: redis::aio::ConnectionManager,
+        config: Config,
+    ) -> Arc<AppState> {
         let pool = sqlx::postgres::PgPool::connect_lazy("postgres://memwal@127.0.0.1/memwal")
             .expect("lazy pool");
         let db = Arc::new(VectorDb::from_pool(pool.clone()));
         let http_client = reqwest::Client::new();
-        let config = Arc::new(rate_limit_test_config());
+        let config = Arc::new(config);
         let alerts = Arc::new(AlertManager::from_env(http_client.clone()));
         Arc::new(AppState {
             db: Arc::clone(&db),
@@ -769,6 +774,10 @@ mod mcp_rate_limit_tests {
             blob_cache_max_bytes: DEFAULT_BLOB_CACHE_MAX_BYTES,
             embedding_cache_ttl: std::time::Duration::from_secs(DEFAULT_EMBEDDING_CACHE_TTL_SECS),
         })
+    }
+
+    async fn test_state(redis: redis::aio::ConnectionManager) -> Arc<AppState> {
+        test_state_with_config(redis, rate_limit_test_config()).await
     }
 
     async fn expect_mcp_ip_burst(app: &Router, method: Method, uri: &str, bearer: bool) {
@@ -889,6 +898,60 @@ mod mcp_rate_limit_tests {
             assert!(json.get("tools").is_none());
         }
     }
+
+    #[tokio::test]
+    async fn missing_nonce_gets_legacy_sdk_426_body() {
+        let state = test_state(denying_redis().await).await;
+        let app = Router::new()
+            .route("/api/recall", post(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(
+                Arc::clone(&state),
+                auth::verify_signature,
+            ))
+            .with_state(state);
+
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/recall")
+                    .header("content-type", "application/json")
+                    .header("x-public-key", "00")
+                    .header("x-signature", "00")
+                    .header("x-timestamp", "0")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::UPGRADE_REQUIRED);
+        assert!(missing.headers().get("x-auth-error").is_none());
+        let body = axum::body::to_bytes(missing.into_body(), 1024)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&body).unwrap();
+        assert_eq!(text, auth::unsupported_legacy_sdk_message());
+
+        // A present but non-UUID nonce is an auth failure, not the legacy gate.
+        let bad_nonce = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/recall")
+                    .header("content-type", "application/json")
+                    .header("x-public-key", "00")
+                    .header("x-signature", "00")
+                    .header("x-timestamp", "0")
+                    .header("x-nonce", "not-a-uuid")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_nonce.status(), StatusCode::UNAUTHORIZED);
+    }
+
     #[tokio::test]
     async fn owner_policy_admin_requires_operator_key_on_every_method() {
         let state = test_state(denying_redis().await).await;
@@ -1967,22 +2030,18 @@ async fn init_apalis_pool(
             ));
         }
     };
-    let setup_result = match tokio::time::timeout(
-        startup_timeout,
-        PostgresStorage::<()>::setup(&setup_pool),
-    )
-    .await
-    {
-        Ok(Ok(())) => {
-            tracing::info!("  Apalis: PostgreSQL migrations applied");
-            Ok(pool)
-        }
-        Ok(Err(err)) => Err(format!("run Apalis PostgreSQL migrations: {err}")),
-        Err(_) => Err(format!(
-            "timed out after {}s running Apalis PostgreSQL migrations",
-            startup_timeout.as_secs()
-        )),
-    };
+    let setup_result =
+        match tokio::time::timeout(startup_timeout, run_apalis_migrations(&setup_pool)).await {
+            Ok(Ok(())) => {
+                tracing::info!("  Apalis: PostgreSQL migrations applied");
+                Ok(pool)
+            }
+            Ok(Err(err)) => Err(format!("run Apalis PostgreSQL migrations: {err}")),
+            Err(_) => Err(format!(
+                "timed out after {}s running Apalis PostgreSQL migrations",
+                startup_timeout.as_secs()
+            )),
+        };
     // If setup already timed out because the connection is wedged, a graceful
     // close can block boot indefinitely. Keep the same outer bound as the rest
     // of this function and surface `setup_result` either way.
@@ -1996,6 +2055,95 @@ async fn init_apalis_pool(
         );
     }
     setup_result
+}
+
+/// Apply Apalis's own migrations, ignoring rows in `_sqlx_migrations` it does
+/// not know. The table is shared when LEGACY_DB_URL points at this database:
+/// it also holds the security-delete migrations (legacy_db.rs), which run
+/// first. `PostgresStorage::setup` rejects those rows ("migration 1 was
+/// previously applied but is missing"), so a fresh database never got the
+/// Apalis schema and the relayer could not start. legacy_db.rs ignores
+/// Apalis's rows the same way.
+async fn run_apalis_migrations(pool: &sqlx::PgPool) -> Result<(), sqlx::migrate::MigrateError> {
+    let mut migrator = PostgresStorage::<()>::migrations();
+    migrator.set_ignore_missing(true);
+    migrator.run(pool).await
+}
+
+#[cfg(test)]
+mod apalis_migration_tests {
+    use super::*;
+    use sqlx::postgres::PgPoolOptions;
+
+    /// A fresh database where the security-delete migrations ran first, as
+    /// on a new deployment with LEGACY_DB_URL == DATABASE_URL.
+    #[tokio::test]
+    async fn apalis_migrations_tolerate_legacy_rows_on_a_shared_database() {
+        let Ok(admin_url) = std::env::var("MIGRATIONS_TEST_DATABASE_URL") else {
+            eprintln!("skipping: MIGRATIONS_TEST_DATABASE_URL is not configured");
+            return;
+        };
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&admin_url)
+            .await
+            .expect("connect to the test server");
+        let name = format!("apalis_shared_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&admin)
+            .await
+            .expect("create scratch database");
+
+        let mut url = url::Url::parse(&admin_url).expect("valid test database URL");
+        url.set_path(&name);
+        let url = url.to_string();
+
+        // Boot order: the main schema, then the security-delete migrations on
+        // the same database, then Apalis.
+        let vector_db = crate::storage::db::test_vector_db(&url).await;
+        crate::storage::legacy_db::LegacyDb::new(&url)
+            .await
+            .expect("security-delete migrations");
+        // The old path fails exactly as the testnet relayer did. It fails while
+        // holding the migration advisory lock, so run it on its own connection
+        // and close that, which releases the lock (the relayer exited instead).
+        let old_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .expect("connect to the scratch database");
+        let old = PostgresStorage::<()>::setup(&old_pool).await;
+        assert!(
+            old.is_err(),
+            "PostgresStorage::setup should reject the legacy rows"
+        );
+        old_pool.close().await;
+
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect to the scratch database");
+
+        run_apalis_migrations(&pool)
+            .await
+            .expect("Apalis migrations");
+        assert!(apalis_schema_ready(&pool).await.expect("schema check"));
+        // A second boot: Apalis is a no-op and the legacy set still validates.
+        run_apalis_migrations(&pool)
+            .await
+            .expect("Apalis migrations rerun");
+        crate::storage::legacy_db::LegacyDb::new(&url)
+            .await
+            .expect("security-delete migrations rerun");
+
+        pool.close().await;
+        drop(vector_db);
+        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+            .execute(&admin)
+            .await
+            .expect("drop scratch database");
+    }
 }
 
 async fn apalis_schema_ready(pool: &sqlx::PgPool) -> Result<bool, sqlx::Error> {
@@ -2099,6 +2247,82 @@ async fn stop_sidecar_child(child: &mut tokio::process::Child) {
         child.kill().await.ok();
         let _ = child.wait().await;
         let _ = pid;
+    }
+}
+
+/// Resolves on SIGINT, or on SIGTERM on Unix. Kubernetes stops a pod with
+/// SIGTERM, and as PID 1 the relayer ignores any signal it has no handler for,
+/// so without this the pod is SIGKILLed after its grace period and skips the
+/// drain and the sidecar shutdown.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c().await.ok();
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not install the SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS: u64 = 30;
+const MAX_SHUTDOWN_DRAIN_TIMEOUT_SECS: u64 = 600;
+
+/// How long a graceful shutdown waits for open connections before it stops
+/// waiting and runs the sidecar cleanup (`SHUTDOWN_DRAIN_TIMEOUT_SECS`). MCP
+/// SSE and streamable responses may stay open for 24h, so an uncapped drain
+/// outlasts the pod's termination grace period and Kubernetes SIGKILLs the pod
+/// before the sidecar and SEAL worker are stopped. Keep it below the grace
+/// period. Missing, zero or invalid values use the default.
+fn shutdown_drain_timeout(value: Option<&str>) -> std::time::Duration {
+    let secs = value
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(|secs| secs.min(MAX_SHUTDOWN_DRAIN_TIMEOUT_SECS))
+        .unwrap_or(DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
+#[cfg(test)]
+mod shutdown_drain_timeout_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn defaults_when_unset_zero_or_invalid() {
+        for value in [None, Some(""), Some("0"), Some("-5"), Some("soon")] {
+            assert_eq!(
+                shutdown_drain_timeout(value),
+                Duration::from_secs(DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_and_clamps_the_value() {
+        assert_eq!(
+            shutdown_drain_timeout(Some(" 45 ")),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            shutdown_drain_timeout(Some("86400")),
+            Duration::from_secs(MAX_SHUTDOWN_DRAIN_TIMEOUT_SECS)
+        );
     }
 }
 
@@ -2774,6 +2998,7 @@ async fn main() {
 
     jobs_security_delete::spawn_reconciler(Arc::clone(&state));
     jobs_security_delete::spawn_object_resolver(Arc::clone(&state));
+    marketing_consent::spawn_erasure_sweep(Arc::clone(&state));
 
     tracing::info!(
         "  alerts: Slack {} via ALERT_TO_SLACK",
@@ -3577,7 +3802,11 @@ async fn main() {
             get(routes::list_unblock_requests).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .layer(middleware::from_fn(auth::verify_admin_key))
-        .merge(owner_rate_limit_routes());
+        .merge(owner_rate_limit_routes())
+        .merge(marketing_consent::admin_routes(
+            state.db.pool(),
+            config.marketing_consent.as_ref(),
+        ));
 
     // Public routes
     // /health and /config accept no body — cap at 16 KiB to reject
@@ -3775,19 +4004,45 @@ async fn main() {
         config.port
     );
 
-    // Graceful shutdown: kill sidecar when server stops
-    let shutdown = async {
-        tokio::signal::ctrl_c().await.ok();
-        tracing::info!("shutting down...");
+    // Graceful shutdown on SIGINT or SIGTERM: drain, then stop the sidecar.
+    // The drain is capped, because long-lived MCP streams would otherwise hold
+    // it open until Kubernetes SIGKILLs the pod and the cleanup below never runs.
+    let drain_timeout =
+        shutdown_drain_timeout(std::env::var("SHUTDOWN_DRAIN_TIMEOUT_SECS").ok().as_deref());
+    let (shutdown_started_tx, mut shutdown_started_rx) = tokio::sync::watch::channel(false);
+    let shutdown = async move {
+        shutdown_signal().await;
+        tracing::info!(
+            drain_timeout_secs = drain_timeout.as_secs(),
+            "shutting down..."
+        );
+        let _ = shutdown_started_tx.send(true);
     };
-
-    axum::serve(
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown)
-    .await
-    .expect("Server failed");
+    .with_graceful_shutdown(shutdown);
+    let drain_deadline = async move {
+        // A closed channel without a signal means the server already stopped
+        // on its own; that branch wins, so never fire here.
+        if shutdown_started_rx
+            .wait_for(|started| *started)
+            .await
+            .is_err()
+        {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(drain_timeout).await;
+    };
+
+    tokio::select! {
+        result = std::future::IntoFuture::into_future(server) => result.expect("Server failed"),
+        _ = drain_deadline => tracing::warn!(
+            drain_timeout_secs = drain_timeout.as_secs(),
+            "open connections did not drain in time; stopping without them",
+        ),
+    }
 
     // Cleanup sidecar after shutdown. SIGTERM lets it stop the seal child;
     // SIGKILL would leave that child listening.

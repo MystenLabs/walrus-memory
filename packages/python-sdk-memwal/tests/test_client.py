@@ -1450,6 +1450,56 @@ class TestRestore:
 
         assert result.failed == 0
 
+    @respx.mock
+    async def test_restore_preserves_source_capped(
+        self, memwal_client: MemWal
+    ) -> None:
+        mock_seal_session_prereqs()
+        respx.post(f"{_TEST_SERVER}/api/restore").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "restored": 0,
+                    "skipped": 3,
+                    "total": 3,
+                    "namespace": "my-app",
+                    "owner": "0xowner",
+                    "truncated": False,
+                    "source_capped": True,
+                },
+            )
+        )
+
+        result = await memwal_client.restore("my-app", limit=100)
+
+        assert result.source_capped is True
+        assert result.truncated is False
+
+    @respx.mock
+    async def test_restore_source_capped_defaults_false_when_omitted(
+        self, memwal_client: MemWal
+    ) -> None:
+        """Older relayers may omit `source_capped` — the SDK must
+        default it to False rather than requiring the field."""
+        mock_seal_session_prereqs()
+        respx.post(f"{_TEST_SERVER}/api/restore").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "restored": 5,
+                    "skipped": 2,
+                    "total": 7,
+                    "namespace": "my-app",
+                    "owner": "0xowner",
+                    "truncated": False,
+                },
+            )
+        )
+
+        result = await memwal_client.restore("my-app", limit=100)
+
+        assert result.source_capped is False
+
 
 class TestHealth:
     @respx.mock

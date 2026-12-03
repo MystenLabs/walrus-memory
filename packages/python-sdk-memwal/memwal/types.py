@@ -129,6 +129,9 @@ class RecallResult:
     """Result from recall()."""
 
     results: List[RecallMemory]
+    # Memories the relayer returned for this call (≤ limit, capped at 100).
+    # Not a namespace-wide count. Client-side max_distance does not lower it, so
+    # len(results) can be smaller than total.
     total: int
     # Matches omitted because download or decrypt failed. 0 also means the
     # relayer omitted the field (older servers).
@@ -233,9 +236,8 @@ class RestoreResult:
     #: (WALM-431 / GH #762). Also true when an inspected page produced only
     #: transients (download/decrypt/embed) so the caller retries (WALM-480).
     #:
-    #: ``truncated=False`` is not proof the sidecar saw every on-chain blob.
-    #: Blobs beyond the owner-wide sidecar candidate cap can still be
-    #: missing. Follow-up field: WALM-451 (``sourceCapped``).
+    #: Independent of ``source_capped``: a saturated cap with a non-full
+    #: missing page yields ``truncated=False`` while ``source_capped=True``.
     #:
     #: Relayers older than WALM-319 don't send this field at all; the SDK
     #: defaults it to ``False`` in that case rather than requiring it.
@@ -244,6 +246,12 @@ class RestoreResult:
     #: hits plus any new permanent failures this call. Relayers older than
     #: COMG-719 omit this field; the SDK defaults it to ``0``.
     failed: int = 0
+    #: True when the sidecar's owner-wide candidate fetch hit its cap
+    #: (``min(limit * 5, 100)``). Independent of ``truncated``. When true,
+    #: ``total`` counts only blobs inside that fetch; blobs past the cap are
+    #: not visible to this restore call. Relayers that omit the field
+    #: default to ``False``.
+    source_capped: bool = False
 
 
 @dataclass

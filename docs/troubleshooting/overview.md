@@ -75,7 +75,7 @@ This section covers problems that appear before the memory tools work.
 
 **Cause:** No credentials file exists at `~/.memwal/credentials.json`. When an MCP host launches the package without credentials, it starts in an authentication-required mode. The tool list still advertises the core memory tools alongside `memwal_login`, but only `memwal_login` runs until you authenticate; the other tools return an authentication-required error when called, which is why it can look like `memwal_login` is the only tool available.
 
-**Fix:** Ask the agent to call `memwal_login`, which returns a one-time sign-in URL valid for 5 minutes, or run `npx -y @mysten-incubation/memwal-mcp login --prod` in your terminal. Sign in to the wallet you intend to use before you open the URL. If the URL expires, call the tool again to get a fresh one.
+**Fix:** Ask the agent to call `memwal_login`, which returns a one-time sign-in URL valid for 5 minutes, or run `npx -y @mysten-incubation/memwal-mcp login --prod` in your terminal. Sign in to the wallet you intend to use before you open the URL (especially with **Slush Google zkLogin**, where unlocking and signing in with Google in the Slush extension before opening `/connect/mcp` prevents the approval popup from hanging). If the URL expires, call the tool again to get a fresh one.
 
 ### The MCP tools do not appear
 
@@ -84,6 +84,31 @@ This section covers problems that appear before the memory tools work.
 **Cause:** MCP servers load only when the client starts, so a server added during a session does not appear.
 
 **Fix:** Quit the MCP client fully, then start it again. If you registered the server with `claude mcp add`, run `claude mcp list` to confirm `memwal` is registered before you restart.
+
+### Sign-in page says nothing answered on your computer
+
+**Symptom:** Opening the `memwal_login` URL shows **Something went wrong** and reports that nothing answered on your computer at `http://127.0.0.1:<port>` before the wallet prompt appears.
+
+**Cause:** Before asking your wallet to sign, the `/connect/mcp` page sends a preflight request to `http://127.0.0.1:<port>/preflight` to confirm that the local `memwal-mcp` listener is running on the same device as your browser. The browser reports the same network error for three distinct situations:
+
+1. **Remote host, container, or bot:** `memwal-mcp` is running on a different machine, SSH server, container, or hosted bot (such as a cloud chat bot) than the computer where you opened the browser link. Because `127.0.0.1` always points to the device running the browser, the browser checks its own localhost instead of the remote host.
+2. **Expired or stopped listener:** More than 5 minutes passed after `memwal_login` generated the link, or the MCP client process stopped or restarted before you opened the page.
+3. **Browser or firewall block:** A browser shield, extension, or local firewall blocked a public HTTPS page from making requests to `http://127.0.0.1`.
+
+**Fix:**
+
+1. **If `memwal-mcp` runs on the same computer as your browser:** Call `memwal_login` again to start a fresh 5-minute listener and open the new link right away. If it still fails, check whether a browser shield (for example Brave Shields or a privacy extension) is blocking localhost requests from the Walrus Memory web app.
+2. **If `memwal-mcp` runs on a remote host, container, or bot without a local browser:** Do not use the remote `memwal_login` URL on your laptop unless you forward the exact loopback port over SSH. Instead, sign in on the machine that has your browser and wallet, then copy the credentials file to the remote host:
+   ```bash
+   # 1. On your local machine (with browser and Sui wallet; add --dev or --local for non-production environments):
+   npx -y @mysten-incubation/memwal-mcp login
+
+   # 2. Copy ~/.memwal/credentials.json to the remote host with 0600 permissions:
+   ssh user@remote-host 'mkdir -p ~/.memwal && chmod 700 ~/.memwal'
+   scp ~/.memwal/credentials.json user@remote-host:~/.memwal/credentials.json
+   ssh user@remote-host 'chmod 600 ~/.memwal/credentials.json'
+   ```
+   Then restart the MCP server or bot on the remote host so it picks up `~/.memwal/credentials.json` (or `$MEMWAL_CREDS_DIR/credentials.json`). If your remote client supports [Streamable HTTP](/mcp/reference#streamable-http), you can also configure `https://relayer.memory.walrus.xyz/api/mcp` directly with `Authorization` and `x-memwal-account-id` headers from that file.
 
 ### Sign-in succeeds but credentials are not saved
 

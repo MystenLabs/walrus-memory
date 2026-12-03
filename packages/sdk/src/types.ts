@@ -44,10 +44,12 @@ export interface MemWalConfig {
      */
     recallTimeoutMs?: number;
     /**
-     * Deadline for each unauthenticated preflight fetch — `GET /version`,
-     * `GET /health`, `GET /config` — in milliseconds (default: 5000).
+     * Deadline for each unauthenticated preflight fetch (`GET /version`,
+     * `GET /health`, `GET /config`) and for SEAL `SessionKey.create`
+     * construction in milliseconds (default: 5000).
      *
-     * Applied per round-trip, not to the preflight phase as a whole.
+     * Applied per round-trip (and per SEAL session build), not to the
+     * preflight phase as a whole.
      */
     preflightTimeoutMs?: number;
 }
@@ -151,6 +153,16 @@ export interface RecallTokenMeta {
 /** Result from recall() */
 export interface RecallResult {
     results: RecallMemory[];
+    /**
+     * Number of memories the relayer returned for this call: at most `limit`
+     * (the relayer caps it at 100). Not the number of memories in the namespace.
+     * Matches dropped because their blob failed to download or decrypt are not
+     * counted; see `dropped_count`.
+     *
+     * The client-side `maxDistance` filter and `maxTokens` budget don't lower it,
+     * so `results.length` can be smaller. `total > 0` with empty `results` means
+     * the filter removed the matches, not that the namespace is empty.
+     */
     total: number;
     /**
      * Present only when a `maxTokens` budget was supplied to recall(). Additive
@@ -258,9 +270,14 @@ export interface RecallOptions {
      * session build) have completed, so this is a budget for recall alone.
      * Pass `0` (or `Infinity`) to opt out of the deadline entirely.
      *
-     * On expiry recall throws a `TimeoutError` whose `phase` is
-     * `"POST /api/recall"`; a preflight that blows its own budget throws one
-     * naming that preflight instead.
+     * On expiry recall throws `MemWalRequestTimeout` (`status` 504, `phase`
+     * `"POST /api/recall"`). On `MemWal`, preflight round-trips
+     * (`GET /version`, `GET /health`, `GET /config`) and SEAL
+     * `SessionKey.create` also throw `MemWalRequestTimeout` with `phase`
+     * `"preflight GET /..."` or `"preflight SessionKey.create"`. On
+     * `MemWalManual`, SEAL `SessionKey.create` throws `MemWalRequestTimeout`
+     * (`phase` `"preflight SessionKey.create"`) while compatibility preflight
+     * fetches throw `TimeoutError`. `isTimeoutError(err)` matches both.
      */
     timeoutMs?: number;
     /**
@@ -635,14 +652,20 @@ export interface RestoreResult {
      * (WALM-431 / GH #762). Also true when an inspected page produced only
      * transients (download/decrypt/embed) so the caller retries (WALM-480).
      *
-     * `truncated=false` is not proof the sidecar saw every on-chain blob.
-     * Blobs beyond the owner-wide sidecar candidate cap can still be
-     * missing. Follow-up field: WALM-451 (`sourceCapped`).
+     * Independent of `source_capped`: a saturated cap with a non-full missing
+     * page yields `truncated=false` while `source_capped=true`.
      *
      * Relayers older than WALM-319 don't send this field at all; the SDK
      * defaults it to `false` in that case rather than requiring it.
      */
     truncated: boolean;
+    /**
+     * True when the sidecar's owner-wide candidate fetch hit its cap
+     * (`min(limit * 5, 100)`). Independent of `truncated`. When true, `total`
+     * counts only blobs inside that fetch; blobs past the cap are not visible
+     * to this restore call. Relayers that omit the field default to `false`.
+     */
+    source_capped: boolean;
 }
 
 // ============================================================
@@ -729,8 +752,8 @@ export interface MemWalManualConfig {
     namespace?: string;
     /**
      * Deadline for the unauthenticated compatibility preflight (`GET /version`,
-     * falling back to `GET /health`), in milliseconds (default: 5000).
-     * Applied per round-trip.
+     * falling back to `GET /health`) and SEAL `SessionKey.create` construction,
+     * in milliseconds (default: 5000). Applied per round-trip / session build.
      */
     preflightTimeoutMs?: number;
 }

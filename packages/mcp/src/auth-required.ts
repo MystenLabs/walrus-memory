@@ -23,7 +23,7 @@
  */
 import { credsPath, loadCreds, type MemWalCredentials } from "./auth.js";
 import { rememberInitializeClientInfo } from "./client-info.js";
-import { loginFailureNotice, loginPrompt, loginSuccessNotification } from "./messages.js";
+import { loginFailureNotice, loginPrompt, loginSuccessNotification, remoteLoginCommand } from "./messages.js";
 import { log } from "./logger.js";
 import { startOrReuseLoginFlow, resolveLoginTimeoutMs, isLoginSuperseded } from "./login.js";
 import { localPromptReply } from "./consent-instruction.js";
@@ -180,7 +180,7 @@ function buildToolDefinitions(proactive: boolean) {
         title: "Restore Memory Index",
         annotations: { readOnlyHint: false, destructiveHint: false },
         description:
-            "Recovery tool. Re-index a namespace from Walrus blobs back into the relayer's search index \u2014 use when memwal_recall unexpectedly returns nothing even though facts were saved before (e.g. on a new machine, a fresh relayer, or after switching servers). Returns restored/skipped/failed/total plus truncated \u2014 does not return memory texts. truncated=true is known-retryable-incomplete: retry the same limit on a download/embed blip; raising limit expands the sidecar cap only while limit < 20; after the cap saturates, truncation follows this call's missing-blob page. truncated=false is not completeness; WALM-451 will add sourceCapped. Call memwal_recall afterwards to query the rebuilt index.",
+            "Recovery tool. Re-index a namespace from Walrus blobs back into the relayer's search index. Use it when memwal_recall unexpectedly returns nothing even though facts were saved before (for example on a new machine, a fresh relayer, or after switching servers). Returns restored/skipped/failed/total plus truncated and source_capped; it does not return memory texts. truncated=true means this call's result is incomplete: follow the reply's hint. Raising limit only lets restore see more blobs when source_capped=true and limit < 20. source_capped=true with truncated=false means blobs past the owner-wide candidate cap were not visible, and retrying cannot reach them. Call memwal_recall afterwards to query the rebuilt index.",
         inputSchema: {
             type: "object",
             properties: {
@@ -447,6 +447,11 @@ async function handleLoginToolCall(
         }
         const msg = err instanceof Error ? err.message : String(err);
         log.error("memwal_login.tool.url_not_ready", { msg });
+        const fallbackCmd = remoteLoginCommand({
+            url: config.webUrl,
+            relayerUrl: config.relayerUrl,
+            webUrl: config.webUrl,
+        });
         return {
             isError: true,
             text: [
@@ -454,7 +459,7 @@ async function handleLoginToolCall(
                 "",
                 "Try the CLI fallback:",
                 "",
-                "    npx -y @mysten-incubation/memwal-mcp login",
+                `    ${fallbackCmd}`,
             ].join("\n"),
         };
     }
@@ -471,6 +476,8 @@ async function handleLoginToolCall(
             credentialsPath: credsPath(),
             signedIn: loadCreds() !== null,
             discardedKey,
+            relayerUrl: config.relayerUrl,
+            webUrl: config.webUrl,
         }),
     };
 }

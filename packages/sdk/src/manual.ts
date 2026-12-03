@@ -58,6 +58,8 @@ import {
     RESTORE_REQUEST_TIMEOUT_MS,
     deadlineSignal,
     requestTimeoutError,
+    isTimeoutError,
+    withDeadline,
 } from "./utils.js";
 import { assertCompatibleRelayer, compatibilityErrorFromStatus } from "./compatibility.js";
 import { resolveLimitOrOptions } from "./recall-args.js";
@@ -246,7 +248,12 @@ export class MemWalManual {
             throw new Error("namespace cannot be empty");
         }
         this.namespace = config.namespace ?? "default";
-        this.preflightTimeoutMs = config.preflightTimeoutMs ?? DEFAULT_PREFLIGHT_TIMEOUT_MS;
+        // Same backstop rule as MemWal.requestTimeoutMs: 0 / negative / NaN
+        // must not disable SEAL-session preflight bounds.
+        this.preflightTimeoutMs =
+            Number.isFinite(config.preflightTimeoutMs) && (config.preflightTimeoutMs as number) > 0
+                ? (config.preflightTimeoutMs as number)
+                : DEFAULT_PREFLIGHT_TIMEOUT_MS;
     }
 
     /**
@@ -356,13 +363,17 @@ export class MemWalManual {
         const { SessionKey } = await import("@mysten/seal");
         if (this.destroyed) throw destroyedClientError();
 
-        const session = await SessionKey.create({
-            address: keypair.getPublicKey().toSuiAddress(),
-            packageId: this.config.packageId,
-            ttlMin: SEAL_SESSION_TTL_MIN,
-            signer: keypair,
-            suiClient,
-        });
+        const session = await withDeadline(
+            SessionKey.create({
+                address: keypair.getPublicKey().toSuiAddress(),
+                packageId: this.config.packageId,
+                ttlMin: SEAL_SESSION_TTL_MIN,
+                signer: keypair,
+                suiClient,
+            }),
+            this.preflightTimeoutMs,
+            "preflight SessionKey.create",
+        );
         if (this.destroyed) throw destroyedClientError();
 
         const personalMessage = session.getPersonalMessage();
@@ -655,14 +666,21 @@ export class MemWalManual {
         // HIGH-7 / LOW-13: Reduced from 30 to 5 minutes to limit the exposure
         // window if a session token is compromised.
         try {
-            sessionKey = await SessionKey.create({
-                address: callerAddress,
-                packageId: this.config.packageId,
-                ttlMin: 5,
-                signer,
-                suiClient,
-            });
+            sessionKey = await withDeadline(
+                SessionKey.create({
+                    address: callerAddress,
+                    packageId: this.config.packageId,
+                    ttlMin: 5,
+                    signer,
+                    suiClient,
+                }),
+                this.preflightTimeoutMs,
+                "preflight SessionKey.create",
+            );
         } catch (err) {
+            // Classified preflight timeout must surface so callers can retry;
+            // hard SEAL init failures still degrade to an empty recall page.
+            if (isTimeoutError(err)) throw err;
             console.error("[MemWalManual] SessionKey.create failed:", err);
             return { results: [], total: 0 };
         }
@@ -1130,14 +1148,13 @@ export class MemWalManual {
                 timeoutMs: RESTORE_REQUEST_TIMEOUT_MS,
             },
         );
-        // Relayers older than WALM-319 omit `truncated` entirely — treat
-        // "not present" as "not known to be truncated" rather than drop
-        // the field or require every relayer version to send it.
-        // Relayers older than COMG-719 omit `failed`; default to 0.
+        // Older relayers may omit `truncated`, `failed`, or `source_capped`;
+        // default them instead of dropping the response or requiring newer servers.
         return {
             ...result,
             truncated: result.truncated ?? false,
             failed: result.failed ?? 0,
+            source_capped: result.source_capped ?? false,
         };
     }
 }

@@ -30,14 +30,41 @@ questions:
   - How do I configure the MemWal MCP CLI flags and environment variables?
   - How do I set up Streamable HTTP transport for Walrus Memory MCP?
 answer: >-
-  The MemWal MCP reference documents the MCP tools (memwal_remember, memwal_remember_bulk, memwal_remember_status, memwal_recall, memwal_namespaces, memwal_analyze, memwal_restore, memwal_health, memwal_login, memwal_logout) with full parameter details. It covers CLI flags such as --relayer, --namespace, and --label, environment presets (prod, staging, local), two transport modes (stdio and Streamable HTTP), credential file format, default namespace precedence, self-hosting configuration, and runtime safety notes for 401 handling and relayer overrides.
+  The MemWal MCP reference documents ten tools (memwal_remember, memwal_remember_bulk, memwal_remember_status, memwal_recall, memwal_namespaces, memwal_analyze, memwal_restore, memwal_health, memwal_login, memwal_logout) with full parameter details. It covers CLI flags such as --relayer, --namespace, and --label, environment presets (prod, staging, local), two transport modes (stdio and Streamable HTTP), credential file format, default namespace precedence, self-hosting configuration, and runtime safety notes for 401 handling and relayer overrides.
 ---
 
 The Walrus Memory MCP package exposes the tools, flags, environment variables, and transport routes below. For per-client setup, start with the [MCP overview](/mcp/overview).
 
 ## Tools
 
-The MCP server exposes **relayer tools** (memory operations, namespace discovery, and a health check) plus two **session tools** served locally by the stdio package (`memwal_login` and `memwal_logout`). For the lifecycle hooks that drive these tools automatically, see [Claude Code](/mcp/claude-code) or [Codex](/mcp/codex).
+The MCP server exposes **ten tools**: eight **relayer tools** (memory operations, namespace discovery, job status polling, plus a health check) and two **session tools** served locally by the stdio package (`memwal_login` and `memwal_logout`). For the lifecycle hooks that drive these tools automatically, see [Claude Code](/mcp/claude-code) or [Codex](/mcp/codex).
+
+**Core tools** — primary memory and sign-in workflows:
+`memwal_remember`, `memwal_recall`, `memwal_analyze`, `memwal_restore`, `memwal_login`
+
+**Optional / Operational tools** — bulk writes, namespace discovery, background job polling, liveness check, and sign-out:
+`memwal_remember_bulk`, `memwal_namespaces`, `memwal_remember_status`, `memwal_health`, `memwal_logout`
+
+<Note>
+**Slush Google zkLogin**: When signing in with a [Slush](https://slush.app) Google zkLogin wallet on the `/connect/mcp` approval page, unlock and sign in with Google in the Slush extension **before** opening the `/connect/mcp` link so the approval popup does not hang waiting for wallet unlock. Also ensure `accountId` is your onchain `MemWalAccount` object ID (which stores account ownership and delegate authorizations on Sui), not the Slush wallet address.
+</Note>
+
+<Warning>
+**Burst writes and rate-limit budgets**: The relayer enforces sliding-window rate limits across three primary budgets:
+
+1. **Per-delegate-key burst limit**: 30 points per minute (configured via `RATE_LIMIT_DELEGATE_KEY_PER_MINUTE`, default `30`).
+2. **Per-account burst limit**: 60 points per minute per `MemWalAccount` (configured via `RATE_LIMIT_REQUESTS_PER_MINUTE`, default `60`).
+3. **Per-account sustained limit**: 500 points per hour per `MemWalAccount` (configured via `RATE_LIMIT_REQUESTS_PER_HOUR`, default `500`).
+
+Tool endpoint weights:
+- `memwal_recall`: 1 point
+- `memwal_restore`: 3 points
+- `memwal_remember`: 5 points
+- `memwal_remember_bulk`: 10 points (covering up to 20 facts in a single request)
+- `memwal_analyze`: 5 points base plus 1 point per extracted fact
+
+When saving multiple facts at once, prefer `memwal_remember_bulk` to conserve both per-minute burst and hourly sustained quota (10 points for up to 20 facts versus 5 points per individual `memwal_remember`). Ensure high-volume agents account for the 500 points per hour sustained limit, space rapid writes apart, and honor `Retry-After` or `retry_after_seconds` on HTTP 429 responses.
+</Warning>
 
 ## First-run behavior
 
@@ -108,9 +135,11 @@ Extract memorable facts from a longer passage of text (preferences, habits, biog
 
 ### memwal_restore
 
-Re-index a namespace from Walrus blobs back into the relayer's search index. Returns counts (`restored` / `skipped` / `total`) plus `truncated`, and does **not** return memory texts. Call `memwal_recall` afterwards to query the rebuilt index.
+Re-index a namespace from Walrus blobs back into the relayer's search index. Returns counts (`restored` / `skipped` / `failed` / `total`) plus `truncated` and `source_capped`, and does **not** return memory texts. Call `memwal_recall` afterwards to query the rebuilt index.
 
-`truncated=true` means this restore is **known-retryable-incomplete**: more missing blobs than `limit` allowed this call to restore, **or** the sidecar's owner-wide candidate fetch hit its cap **and** raising `limit` can still expand that fetch (`limit < 20`). Once the sidecar cap is saturated (`limit >= 20`, cap pinned at 100), truncation follows this call's missing-blob page length, not onchain `total`. A fully restored namespace does not loop. `truncated=false` is **not** proof the sidecar saw every onchain blob; blobs beyond the owner-wide sidecar candidate cap can still be missing. A `sourceCapped` field for that case is planned as a follow-up. Relayers that predate the `truncated` field omit it; SDKs default it to `false`.
+`truncated` is true when this call's result is incomplete: more missing blobs than `limit` allowed this call to restore, or the sidecar's owner-wide candidate fetch hit its cap (`min(limit*5, 100)`) and raising `limit` can still expand that fetch (`limit < 20`). Once the sidecar cap is saturated (`limit >= 20`), truncation follows this call's missing-blob page length, not onchain `total`. `truncated` is also true when the inspected page restored nothing, newly failed nothing, and at least one blob hit a transient download, decrypt or embed error — retry the same `limit`. Any other page outcome leaves `truncated` as the limit and cap rules set it. A mixed page that isn't otherwise truncated returns `truncated=false`, and its transient blobs aren't counted (`restored + skipped + failed < total`). An all-permanent page returns `truncated=false` with its failures in `failed`.
+
+`source_capped` is true when the sidecar's owner-wide candidate fetch hit its cap. It is independent of `truncated`. Raising `limit` only lets restore see more blobs when `source_capped=true` and `limit < 20`. When `source_capped=true` and `truncated=false`, blobs past the owner-wide candidate cap were not visible; retrying cannot reach them. Relayers that omit either field: SDKs default both to `false`.
 
 | **Parameter** | **Type** | **Required** | **Description** |
 | --- | --- | --- | --- |
@@ -126,6 +155,8 @@ Lightweight connectivity check. Calls the relayer's public `/health` endpoint (n
 Open a browser to sign in (or re-sign in) with your Sui wallet. Use to switch wallets, refresh credentials, or sign in for the first time inline. Takes no parameters.
 
 Returns a one-time URL valid for **5 minutes**. If it expires, call the tool again to mint a fresh URL.
+
+The sign-in page verifies the session and hands credentials back to a loopback listener (`http://127.0.0.1:<port>`) on the machine running `memwal-mcp`, so you must open the URL in a browser on that same machine. When `memwal-mcp` runs on a remote host, container, or bot without a local browser, run `npx -y @mysten-incubation/memwal-mcp login` on the machine with your browser and copy `~/.memwal/credentials.json` (`chmod 600`) to `~/.memwal/credentials.json` on the remote host (see [Sign-in page says nothing answered on your computer](/troubleshooting/overview#sign-in-page-says-nothing-answered-on-your-computer)).
 
 ### memwal_logout
 
@@ -427,6 +458,7 @@ Self-hosted relayers expose the same public MCP routes as the hosted relayer. Th
 | `MCP_MAX_TOTAL_SESSIONS` | `1000` | Cap on concurrent MCP sessions across SSE and Streamable HTTP |
 | `MCP_MAX_SESSIONS_PER_IP` | `16` | Cap on concurrent sessions from one source IP |
 | `MCP_MAX_NEW_SESSIONS_PER_IP_PER_MIN` | `30` | Rate cap on new sessions per source IP per minute |
+| `TRUSTED_CLIENT_IP_HEADER` | unset | Trusted edge header holding the client IP (e.g. `CF-Connecting-IP`); wins over `TRUSTED_PROXY_HOPS` when valid. Only safe when the origin accepts that edge alone |
 | `TRUSTED_PROXY_HOPS` | `0` | Trusted reverse-proxy hops used to resolve the canonical client IP; keep `0` for direct deployments |
 
 See [Environment Variables](/reference/environment-variables) for the full list including `@mysten/seal` encryption, Walrus, embeddings, and database settings.

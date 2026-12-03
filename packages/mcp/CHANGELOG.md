@@ -1,5 +1,12 @@
 # @mysten-incubation/memwal-mcp
 
+## 0.2.1
+
+### Fixed
+
+- Improve remote-host, container, and headless-bot login diagnostics in `memwal_login` prompts and `url_not_ready` fallbacks, generating environment-aware copy-credentials instructions (`--dev`, `--local`, `--relayer`, `--web-url`) so users do not open unreachable loopback links from another device. (#989)
+- Cold-start `memwal_restore` tool description: raising `limit` only lets restore see more blobs when `source_capped=true` and `limit < 20`; `source_capped=true` with `truncated=false` means blobs past the owner-wide candidate cap are not reachable by retry.
+
 ## 0.2.0
 
 ### Added

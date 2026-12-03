@@ -147,6 +147,28 @@ test("MemWalMock matches production token-budget behavior", async () => {
     });
 });
 
+test("MemWalMock keeps total when maxDistance and maxTokens both trim", async () => {
+    const mock = MemWalMock.create({
+        initialMemories: [
+            { text: "a".repeat(40) },
+            { text: "a".repeat(40) },
+        ],
+    });
+
+    // maxDistance: 0 drops every hit (same as the namespace isolation test).
+    // maxTokens alone would also shrink results; together they must not lower total.
+    const both = await mock.recall({
+        query: "a",
+        limit: 2,
+        maxDistance: 0,
+        maxTokens: 10,
+    });
+    assert.equal(both.results.length, 0);
+    assert.equal(both.total, 2);
+    assert.ok(both.total >= both.results.length);
+    assert.ok("meta" in both);
+});
+
 test("MemWalMock tokenization does not depend on the host locale", async () => {
     const originalLocaleLowerCase = String.prototype.toLocaleLowerCase;
     String.prototype.toLocaleLowerCase = () => {

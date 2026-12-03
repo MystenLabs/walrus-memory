@@ -523,9 +523,10 @@ pub struct Config {
     /// Hosted MCP (`/api/mcp`, `/api/mcp/sse`, `/api/mcp/messages`).
     /// Separate Redis keys from `accounts_rate_limit`.
     pub mcp_rate_limit: McpRateLimitConfig,
-    /// Reverse-proxy hops trusted to append/sanitize X-Forwarded-For. Zero
-    /// ignores caller-supplied XFF and uses the direct peer address.
-    pub trusted_proxy_hops: usize,
+    /// Where the client IP comes from: a trusted edge header
+    /// (`TRUSTED_CLIENT_IP_HEADER`) or X-Forwarded-For hops
+    /// (`TRUSTED_PROXY_HOPS`). The default trusts neither and uses the peer.
+    pub client_ip: crate::client_ip::ClientIpSource,
     /// Allowed CORS origins (comma-separated, e.g. "http://localhost:3000,https://memwal.ai")
     pub allowed_origins: String,
     /// when true, select `PlaintextEngine` instead of
@@ -533,6 +534,7 @@ pub struct Config {
     /// bypassing SEAL + Walrus. **Not for production.** Off by default;
     /// set `BENCHMARK_MODE=true` to enable. Surfaced via `GET /health`.
     pub benchmark_mode: bool,
+    pub marketing_consent: Option<crate::marketing_consent::MarketingConsentConfig>,
     /// Operator write-pause flag from `WRITES_PAUSED`. When true, write
     /// routes reject with HTTP 503 and `/health` reports `writes: "paused"`
     /// while staying HTTP 200. Distinct from sidecar liveness (`write_ready`).
@@ -1090,16 +1092,15 @@ impl Config {
             read_api_rate_limit: ReadApiRateLimitConfig::from_env(),
             accounts_rate_limit: AccountsRateLimitConfig::from_env(),
             mcp_rate_limit: McpRateLimitConfig::from_env(),
-            trusted_proxy_hops: std::env::var("TRUSTED_PROXY_HOPS")
-                .ok()
-                .and_then(|value| value.trim().parse::<usize>().ok())
-                .filter(|hops| *hops <= 32)
-                .unwrap_or(0),
+            client_ip: crate::client_ip::ClientIpSource::from_env(),
             allowed_origins: std::env::var("ALLOWED_ORIGINS")
                 .unwrap_or_default(),
             benchmark_mode: std::env::var("BENCHMARK_MODE")
                 .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
                 .unwrap_or(false),
+            marketing_consent: crate::marketing_consent::MarketingConsentConfig::from_env(
+                env_bool("ENABLE_MARKETING_CONSENT"),
+            ),
             writes_paused: env_bool("WRITES_PAUSED"),
             enable_memory_deletion: env_bool("ENABLE_MEMORY_DELETION"),
             enable_security_delete: env_bool("ENABLE_SECURITY_DELETE"),
@@ -2531,7 +2532,14 @@ pub struct RestoreResponse {
     /// not on-chain `total`, so a fully restored namespace does not loop
     /// (WALM-431 / GH #762). Also true when an inspected page produced only
     /// transients (download/decrypt/embed) so the caller retries (WALM-480).
+    /// Independent of [`Self::source_capped`]: a saturated cap with a non-full
+    /// missing page yields `truncated=false` while `source_capped=true`.
     pub truncated: bool,
+    /// True when the sidecar's owner-wide candidate fetch hit its cap
+    /// (`min(limit * 5, 100)`). Independent of [`Self::truncated`]. When true,
+    /// `total` counts only blobs inside that fetch; blobs past the cap are
+    /// not visible to this restore call.
+    pub source_capped: bool,
 }
 
 /// POST /api/forget — delete the vector index rows for a namespace
@@ -3310,9 +3318,10 @@ mod tests {
             read_api_rate_limit: ReadApiRateLimitConfig::default(),
             accounts_rate_limit: AccountsRateLimitConfig::default(),
             mcp_rate_limit: McpRateLimitConfig::default(),
-            trusted_proxy_hops: 0,
+            client_ip: crate::client_ip::ClientIpSource::default(),
             allowed_origins: String::new(),
             benchmark_mode: false,
+            marketing_consent: None,
             writes_paused: false,
             enable_memory_deletion: false,
             enable_security_delete: false,

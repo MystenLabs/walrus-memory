@@ -68,8 +68,31 @@ async fn constant_time_reject_with_reason(code: &'static str) -> Response {
         .into_response()
 }
 
-fn unsupported_legacy_sdk() -> StatusCode {
-    StatusCode::UPGRADE_REQUIRED
+/// Plain-text body for the legacy-SDK 426. Kept ≤300 chars so modern SDKs
+/// that truncate error bodies still show the upgrade guidance in full.
+pub(crate) fn unsupported_legacy_sdk_message() -> String {
+    format!(
+        "Unsupported Walrus Memory SDK (no x-nonce header). Upgrade to {} >= {} (TypeScript) or {} >= {} (Python). {} is no longer maintained.",
+        crate::compatibility::TYPESCRIPT_SDK_PACKAGE,
+        crate::compatibility::MIN_TYPESCRIPT_SDK_VERSION,
+        crate::compatibility::PYTHON_SDK_PACKAGE,
+        crate::compatibility::MIN_PYTHON_SDK_VERSION,
+        crate::compatibility::LEGACY_TYPESCRIPT_SDK_PACKAGE,
+    )
+}
+
+/// 426 Upgrade Required with a plain-text body naming the maintained SDKs.
+///
+/// No 100 ms timing pad: this gate depends only on whether `x-nonce` is
+/// present, and it runs before any signature or identity work, so the
+/// response reveals nothing about accounts or keys. Missing auth-header
+/// 401s above are already immediate for the same reason.
+fn unsupported_legacy_sdk() -> Response {
+    (
+        StatusCode::UPGRADE_REQUIRED,
+        unsupported_legacy_sdk_message(),
+    )
+        .into_response()
 }
 
 /// Machine-readable 503 from signed HTTP auth / MCP when Sui cannot be
@@ -232,17 +255,14 @@ pub async fn verify_signature(
     // Nonce must be a UUID, checked against Redis to prevent replay attacks.
     // Its TTL is kept strictly greater than the timestamp window (see the SET
     // below) so no replay is possible once the fresh window closes.
-    let nonce = headers
-        .get("x-nonce")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| {
-            tracing::warn!(
-                target: "memwal::deprecation",
-                "request missing x-nonce; rejecting unsupported legacy SDK"
-            );
-            unsupported_legacy_sdk()
-        })?
-        .to_string();
+    let Some(nonce) = headers.get("x-nonce").and_then(|v| v.to_str().ok()) else {
+        tracing::warn!(
+            target: "memwal::deprecation",
+            "request missing x-nonce; rejecting unsupported legacy SDK"
+        );
+        return Ok(unsupported_legacy_sdk());
+    };
+    let nonce = nonce.to_string();
 
     // Validate nonce is UUID format (prevents injection attacks)
     if uuid::Uuid::parse_str(&nonce).is_err() {
@@ -1137,9 +1157,35 @@ mod tests {
         }
     }
 
-    #[test]
-    fn unsupported_legacy_sdk_returns_upgrade_required() {
-        assert_eq!(unsupported_legacy_sdk(), StatusCode::UPGRADE_REQUIRED);
+    #[tokio::test]
+    async fn unsupported_legacy_sdk_names_packages_and_minimums() {
+        use crate::compatibility::{
+            LEGACY_TYPESCRIPT_SDK_PACKAGE, MIN_PYTHON_SDK_VERSION, MIN_TYPESCRIPT_SDK_VERSION,
+            PYTHON_SDK_PACKAGE, TYPESCRIPT_SDK_PACKAGE,
+        };
+
+        let resp = unsupported_legacy_sdk();
+        assert_eq!(resp.status(), StatusCode::UPGRADE_REQUIRED);
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            content_type.starts_with("text/plain"),
+            "expected text/plain, got {content_type}"
+        );
+        assert!(resp.headers().get("x-auth-error").is_none());
+
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert!(body.len() <= 300, "body len {} exceeds 300", body.len());
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(text.contains(MIN_TYPESCRIPT_SDK_VERSION), "{text}");
+        assert!(text.contains(MIN_PYTHON_SDK_VERSION), "{text}");
+        assert!(text.contains(TYPESCRIPT_SDK_PACKAGE), "{text}");
+        assert!(text.contains(PYTHON_SDK_PACKAGE), "{text}");
+        assert!(text.contains(LEGACY_TYPESCRIPT_SDK_PACKAGE), "{text}");
+        assert_eq!(text, unsupported_legacy_sdk_message());
     }
 
     // ── account_id included in signed canonical message ─────────

@@ -142,6 +142,8 @@ const stored = await memwal.waitForRememberJob(accepted.job_id, {
 | `withMemWal` | `@mysten-incubation/memwal/ai` | Vercel AI SDK middleware — auto recall + save around AI conversations |
 | Account utils | `@mysten-incubation/memwal/account` | Account creation, delegate key management |
 
+> **Important**: Never pass client-encrypted ciphertext to the default `MemWal.remember(text)` or `rememberAndWait(text)` methods. The relayer generates vector embeddings from `text` before encrypting it with SEAL; passing ciphertext embeds ciphertext bytes and silently breaks semantic `recall()`. For client-side encryption, use `MemWalManual` (`rememberManual` / `recallManual`, see [Manual mode](https://docs.wal.app/walrus-memory/sdk/usage/memwal-manual)).
+
 ---
 
 ## API Surface
@@ -155,7 +157,7 @@ const stored = await memwal.waitForRememberJob(accepted.job_id, {
 | `recall({ query, limit?, topK?, namespace?, maxDistance?, sort?, scoringWeights? })` *(preferred)* or `recall(query, limit?, namespace?)` | Semantic search for memories | `{ results: [{ blob_id, text, distance }], total }` |
 | `analyze(text, namespace?)` | Extract facts and accept one memory job per fact | `{ job_ids, facts, fact_count, status, owner }` |
 | `analyzeAndWait(text, namespace?, opts?)` | Extract facts and wait for all fact jobs to complete | `{ results, facts, total, succeeded, failed, owner }` |
-| `restore(namespace, limit?)` | Rebuild missing index entries from Walrus | `{ restored, skipped, failed, total, namespace, owner, truncated }` |
+| `restore(namespace, limit?)` | Rebuild missing index entries from Walrus | `{ restored, skipped, failed, total, namespace, owner, truncated, source_capped }` |
 | `health()` | Check relayer health | `{ status, version }` |
 | `getPublicKeyHex()` | Get hex-encoded public key | `string` |
 
@@ -200,7 +202,7 @@ interface RecallMemory {
 
 interface RecallResult {
   results: RecallMemory[];
-  total: number;
+  total: number; // Memories the relayer returned (≤ limit); maxDistance/maxTokens don't lower it
 }
 
 interface RecallOptions {
@@ -287,6 +289,7 @@ interface RestoreResult {
   namespace: string;
   owner: string;
   truncated: boolean;
+  source_capped: boolean;
 }
 
 interface HealthResult {
@@ -377,24 +380,27 @@ Cross-namespace and cross-owner reads are not just filtered out of results — t
 | `restored` | Blobs the relayer just rebuilt this call | Pulled from Walrus → SEAL decrypted → re-embedded → inserted as a new row |
 | `skipped` | On-chain blobs already in the local **success** index | No work needed; relayer left them as-is. Does not include decrypt/UTF-8 failures. |
 | `failed` | Permanent decrypt/UTF-8 failures | On-chain blobs in this page that are negative-cached, plus new permanent failures this call. Older relayers omit the field; SDKs default it to `0`. |
-| `total` | All on-chain blobs the relayer saw for `(owner, namespace)` | Before the limit was applied |
+| `total` | On-chain blobs inside the sidecar fetch for `(owner, namespace)` | Before the restore `limit` was applied; excludes blobs past the owner-wide candidate cap |
 | `namespace` | Echo of the request | |
 | `owner` | Resolved owner address | |
-| `truncated` | Known-retryable-incomplete | `true` is not a hard failure; `false` is not completeness |
+| `truncated` | This call's result is incomplete | Page slice, still-expandable cap, or all-transient page |
+| `source_capped` | Sidecar owner-wide candidate fetch hit its cap | Independent of `truncated`; defaults to `false` on older relayers |
 
-`truncated=true` means this restore is **known-retryable-incomplete**: more missing blobs than `limit` allowed this call to restore, **or** the sidecar's owner-wide candidate fetch hit its cap **and** raising `limit` can still expand that fetch (`limit < 20`). Once the sidecar cap is saturated (`limit >= 20`, cap pinned at 100), truncation follows this call's missing-blob page length, not onchain `total`. A fully restored namespace does not loop. `truncated=false` is **not** proof the sidecar saw every onchain blob; blobs beyond the owner-wide sidecar candidate cap can still be missing. A `sourceCapped` field for that case is planned as a follow-up. Relayers that predate the `truncated` field omit it; SDKs default it to `false`.
+`truncated` is true when this call's result is incomplete: more missing blobs than `limit` allowed this call to restore, or the sidecar's owner-wide candidate fetch hit its cap (`min(limit*5, 100)`) and raising `limit` can still expand that fetch (`limit < 20`). Once the sidecar cap is saturated (`limit >= 20`), truncation follows this call's missing-blob page length, not onchain `total`. `truncated` is also true when the inspected page restored nothing, newly failed nothing, and at least one blob hit a transient download, decrypt or embed error — retry the same `limit`. Any other page outcome leaves `truncated` as the limit and cap rules set it. A mixed page that isn't otherwise truncated returns `truncated=false`, and its transient blobs aren't counted (`restored + skipped + failed < total`). An all-permanent page returns `truncated=false` with its failures in `failed`.
 
-Permanent decrypt or invalid-UTF-8 failures count in `failed`, not `skipped`. Transient download/decrypt/embed errors are still not counted in `restored`, `skipped`, or `failed` and may be retried (`truncated=true` when a page yields only those). `restored + skipped + failed` therefore never exceeds `total`, and falls short of it whenever transient errors leave blobs uncounted.
+`source_capped` is true when the sidecar's owner-wide candidate fetch hit its cap. When `source_capped=true` and `truncated=false`, blobs past the cap were not visible; retrying cannot reach them. Raising `limit` only lets restore see more blobs when `source_capped=true` and `limit < 20`. Relayers that omit either field: SDKs default both to `false`.
+
+Permanent decrypt or invalid-UTF-8 failures count in `failed`, not `skipped`. Transient download/decrypt/embed errors are still not counted in `restored`, `skipped`, or `failed`. `restored + skipped + failed` therefore never exceeds `total`, and falls short of it whenever transient errors leave blobs uncounted.
 
 #### Default and limit
 
 * `limit` defaults to `10` in both TypeScript and Python SDKs and matches the server-side default. The Python SDK historically defaulted to `50`; it is now realigned with the server.
-* `limit` caps the **inspected** blob set, newest-first. It does not cap `restored` independently — if all 10 inspected blobs are already indexed, `restored = 0` and `skipped = 10`.
+* `limit` caps the **inspected** blob set, in unspecified order. It does not cap `restored` independently — if all 10 inspected blobs are already indexed, `restored = 0` and `skipped = 10`.
 * The relayer clamps `limit` to 1–100 (values outside that range are clamped, not rejected).
 
 #### Pagination
 
-**Restore is single-shot — there is no cursor.** To rebuild a namespace larger than your chosen `limit`, call again with a larger `limit`, or delete local rows you want re-imported first. Pagination is on the roadmap; until it lands, treat `restore()` as a "top up to N most recent" operation.
+**Restore is single-shot — there is no cursor.** Call again while `truncated=true` (restored blobs are skipped next time). Raising `limit` only lets restore see more blobs when `source_capped=true` and `limit < 20`. When `source_capped=true` and `truncated=false`, blobs past the owner-wide candidate cap stay out of reach until cursor paging lands.
 
 #### Performance
 

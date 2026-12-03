@@ -1,5 +1,16 @@
 # @mysten-incubation/memwal
 
+## 0.1.15
+
+### Added
+
+- `RestoreResult` includes additive `source_capped` (defaults to `false` when an older relayer omits it). Raising `limit` only lets restore see more blobs when `source_capped` is true and `limit < 20`; when `source_capped` is true and `truncated` is false, blobs past the owner-wide candidate cap are not reachable by retry.
+
+### Fixed
+
+- Bound `SessionKey.create` during SEAL session construction to `preflightTimeoutMs` with classified `MemWalRequestTimeout` (504, phase: `"preflight SessionKey.create"`), applying the deadline per transport candidate so a stalled preferred gRPC client falls back to network-derived GraphQL within the remaining budget while retaining any advertised `suiRpcUrl` JSON-RPC endpoint for explicit `suiTransport: "jsonrpc"`, networks without a public GraphQL host (localnet/devnet), and final fallback after GraphQL. (#1367)
+- Preserve pre-filter `total` in `MemWalMock.recall()` when both `maxDistance` and `maxTokens` trim results, matching live relayer `RecallResult.total` semantics.
+
 ## 0.1.14
 
 ### Added

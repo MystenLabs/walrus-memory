@@ -92,9 +92,9 @@ fn set_forwarded_client_ip(
     headers: &mut reqwest::header::HeaderMap,
     inbound: &HeaderMap,
     peer: SocketAddr,
-    trusted_proxy_hops: usize,
+    client_ip_source: &crate::client_ip::ClientIpSource,
 ) {
-    let client_ip = canonical_client_ip(inbound, peer, trusted_proxy_hops);
+    let client_ip = canonical_client_ip(inbound, peer, client_ip_source);
     if let Ok(v) = reqwest::header::HeaderValue::from_str(&client_ip.to_string()) {
         out_set(headers, "x-forwarded-for", v);
     }
@@ -799,12 +799,7 @@ pub async fn sse_proxy(
     // open until the client itself closes it. `read_timeout` keeps a
     // per-chunk watchdog (heartbeats fire every 3s, so 60s is plenty).
     let mut forwarded = build_forwarded_headers(&headers);
-    set_forwarded_client_ip(
-        &mut forwarded,
-        &headers,
-        peer,
-        state.config.trusted_proxy_hops,
-    );
+    set_forwarded_client_ip(&mut forwarded, &headers, peer, &state.config.client_ip);
     note_connect_attempt(&state, &headers).await;
     let identity = match classify_and_resolve(&state, &headers, ROUTE_SSE).await {
         McpAuthOutcome::Passthrough => {
@@ -925,12 +920,7 @@ pub async fn messages_proxy(
     );
 
     let mut forwarded = build_forwarded_headers(&headers);
-    set_forwarded_client_ip(
-        &mut forwarded,
-        &headers,
-        peer,
-        state.config.trusted_proxy_hops,
-    );
+    set_forwarded_client_ip(&mut forwarded, &headers, peer, &state.config.client_ip);
     note_connect_attempt(&state, &headers).await;
     let identity = match classify_and_resolve(&state, &headers, ROUTE_MESSAGES).await {
         McpAuthOutcome::Passthrough => {
@@ -1065,12 +1055,7 @@ pub async fn streamable_proxy(
         req = req.body(body.to_vec());
     }
     let mut forwarded = build_forwarded_headers(&headers);
-    set_forwarded_client_ip(
-        &mut forwarded,
-        &headers,
-        peer,
-        state.config.trusted_proxy_hops,
-    );
+    set_forwarded_client_ip(&mut forwarded, &headers, peer, &state.config.client_ip);
     note_connect_attempt(&state, &headers).await;
     let identity = match classify_and_resolve(&state, &headers, ROUTE_STREAMABLE).await {
         McpAuthOutcome::Passthrough => {
@@ -1364,7 +1349,12 @@ mod tests {
         let inbound = axum_headers(&[]);
         let peer: SocketAddr = "203.0.113.7:54321".parse().unwrap();
 
-        set_forwarded_client_ip(&mut out, &inbound, peer, 0);
+        set_forwarded_client_ip(
+            &mut out,
+            &inbound,
+            peer,
+            &crate::client_ip::ClientIpSource::with_hops(0),
+        );
 
         assert_eq!(xff(&out).as_deref(), Some("203.0.113.7"));
     }
@@ -1375,7 +1365,12 @@ mod tests {
         let inbound = axum_headers(&[("x-forwarded-for", "198.51.100.4, 10.0.0.1")]);
         let peer: SocketAddr = "127.0.0.1:9000".parse().unwrap();
 
-        set_forwarded_client_ip(&mut out, &inbound, peer, 0);
+        set_forwarded_client_ip(
+            &mut out,
+            &inbound,
+            peer,
+            &crate::client_ip::ClientIpSource::with_hops(0),
+        );
 
         assert_eq!(xff(&out).as_deref(), Some("127.0.0.1"));
     }
@@ -1386,7 +1381,12 @@ mod tests {
         let inbound = axum_headers(&[("x-forwarded-for", "192.0.2.66, 203.0.113.7")]);
         let peer: SocketAddr = "10.0.0.2:1".parse().unwrap();
 
-        set_forwarded_client_ip(&mut out, &inbound, peer, 1);
+        set_forwarded_client_ip(
+            &mut out,
+            &inbound,
+            peer,
+            &crate::client_ip::ClientIpSource::with_hops(1),
+        );
 
         assert_eq!(xff(&out).as_deref(), Some("203.0.113.7"));
     }
@@ -1397,7 +1397,12 @@ mod tests {
         let inbound = axum_headers(&[]);
         let peer: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
 
-        set_forwarded_client_ip(&mut out, &inbound, peer, 0);
+        set_forwarded_client_ip(
+            &mut out,
+            &inbound,
+            peer,
+            &crate::client_ip::ClientIpSource::with_hops(0),
+        );
 
         assert_eq!(xff(&out).as_deref(), Some("2001:db8::1"));
     }
@@ -2082,5 +2087,213 @@ mod tests {
             let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             validate_sep2127_server_card_schema(&json);
         }
+    }
+
+    // ── WALM-609: legacy MCP bearer reuses the shared verify cache ───────
+
+    const MOCK_DELEGATE_OK: u8 = 0;
+    const MOCK_DELEGATE_THROTTLED: u8 = 1;
+    const MOCK_DELEGATE_REMOVED: u8 = 2;
+
+    async fn spawn_mock_delegate_rpc(
+        mode: std::sync::Arc<std::sync::atomic::AtomicU8>,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        package_id: String,
+        owner: String,
+        public_key: [u8; 32],
+    ) -> String {
+        use axum::routing::post;
+        use std::sync::atomic::Ordering;
+
+        let app = axum::Router::new().route(
+            "/",
+            post(move || {
+                let mode = std::sync::Arc::clone(&mode);
+                let calls = std::sync::Arc::clone(&calls);
+                let package_id = package_id.clone();
+                let owner = owner.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    match mode.load(Ordering::SeqCst) {
+                        MOCK_DELEGATE_THROTTLED => (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            axum::Json(serde_json::json!({ "error": "throttled" })),
+                        ),
+                        current => {
+                            let delegate_keys = if current == MOCK_DELEGATE_REMOVED {
+                                serde_json::json!([])
+                            } else {
+                                serde_json::json!([{
+                                    "fields": {
+                                        "public_key": public_key.to_vec(),
+                                        "sui_address": "0x0000000000000000000000000000000000000000000000000000000000000111",
+                                        "label": "cli",
+                                        "created_at": "1700000000000"
+                                    }
+                                }])
+                            };
+                            (
+                                StatusCode::OK,
+                                axum::Json(serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "result": {
+                                        "data": {
+                                            "content": {
+                                                "dataType": "moveObject",
+                                                "type": format!(
+                                                    "{package_id}::account::MemWalAccount"
+                                                ),
+                                                "fields": {
+                                                    "owner": owner,
+                                                    "active": true,
+                                                    "delegate_keys": delegate_keys
+                                                }
+                                            }
+                                        }
+                                    }
+                                })),
+                            )
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    async fn age_delegate_verify_entry(
+        state: &AppState,
+        account_id: &str,
+        pk: &[u8],
+        age: std::time::Duration,
+    ) {
+        let key = (account_id.to_string(), pk.to_vec());
+        let mut entries = state.delegate_verify_cache.entries.write().await;
+        let entry = entries
+            .get_mut(&key)
+            .expect("verify cache must already hold this pair");
+        entry.verified_at = std::time::Instant::now() - age;
+    }
+
+    #[tokio::test]
+    async fn legacy_delegate_bearer_survives_sui_429_inside_verify_window() {
+        use crate::storage::sui::{DELEGATE_VERIFY_CACHE_TTL, DELEGATE_VERIFY_STALE_GRACE};
+        use std::sync::atomic::Ordering;
+
+        let secret = [1u8; 32];
+        let bearer = hex::encode(secret);
+        let pk = public_key_from_delegate_hex(&bearer).expect("secret must yield a public key");
+        let package_id =
+            "0x0000000000000000000000000000000000000000000000000000000000000abc".to_string();
+        let owner =
+            "0x0000000000000000000000000000000000000000000000000000000000000def".to_string();
+        let account_id =
+            "0x0000000000000000000000000000000000000000000000000000000000000999".to_string();
+
+        let mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(MOCK_DELEGATE_OK));
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rpc_url = spawn_mock_delegate_rpc(
+            std::sync::Arc::clone(&mode),
+            std::sync::Arc::clone(&calls),
+            package_id.clone(),
+            owner,
+            pk,
+        )
+        .await;
+
+        let mut config = crate::mcp_rate_limit_tests::rate_limit_test_config();
+        config.sui_rpc_url = rpc_url;
+        config.package_id = package_id;
+        let state = crate::mcp_rate_limit_tests::test_state_with_config(
+            crate::mcp_rate_limit_tests::denying_redis().await,
+            config,
+        )
+        .await;
+
+        let auth_header = format!("Bearer {bearer}");
+        let headers = axum_headers(&[
+            ("authorization", &auth_header),
+            ("x-memwal-account-id", &account_id),
+        ]);
+
+        // 1. Cold miss against a live OK account warms the cache.
+        let outcome = classify_and_resolve(&state, &headers, ROUTE_SSE).await;
+        assert!(
+            matches!(outcome, McpAuthOutcome::Passthrough),
+            "cold verify must pass"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2. Fresh cache hit must not touch Sui, even while the mock 429s.
+        mode.store(MOCK_DELEGATE_THROTTLED, Ordering::SeqCst);
+        let outcome = classify_and_resolve(&state, &headers, ROUTE_SSE).await;
+        assert!(
+            matches!(outcome, McpAuthOutcome::Passthrough),
+            "fresh cache hit must pass without RPC"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 3. Past TTL but inside the stale grace: one 429, then serve stale.
+        age_delegate_verify_entry(
+            &state,
+            &account_id,
+            &pk,
+            DELEGATE_VERIFY_CACHE_TTL + std::time::Duration::from_secs(1),
+        )
+        .await;
+        let outcome = classify_and_resolve(&state, &headers, ROUTE_SSE).await;
+        assert!(
+            matches!(outcome, McpAuthOutcome::Passthrough),
+            "stale grace must keep a registered key working through a 429"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 4. Past TTL + grace: no stale entry left to serve → Unavailable.
+        age_delegate_verify_entry(
+            &state,
+            &account_id,
+            &pk,
+            DELEGATE_VERIFY_CACHE_TTL
+                + DELEGATE_VERIFY_STALE_GRACE
+                + std::time::Duration::from_secs(1),
+        )
+        .await;
+        let outcome = classify_and_resolve(&state, &headers, ROUTE_SSE).await;
+        assert!(
+            matches!(outcome, McpAuthOutcome::Unavailable),
+            "past the grace a 429 must surface as Unavailable"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // 5. Past TTL with a definitive removal → Unauthorized and entry gone.
+        age_delegate_verify_entry(
+            &state,
+            &account_id,
+            &pk,
+            DELEGATE_VERIFY_CACHE_TTL + std::time::Duration::from_secs(1),
+        )
+        .await;
+        mode.store(MOCK_DELEGATE_REMOVED, Ordering::SeqCst);
+        let outcome = classify_and_resolve(&state, &headers, ROUTE_SSE).await;
+        assert!(
+            matches!(outcome, McpAuthOutcome::Unauthorized(_)),
+            "removed key must 401"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert!(
+            !state
+                .delegate_verify_cache
+                .entries
+                .read()
+                .await
+                .contains_key(&(account_id, pk.to_vec())),
+            "definitive removal must evict the verify-cache entry"
+        );
     }
 }
