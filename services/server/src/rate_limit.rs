@@ -1353,7 +1353,7 @@ pub async fn charge_explicit_weight(
 
 /// Resolve the rate-limit client IP. Missing `ConnectInfo` uses `0.0.0.0`
 /// so hops=0 still shares one unknown bucket and hops>0 still read XFF.
-fn rate_limit_peer_addr(
+pub(crate) fn rate_limit_peer_addr(
     request: &Request,
     client_ip_source: &crate::client_ip::ClientIpSource,
 ) -> std::net::IpAddr {
@@ -2375,6 +2375,145 @@ pub async fn check_owner_token_owner_rate_limit(
     Ok(SponsorRlResult::Allowed)
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct VerificationSendLimits {
+    pub resend_secs: u64,
+    pub per_owner_hour: u32,
+    pub per_address_day: u32,
+    pub global_minute: u32,
+}
+
+impl Default for VerificationSendLimits {
+    fn default() -> Self {
+        Self {
+            resend_secs: 60,
+            per_owner_hour: 5,
+            per_address_day: 5,
+            global_minute: 60,
+        }
+    }
+}
+
+impl VerificationSendLimits {
+    pub(crate) fn from_env() -> Self {
+        fn positive(name: &str, default: u32) -> u32 {
+            match std::env::var(name) {
+                Ok(value) => {
+                    let value = value.trim();
+                    if value.is_empty() {
+                        return default;
+                    }
+                    value
+                        .parse()
+                        .ok()
+                        .filter(|value| *value > 0)
+                        .unwrap_or_else(|| panic!("{name} must be a positive integer"))
+                }
+                Err(_) => default,
+            }
+        }
+        let defaults = Self::default();
+        Self {
+            resend_secs: u64::from(positive(
+                "MARKETING_CONSENT_CODE_RESEND_SECS",
+                defaults.resend_secs as u32,
+            )),
+            per_owner_hour: positive(
+                "MARKETING_CONSENT_CODE_SENDS_PER_HOUR",
+                defaults.per_owner_hour,
+            ),
+            per_address_day: positive(
+                "MARKETING_CONSENT_CODE_SENDS_PER_ADDRESS_PER_DAY",
+                defaults.per_address_day,
+            ),
+            global_minute: positive(
+                "MARKETING_CONSENT_CODE_GLOBAL_SENDS_PER_MINUTE",
+                defaults.global_minute,
+            ),
+        }
+    }
+}
+
+const VERIFICATION_WINDOWS_LUA: &str = r#"
+local time = redis.call('TIME')
+local now = time[1] * 1000 + math.floor(time[2] / 1000)
+local retry_ms = 0
+for i, key in ipairs(KEYS) do
+    local window = tonumber(ARGV[2 * i]) * 1000
+    local limit = tonumber(ARGV[2 * i + 1])
+    redis.call('ZREMRANGEBYSCORE', key, '-inf', now - window)
+    local count = redis.call('ZCARD', key)
+    if count >= limit then
+        local release = redis.call('ZRANGE', key, count - limit, count - limit, 'WITHSCORES')
+        retry_ms = math.max(retry_ms, tonumber(release[2]) + window - now)
+    end
+end
+if retry_ms > 0 then return math.ceil(retry_ms / 1000) end
+for i, key in ipairs(KEYS) do
+    redis.call('ZADD', key, now, ARGV[1])
+    redis.call('EXPIRE', key, ARGV[2 * i])
+end
+return 0
+"#;
+
+pub(crate) async fn check_verification_send_limits(
+    redis: &redis::aio::ConnectionManager,
+    limits: &VerificationSendLimits,
+    owner: &str,
+    address_hash: &str,
+) -> Result<u64, redis::RedisError> {
+    // Reserve all four windows together so denied requests cannot spend another bucket.
+    redis::Script::new(VERIFICATION_WINDOWS_LUA)
+        .key(format!("rate:marketing_consent:cooldown:{owner}"))
+        .key(format!("rate:marketing_consent:owner:{owner}"))
+        .key(format!("rate:marketing_consent:address:{address_hash}"))
+        .key("rate:marketing_consent:global")
+        .arg(Uuid::new_v4().to_string())
+        .arg(limits.resend_secs)
+        .arg(1)
+        .arg(3600)
+        .arg(limits.per_owner_hour)
+        .arg(86400)
+        .arg(limits.per_address_day)
+        .arg(60)
+        .arg(limits.global_minute)
+        .invoke_async(&mut redis.clone())
+        .await
+}
+
+pub(crate) async fn check_owner_session_rate_limit(
+    redis: &redis::aio::ConnectionManager,
+    ip: &str,
+) -> Result<u64, redis::RedisError> {
+    redis::Script::new(VERIFICATION_WINDOWS_LUA)
+        .key(format!("rate:owner_session:marketing_consent:{ip}"))
+        .arg(Uuid::new_v4().to_string())
+        .arg(60)
+        .arg(20)
+        .invoke_async(&mut redis.clone())
+        .await
+}
+
+/// Per-owner request budget for verification issue/confirm before heavier work
+/// (Sui RPC or a Postgres transaction) runs.
+pub(crate) async fn check_marketing_consent_route_limit(
+    redis: &redis::aio::ConnectionManager,
+    owner: &str,
+    route: &str,
+) -> Result<u64, redis::RedisError> {
+    let per_minute = match route {
+        "confirm" => 60,
+        _ => 30,
+    };
+    redis::Script::new(VERIFICATION_WINDOWS_LUA)
+        .key(format!("rate:marketing_consent:route:{route}:{owner}"))
+        .arg(Uuid::new_v4().to_string())
+        .arg(60)
+        .arg(per_minute)
+        .invoke_async(&mut redis.clone())
+        .await
+}
+
 // ============================================================
 // Unit Tests
 // ============================================================
@@ -2550,6 +2689,124 @@ mod tests {
             rate_limit_peer_addr(&malformed, &crate::client_ip::ClientIpSource::with_hops(1)),
             "0.0.0.0".parse::<std::net::IpAddr>().unwrap()
         );
+    }
+
+    #[test]
+    fn verification_send_limits_from_env_trims_and_treats_empty_as_unset() {
+        std::env::set_var("MARKETING_CONSENT_CODE_RESEND_SECS", "  ");
+        std::env::set_var("MARKETING_CONSENT_CODE_SENDS_PER_HOUR", " 7 ");
+        std::env::remove_var("MARKETING_CONSENT_CODE_SENDS_PER_ADDRESS_PER_DAY");
+        std::env::remove_var("MARKETING_CONSENT_CODE_GLOBAL_SENDS_PER_MINUTE");
+        let limits = VerificationSendLimits::from_env();
+        assert_eq!(
+            limits.resend_secs,
+            VerificationSendLimits::default().resend_secs
+        );
+        assert_eq!(limits.per_owner_hour, 7);
+        assert_eq!(
+            limits.per_address_day,
+            VerificationSendLimits::default().per_address_day
+        );
+        assert_eq!(
+            limits.global_minute,
+            VerificationSendLimits::default().global_minute
+        );
+        std::env::remove_var("MARKETING_CONSENT_CODE_RESEND_SECS");
+        std::env::remove_var("MARKETING_CONSENT_CODE_SENDS_PER_HOUR");
+    }
+
+    #[tokio::test]
+    async fn verification_windows_lua_covers_all_four_send_buckets() {
+        let Ok(redis_url) = std::env::var("TEST_REDIS_URL").or_else(|_| std::env::var("REDIS_URL"))
+        else {
+            eprintln!("skipping verification windows lua test: REDIS_URL unset");
+            return;
+        };
+        assert!(matches!(
+            url::Url::parse(&redis_url).ok().and_then(|url| url.host_str().map(str::to_owned)),
+            Some(host) if matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+        ));
+        let redis = redis::Client::open(redis_url)
+            .unwrap()
+            .get_connection_manager()
+            .await
+            .unwrap();
+        let run = Uuid::new_v4().as_simple().to_string();
+        let owner = format!("0xtest-rl-{run}");
+        let address_hash = format!("test-address-{run}");
+        let limits = VerificationSendLimits {
+            // 1s cooldown so we can spend the owner/address budgets in-process.
+            resend_secs: 1,
+            per_owner_hour: 2,
+            per_address_day: 2,
+            // Keep well above shared CI traffic on the process-wide global key.
+            global_minute: 10_000,
+        };
+        let cooldown = format!("rate:marketing_consent:cooldown:{owner}");
+        let owner_key = format!("rate:marketing_consent:owner:{owner}");
+        let address_key = format!("rate:marketing_consent:address:{address_hash}");
+        let request_key = format!("rate:marketing_consent:route:request:{owner}");
+        let confirm_key = format!("rate:marketing_consent:route:confirm:{owner}");
+        let _: () = redis::cmd("DEL")
+            .arg(&cooldown)
+            .arg(&owner_key)
+            .arg(&address_key)
+            .arg(&request_key)
+            .arg(&confirm_key)
+            .query_async(&mut redis.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            check_verification_send_limits(&redis, &limits, &owner, &address_hash)
+                .await
+                .unwrap(),
+            0
+        );
+        // Cooldown bucket (limit 1) must deny a back-to-back resend.
+        let cooldown_retry =
+            check_verification_send_limits(&redis, &limits, &owner, &address_hash)
+                .await
+                .unwrap();
+        assert!(
+            cooldown_retry > 0,
+            "resend cooldown must deny the second send"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert_eq!(
+            check_verification_send_limits(&redis, &limits, &owner, &address_hash)
+                .await
+                .unwrap(),
+            0,
+            "second send after cooldown window"
+        );
+        let retry = check_verification_send_limits(&redis, &limits, &owner, &address_hash)
+            .await
+            .unwrap();
+        assert!(
+            retry > 0,
+            "owner/address buckets must deny once their limit is spent"
+        );
+        assert_eq!(
+            check_marketing_consent_route_limit(&redis, &owner, "request")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            check_marketing_consent_route_limit(&redis, &owner, "confirm")
+                .await
+                .unwrap(),
+            0
+        );
+        let _: () = redis::cmd("DEL")
+            .arg(&cooldown)
+            .arg(&owner_key)
+            .arg(&address_key)
+            .arg(&request_key)
+            .arg(&confirm_key)
+            .query_async(&mut redis.clone())
+            .await
+            .unwrap();
     }
 
     // ---- Read API rate limit config + response shape ----
