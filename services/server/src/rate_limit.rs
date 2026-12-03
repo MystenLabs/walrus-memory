@@ -2735,7 +2735,8 @@ mod tests {
         let owner = format!("0xtest-rl-{run}");
         let address_hash = format!("test-address-{run}");
         let limits = VerificationSendLimits {
-            resend_secs: 60,
+            // 1s cooldown so we can spend the owner/address budgets in-process.
+            resend_secs: 1,
             per_owner_hour: 2,
             per_address_day: 2,
             // Keep well above shared CI traffic on the process-wide global key.
@@ -2761,16 +2762,30 @@ mod tests {
                 .unwrap(),
             0
         );
+        // Cooldown bucket (limit 1) must deny a back-to-back resend.
+        let cooldown_retry =
+            check_verification_send_limits(&redis, &limits, &owner, &address_hash)
+                .await
+                .unwrap();
+        assert!(
+            cooldown_retry > 0,
+            "resend cooldown must deny the second send"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         assert_eq!(
             check_verification_send_limits(&redis, &limits, &owner, &address_hash)
                 .await
                 .unwrap(),
-            0
+            0,
+            "second send after cooldown window"
         );
         let retry = check_verification_send_limits(&redis, &limits, &owner, &address_hash)
             .await
             .unwrap();
-        assert!(retry > 0, "owner/address buckets must deny the third send");
+        assert!(
+            retry > 0,
+            "owner/address buckets must deny once their limit is spent"
+        );
         assert_eq!(
             check_marketing_consent_route_limit(&redis, &owner, "request")
                 .await
