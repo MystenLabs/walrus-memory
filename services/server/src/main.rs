@@ -2032,11 +2032,19 @@ async fn balance_monitor_task(state: Arc<AppState>, interval_secs: u64) {
                                 // its relay-tip SUI from address balances. Coin
                                 // object balances cannot prevent those writes
                                 // from failing, so alert on the spendable values.
-                                match wallet
+                                let wal_balance = wallet
                                     .get("walAddressBalanceFrost")
                                     .and_then(|value| value.as_str())
-                                    .and_then(|value| value.parse::<u64>().ok())
-                                {
+                                    .and_then(|value| value.parse::<u64>().ok());
+                                if let Some(wal_balance) = wal_balance {
+                                    observability::record_wallet_balance(
+                                        "uploader",
+                                        address,
+                                        "wal",
+                                        wal_balance,
+                                    );
+                                }
+                                match wal_balance {
                                     Some(wal_balance)
                                         if wal_balance
                                             < state.config.wallet_balance_low_threshold_wal =>
@@ -2080,11 +2088,19 @@ async fn balance_monitor_task(state: Arc<AppState>, interval_secs: u64) {
                                     ),
                                 }
 
-                                match wallet
+                                let sui_balance = wallet
                                     .get("suiAddressBalanceMist")
                                     .and_then(|value| value.as_str())
-                                    .and_then(|value| value.parse::<u64>().ok())
-                                {
+                                    .and_then(|value| value.parse::<u64>().ok());
+                                if let Some(sui_balance) = sui_balance {
+                                    observability::record_wallet_balance(
+                                        "uploader",
+                                        address,
+                                        "sui",
+                                        sui_balance,
+                                    );
+                                }
+                                match sui_balance {
                                     Some(sui_balance)
                                         if sui_balance
                                             < state.config.wallet_balance_low_threshold_sui =>
@@ -2128,6 +2144,7 @@ async fn balance_monitor_task(state: Arc<AppState>, interval_secs: u64) {
                                     ),
                                 }
                             }
+                            observability::record_balance_monitor_success();
                         } else {
                             tracing::warn!(
                                 "balance_monitor: sidecar wallet metrics missing perWallet"
@@ -2166,6 +2183,12 @@ async fn balance_monitor_task(state: Arc<AppState>, interval_secs: u64) {
                     if let Some(sui_client) = &state.security_delete_background_sui {
                         match sui_client.address_balance(&sponsor_address).await {
                             Ok(sponsor_balance) => {
+                                observability::record_wallet_balance(
+                                    "sponsor",
+                                    &sponsor_address,
+                                    "sui",
+                                    sponsor_balance,
+                                );
                                 sponsor_sui_mist = i64::try_from(sponsor_balance).ok();
                                 if sponsor_sui_mist.is_none() {
                                     tracing::warn!(

@@ -417,6 +417,11 @@ async fn finish_metadata_attempt_error(
     if transitioned_upload || transitioned_uploaded {
         maybe_refund_wallet_job_rate_limit(state, &err, rate_limit_charge).await;
     }
+    crate::observability::record_wallet_job_failure(
+        "set_metadata",
+        err.kind(),
+        !err.aborts_retries(),
+    );
     tracing::error!(
         "[wallet-job:set-metadata] job_id={} {} classification={} retryable={}",
         remember_job_id.unwrap_or("-"),
@@ -2028,6 +2033,11 @@ async fn insert_vector_and_mark_remember_done(
         if transitioned_upload || transitioned_uploaded {
             maybe_refund_wallet_job_rate_limit(state, &classified, rate_limit_charge).await;
         }
+        crate::observability::record_wallet_job_failure(
+            "upload",
+            classified.kind(),
+            !classified.aborts_retries(),
+        );
         tracing::error!(
             "[wallet-job:upload] job_id={} {} classification={} retryable={}",
             remember_job_id.unwrap_or("-"),
@@ -3551,6 +3561,11 @@ async fn execute_upload_and_transfer_locked(
                     maybe_refund_wallet_job_rate_limit(state, &err, rate_limit_charge.as_ref())
                         .await;
                 }
+                crate::observability::record_wallet_job_failure(
+                    "upload",
+                    err.kind(),
+                    !err.aborts_retries(),
+                );
                 tracing::error!(
                     "[wallet-job:upload] job_id={} {} classification={} retryable={}",
                     jid,
@@ -3824,6 +3839,11 @@ async fn execute_upload_and_transfer_locked(
                 maybe_refund_wallet_job_rate_limit(state, &classified, rate_limit_charge.as_ref())
                     .await;
             }
+            crate::observability::record_wallet_job_failure(
+                "upload",
+                classified.kind(),
+                !classified.aborts_retries(),
+            );
             tracing::error!(
                 "[wallet-job:upload] job_id={} {} classification={} retryable={}",
                 remember_job_id.as_deref().unwrap_or("-"),

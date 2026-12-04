@@ -16,8 +16,8 @@ use opentelemetry_sdk::{
     Resource,
 };
 use prometheus::{
-    Encoder, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
-    IntGaugeVec,
+    Encoder, Gauge, GaugeVec, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec,
+    IntGauge, IntGaugeVec,
 };
 use std::collections::HashMap;
 use std::future::Future;
@@ -242,6 +242,34 @@ static SIDECAR_FAILURES_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
         &["operation", "reason"]
     )
     .expect("register memwal_sidecar_failures_total")
+});
+
+static WALLET_JOB_FAILURES_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    prometheus::register_int_counter_vec!(
+        "memwal_wallet_job_failures_total",
+        "Failed wallet job attempts by operation and error classification. \
+         retryable=\"false\" means the job was aborted on this attempt.",
+        &["operation", "classification", "retryable"]
+    )
+    .expect("register memwal_wallet_job_failures_total")
+});
+
+static WALLET_BALANCE: LazyLock<GaugeVec> = LazyLock::new(|| {
+    prometheus::register_gauge_vec!(
+        "memwal_wallet_balance",
+        "Spendable wallet balance in whole SUI or WAL, as last read by the balance monitor.",
+        &["role", "address", "coin"]
+    )
+    .expect("register memwal_wallet_balance")
+});
+
+static BALANCE_MONITOR_LAST_SUCCESS: LazyLock<Gauge> = LazyLock::new(|| {
+    prometheus::register_gauge!(
+        "memwal_balance_monitor_last_success_timestamp_seconds",
+        "Unix time the balance monitor last read the uploader wallet balances. \
+         A stale value means the balance gauges are stale too."
+    )
+    .expect("register memwal_balance_monitor_last_success_timestamp_seconds")
 });
 
 static MARKETING_CONSENT_ERASURES_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
@@ -850,6 +878,40 @@ pub fn record_sidecar_failure(operation: &'static str, reason: &'static str) {
         .inc();
 }
 
+pub fn record_wallet_job_failure(
+    operation: &'static str,
+    classification: &'static str,
+    retryable: bool,
+) {
+    WALLET_JOB_FAILURES_TOTAL
+        .with_label_values(&[
+            operation,
+            classification,
+            if retryable { "true" } else { "false" },
+        ])
+        .inc();
+}
+
+/// SUI and WAL both have 9 decimals, so `base_units` is MIST or FROST.
+pub fn record_wallet_balance(
+    role: &'static str,
+    address: &str,
+    coin: &'static str,
+    base_units: u64,
+) {
+    WALLET_BALANCE
+        .with_label_values(&[role, address, coin])
+        .set(base_units as f64 / 1e9);
+}
+
+pub fn record_balance_monitor_success() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs_f64())
+        .unwrap_or_default();
+    BALANCE_MONITOR_LAST_SUCCESS.set(now);
+}
+
 pub fn observe_db(operation: &'static str, status: &'static str, elapsed: Duration) {
     DB_QUERY_DURATION_SECONDS
         .with_label_values(&[operation, status])
@@ -1004,6 +1066,30 @@ mod tests {
             headers.get("x-scope-orgid").map(String::as_str),
             Some("memwal")
         );
+    }
+
+    #[test]
+    fn wallet_balance_gauge_is_in_whole_tokens() {
+        super::record_wallet_balance("uploader", "0xbalance-gauge-probe", "sui", 1_500_000_000);
+
+        let value = super::WALLET_BALANCE
+            .with_label_values(&["uploader", "0xbalance-gauge-probe", "sui"])
+            .get();
+        assert_eq!(value, 1.5);
+    }
+
+    #[test]
+    fn wallet_job_failures_split_retryable_from_aborted() {
+        let aborted = super::WALLET_JOB_FAILURES_TOTAL.with_label_values(&[
+            "upload",
+            "gas_pool_exhausted",
+            "false",
+        ]);
+        let before = aborted.get();
+
+        super::record_wallet_job_failure("upload", "gas_pool_exhausted", false);
+
+        assert_eq!(aborted.get(), before + 1);
     }
 
     #[test]
