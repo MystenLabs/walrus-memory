@@ -221,7 +221,7 @@ The relayer requires PostgreSQL with the `pgvector` extension. The relayer runs 
 - `vector_entries`: 1536-dimensional embeddings with HNSW index for cosine similarity search.
 - `delegate_key_cache`: Auth optimization (delegate key to account mapping).
 - `accounts`: The indexer populates this table (account to owner mapping).
-- `indexer_state`: Indexer cursor tracking.
+- `watermarks`: The indexer's position (created by the indexer's framework).
 
 See [Database Sync](/indexer/database-sync) for the full schema.
 

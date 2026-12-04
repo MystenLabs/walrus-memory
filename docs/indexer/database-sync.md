@@ -31,7 +31,8 @@ questions:
 answer: >-
   The indexer syncs account data into PostgreSQL so the relayer can resolve ownership
   without hitting the blockchain. Key tables include vector_entries (stores embeddings
-  linked to encrypted Walrus blobs), delegate_key_cache, accounts, and indexer_state.
+  linked to encrypted Walrus blobs), delegate_key_cache, accounts, and the indexer's
+  watermarks.
   Recall queries use pgvector's HNSW cosine distance index for fast similarity search.
 ---
 
@@ -85,19 +86,24 @@ Populated by the indexer — maps owner addresses to their MemWalAccount object 
 | `owner` | `TEXT` (unique) | Owner's Sui address |
 | `created_at` | `TIMESTAMPTZ` | When this row was indexed |
 
-### `indexer_state`
+### `watermarks`
 
-Tracks the indexer's cursor position so it can resume from where it left off after restarts.
+Owned by `sui-indexer-alt-framework`, which creates it with its own migrations (tracked in `__diesel_schema_migrations`). One row per pipeline; the indexer's is `accounts_v1`.
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `key` | `TEXT` (PK) | State key (e.g., `"event_cursor"`) |
-| `value` | `TEXT` | JSON-serialized cursor (`txDigest` + `eventSeq`) |
+| `pipeline` | `TEXT` (PK) | Pipeline name (`accounts_v1`) |
+| `checkpoint_hi_inclusive` | `BIGINT` | Highest checkpoint whose rows are all committed. The indexer resumes at the next one |
+| `epoch_hi_inclusive`, `tx_hi`, `timestamp_ms_hi_inclusive` | `BIGINT` | The same bound as an epoch, transaction count and timestamp |
+| `reader_lo`, `pruner_hi`, `pruner_timestamp` | | Pruning state; unused, the indexer does not prune |
+| `chain_id` | `BYTEA` | Chain the watermark belongs to |
+
+The relayer's first migration also creates an `indexer_state` table. It belongs to the earlier event-polling indexer and nothing reads or writes it now.
 
 ## How It Helps
 
 - **Constant-time account lookup** — the relayer checks `delegate_key_cache` and `accounts` instead of scanning the onchain registry
-- **Resumable event polling** — the indexer stores its cursor in `indexer_state`, so it picks up where it left off after restarts without re-processing old events
+- **Resumable ingestion** — the indexer keeps its position in `watermarks`, in the same database, so it picks up where it left off after a restart or a database restore (see [Restarts and Restores](/indexer/purpose#restarts-and-restores))
 - **Reactive cleanup** — when Walrus returns 404 for an expired blob during recall, the relayer deletes the corresponding `vector_entries` rows automatically
 
 ## Similarity Search
