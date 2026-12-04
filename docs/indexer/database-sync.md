@@ -88,11 +88,11 @@ Populated by the indexer — maps owner addresses to their MemWalAccount object 
 
 ### `watermarks`
 
-Owned by `sui-indexer-alt-framework`, which creates it with its own migrations (tracked in `__diesel_schema_migrations`). One row per pipeline; the indexer's is `accounts_v1`.
+Owned by `sui-indexer-alt-framework`, which creates it with its own migrations (tracked in `__diesel_schema_migrations`). One row per pipeline; the indexer has two, `accounts_v1` and `account_owner_deactivations_v1`.
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `pipeline` | `TEXT` (PK) | Pipeline name (`accounts_v1`) |
+| `pipeline` | `TEXT` (PK) | Pipeline name (`accounts_v1` or `account_owner_deactivations_v1`) |
 | `checkpoint_hi_inclusive` | `BIGINT` | Highest checkpoint whose rows are all committed. The indexer resumes at the next one |
 | `epoch_hi_inclusive`, `tx_hi`, `timestamp_ms_hi_inclusive` | `BIGINT` | The same bound as an epoch, transaction count and timestamp |
 | `reader_lo`, `pruner_hi`, `pruner_timestamp` | | Pruning state; unused, the indexer does not prune |

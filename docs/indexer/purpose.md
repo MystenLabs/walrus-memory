@@ -46,9 +46,10 @@ The indexer is a standalone Rust service (`services/indexer`) built on `sui-inde
 
 1. Connects to the same PostgreSQL database as the relayer
 2. Reads whole checkpoints from a checkpoint store (`https://checkpoints.<network>.sui.io`), not the fullnode event API
-3. Filters for `AccountCreated` events from the Walrus Memory package
-4. Inserts `account_id → owner` mappings into the `accounts` table (pipeline `accounts_v1`)
-5. Records the last fully committed checkpoint in the `watermarks` table, so it resumes after restarts
+3. Runs two pipelines over the Walrus Memory package:
+   - `accounts_v1` inserts `account_id → owner` mappings from `AccountCreated` events into the `accounts` table
+   - `account_owner_deactivations_v1` records owner deactivations in the `account_owner_deactivations` table
+4. Records each pipeline's last fully committed checkpoint in the `watermarks` table, so it resumes after restarts
 
 ## Auth Resolution Flow
 
@@ -70,36 +71,36 @@ The indexer reads these environment variables:
 | `MEMWAL_PACKAGE_ID` | Yes | — | Walrus Memory contract package ID to filter events |
 | `RUST_LOG` | No | — | Log filter, for example `info` |
 
-And these command-line flags (the Docker image fills the first two from `INDEXER_REMOTE_STORE_URL` and `INDEXER_FIRST_CHECKPOINT`):
+And these command-line flags (the Docker image fills the first three from `INDEXER_REMOTE_STORE_URL`, `INDEXER_FIRST_CHECKPOINT` and `INDEXER_DB_POOL_SIZE`):
 
 | Flag | Description |
 |------|-------------|
 | `--remote-store-url` | Checkpoint store for the network, for example `https://checkpoints.mainnet.sui.io` |
-| `--first-checkpoint` | Where to start on a database with no watermark. Pick a checkpoint before the package was published |
-| `--db-connection-pool-size` | Maximum database connections (default `100`). Lower it when the database is shared |
+| `--first-checkpoint` | Where a pipeline starts when it has no watermark row. Pick a checkpoint before the package was published |
+| `--db-connection-pool-size` | Maximum database connections. The image sets `10` (`INDEXER_DB_POOL_SIZE`), which is what production uses on the database it shares with the relayer. Without the flag the framework opens up to `100` |
 | `--metrics-address` | Prometheus metrics listener (default `0.0.0.0:9184`) |
 
 ## Running
 
 ```bash
 cd services/indexer
-cargo run -- --remote-store-url https://checkpoints.testnet.sui.io --first-checkpoint 360074900
+cargo run -- --remote-store-url https://checkpoints.testnet.sui.io --first-checkpoint 360074900 --db-connection-pool-size 10
 ```
 
 Run exactly one indexer per database. Two would commit the same checkpoints and race on the watermark.
 
 ## Restarts and Restores
 
-The framework keeps one row per pipeline in `watermarks`. `checkpoint_hi_inclusive` is the highest checkpoint whose rows are all committed.
+The framework keeps one row per pipeline in `watermarks`: `accounts_v1` and `account_owner_deactivations_v1`. `checkpoint_hi_inclusive` is the highest checkpoint whose rows are all committed. Each pipeline moves on its own, so the two rows can differ.
 
-On startup:
+On startup, for each pipeline:
 
-- **No `accounts_v1` row**: the indexer starts at `--first-checkpoint` and creates the row.
-- **Row present**: the indexer starts at `checkpoint_hi_inclusive + 1` and ignores `--first-checkpoint`.
+- **No row**: the pipeline starts at `--first-checkpoint` and creates its row. This also applies to a pipeline added later to an existing database, for example a dump taken before `account_owner_deactivations_v1` existed.
+- **Row present**: the pipeline starts at `checkpoint_hi_inclusive + 1` and ignores `--first-checkpoint`.
 
-`watermarks` lives in the same database as `accounts`, so a whole-database `pg_dump` carries the indexer's position with its rows. After `pg_restore` into a new database, start the indexer against it and it continues from the dump's watermark. There is no gap: every checkpoint after the watermark is fetched again from the store.
+`watermarks` lives in the same database as the pipelines' tables, so a whole-database `pg_dump` carries the indexer's position with its rows. After `pg_restore` into a new database, start the indexer against it and each pipeline catches up from its dump watermark + 1. There is no gap, and history before the watermark is not read again.
 
-Rows can be ahead of the watermark, because concurrent commits land before the watermark moves. Those checkpoints are processed again after a restart or restore. That does not duplicate accounts: `account_id` is the primary key, `owner` is unique, and the commit is an upsert on `owner`.
+Rows can be ahead of the watermark, because concurrent commits land before the watermark moves. Only those checkpoints are processed a second time after a restart or restore, and that does not duplicate rows. In `accounts`, `account_id` is the primary key, `owner` is unique, and the commit is an upsert on `owner`. In `account_owner_deactivations`, the commit is an upsert on `(package_id, account_id)` that keeps the higher `account_version`.
 
 Restore into an empty database, with the indexer stopped. An indexer started first on the new database writes its own watermark and rows, which the restore then collides with.
 

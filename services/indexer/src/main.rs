@@ -5,9 +5,10 @@
 //! Ingestion source + checkpoint range come from CLI flags (`--remote-store-url`,
 //! `--first-checkpoint`); package id + DATABASE_URL come from the environment.
 //!
-//! `--first-checkpoint` only seeds a database with no `accounts_v1` watermark. Once
-//! the row exists in `watermarks` (same database, so a dump carries it), the indexer
-//! resumes at its `checkpoint_hi_inclusive + 1` and ignores the flag.
+//! `--first-checkpoint` only seeds a pipeline with no row in `watermarks`
+//! (`accounts_v1`, `account_owner_deactivations_v1`). Once a pipeline's row exists
+//! (same database, so a dump carries it), that pipeline resumes at its
+//! `checkpoint_hi_inclusive + 1` and ignores the flag.
 use clap::Parser;
 use diesel_migrations::{embed_migrations, EmbeddedMigrations};
 use move_core_types::account_address::AccountAddress;
@@ -24,8 +25,9 @@ use handler::AccountPipeline;
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
 /// The framework's cluster flags plus its database flags, which `Args` leaves out.
-/// `--db-connection-pool-size` (default 100) keeps the indexer inside the
-/// connection budget it shares with the relayer.
+/// The framework's default pool is 100 connections; deployments sharing the
+/// relayer's database pass a smaller `--db-connection-pool-size` (the image's
+/// `INDEXER_DB_POOL_SIZE`, 10).
 #[derive(Parser)]
 struct Cli {
     #[clap(flatten)]
