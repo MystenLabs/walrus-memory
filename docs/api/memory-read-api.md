@@ -216,10 +216,16 @@ Hard deletes write a row to `memory_tombstones` and remove the live
 `vector_entries` row in one statement. Incremental `/namespaces` computes the
 watermark as GREATEST(live MAX(updated_at), tombstone MAX(deleted_at)), so a
 namespace whose last memory was deleted still resurfaces with a smaller
-`memory_count`. Incremental `/memories` never puts tombstones in `memories[]`.
+`memory_count`. Both paginated endpoints also pair each cursor with the
+database MVCC snapshot captured on that read: if an overlapping write or delete
+transaction commits after a poll with a timestamp behind the cursor watermark,
+`/namespaces` resurfaces that namespace automatically on the next poll without
+moving the cursor backwards, and `/memories` returns `must_resync: true` so the
+client restarts from a fresh walk instead of permanently skipping the row.
+Incremental `/memories` never puts tombstones in `memories[]`.
 They arrive in the additive `deleted` array (`memory_id`, `namespace_id`,
 `deleted_at`). Old Console clients ignore that key. Tombstones are kept for
-30 days; a cursor older than that returns `must_resync: true`.
+30 days; a cursor older than that also returns `must_resync: true`.
 `snapshot_version` stays 2.
 
 Response:

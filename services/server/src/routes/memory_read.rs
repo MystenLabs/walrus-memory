@@ -88,6 +88,100 @@ pub const SNAPSHOT_VERSION: u32 = 2;
 
 const DEFAULT_NAMESPACES_LIMIT: i64 = 100;
 const MAX_NAMESPACES_LIMIT: i64 = 500;
+/// Upper bound on serialized `pg_snapshot` length (`xmin:xmax:xips`). Generous
+/// enough for thousands of concurrent in-flight transactions while rejecting
+/// arbitrarily large crafted cursor payloads before handing them to Postgres.
+const MAX_PG_SNAPSHOT_LEN: usize = 65_536;
+/// PostgreSQL `FirstNormalTransactionId` (`3`). Normal snapshots never have an
+/// `xmin` below this value.
+const FIRST_NORMAL_XID: u64 = 3;
+
+/// Strictly validates a PostgreSQL `pg_snapshot` text representation
+/// (`xmin:xmax:xip1,xip2,...`) and returns `(xmin, xmax)`.
+///
+/// Mirrors PostgreSQL's `pg_snapshot_in` rules so malformed cursor payloads
+/// fail with `400 Bad Request` during cursor decoding instead of surfacing as
+/// `500 Internal Server Error` (`22P02`) inside a query.
+fn parse_pg_snapshot_bounds(raw: &str) -> Result<(u64, u64), AppError> {
+    let invalid = || AppError::BadRequest("invalid cursor".to_string());
+    if raw.is_empty() || raw.len() > MAX_PG_SNAPSHOT_LEN {
+        return Err(invalid());
+    }
+    let parse_u64 = |part: &str| -> Option<u64> {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u64>().ok()
+    };
+
+    let mut parts = raw.split(':');
+    let xmin_s = parts.next().ok_or_else(invalid)?;
+    let xmax_s = parts.next().ok_or_else(invalid)?;
+    let xips_s = parts.next().ok_or_else(invalid)?;
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+
+    let xmin = parse_u64(xmin_s).ok_or_else(invalid)?;
+    let xmax = parse_u64(xmax_s).ok_or_else(invalid)?;
+    // PostgreSQL's `pg_snapshot_in` (`parse_snapshot`) requires both `xmin` and
+    // `xmax` to have a valid non-zero low-32-bit TransactionId (rejecting any
+    // non-zero multiple of 2^32 with SQLSTATE 22P02). Real FullTransactionIds
+    // also never carry a zero low-32-bit XID in `xip`.
+    if xmin < FIRST_NORMAL_XID || xmax < xmin || (xmin as u32) == 0 || (xmax as u32) == 0 {
+        return Err(invalid());
+    }
+
+    if !xips_s.is_empty() {
+        let mut prev: Option<u64> = None;
+        for part in xips_s.split(',') {
+            let xip = parse_u64(part).ok_or_else(invalid)?;
+            if xip < xmin || xip >= xmax || (xip as u32) == 0 {
+                return Err(invalid());
+            }
+            if let Some(p) = prev {
+                if xip <= p {
+                    return Err(invalid());
+                }
+            }
+            prev = Some(xip);
+        }
+    }
+
+    Ok((xmin, xmax))
+}
+
+/// Opens a `REPEATABLE READ READ ONLY` transaction and reads `(NOW(),
+/// pg_current_snapshot())` as the first statement so every query in the
+/// transaction observes one consistent MVCC snapshot and Postgres clock.
+async fn begin_repeatable_read_snapshot(
+    pool: &PgPool,
+) -> Result<
+    (
+        sqlx::Transaction<'_, sqlx::Postgres>,
+        chrono::DateTime<chrono::Utc>,
+        String,
+        u64,
+    ),
+    AppError,
+> {
+    let mut tx = pool.begin().await.map_err(|e| {
+        AppError::Internal(format!("Failed to begin read snapshot transaction: {}", e))
+    })?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to set read snapshot isolation: {}", e)))?;
+    let (db_now, current_pg_snapshot): (chrono::DateTime<chrono::Utc>, String) =
+        sqlx::query_as("SELECT NOW(), pg_current_snapshot()::text")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| AppError::Internal(format!("Failed to capture read snapshot: {}", e)))?;
+    let (_, current_xmax) = parse_pg_snapshot_bounds(&current_pg_snapshot).map_err(|_| {
+        AppError::Internal("Unexpected pg_current_snapshot format from database".to_string())
+    })?;
+    Ok((tx, db_now, current_pg_snapshot, current_xmax))
+}
 
 /// Keyset watermark over the namespace rollup, mirroring `MemoriesCursor`'s
 /// `(updated_at, id)` shape with the rollup's `(MAX(updated_at), namespace)`.
@@ -133,6 +227,24 @@ struct NamespacesCursor {
     namespace: String,
     #[serde(default)]
     snapshot_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// PostgreSQL `pg_snapshot` captured on page 1 of the walk that minted
+    /// this cursor. On the next incremental poll, any namespace touched by a
+    /// transaction not visible in this snapshot is resurfaced even if its
+    /// timestamp sorts behind the watermark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pg_snapshot: Option<String>,
+    /// Pre-poll watermark anchored across continuation pages of a multi-page
+    /// incremental poll while emitted late-committing namespaces still sort
+    /// behind that floor, ensuring the terminal cursor never regresses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    walk_floor_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    walk_floor_namespace: Option<String>,
+    /// Prior walk's `pg_snapshot`, threaded across continuation pages of a
+    /// multi-page incremental poll so multiple late-committing namespaces
+    /// paginate without skips or loops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    late_commit_snapshot: Option<String>,
 }
 
 /// `snapshot_at: None` resets the walk boundary — pass `None` when encoding
@@ -145,15 +257,35 @@ struct NamespacesCursor {
 /// `Some(snapshot_at)` here would silently freeze incremental sync after the
 /// first full walk (a row updated after that walk's snapshot would then
 /// never pass `updated_at <= snapshot_at` on any later poll).
+#[cfg(test)]
 fn encode_namespaces_cursor(
     updated_at: chrono::DateTime<chrono::Utc>,
     namespace: &str,
     snapshot_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> String {
+    encode_namespaces_cursor_ex(updated_at, namespace, snapshot_at, None, None, None)
+}
+
+fn encode_namespaces_cursor_ex(
+    updated_at: chrono::DateTime<chrono::Utc>,
+    namespace: &str,
+    snapshot_at: Option<chrono::DateTime<chrono::Utc>>,
+    pg_snapshot: Option<String>,
+    walk_floor: Option<(chrono::DateTime<chrono::Utc>, String)>,
+    late_commit_snapshot: Option<String>,
+) -> String {
+    let (walk_floor_updated_at, walk_floor_namespace) = match walk_floor {
+        Some((ts, ns)) => (Some(ts), Some(ns)),
+        None => (None, None),
+    };
     let json = serde_json::to_vec(&NamespacesCursor {
         updated_at,
         namespace: namespace.to_string(),
         snapshot_at,
+        pg_snapshot,
+        walk_floor_updated_at,
+        walk_floor_namespace,
+        late_commit_snapshot,
     })
     .expect("cursor serializes");
     // Same URL_SAFE_NO_PAD rationale as `encode_cursor` below — this value is
@@ -165,7 +297,26 @@ fn decode_namespaces_cursor(raw: &str) -> Result<NamespacesCursor, AppError> {
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(raw)
         .map_err(|_| AppError::BadRequest("invalid cursor".to_string()))?;
-    serde_json::from_slice(&bytes).map_err(|_| AppError::BadRequest("invalid cursor".to_string()))
+    let cursor: NamespacesCursor = serde_json::from_slice(&bytes)
+        .map_err(|_| AppError::BadRequest("invalid cursor".to_string()))?;
+    if let Some(ref snap) = cursor.pg_snapshot {
+        parse_pg_snapshot_bounds(snap)?;
+    }
+    if let Some(ref snap) = cursor.late_commit_snapshot {
+        parse_pg_snapshot_bounds(snap)?;
+    }
+    if cursor.walk_floor_updated_at.is_some() != cursor.walk_floor_namespace.is_some() {
+        return Err(AppError::BadRequest("invalid cursor".to_string()));
+    }
+    if cursor.snapshot_at.is_none()
+        && (cursor.walk_floor_updated_at.is_some() || cursor.late_commit_snapshot.is_some())
+    {
+        return Err(AppError::BadRequest("invalid cursor".to_string()));
+    }
+    if cursor.late_commit_snapshot.is_some() && cursor.walk_floor_updated_at.is_none() {
+        return Err(AppError::BadRequest("invalid cursor".to_string()));
+    }
+    Ok(cursor)
 }
 
 /// `updated_after`/`cursor` here is the opaque `next_cursor` a previous call
@@ -176,16 +327,14 @@ fn decode_namespaces_cursor(raw: &str) -> Result<NamespacesCursor, AppError> {
 /// after the client's last poll comes back even though it was already
 /// synced once — see `NamespacesCursor`.
 ///
-/// The recency half of the keyset predicate has to stay in `HAVING`: it
-/// filters on `MAX(updated_at)`, an aggregate, which by definition cannot be
-/// evaluated before the `GROUP BY`. Note this is the opposite of the usual
-/// advice to push a `HAVING` predicate down into `WHERE` (which the previous
-/// `HAVING namespace > $2` should have followed, since `namespace` is a
-/// grouping key and needs no aggregation): rewriting *this* one as
-/// `WHERE updated_at > $cursor` would drop individual *rows* before
-/// aggregation, so `memory_count`/`storage_used` would then cover only each
-/// namespace's recently-touched subset — wrong totals, not merely a
-/// different plan.
+/// Paired with the previous walk's PostgreSQL `pg_snapshot`, any namespace
+/// touched by a transaction that started before the previous snapshot and
+/// committed afterward is also surfaced on the next poll even when its
+/// `NOW()` timestamp sorts behind the watermark.
+///
+/// The recency half of the keyset predicate has to stay in `HAVING` (or an
+/// outer `WHERE` over the grouped rollup): it filters on `MAX(updated_at)`, an
+/// aggregate, which by definition cannot be evaluated before the `GROUP BY`.
 pub(crate) async fn query_owner_namespaces(
     pool: &PgPool,
     owner: &str,
@@ -198,16 +347,54 @@ pub(crate) async fn query_owner_namespaces(
         .map(decode_namespaces_cursor)
         .transpose()?;
 
-    // See the doc comment on `NamespacesCursor::snapshot_at` (mirroring
-    // `MemoriesCursor::snapshot_at` below): bind this whole walk to one
-    // boundary, captured now on the first page and threaded forward
-    // unchanged from the incoming cursor on every later page.
-    let (after, snapshot_at) = match cursor_after {
+    let (mut tx, db_now, current_pg_snapshot, current_xmax) =
+        begin_repeatable_read_snapshot(pool).await?;
+
+    enum WalkMode {
+        Fresh {
+            snapshot_at: chrono::DateTime<chrono::Utc>,
+            walk_pg_snapshot: String,
+        },
+        IncrementalStart {
+            walk_floor: (chrono::DateTime<chrono::Utc>, String),
+            snapshot_at: chrono::DateTime<chrono::Utc>,
+            walk_pg_snapshot: String,
+            late_commit_snapshot: Option<String>,
+        },
+        Continuation {
+            after: (chrono::DateTime<chrono::Utc>, String),
+            walk_floor: Option<(chrono::DateTime<chrono::Utc>, String)>,
+            snapshot_at: chrono::DateTime<chrono::Utc>,
+            walk_pg_snapshot: String,
+            late_commit_snapshot: Option<String>,
+        },
+    }
+
+    let mode = match cursor_after {
+        None => WalkMode::Fresh {
+            snapshot_at: db_now,
+            walk_pg_snapshot: current_pg_snapshot,
+        },
+        Some(c) if c.snapshot_at.is_none() => WalkMode::IncrementalStart {
+            snapshot_at: db_now.max(c.updated_at),
+            walk_floor: (c.updated_at, c.namespace),
+            walk_pg_snapshot: current_pg_snapshot,
+            late_commit_snapshot: c.pg_snapshot,
+        },
         Some(c) => {
-            let snapshot_at = c.snapshot_at.unwrap_or_else(chrono::Utc::now);
-            (Some((c.updated_at, c.namespace)), snapshot_at)
+            let snapshot_at = c.snapshot_at.expect("checked above");
+            let walk_floor = match (c.walk_floor_updated_at, c.walk_floor_namespace) {
+                (Some(ts), Some(ns)) => Some((ts, ns)),
+                _ => None,
+            };
+            WalkMode::Continuation {
+                after: (c.updated_at, c.namespace),
+                walk_floor,
+                snapshot_at,
+                walk_pg_snapshot: c.pg_snapshot.unwrap_or(current_pg_snapshot),
+                late_commit_snapshot: c.late_commit_snapshot,
+            }
         }
-        None => (None, chrono::Utc::now()),
     };
 
     // Peek one row past `limit` to get an explicit has_more signal — a page
@@ -216,7 +403,7 @@ pub(crate) async fn query_owner_namespaces(
     // caller that asked for more than the cap and got exactly the cap back
     // would otherwise wrongly conclude it was done.
     // Live rollup FULL OUTER JOIN stored watermarks so a namespace whose last
-    // row was deleted still resurfaces (WALM-363). Watermark-only rows have
+    // row was deleted still resurfaces. Watermark-only rows have
     // memory_count 0.
     const NS_SQL_TAIL: &str = "
         SELECT COALESCE(l.namespace, w.namespace) AS namespace,
@@ -240,89 +427,271 @@ pub(crate) async fn query_owner_namespaces(
         ) w ON l.namespace = w.namespace
     ";
 
-    let mut rows: Vec<(String, i64, i64, chrono::DateTime<chrono::Utc>)> = if let Some((
-        cursor_updated_at,
-        cursor_namespace,
-    )) = after.clone()
-    {
-        let sql = format!(
-            "SELECT namespace, memory_count, storage_used, last_updated_at FROM ({NS_SQL_TAIL}) s
-                 WHERE (last_updated_at, namespace) > ($2, $3) AND last_updated_at <= $4
-                 ORDER BY last_updated_at, namespace
-                 LIMIT $5",
-        );
-        sqlx::query_as(&sql)
-            .bind(owner)
-            .bind(cursor_updated_at)
-            .bind(cursor_namespace)
-            .bind(snapshot_at)
-            .bind(limit + 1)
-            .fetch_all(pool)
-            .await
-    } else {
-        let sql = format!(
-            "SELECT namespace, memory_count, storage_used, last_updated_at FROM ({NS_SQL_TAIL}) s
+    const NS_LATE_COMMIT_SQL_TAIL: &str = "
+        SELECT COALESCE(l.namespace, w.namespace) AS namespace,
+               COALESCE(l.memory_count, 0) AS memory_count,
+               COALESCE(l.storage_used, 0) AS storage_used,
+               GREATEST(l.last_updated_at, w.last_mutated_at) AS last_updated_at,
+               (COALESCE(l.has_late_commit, FALSE) OR COALESCE(w.has_late_commit, FALSE)) AS has_late_commit
+        FROM (
+            SELECT namespace,
+                   COUNT(*)::BIGINT AS memory_count,
+                   COALESCE(SUM(blob_size_bytes), 0)::BIGINT AS storage_used,
+                   MAX(updated_at) AS last_updated_at,
+                   BOOL_OR(
+                       $2
+                       OR (
+                           $3::pg_snapshot IS NOT NULL
+                           AND updated_xid >= pg_snapshot_xmin($3::pg_snapshot)
+                           AND NOT pg_visible_in_snapshot(updated_xid, $3::pg_snapshot)
+                       )
+                   ) AS has_late_commit
+            FROM vector_entries
+            WHERE owner = $1
+            GROUP BY namespace
+        ) l
+        FULL OUTER JOIN (
+            SELECT namespace,
+                   MAX(deleted_at) AS last_mutated_at,
+                   BOOL_OR(
+                       $2
+                       OR (
+                           $3::pg_snapshot IS NOT NULL
+                           AND deleted_xid >= pg_snapshot_xmin($3::pg_snapshot)
+                           AND NOT pg_visible_in_snapshot(deleted_xid, $3::pg_snapshot)
+                       )
+                   ) AS has_late_commit
+            FROM memory_tombstones
+            WHERE owner = $1
+            GROUP BY namespace
+        ) w ON l.namespace = w.namespace
+    ";
+
+    fn late_commit_params(
+        snap: Option<&str>,
+        current_xmax: u64,
+    ) -> Result<(bool, Option<&str>), AppError> {
+        let Some(s) = snap else {
+            return Ok((false, None));
+        };
+        let (_, prev_xmax) = parse_pg_snapshot_bounds(s)?;
+        // Guard against a cluster restore / XID epoch reset where the stored
+        // snapshot's xmax exceeds the current database's xmax: Postgres xmax
+        // (`latestCompletedXid + 1`) is monotonically non-decreasing within a
+        // cluster, so `prev_xmax > current_xmax` cannot false-trigger in normal
+        // operation and closes the `[prev_xmin, prev_xmax)` blind window.
+        if prev_xmax > current_xmax {
+            Ok((true, None))
+        } else {
+            Ok((false, Some(s)))
+        }
+    }
+
+    // Fifth tuple element is `past_walk_floor` (evaluated in Postgres's own
+    // collation when a `walk_floor` is active; always `true` otherwise).
+    let (mut rows, snapshot_at, walk_pg_snapshot, walk_floor, late_commit_snapshot, fallback_pos): (
+        Vec<(String, i64, i64, chrono::DateTime<chrono::Utc>, bool)>,
+        chrono::DateTime<chrono::Utc>,
+        String,
+        Option<(chrono::DateTime<chrono::Utc>, String)>,
+        Option<String>,
+        Option<(chrono::DateTime<chrono::Utc>, String)>,
+    ) = match mode {
+        WalkMode::Fresh {
+            snapshot_at,
+            walk_pg_snapshot,
+        } => {
+            let sql = format!(
+                "SELECT namespace, memory_count, storage_used, last_updated_at, TRUE
+                 FROM ({NS_SQL_TAIL}) s
                  WHERE last_updated_at <= $2
                  ORDER BY last_updated_at, namespace
                  LIMIT $3",
-        );
-        sqlx::query_as(&sql)
-            .bind(owner)
-            .bind(snapshot_at)
-            .bind(limit + 1)
-            .fetch_all(pool)
-            .await
-    }
-    .map_err(|e| AppError::Internal(format!("Failed to query namespaces: {}", e)))?;
+            );
+            let rows = sqlx::query_as(&sql)
+                .bind(owner)
+                .bind(snapshot_at)
+                .bind(limit + 1)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| AppError::Internal(format!("Failed to query namespaces: {}", e)))?;
+            (rows, snapshot_at, walk_pg_snapshot, None, None, None)
+        }
+        WalkMode::IncrementalStart {
+            walk_floor,
+            snapshot_at,
+            walk_pg_snapshot,
+            late_commit_snapshot,
+        } => {
+            let (force_late, sql_late_snap) =
+                late_commit_params(late_commit_snapshot.as_deref(), current_xmax)?;
+            let sql = format!(
+                "SELECT namespace, memory_count, storage_used, last_updated_at,
+                        ((last_updated_at, namespace) > ($5, $6)) AS past_walk_floor
+                 FROM ({NS_LATE_COMMIT_SQL_TAIL}) s
+                 WHERE last_updated_at <= $4
+                   AND ((last_updated_at, namespace) > ($5, $6) OR has_late_commit)
+                 ORDER BY last_updated_at, namespace
+                 LIMIT $7",
+            );
+            let rows = sqlx::query_as(&sql)
+                .bind(owner)
+                .bind(force_late)
+                .bind(sql_late_snap)
+                .bind(snapshot_at)
+                .bind(walk_floor.0)
+                .bind(&walk_floor.1)
+                .bind(limit + 1)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| AppError::Internal(format!("Failed to query namespaces: {}", e)))?;
+            (
+                rows,
+                snapshot_at,
+                walk_pg_snapshot,
+                Some(walk_floor.clone()),
+                late_commit_snapshot,
+                Some(walk_floor),
+            )
+        }
+        WalkMode::Continuation {
+            after,
+            walk_floor: Some(walk_floor),
+            snapshot_at,
+            walk_pg_snapshot,
+            late_commit_snapshot,
+        } => {
+            let (force_late, sql_late_snap) =
+                late_commit_params(late_commit_snapshot.as_deref(), current_xmax)?;
+            let sql = format!(
+                "SELECT namespace, memory_count, storage_used, last_updated_at,
+                        ((last_updated_at, namespace) > ($7, $8)) AS past_walk_floor
+                 FROM ({NS_LATE_COMMIT_SQL_TAIL}) s
+                 WHERE (last_updated_at, namespace) > ($4, $5)
+                   AND last_updated_at <= $6
+                   AND ((last_updated_at, namespace) > ($7, $8) OR has_late_commit)
+                 ORDER BY last_updated_at, namespace
+                 LIMIT $9",
+            );
+            let rows = sqlx::query_as(&sql)
+                .bind(owner)
+                .bind(force_late)
+                .bind(sql_late_snap)
+                .bind(after.0)
+                .bind(&after.1)
+                .bind(snapshot_at)
+                .bind(walk_floor.0)
+                .bind(&walk_floor.1)
+                .bind(limit + 1)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| AppError::Internal(format!("Failed to query namespaces: {}", e)))?;
+            (
+                rows,
+                snapshot_at,
+                walk_pg_snapshot,
+                Some(walk_floor.clone()),
+                late_commit_snapshot,
+                Some(walk_floor),
+            )
+        }
+        WalkMode::Continuation {
+            after,
+            walk_floor: None,
+            snapshot_at,
+            walk_pg_snapshot,
+            late_commit_snapshot: _,
+        } => {
+            let sql = format!(
+                "SELECT namespace, memory_count, storage_used, last_updated_at, TRUE
+                 FROM ({NS_SQL_TAIL}) s
+                 WHERE (last_updated_at, namespace) > ($2, $3) AND last_updated_at <= $4
+                 ORDER BY last_updated_at, namespace
+                 LIMIT $5",
+            );
+            let rows = sqlx::query_as(&sql)
+                .bind(owner)
+                .bind(after.0)
+                .bind(&after.1)
+                .bind(snapshot_at)
+                .bind(limit + 1)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| AppError::Internal(format!("Failed to query namespaces: {}", e)))?;
+            (
+                rows,
+                snapshot_at,
+                walk_pg_snapshot,
+                None,
+                None,
+                Some(after),
+            )
+        }
+    };
+
+    tx.commit().await.map_err(|e| {
+        AppError::Internal(format!("Failed to commit namespace read snapshot: {}", e))
+    })?;
 
     let has_more = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
 
     // Always hand back a watermark built from the LAST ROW EMITTED (never
     // the peeked extra row above), whether or not more pages follow.
-    // Returning `None` on the final page left a client that had just
-    // finished syncing with no checkpoint to poll from next time — which is
-    // the entire point of the cursor.
-    // `Some(snapshot_at)` while the walk continues (has_more) so later pages
-    // stay bound to the same point-in-time filter; `None` on the terminal
-    // page so the client's *next* incremental poll — which starts a new
-    // walk from this checkpoint — captures a fresh snapshot instead of
-    // reusing this walk's, which would otherwise never advance again (see
-    // `encode_namespaces_cursor`'s doc comment).
-    //
-    // An EMPTY page needs the same reset, not just a populated terminal
-    // one. A continuation page (the previous page had
-    // `has_more: true`) can come back with zero rows if every remaining row
-    // raced past `snapshot_at` between pages — `rows.last()` is `None`
-    // either way, so without this branch `next_cursor` collapsed to plain
-    // `None` too. Per this API's own contract, an empty page's `None`
-    // cursor means "keep whatever cursor you already have" — but the
-    // client's already-held cursor is the *previous* page's continuation
-    // cursor, which still carries this walk's now-stale `snapshot_at`.
-    // That would freeze incremental sync exactly the way the terminal-page
-    // case did, just triggered one page later. Fix: an empty page still
-    // re-encodes the incoming cursor's own watermark position (no row was
-    // consumed, so the position hasn't moved) but always with `snapshot_at`
-    // reset — `has_more` is always `false` here (zero rows can never
-    // exceed `limit`), so the reset is unconditional. `after` is `None`
-    // only when this is the very first page of a walk that found nothing
-    // at all, where there is no prior cursor to reset and `None` is still
-    // correct.
+    // While `has_more` is true, preserve `snapshot_at` and page 1's
+    // `walk_pg_snapshot`, and thread `walk_floor` + `late_commit_snapshot`
+    // until the walk crosses past `walk_floor`.
+    // On the terminal page (populated OR empty continuation), reset
+    // `snapshot_at`, `walk_floor`, and `late_commit_snapshot`, pin the
+    // watermark to at least `walk_floor` so late commits never move it
+    // backwards, and stamp page 1's `walk_pg_snapshot` so any transaction
+    // still in flight when this walk started is caught on the next poll.
     let next_cursor = match rows.last() {
-        Some((name, _, _, last_updated_at)) => Some(encode_namespaces_cursor(
-            *last_updated_at,
-            name,
-            has_more.then_some(snapshot_at),
-        )),
-        None => after.map(|(cursor_updated_at, cursor_namespace)| {
-            encode_namespaces_cursor(cursor_updated_at, &cursor_namespace, None)
+        Some((name, _, _, last_updated_at, past_walk_floor)) if has_more => {
+            let (next_floor, next_late_snap) = if *past_walk_floor {
+                (None, None)
+            } else {
+                (walk_floor, late_commit_snapshot)
+            };
+            Some(encode_namespaces_cursor_ex(
+                *last_updated_at,
+                name,
+                Some(snapshot_at),
+                Some(walk_pg_snapshot),
+                next_floor,
+                next_late_snap,
+            ))
+        }
+        Some((name, _, _, last_updated_at, past_walk_floor)) => {
+            let (terminal_ts, terminal_ns) = match walk_floor {
+                Some((wf_ts, wf_ns)) if !*past_walk_floor => (wf_ts, wf_ns),
+                _ => (*last_updated_at, name.clone()),
+            };
+            Some(encode_namespaces_cursor_ex(
+                terminal_ts,
+                &terminal_ns,
+                None,
+                Some(walk_pg_snapshot),
+                None,
+                None,
+            ))
+        }
+        None => fallback_pos.map(|(cursor_updated_at, cursor_namespace)| {
+            encode_namespaces_cursor_ex(
+                cursor_updated_at,
+                &cursor_namespace,
+                None,
+                Some(walk_pg_snapshot),
+                None,
+                None,
+            )
         }),
     };
 
     let namespaces = rows
         .into_iter()
         .map(
-            |(name, memory_count, storage_used, updated_at)| NamespaceSummary {
+            |(name, memory_count, storage_used, updated_at, _)| NamespaceSummary {
                 id: name.clone(),
                 name,
                 memory_count,
@@ -392,6 +761,12 @@ struct MemoriesCursor {
     /// When this cursor was minted. v1 cursors lack it and must_resync.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     minted_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// PostgreSQL `pg_snapshot` captured by the query that minted this cursor.
+    /// On the next page or incremental poll, any live row or tombstone behind
+    /// the watermark whose `xid8` was not visible in this snapshot signals
+    /// `must_resync: true` so out-of-order commits can never be skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pg_snapshot: Option<String>,
 }
 
 /// `snapshot_at: None` resets the walk boundary — see
@@ -400,12 +775,21 @@ struct MemoriesCursor {
 /// the terminal cursor of a walk, so the client's next incremental poll
 /// gets a fresh snapshot rather than being permanently frozen at the first
 /// walk's boundary.
+#[cfg(test)]
 fn encode_cursor(
     updated_at: chrono::DateTime<chrono::Utc>,
     id: &str,
     snapshot_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> String {
-    encode_cursor_ex(updated_at, id, snapshot_at, None, None)
+    encode_cursor_ex(
+        updated_at,
+        id,
+        snapshot_at,
+        None,
+        None,
+        chrono::Utc::now(),
+        None,
+    )
 }
 
 fn encode_cursor_ex(
@@ -414,6 +798,8 @@ fn encode_cursor_ex(
     snapshot_at: Option<chrono::DateTime<chrono::Utc>>,
     deleted_at: Option<chrono::DateTime<chrono::Utc>>,
     deleted_id: Option<String>,
+    minted_at: chrono::DateTime<chrono::Utc>,
+    pg_snapshot: Option<String>,
 ) -> String {
     let json = serde_json::to_vec(&MemoriesCursor {
         updated_at,
@@ -421,7 +807,8 @@ fn encode_cursor_ex(
         snapshot_at,
         deleted_at,
         deleted_id,
-        minted_at: Some(chrono::Utc::now()),
+        minted_at: Some(minted_at),
+        pg_snapshot,
     })
     .expect("cursor serializes");
     // URL_SAFE_NO_PAD (not STANDARD): next_cursor is used verbatim in a URL
@@ -434,7 +821,83 @@ fn decode_cursor(raw: &str) -> Result<MemoriesCursor, AppError> {
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(raw)
         .map_err(|_| AppError::BadRequest("invalid cursor".to_string()))?;
-    serde_json::from_slice(&bytes).map_err(|_| AppError::BadRequest("invalid cursor".to_string()))
+    let cursor: MemoriesCursor = serde_json::from_slice(&bytes)
+        .map_err(|_| AppError::BadRequest("invalid cursor".to_string()))?;
+    if let Some(ref snap) = cursor.pg_snapshot {
+        parse_pg_snapshot_bounds(snap)?;
+    }
+    Ok(cursor)
+}
+
+fn resync_memories_response() -> MemoriesResponse {
+    MemoriesResponse {
+        memories: Vec::new(),
+        next_cursor: None,
+        has_more: false,
+        snapshot_version: SNAPSHOT_VERSION,
+        deleted: Vec::new(),
+        must_resync: true,
+    }
+}
+
+/// Checks inside the active `REPEATABLE READ` transaction whether any live row
+/// or tombstone for `owner` committed after `prev_pg_snapshot` with a keyset
+/// position at or behind the cursor's watermark.
+async fn has_late_commit_behind_memories_cursor(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    owner: &str,
+    prev_pg_snapshot: &str,
+    live_watermark: (chrono::DateTime<chrono::Utc>, &str),
+    deleted_watermark: Option<(chrono::DateTime<chrono::Utc>, &str)>,
+) -> Result<bool, AppError> {
+    let live_gap: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM vector_entries
+             WHERE owner = $1
+               AND updated_xid >= pg_snapshot_xmin($2::pg_snapshot)
+               AND NOT pg_visible_in_snapshot(updated_xid, $2::pg_snapshot)
+               AND (updated_at, id) <= ($3, $4)
+         )",
+    )
+    .bind(owner)
+    .bind(prev_pg_snapshot)
+    .bind(live_watermark.0)
+    .bind(live_watermark.1)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| AppError::Internal(format!("Failed to check late memory commits: {}", e)))?;
+
+    if live_gap {
+        return Ok(true);
+    }
+
+    if let Some((deleted_at, deleted_id)) = deleted_watermark {
+        let tombstone_gap: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1
+                 FROM memory_tombstones
+                 WHERE owner = $1
+                   AND deleted_xid >= pg_snapshot_xmin($2::pg_snapshot)
+                   AND NOT pg_visible_in_snapshot(deleted_xid, $2::pg_snapshot)
+                   AND (deleted_at, memory_id) <= ($3, $4)
+             )",
+        )
+        .bind(owner)
+        .bind(prev_pg_snapshot)
+        .bind(deleted_at)
+        .bind(deleted_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| {
+            AppError::Internal(format!("Failed to check late tombstone commits: {}", e))
+        })?;
+        if tombstone_gap {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
 }
 
 const DEFAULT_MEMORIES_LIMIT: i64 = 100;
@@ -447,13 +910,15 @@ pub(crate) async fn query_owner_memories(
     limit: i64,
 ) -> Result<MemoriesResponse, AppError> {
     let limit = limit.clamp(1, MAX_MEMORIES_LIMIT);
-    let now = chrono::Utc::now();
-    let retention_cut = now - TOMBSTONE_RETENTION;
 
     let decoded = match cursor.as_deref() {
         Some(raw) => Some(decode_cursor(raw)?),
         None => None,
     };
+
+    let (mut tx, db_now, current_pg_snapshot, current_xmax) =
+        begin_repeatable_read_snapshot(pool).await?;
+    let retention_cut = db_now - TOMBSTONE_RETENTION;
 
     // minted_at is the last-sync clock. v1 cursors lack it and must_resync
     // once. Do not use live updated_at: a quiet account's last live row can
@@ -470,28 +935,65 @@ pub(crate) async fn query_owner_memories(
         // query already floors on deleted_at >= retention_cut, so a cursor
         // below the floor is subsumed: nothing is skipped or duplicated.
         if stale_mint {
-            return Ok(MemoriesResponse {
-                memories: Vec::new(),
-                next_cursor: None,
-                has_more: false,
-                snapshot_version: SNAPSHOT_VERSION,
-                deleted: Vec::new(),
-                must_resync: true,
-            });
+            tx.commit()
+                .await
+                .map_err(|e| AppError::Internal(format!("Failed to close read snapshot: {}", e)))?;
+            return Ok(resync_memories_response());
         }
     }
 
-    let (after, snapshot_at, deleted_after) = match decoded {
+    let (after, snapshot_at, deleted_after, prev_pg_snapshot) = match decoded {
         Some(c) => {
-            let snapshot_at = c.snapshot_at.unwrap_or(now);
             let deleted_after = match (c.deleted_at, c.deleted_id) {
                 (Some(t), Some(id)) => Some((t, id)),
                 _ => None,
             };
-            (Some((c.updated_at, c.id)), snapshot_at, deleted_after)
+            let snapshot_at = match c.snapshot_at {
+                Some(s) => s,
+                None => {
+                    let mut s = db_now.max(c.updated_at);
+                    if let Some((dt, _)) = deleted_after {
+                        s = s.max(dt);
+                    }
+                    s
+                }
+            };
+            (
+                Some((c.updated_at, c.id)),
+                snapshot_at,
+                deleted_after,
+                c.pg_snapshot,
+            )
         }
-        None => (None, now, None),
+        None => (None, db_now, None, None),
     };
+
+    // By induction across pages and polls: every page stamps its own
+    // `pg_snapshot` into `next_cursor`, and the next page checks inside its
+    // `REPEATABLE READ` snapshot whether any commit invisible to the previous
+    // snapshot landed at or behind the cursor's watermark. Rows already emitted
+    // on the previous page were visible in the previous snapshot, so normal
+    // multi-page pagination never false-triggers `must_resync`.
+    if let (Some((ref cur_updated_at, ref cur_id)), Some(ref prev_snap)) =
+        (&after, &prev_pg_snapshot)
+    {
+        let (_, prev_xmax) = parse_pg_snapshot_bounds(prev_snap)?;
+        if prev_xmax > current_xmax
+            || has_late_commit_behind_memories_cursor(
+                &mut tx,
+                owner,
+                prev_snap,
+                (*cur_updated_at, cur_id.as_str()),
+                deleted_after.as_ref().map(|(dt, did)| (*dt, did.as_str())),
+            )
+            .await?
+        {
+            tx.commit()
+                .await
+                .map_err(|e| AppError::Internal(format!("Failed to close read snapshot: {}", e)))?;
+            return Ok(resync_memories_response());
+        }
+    }
 
     let mut rows: Vec<(
         String,
@@ -519,7 +1021,7 @@ pub(crate) async fn query_owner_memories(
         .bind(cursor_id)
         .bind(snapshot_at)
         .bind(limit + 1)
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await
     } else {
         sqlx::query_as(
@@ -533,7 +1035,7 @@ pub(crate) async fn query_owner_memories(
         .bind(owner)
         .bind(snapshot_at)
         .bind(limit + 1)
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await
     }
     .map_err(|e| AppError::Internal(format!("Failed to query memories: {}", e)))?;
@@ -564,7 +1066,7 @@ pub(crate) async fn query_owner_memories(
             .bind(d_id)
             .bind(snapshot_at)
             .bind(limit + 1)
-            .fetch_all(pool)
+            .fetch_all(&mut *tx)
             .await
         } else {
             sqlx::query_as(
@@ -580,10 +1082,14 @@ pub(crate) async fn query_owner_memories(
             .bind(tombstone_start)
             .bind(snapshot_at)
             .bind(limit + 1)
-            .fetch_all(pool)
+            .fetch_all(&mut *tx)
             .await
         }
         .map_err(|e| AppError::Internal(format!("Failed to query tombstones: {}", e)))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to commit memory read snapshot: {}", e)))?;
 
     let deleted_has_more = deleted_rows.len() as i64 > limit;
     deleted_rows.truncate(limit as usize);
@@ -604,6 +1110,8 @@ pub(crate) async fn query_owner_memories(
             has_more.then_some(snapshot_at),
             next_deleted.as_ref().map(|(t, _)| *t),
             next_deleted.as_ref().map(|(_, id)| id.clone()),
+            db_now,
+            Some(current_pg_snapshot),
         )),
         None if deleted_has_more => Some(encode_cursor_ex(
             chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
@@ -611,6 +1119,8 @@ pub(crate) async fn query_owner_memories(
             Some(snapshot_at),
             next_deleted.as_ref().map(|(t, _)| *t),
             next_deleted.as_ref().map(|(_, id)| id.clone()),
+            db_now,
+            Some(current_pg_snapshot),
         )),
         None => None,
     };
@@ -640,7 +1150,7 @@ pub(crate) async fn query_owner_memories(
                 agent_id,
                 package_id,
                 status: match expires_at {
-                    Some(exp) if exp < chrono::Utc::now() => "expired".to_string(),
+                    Some(exp) if exp < db_now => "expired".to_string(),
                     _ => "active".to_string(),
                 },
                 end_epoch,
@@ -826,6 +1336,9 @@ mod tests {
             include_str!("../../migrations/018_memory_expiry_synced_at_index.sql"),
             include_str!("../../migrations/019_memory_read_api_updated_at_set_not_null.sql"),
             include_str!("../../migrations/020_read_api_followups.sql"),
+            include_str!("../../migrations/030_memory_sync_xid.sql"),
+            include_str!("../../migrations/031_vector_entries_updated_xid_index.sql"),
+            include_str!("../../migrations/032_memory_tombstones_deleted_xid_index.sql"),
         ] {
             sqlx::raw_sql(migration).execute(&pool).await.unwrap();
         }
@@ -862,6 +1375,7 @@ mod tests {
                 deleted_at: None,
                 deleted_id: None,
                 minted_at: None,
+                pg_snapshot: None,
             })
             .expect("cursor serializes");
             let standard_encoded = base64::engine::general_purpose::STANDARD.encode(&json);
@@ -912,6 +1426,7 @@ mod tests {
             deleted_at: Some(now - chrono::Duration::days(45)),
             deleted_id: Some("long-gone".to_string()),
             minted_at: Some(now),
+            pg_snapshot: None,
         })
         .expect("cursor serializes");
         let cursor = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&json);
@@ -943,6 +1458,7 @@ mod tests {
             deleted_at: None,
             deleted_id: None,
             minted_at: Some(chrono::Utc::now() - chrono::Duration::days(45)),
+            pg_snapshot: None,
         })
         .expect("cursor serializes");
         let cursor = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&json);
@@ -1921,10 +2437,9 @@ mod tests {
         }
 
         // Force all 3 rows to the exact same updated_at — a real tie,
-        // not just three inserts close in time.
-        let tied_at = chrono::Utc::now();
-        sqlx::query("UPDATE vector_entries SET updated_at = $1 WHERE owner = $2")
-            .bind(tied_at)
+        // not just three inserts close in time. Uses Postgres NOW() so host vs
+        // container clock skew cannot push the rows ahead of the read snapshot.
+        sqlx::query("UPDATE vector_entries SET updated_at = NOW() WHERE owner = $1")
             .bind(&owner)
             .execute(&pool)
             .await
@@ -2252,5 +2767,1253 @@ mod tests {
         let decoded = decode_cursor(&encoded).expect("decodes without snapshot_at");
         assert_eq!(decoded.id, "legacy-id");
         assert_eq!(decoded.snapshot_at, None);
+    }
+
+    /// Multi-connection pool pinned to an isolated scratch schema so
+    /// overlapping-transaction tests (which hold an uncommitted transaction
+    /// open on `vector_entries` / `memory_tombstones`) can never deadlock
+    /// against parallel test helpers running idempotent `ALTER TABLE`
+    /// migrations on `public`.
+    struct IsolatedTestSchema {
+        pool: PgPool,
+        admin: PgPool,
+        schema: String,
+    }
+
+    impl IsolatedTestSchema {
+        async fn new() -> Self {
+            use sqlx::postgres::PgConnectOptions;
+            use std::str::FromStr;
+
+            // Ensure extensions (pgvector) and public schema setup are complete.
+            let admin = test_pool().await;
+            let schema = format!("mr_{}", uuid::Uuid::new_v4().simple());
+            let url = test_database_url();
+
+            let _guard = DB_SETUP_LOCK
+                .get_or_init(|| tokio::sync::Mutex::new(()))
+                .lock()
+                .await;
+            sqlx::query(&format!("CREATE SCHEMA {schema}"))
+                .execute(&admin)
+                .await
+                .unwrap();
+
+            let search_path = format!("{schema},public");
+            let options = PgConnectOptions::from_str(&url)
+                .unwrap()
+                .options([("search_path", search_path.as_str())]);
+            let pool = PgPoolOptions::new()
+                .max_connections(5)
+                .connect_with(options)
+                .await
+                .unwrap();
+
+            for migration in [
+                include_str!("../../migrations/001_init.sql"),
+                include_str!("../../migrations/002_add_namespace.sql"),
+                include_str!("../../migrations/003_rate_limiter.sql"),
+                include_str!("../../migrations/008_benchmark_plaintext.sql"),
+                include_str!("../../migrations/009_importance_signal.sql"),
+                include_str!("../../migrations/014_memory_read_api_columns.sql"),
+                include_str!("../../migrations/015_memory_read_api_updated_at_not_null.sql"),
+                include_str!("../../migrations/016_memory_read_api_index.sql"),
+                include_str!("../../migrations/017_memory_expiry_columns.sql"),
+                include_str!("../../migrations/018_memory_expiry_synced_at_index.sql"),
+                include_str!("../../migrations/019_memory_read_api_updated_at_set_not_null.sql"),
+                include_str!("../../migrations/020_read_api_followups.sql"),
+                include_str!("../../migrations/030_memory_sync_xid.sql"),
+                include_str!("../../migrations/031_vector_entries_updated_xid_index.sql"),
+                include_str!("../../migrations/032_memory_tombstones_deleted_xid_index.sql"),
+            ] {
+                sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+            }
+
+            Self {
+                pool,
+                admin,
+                schema,
+            }
+        }
+
+        async fn teardown(self) {
+            self.pool.close().await;
+            let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.schema))
+                .execute(&self.admin)
+                .await;
+        }
+    }
+
+    #[test]
+    fn parse_pg_snapshot_bounds_accepts_valid_and_rejects_malformed() {
+        assert_eq!(parse_pg_snapshot_bounds("3:3:").unwrap(), (3, 3));
+        assert_eq!(parse_pg_snapshot_bounds("100:105:").unwrap(), (100, 105));
+        assert_eq!(
+            parse_pg_snapshot_bounds("100:105:100,102,104").unwrap(),
+            (100, 105)
+        );
+        assert_eq!(
+            parse_pg_snapshot_bounds(
+                "18446744073709551614:18446744073709551615:18446744073709551614"
+            )
+            .unwrap(),
+            (18446744073709551614, 18446744073709551615)
+        );
+
+        let oversized = format!("10:20:{}", "1,".repeat(40_000));
+        for bad in [
+            "",
+            "10:20",
+            "10:20::",
+            "2:5:",
+            "0:0:",
+            "20:10:",
+            "10:20:9",
+            "10:20:20",
+            "10:20:12,12",
+            "10:20:15,12",
+            "10:20:10,",
+            "10:20:,10",
+            "10:20:10,,11",
+            "+10:20:",
+            "-10:20:",
+            "10:20:abc",
+            "10:20: 11",
+            "3:4294967296:",
+            "3:8589934592:",
+            "4294967296:4294967297:",
+            "3:4294967299:4294967296",
+            oversized.as_str(),
+        ] {
+            assert!(
+                matches!(parse_pg_snapshot_bounds(bad), Err(AppError::BadRequest(_))),
+                "expected BadRequest for malformed snapshot {:?}",
+                &bad[..bad.len().min(32)]
+            );
+        }
+
+        // Malformed pg_snapshot inside cursors must fail decoding with 400.
+        let bad_mem = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&MemoriesCursor {
+                updated_at: ts(0),
+                id: "m1".to_string(),
+                snapshot_at: None,
+                deleted_at: None,
+                deleted_id: None,
+                minted_at: Some(chrono::Utc::now()),
+                pg_snapshot: Some("not-a-snapshot".to_string()),
+            })
+            .unwrap(),
+        );
+        assert!(matches!(
+            decode_cursor(&bad_mem),
+            Err(AppError::BadRequest(_))
+        ));
+
+        let bad_ns_snap = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&NamespacesCursor {
+                updated_at: ts(0),
+                namespace: "ns".to_string(),
+                snapshot_at: None,
+                pg_snapshot: Some("20:10:".to_string()),
+                walk_floor_updated_at: None,
+                walk_floor_namespace: None,
+                late_commit_snapshot: None,
+            })
+            .unwrap(),
+        );
+        assert!(matches!(
+            decode_namespaces_cursor(&bad_ns_snap),
+            Err(AppError::BadRequest(_))
+        ));
+
+        // Continuation-only fields without snapshot_at, half walk_floor, or
+        // late_commit_snapshot without walk_floor must all reject as 400.
+        for bad_ns in [
+            NamespacesCursor {
+                updated_at: ts(0),
+                namespace: "ns".to_string(),
+                snapshot_at: None,
+                pg_snapshot: Some("10:20:".to_string()),
+                walk_floor_updated_at: Some(ts(0)),
+                walk_floor_namespace: Some("ns".to_string()),
+                late_commit_snapshot: None,
+            },
+            NamespacesCursor {
+                updated_at: ts(0),
+                namespace: "ns".to_string(),
+                snapshot_at: Some(ts(10)),
+                pg_snapshot: Some("10:20:".to_string()),
+                walk_floor_updated_at: Some(ts(0)),
+                walk_floor_namespace: None,
+                late_commit_snapshot: None,
+            },
+            NamespacesCursor {
+                updated_at: ts(0),
+                namespace: "ns".to_string(),
+                snapshot_at: Some(ts(10)),
+                pg_snapshot: Some("10:20:".to_string()),
+                walk_floor_updated_at: None,
+                walk_floor_namespace: None,
+                late_commit_snapshot: Some("10:20:".to_string()),
+            },
+        ] {
+            let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&bad_ns).unwrap());
+            assert!(matches!(
+                decode_namespaces_cursor(&encoded),
+                Err(AppError::BadRequest(_))
+            ));
+        }
+    }
+
+    /// End-to-end reproduction of overlapping out-of-order commits on
+    /// `/memories`: tx A begins first (capturing an earlier `NOW()`), tx B
+    /// begins and commits second, a poll advances the cursor to tx B, and tx A
+    /// commits afterwards. The next poll must signal `must_resync: true`
+    /// instead of permanently skipping tx A's row.
+    #[tokio::test]
+    async fn query_owner_memories_detects_overlapping_out_of_order_insert_commit() {
+        let isolated = IsolatedTestSchema::new().await;
+        let pool = &isolated.pool;
+        let owner = format!("0xtest-{}", uuid::Uuid::new_v4());
+        let id_base = format!("{owner}-m0");
+        let id_slow = format!("{owner}-m1-slow");
+        let id_fast = format!("{owner}-m2-fast");
+
+        sqlx::query(
+            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+             VALUES ($1, $2, 'default', 'blob-m0', $3, 10)",
+        )
+        .bind(&id_base)
+        .bind(&owner)
+        .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+        .execute(pool)
+        .await
+        .unwrap();
+
+        // Slow tx starts first and captures the earlier transaction timestamp.
+        let mut tx_slow = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+             VALUES ($1, $2, 'default', 'blob-m1-slow', $3, 10)",
+        )
+        .bind(&id_slow)
+        .bind(&owner)
+        .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+        .execute(&mut *tx_slow)
+        .await
+        .unwrap();
+
+        sqlx::query("SELECT pg_sleep(0.02)")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        // Fast tx starts later and commits first with a strictly newer NOW().
+        let mut tx_fast = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+             VALUES ($1, $2, 'default', 'blob-m2-fast', $3, 10)",
+        )
+        .bind(&id_fast)
+        .bind(&owner)
+        .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+        .execute(&mut *tx_fast)
+        .await
+        .unwrap();
+        tx_fast.commit().await.unwrap();
+
+        // Poll 1 sees m0 and m2-fast, advancing the watermark to m2-fast while
+        // tx_slow is still uncommitted.
+        let poll1 = query_owner_memories(pool, &owner, None, 100).await.unwrap();
+        assert!(!poll1.must_resync);
+        let poll1_ids: Vec<&str> = poll1
+            .memories
+            .iter()
+            .map(|m| m.memory_id.as_str())
+            .collect();
+        assert_eq!(poll1_ids, vec![id_base.as_str(), id_fast.as_str()]);
+        let cursor1 = poll1.next_cursor.expect("poll 1 must mint a cursor");
+        assert!(decode_cursor(&cursor1).unwrap().pg_snapshot.is_some());
+
+        // Now tx_slow commits behind cursor1's (updated_at, id) watermark.
+        tx_slow.commit().await.unwrap();
+
+        // Poll 2 must detect the late commit and trigger must_resync instead of
+        // returning an empty page that permanently skips m1-slow.
+        let poll2 = query_owner_memories(pool, &owner, Some(cursor1), 100)
+            .await
+            .unwrap();
+        assert!(
+            poll2.must_resync,
+            "overlapping out-of-order insert commit behind watermark must trigger must_resync"
+        );
+        assert!(poll2.memories.is_empty());
+        assert!(poll2.deleted.is_empty());
+        assert!(poll2.next_cursor.is_none());
+        assert!(!poll2.has_more);
+
+        // Fresh resync recovers all three rows in exact (updated_at, id) order.
+        let resync = query_owner_memories(pool, &owner, None, 100).await.unwrap();
+        assert!(!resync.must_resync);
+        let resync_ids: Vec<&str> = resync
+            .memories
+            .iter()
+            .map(|m| m.memory_id.as_str())
+            .collect();
+        assert_eq!(
+            resync_ids,
+            vec![id_base.as_str(), id_slow.as_str(), id_fast.as_str()]
+        );
+
+        let poll3 = query_owner_memories(pool, &owner, resync.next_cursor, 100)
+            .await
+            .unwrap();
+        assert!(!poll3.must_resync);
+        assert!(poll3.memories.is_empty());
+
+        isolated.teardown().await;
+    }
+
+    /// Same overlapping-commit hazard on the `deleted[]` tombstone stream.
+    #[tokio::test]
+    async fn query_owner_memories_detects_overlapping_out_of_order_tombstone_commit() {
+        let isolated = IsolatedTestSchema::new().await;
+        let pool = &isolated.pool;
+        let owner = format!("0xtest-{}", uuid::Uuid::new_v4());
+        let id_slow = format!("{owner}-d1-slow");
+        let id_fast = format!("{owner}-d2-fast");
+
+        for (id, blob) in [(&id_slow, "blob-d1"), (&id_fast, "blob-d2")] {
+            sqlx::query(
+                "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+                 VALUES ($1, $2, 'default', $3, $4, 10)",
+            )
+            .bind(id)
+            .bind(&owner)
+            .bind(blob)
+            .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
+        let initial = query_owner_memories(pool, &owner, None, 100).await.unwrap();
+        let cursor0 = initial.next_cursor.expect("initial cursor");
+
+        // Slow delete starts first and captures the earlier deleted_at.
+        let mut tx_slow = pool.begin().await.unwrap();
+        sqlx::query(
+            "WITH removed AS (
+                 DELETE FROM vector_entries WHERE id = $1 RETURNING id, owner, namespace, blob_id
+             )
+             INSERT INTO memory_tombstones (memory_id, owner, namespace, blob_id)
+             SELECT id, owner, namespace, blob_id FROM removed
+             ON CONFLICT (memory_id) DO UPDATE SET
+                 deleted_at = NOW(),
+                 deleted_xid = pg_current_xact_id()",
+        )
+        .bind(&id_slow)
+        .execute(&mut *tx_slow)
+        .await
+        .unwrap();
+
+        sqlx::query("SELECT pg_sleep(0.02)")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        // Fast delete starts second and commits first.
+        let mut tx_fast = pool.begin().await.unwrap();
+        sqlx::query(
+            "WITH removed AS (
+                 DELETE FROM vector_entries WHERE id = $1 RETURNING id, owner, namespace, blob_id
+             )
+             INSERT INTO memory_tombstones (memory_id, owner, namespace, blob_id)
+             SELECT id, owner, namespace, blob_id FROM removed
+             ON CONFLICT (memory_id) DO UPDATE SET
+                 deleted_at = NOW(),
+                 deleted_xid = pg_current_xact_id()",
+        )
+        .bind(&id_fast)
+        .execute(&mut *tx_fast)
+        .await
+        .unwrap();
+        tx_fast.commit().await.unwrap();
+
+        // Poll 1 receives the fast tombstone and advances deleted_after to it.
+        let poll1 = query_owner_memories(pool, &owner, Some(cursor0), 100)
+            .await
+            .unwrap();
+        assert!(!poll1.must_resync);
+        let deleted1: Vec<&str> = poll1.deleted.iter().map(|d| d.memory_id.as_str()).collect();
+        assert_eq!(deleted1, vec![id_fast.as_str()]);
+        let cursor1 = poll1.next_cursor.expect("poll 1 cursor");
+
+        // Now the slow delete commits behind cursor1's tombstone watermark.
+        tx_slow.commit().await.unwrap();
+
+        let poll2 = query_owner_memories(pool, &owner, Some(cursor1), 100)
+            .await
+            .unwrap();
+        assert!(
+            poll2.must_resync,
+            "overlapping out-of-order tombstone commit behind deleted_after must trigger must_resync"
+        );
+
+        let resync = query_owner_memories(pool, &owner, None, 100).await.unwrap();
+        let resync_deleted: Vec<&str> = resync
+            .deleted
+            .iter()
+            .map(|d| d.memory_id.as_str())
+            .collect();
+        assert_eq!(resync_deleted, vec![id_slow.as_str(), id_fast.as_str()]);
+
+        isolated.teardown().await;
+    }
+
+    /// Multi-page incremental pagination (`limit = 1`) starting from a
+    /// terminal cursor with `pg_snapshot` set must advance cleanly across all
+    /// pages without false-triggering `must_resync` on page 2.
+    #[tokio::test]
+    async fn query_owner_memories_multi_page_incremental_walk_does_not_false_resync() {
+        let isolated = IsolatedTestSchema::new().await;
+        let pool = &isolated.pool;
+        let owner = format!("0xtest-{}", uuid::Uuid::new_v4());
+
+        sqlx::query(
+            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+             VALUES ($1, $2, 'default', 'blob-0', $3, 10)",
+        )
+        .bind(format!("{owner}-m0"))
+        .bind(&owner)
+        .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let initial = query_owner_memories(pool, &owner, None, 10).await.unwrap();
+        assert!(!initial.must_resync);
+        let terminal_cursor = initial.next_cursor.expect("initial terminal cursor");
+
+        for i in 1..=3 {
+            sqlx::query("SELECT pg_sleep(0.005)")
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+                 VALUES ($1, $2, 'default', $3, $4, 10)",
+            )
+            .bind(format!("{owner}-m{i}"))
+            .bind(&owner)
+            .bind(format!("blob-{i}"))
+            .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
+        let mut seen = Vec::new();
+        let mut cursor = Some(terminal_cursor);
+        for _ in 0..5 {
+            let page = query_owner_memories(pool, &owner, cursor, 1).await.unwrap();
+            assert!(
+                !page.must_resync,
+                "normal multi-page incremental walk must never false-trigger must_resync"
+            );
+            seen.extend(page.memories.into_iter().map(|m| m.memory_id));
+            cursor = page.next_cursor;
+            if !page.has_more {
+                break;
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![
+                format!("{owner}-m1"),
+                format!("{owner}-m2"),
+                format!("{owner}-m3"),
+            ]
+        );
+
+        let follow_up = query_owner_memories(pool, &owner, cursor, 10)
+            .await
+            .unwrap();
+        assert!(!follow_up.must_resync);
+        assert!(follow_up.memories.is_empty());
+
+        isolated.teardown().await;
+    }
+
+    /// A late commit landing behind page 1's watermark between page 1 and page
+    /// 2 of a multi-page walk must be caught on page 2 via `must_resync: true`.
+    #[tokio::test]
+    async fn query_owner_memories_detects_late_commit_between_continuation_pages() {
+        let isolated = IsolatedTestSchema::new().await;
+        let pool = &isolated.pool;
+        let owner = format!("0xtest-{}", uuid::Uuid::new_v4());
+        let id_late = format!("{owner}-m0-late");
+        let id_1 = format!("{owner}-m1");
+        let id_2 = format!("{owner}-m2");
+
+        let mut tx_slow = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+             VALUES ($1, $2, 'default', 'blob-late', $3, 10)",
+        )
+        .bind(&id_late)
+        .bind(&owner)
+        .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+        .execute(&mut *tx_slow)
+        .await
+        .unwrap();
+
+        sqlx::query("SELECT pg_sleep(0.02)")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        for (id, blob) in [(&id_1, "blob-1"), (&id_2, "blob-2")] {
+            sqlx::query(
+                "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+                 VALUES ($1, $2, 'default', $3, $4, 10)",
+            )
+            .bind(id)
+            .bind(&owner)
+            .bind(blob)
+            .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query("SELECT pg_sleep(0.005)")
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+
+        // Page 1 delivers m1 while tx_slow is still open.
+        let page1 = query_owner_memories(pool, &owner, None, 1).await.unwrap();
+        assert!(!page1.must_resync);
+        assert!(page1.has_more);
+        assert_eq!(page1.memories.len(), 1);
+        assert_eq!(page1.memories[0].memory_id, id_1);
+        let cursor1 = page1.next_cursor.expect("page 1 continuation cursor");
+
+        // tx_slow commits behind m1 before page 2 is fetched.
+        tx_slow.commit().await.unwrap();
+
+        let page2 = query_owner_memories(pool, &owner, Some(cursor1), 1)
+            .await
+            .unwrap();
+        assert!(
+            page2.must_resync,
+            "late commit behind page 1's watermark must trigger must_resync on page 2"
+        );
+
+        isolated.teardown().await;
+    }
+
+    /// Housekeeping (`mark_expiry_scheduled` and unchanged `set_memory_expiry`)
+    /// must not bump `updated_xid` (no spurious `must_resync`), and must not
+    /// overwrite `updated_xid` to mask an overlapping `set_memory_expiry`
+    /// commit.
+    #[tokio::test]
+    async fn query_owner_memories_expiry_housekeeping_is_silent_and_preserves_late_expiry_xid() {
+        let isolated = IsolatedTestSchema::new().await;
+        let pool = &isolated.pool;
+        let db = VectorDb::from_pool(pool.clone());
+        let owner = format!("0xtest-{}", uuid::Uuid::new_v4());
+        let id_1 = format!("{owner}-m1");
+        let id_2 = format!("{owner}-m2");
+
+        sqlx::query(
+            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+             VALUES ($1, $2, 'default', 'blob-1', $3, 10)",
+        )
+        .bind(&id_1)
+        .bind(&owner)
+        .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+        .execute(pool)
+        .await
+        .unwrap();
+
+        // Resolve expiry once and sync past it.
+        let exp = chrono::Utc::now() + chrono::Duration::days(30);
+        db.set_memory_expiry(&id_1, 500, exp).await.unwrap();
+        let synced = query_owner_memories(pool, &owner, None, 10).await.unwrap();
+        let cursor0 = synced.next_cursor.expect("synced cursor");
+
+        // Housekeeping stamp + unchanged end_epoch re-verification must not
+        // trigger must_resync or resurface the row.
+        db.mark_expiry_scheduled(&[id_1.clone()]).await.unwrap();
+        db.set_memory_expiry(&id_1, 500, exp + chrono::Duration::seconds(5))
+            .await
+            .unwrap();
+        let quiet = query_owner_memories(pool, &owner, Some(cursor0), 10)
+            .await
+            .unwrap();
+        assert!(!quiet.must_resync);
+        assert!(quiet.memories.is_empty());
+
+        // Now start a slow transaction that genuinely changes end_epoch (and
+        // stamps updated_xid), advance the cursor via a faster insert, commit
+        // the slow expiry update, and then run housekeeping on the same row.
+        let mut tx_slow = pool.begin().await.unwrap();
+        sqlx::query(
+            "UPDATE vector_entries
+             SET end_epoch = 900,
+                 expires_at = NOW() + INTERVAL '60 days',
+                 updated_at = NOW(),
+                 updated_xid = pg_current_xact_id()
+             WHERE id = $1",
+        )
+        .bind(&id_1)
+        .execute(&mut *tx_slow)
+        .await
+        .unwrap();
+
+        sqlx::query("SELECT pg_sleep(0.02)")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+             VALUES ($1, $2, 'default', 'blob-2', $3, 10)",
+        )
+        .bind(&id_2)
+        .bind(&owner)
+        .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let poll1 = query_owner_memories(pool, &owner, quiet.next_cursor, 10)
+            .await
+            .unwrap();
+        assert!(!poll1.must_resync);
+        assert_eq!(poll1.memories.len(), 1);
+        assert_eq!(poll1.memories[0].memory_id, id_2);
+        let cursor1 = poll1.next_cursor.expect("poll 1 cursor");
+
+        tx_slow.commit().await.unwrap();
+        // Housekeeping touches the same row without touching updated_xid.
+        db.mark_expiry_scheduled(&[id_1.clone()]).await.unwrap();
+
+        let poll2 = query_owner_memories(pool, &owner, Some(cursor1), 10)
+            .await
+            .unwrap();
+        assert!(
+            poll2.must_resync,
+            "late end_epoch change must still trigger must_resync even after expiry housekeeping"
+        );
+
+        isolated.teardown().await;
+    }
+
+    /// A cursor whose `pg_snapshot` xmax exceeds the current database's xmax
+    /// (for example after a logical dump/restore that resets the cluster XID
+    /// counter, including the `prev_xmin <= current_xmax < prev_xmax` window)
+    /// must trigger `must_resync: true` on `/memories`, while an invalid
+    /// zero-low-32-bit snapshot must fail with `400 BadRequest` rather than
+    /// reaching Postgres and returning `500`.
+    #[tokio::test]
+    async fn query_owner_memories_cluster_xid_reset_triggers_must_resync() {
+        let pool = test_pool().await;
+        let owner = format!("0xtest-{}", uuid::Uuid::new_v4());
+        seed_entry(&pool, &owner, "m1", "default", 10, ts(0)).await;
+
+        for reset_snap in ["999999999999:999999999999:", "3:999999999999:"] {
+            let cursor = encode_cursor_ex(
+                ts(0),
+                &format!("{owner}-m1"),
+                None,
+                None,
+                None,
+                chrono::Utc::now(),
+                Some(reset_snap.to_string()),
+            );
+
+            let res = query_owner_memories(&pool, &owner, Some(cursor), 10)
+                .await
+                .unwrap();
+            assert!(
+                res.must_resync,
+                "prev_xmax > current_xmax ({reset_snap}) must fail safe with must_resync: true"
+            );
+        }
+
+        // End-to-end 400 rejection for a crafted snapshot whose low 32 bits of
+        // xmax are zero (which Postgres pg_snapshot_in rejects with 22P02).
+        let bad_mem_cursor = encode_cursor_ex(
+            ts(0),
+            &format!("{owner}-m1"),
+            None,
+            None,
+            None,
+            chrono::Utc::now(),
+            Some("3:4294967296:".to_string()),
+        );
+        assert!(matches!(
+            query_owner_memories(&pool, &owner, Some(bad_mem_cursor), 10).await,
+            Err(AppError::BadRequest(_))
+        ));
+        let bad_ns_cursor = encode_namespaces_cursor_ex(
+            ts(0),
+            "default",
+            None,
+            Some("3:4294967296:".to_string()),
+            None,
+            None,
+        );
+        assert!(matches!(
+            query_owner_namespaces(&pool, &owner, Some(bad_ns_cursor), 10).await,
+            Err(AppError::BadRequest(_))
+        ));
+
+        cleanup(&pool, &owner).await;
+    }
+
+    /// Overlapping out-of-order commits on `/namespaces` must resurface on the
+    /// next incremental poll — even across multiple pages (`limit = 1`) —
+    /// without moving the terminal cursor watermark backwards or looping.
+    #[tokio::test]
+    async fn query_owner_namespaces_resurfaces_multi_page_late_commits_without_watermark_regression(
+    ) {
+        let isolated = IsolatedTestSchema::new().await;
+        let pool = &isolated.pool;
+        let owner = format!("0xtest-{}", uuid::Uuid::new_v4());
+
+        // Start two slow transactions that will commit behind "beta".
+        let mut tx_alpha = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+             VALUES ($1, $2, 'alpha', 'blob-a', $3, 11)",
+        )
+        .bind(format!("{owner}-a1"))
+        .bind(&owner)
+        .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+        .execute(&mut *tx_alpha)
+        .await
+        .unwrap();
+
+        sqlx::query("SELECT pg_sleep(0.01)")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let mut tx_gamma = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+             VALUES ($1, $2, 'gamma', 'blob-g', $3, 22)",
+        )
+        .bind(format!("{owner}-g1"))
+        .bind(&owner)
+        .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+        .execute(&mut *tx_gamma)
+        .await
+        .unwrap();
+
+        sqlx::query("SELECT pg_sleep(0.01)")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        // Fast transaction commits "beta" first with a strictly newer NOW().
+        sqlx::query(
+            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+             VALUES ($1, $2, 'beta', 'blob-b', $3, 33)",
+        )
+        .bind(format!("{owner}-b1"))
+        .bind(&owner)
+        .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let poll1 = query_owner_namespaces(pool, &owner, None, 100)
+            .await
+            .unwrap();
+        assert_eq!(poll1.namespaces.len(), 1);
+        assert_eq!(poll1.namespaces[0].name, "beta");
+        let beta_ts = poll1.namespaces[0].updated_at;
+        let cursor1 = poll1.next_cursor.expect("poll 1 cursor");
+
+        // Both slow transactions commit behind (beta_ts, "beta").
+        tx_alpha.commit().await.unwrap();
+        tx_gamma.commit().await.unwrap();
+
+        // Paginate with limit=1 so both late-committing namespaces span two pages.
+        let page1 = query_owner_namespaces(pool, &owner, Some(cursor1), 1)
+            .await
+            .unwrap();
+        assert_eq!(page1.namespaces.len(), 1);
+        assert_eq!(page1.namespaces[0].name, "alpha");
+        assert!(page1.has_more);
+        let cont_cursor = page1.next_cursor.expect("page 1 continuation cursor");
+
+        let page2 = query_owner_namespaces(pool, &owner, Some(cont_cursor), 1)
+            .await
+            .unwrap();
+        assert_eq!(page2.namespaces.len(), 1);
+        assert_eq!(page2.namespaces[0].name, "gamma");
+        assert!(!page2.has_more);
+
+        // Terminal watermark must stay at (beta_ts, "beta") and never regress
+        // to gamma's earlier timestamp.
+        let term_cursor = page2.next_cursor.expect("terminal cursor");
+        let decoded = decode_namespaces_cursor(&term_cursor).unwrap();
+        assert_eq!(decoded.namespace, "beta");
+        assert_eq!(decoded.updated_at, beta_ts);
+        assert_eq!(decoded.snapshot_at, None);
+        assert_eq!(decoded.walk_floor_updated_at, None);
+        assert_eq!(decoded.late_commit_snapshot, None);
+
+        // Follow-up poll returns empty (converged, no loop).
+        let poll3 = query_owner_namespaces(pool, &owner, Some(term_cursor), 100)
+            .await
+            .unwrap();
+        assert!(poll3.namespaces.is_empty());
+        assert!(!poll3.has_more);
+
+        // Cluster XID reset guard on /namespaces must resurface all namespaces
+        // across multiple pages (limit = 1) and converge afterward, including
+        // when prev_xmin <= current_xmax < prev_xmax.
+        for reset_snap in ["999999999999:999999999999:", "3:999999999999:"] {
+            let xid_reset_cursor = encode_namespaces_cursor_ex(
+                beta_ts,
+                "beta",
+                None,
+                Some(reset_snap.to_string()),
+                None,
+                None,
+            );
+            let mut resurfaced = Vec::new();
+            let mut cursor = Some(xid_reset_cursor);
+            for _ in 0..5 {
+                let page = query_owner_namespaces(pool, &owner, cursor, 1)
+                    .await
+                    .unwrap();
+                resurfaced.extend(page.namespaces.into_iter().map(|n| n.name));
+                cursor = page.next_cursor;
+                if !page.has_more {
+                    break;
+                }
+            }
+            assert_eq!(resurfaced, vec!["alpha", "gamma", "beta"]);
+            let post_reset = query_owner_namespaces(pool, &owner, cursor, 100)
+                .await
+                .unwrap();
+            assert!(post_reset.namespaces.is_empty());
+        }
+
+        isolated.teardown().await;
+    }
+
+    /// Overlapping out-of-order tombstone commit on `/namespaces` must
+    /// resurface the affected namespace with its reduced `memory_count`.
+    #[tokio::test]
+    async fn query_owner_namespaces_resurfaces_overlapping_tombstone_commit() {
+        let isolated = IsolatedTestSchema::new().await;
+        let pool = &isolated.pool;
+        let owner = format!("0xtest-{}", uuid::Uuid::new_v4());
+        let id_a1 = format!("{owner}-a1");
+        let id_a2 = format!("{owner}-a2");
+
+        for (id, ns) in [
+            (id_a1.as_str(), "alpha"),
+            (id_a2.as_str(), "alpha"),
+            (&format!("{owner}-b1"), "beta"),
+        ] {
+            sqlx::query(
+                "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+                 VALUES ($1, $2, $3, $4, $5, 10)",
+            )
+            .bind(id)
+            .bind(&owner)
+            .bind(ns)
+            .bind(format!("blob-{id}"))
+            .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
+        let initial = query_owner_namespaces(pool, &owner, None, 100)
+            .await
+            .unwrap();
+        let cursor0 = initial.next_cursor.expect("initial cursor");
+
+        // Slow delete starts first on "alpha".
+        let mut tx_slow = pool.begin().await.unwrap();
+        sqlx::query(
+            "WITH removed AS (
+                 DELETE FROM vector_entries WHERE id = $1 RETURNING id, owner, namespace, blob_id
+             )
+             INSERT INTO memory_tombstones (memory_id, owner, namespace, blob_id)
+             SELECT id, owner, namespace, blob_id FROM removed
+             ON CONFLICT (memory_id) DO UPDATE SET
+                 deleted_at = NOW(),
+                 deleted_xid = pg_current_xact_id()",
+        )
+        .bind(&id_a2)
+        .execute(&mut *tx_slow)
+        .await
+        .unwrap();
+
+        sqlx::query("SELECT pg_sleep(0.02)")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        // Faster insert on "beta" commits first and advances the watermark.
+        sqlx::query(
+            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+             VALUES ($1, $2, 'beta', 'blob-b2', $3, 10)",
+        )
+        .bind(format!("{owner}-b2"))
+        .bind(&owner)
+        .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let poll1 = query_owner_namespaces(pool, &owner, Some(cursor0), 100)
+            .await
+            .unwrap();
+        assert_eq!(poll1.namespaces.len(), 1);
+        assert_eq!(poll1.namespaces[0].name, "beta");
+        assert_eq!(poll1.namespaces[0].memory_count, 2);
+        let cursor1 = poll1.next_cursor.expect("poll 1 cursor");
+
+        // Now the slow delete on "alpha" commits behind cursor1's watermark.
+        tx_slow.commit().await.unwrap();
+
+        let poll2 = query_owner_namespaces(pool, &owner, Some(cursor1), 100)
+            .await
+            .unwrap();
+        assert_eq!(poll2.namespaces.len(), 1);
+        assert_eq!(poll2.namespaces[0].name, "alpha");
+        assert_eq!(poll2.namespaces[0].memory_count, 1);
+
+        let poll3 = query_owner_namespaces(pool, &owner, poll2.next_cursor, 100)
+            .await
+            .unwrap();
+        assert!(poll3.namespaces.is_empty());
+
+        isolated.teardown().await;
+    }
+
+    /// Exercises three multi-page `/namespaces` transitions:
+    /// 1. Crossing `walk_floor` mid-walk (late commit on page 1, new namespace
+    ///    past `walk_floor` on page 2 -> terminal cursor advances to the new
+    ///    namespace).
+    /// 2. Empty continuation page while `walk_floor` is still active (the
+    ///    peeked row past `walk_floor` races past `snapshot_at` -> terminal
+    ///    cursor resets to `walk_floor`, never regressing to page 1's late
+    ///    commit).
+    /// 3. A slow commit landing behind page 1's watermark between page 1 and
+    ///    page 2 -> resurfaced on the next poll because the terminal cursor
+    ///    retains page 1's `pg_snapshot`.
+    #[tokio::test]
+    async fn query_owner_namespaces_walk_floor_crossing_empty_continuation_and_mid_walk_late_commit(
+    ) {
+        let isolated = IsolatedTestSchema::new().await;
+        let pool = &isolated.pool;
+        let owner = format!("0xtest-{}", uuid::Uuid::new_v4());
+
+        // Start a slow insert for "alpha" before "beta" commits.
+        let mut tx_alpha = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+             VALUES ($1, $2, 'alpha', 'blob-a1', $3, 10)",
+        )
+        .bind(format!("{owner}-a1"))
+        .bind(&owner)
+        .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+        .execute(&mut *tx_alpha)
+        .await
+        .unwrap();
+
+        sqlx::query("SELECT pg_sleep(0.02)")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+             VALUES ($1, $2, 'beta', 'blob-b1', $3, 10)",
+        )
+        .bind(format!("{owner}-b1"))
+        .bind(&owner)
+        .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let poll0 = query_owner_namespaces(pool, &owner, None, 100)
+            .await
+            .unwrap();
+        assert_eq!(poll0.namespaces.len(), 1);
+        assert_eq!(poll0.namespaces[0].name, "beta");
+        let beta_ts = poll0.namespaces[0].updated_at;
+        let cursor0 = poll0.next_cursor.expect("poll 0 cursor");
+
+        // Commit late "alpha" AND a newer "delta" past walk_floor (beta_ts, "beta").
+        tx_alpha.commit().await.unwrap();
+        sqlx::query("SELECT pg_sleep(0.02)")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+             VALUES ($1, $2, 'delta', 'blob-d1', $3, 10)",
+        )
+        .bind(format!("{owner}-d1"))
+        .bind(&owner)
+        .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+        .execute(pool)
+        .await
+        .unwrap();
+
+        // Case 1: Page 1 emits late "alpha" (walk_floor still active), Page 2
+        // crosses past walk_floor to "delta" -> terminal cursor advances to "delta".
+        let p1 = query_owner_namespaces(pool, &owner, Some(cursor0.clone()), 1)
+            .await
+            .unwrap();
+        assert_eq!(p1.namespaces[0].name, "alpha");
+        assert!(p1.has_more);
+        let p1_cursor = p1.next_cursor.expect("p1 continuation cursor");
+        assert_eq!(
+            decode_namespaces_cursor(&p1_cursor)
+                .unwrap()
+                .walk_floor_namespace
+                .as_deref(),
+            Some("beta")
+        );
+
+        let p2 = query_owner_namespaces(pool, &owner, Some(p1_cursor), 1)
+            .await
+            .unwrap();
+        assert_eq!(p2.namespaces.len(), 1);
+        assert_eq!(p2.namespaces[0].name, "delta");
+        assert!(!p2.has_more);
+        let p2_decoded = decode_namespaces_cursor(p2.next_cursor.as_deref().unwrap()).unwrap();
+        assert_eq!(p2_decoded.namespace, "delta");
+        assert!(p2_decoded.updated_at > beta_ts);
+
+        // Case 2: Re-run Page 1 from cursor0, then bump "delta" past Page 1's
+        // snapshot_at so Page 2 is an empty continuation while walk_floor is
+        // still active -> terminal cursor must stay pinned at walk_floor "beta".
+        let e1 = query_owner_namespaces(pool, &owner, Some(cursor0), 1)
+            .await
+            .unwrap();
+        assert_eq!(e1.namespaces[0].name, "alpha");
+        assert!(e1.has_more);
+        let e1_cursor = e1.next_cursor.expect("e1 cursor");
+        let e1_snap_at = decode_namespaces_cursor(&e1_cursor)
+            .unwrap()
+            .snapshot_at
+            .unwrap();
+        sqlx::query("UPDATE vector_entries SET updated_at = $1 WHERE id = $2")
+            .bind(e1_snap_at + chrono::Duration::microseconds(1))
+            .bind(format!("{owner}-d1"))
+            .execute(pool)
+            .await
+            .unwrap();
+        let e2 = query_owner_namespaces(pool, &owner, Some(e1_cursor), 1)
+            .await
+            .unwrap();
+        assert!(e2.namespaces.is_empty());
+        assert!(!e2.has_more);
+        let e2_decoded = decode_namespaces_cursor(e2.next_cursor.as_deref().unwrap()).unwrap();
+        assert_eq!(e2_decoded.namespace, "beta");
+        assert_eq!(e2_decoded.updated_at, beta_ts);
+        assert_eq!(e2_decoded.snapshot_at, None);
+
+        // Case 3: Start a slow insert into "alpha" before Page 1 of a fresh
+        // walk (`limit = 1`), let Page 1 emit "alpha", commit the slow insert
+        // before Page 2 so "alpha"'s count grows behind Page 1's cursor, finish
+        // the walk, and confirm the next poll resurfaces "alpha" with count=2.
+        let mut tx_mid = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+             VALUES ($1, $2, 'alpha', 'blob-a2', $3, 10)",
+        )
+        .bind(format!("{owner}-a2"))
+        .bind(&owner)
+        .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+        .execute(&mut *tx_mid)
+        .await
+        .unwrap();
+
+        let w1 = query_owner_namespaces(pool, &owner, None, 1).await.unwrap();
+        assert_eq!(w1.namespaces[0].name, "alpha");
+        assert_eq!(w1.namespaces[0].memory_count, 1);
+        assert!(w1.has_more);
+
+        // Commit slow write into already-emitted "alpha" mid-walk.
+        tx_mid.commit().await.unwrap();
+
+        let mut cur = w1.next_cursor;
+        for _ in 0..5 {
+            let page = query_owner_namespaces(pool, &owner, cur, 10).await.unwrap();
+            cur = page.next_cursor;
+            if !page.has_more {
+                break;
+            }
+        }
+        let next_poll = query_owner_namespaces(pool, &owner, cur, 10).await.unwrap();
+        let alpha = next_poll
+            .namespaces
+            .iter()
+            .find(|n| n.name == "alpha")
+            .expect(
+                "mid-walk late commit into already-emitted namespace must resurface on next poll",
+            );
+        assert_eq!(alpha.memory_count, 2);
+
+        isolated.teardown().await;
+    }
+
+    /// Verifies migration `030_memory_sync_xid.sql` on pre-populated tables:
+    /// existing rows receive `'3'::xid8` metadata-only, subsequent inserts
+    /// stamp `pg_current_xact_id()`, and running `030` a second time is a
+    /// clean idempotent no-op.
+    #[tokio::test]
+    async fn migration_030_backfills_existing_rows_metadata_only_and_is_idempotent() {
+        use sqlx::postgres::PgConnectOptions;
+        use std::str::FromStr;
+
+        let admin = test_pool().await;
+        let schema = format!("mr_{}", uuid::Uuid::new_v4().simple());
+        let url = test_database_url();
+
+        let pool = {
+            let _guard = DB_SETUP_LOCK
+                .get_or_init(|| tokio::sync::Mutex::new(()))
+                .lock()
+                .await;
+            sqlx::query(&format!("CREATE SCHEMA {schema}"))
+                .execute(&admin)
+                .await
+                .unwrap();
+
+            let search_path = format!("{schema},public");
+            let options = PgConnectOptions::from_str(&url)
+                .unwrap()
+                .options([("search_path", search_path.as_str())]);
+            let pool = PgPoolOptions::new()
+                .max_connections(2)
+                .connect_with(options)
+                .await
+                .unwrap();
+
+            for migration in [
+                include_str!("../../migrations/001_init.sql"),
+                include_str!("../../migrations/002_add_namespace.sql"),
+                include_str!("../../migrations/003_rate_limiter.sql"),
+                include_str!("../../migrations/008_benchmark_plaintext.sql"),
+                include_str!("../../migrations/009_importance_signal.sql"),
+                include_str!("../../migrations/014_memory_read_api_columns.sql"),
+                include_str!("../../migrations/015_memory_read_api_updated_at_not_null.sql"),
+                include_str!("../../migrations/016_memory_read_api_index.sql"),
+                include_str!("../../migrations/017_memory_expiry_columns.sql"),
+                include_str!("../../migrations/018_memory_expiry_synced_at_index.sql"),
+                include_str!("../../migrations/019_memory_read_api_updated_at_set_not_null.sql"),
+                include_str!("../../migrations/020_read_api_followups.sql"),
+            ] {
+                sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+            }
+            pool
+        };
+
+        // Pre-populate both tables before 030 runs.
+        sqlx::query(
+            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+             VALUES ('pre-vec', '0xowner', 'default', 'blob-pre', $1, 10)",
+        )
+        .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO memory_tombstones (memory_id, owner, namespace, blob_id)
+             VALUES ('pre-tomb', '0xowner', 'default', 'blob-tomb')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // First boot runs 030, 031, 032.
+        for migration in [
+            include_str!("../../migrations/030_memory_sync_xid.sql"),
+            include_str!("../../migrations/031_vector_entries_updated_xid_index.sql"),
+            include_str!("../../migrations/032_memory_tombstones_deleted_xid_index.sql"),
+        ] {
+            sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+        }
+
+        let pre_vec_xid: String =
+            sqlx::query_scalar("SELECT updated_xid::text FROM vector_entries WHERE id = 'pre-vec'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let pre_tomb_xid: String = sqlx::query_scalar(
+            "SELECT deleted_xid::text FROM memory_tombstones WHERE memory_id = 'pre-tomb'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(pre_vec_xid, "3");
+        assert_eq!(pre_tomb_xid, "3");
+
+        // Post-migration inserts receive real transaction IDs > 3.
+        sqlx::query(
+            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes)
+             VALUES ('post-vec', '0xowner', 'default', 'blob-post', $1, 10)",
+        )
+        .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO memory_tombstones (memory_id, owner, namespace, blob_id)
+             VALUES ('post-tomb', '0xowner', 'default', 'blob-post-tomb')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let post_vec_xid: String = sqlx::query_scalar(
+            "SELECT updated_xid::text FROM vector_entries WHERE id = 'post-vec'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let post_tomb_xid: String = sqlx::query_scalar(
+            "SELECT deleted_xid::text FROM memory_tombstones WHERE memory_id = 'post-tomb'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(post_vec_xid.parse::<u64>().unwrap() > 3);
+        assert!(post_tomb_xid.parse::<u64>().unwrap() > 3);
+
+        // Second boot re-runs 030, 031, 032 cleanly as a no-op.
+        for migration in [
+            include_str!("../../migrations/030_memory_sync_xid.sql"),
+            include_str!("../../migrations/031_vector_entries_updated_xid_index.sql"),
+            include_str!("../../migrations/032_memory_tombstones_deleted_xid_index.sql"),
+        ] {
+            sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+        }
+
+        pool.close().await;
+        let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+            .execute(&admin)
+            .await;
     }
 }
