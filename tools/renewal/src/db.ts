@@ -1,0 +1,277 @@
+import { normalizeSuiAddress } from '@mysten/sui/utils';
+import postgres from 'postgres';
+
+// Deterministic 64-bit Postgres session advisory lock key ("MEMWALRE").
+export const RENEWAL_ADVISORY_LOCK_KEY = '5567943435898061381';
+
+// Real CHECK-constraint states in delete_blobs_tracking that indicate a blob
+// is actively deleting, already deleted, expired, or no longer owned.
+// Note: 'deletable' is the default state inserted by the trigger for all live blobs.
+export const DELETE_TRACKING_SKIP_STATES = [
+  'deleting',
+  'deleted',
+  'deleted_external',
+  'not_owner',
+  'expired',
+] as const;
+
+export interface VectorCandidateRow {
+  id: string;
+  owner: string;
+  namespace: string;
+  blob_id: string;
+  end_epoch: number | null;
+  blob_size_bytes: number;
+  account_id: string | null;
+}
+
+export interface VectorVerificationRow {
+  id: string;
+  owner: string;
+  namespace: string;
+  blob_id: string;
+  end_epoch: number | null;
+  expires_at: string | null;
+  created_at: string;
+}
+
+export interface RenewalDb {
+  serverVersion(): Promise<string>;
+  loadDeleteTrackingSet(): Promise<Set<string>>;
+  fetchCandidateBatch(params: {
+    afterId: string | null;
+    limit: number;
+    maxEndEpoch: number | null;
+  }): Promise<VectorCandidateRow[]>;
+  updateRenewedEntries(params: {
+    vectorEntryIds: string[];
+    owner: string;
+    blobId: string;
+    newEndEpoch: number;
+    expiresAt: Date;
+  }): Promise<{ updatedIds: string[]; missingIds: string[]; mismatchedIds: string[] }>;
+  fetchEntriesByIds(ids: string[]): Promise<VectorVerificationRow[]>;
+  close(): Promise<void>;
+}
+
+export function normalizeOwnerKey(raw: string): string {
+  return /^0x[0-9a-fA-F]{1,64}$/.test(raw) ? normalizeSuiAddress(raw) : raw;
+}
+
+export function ownerBlobKey(owner: string, blobId: string): string {
+  return `${normalizeOwnerKey(owner)}\0${blobId}`;
+}
+
+/**
+ * Holds a session-scoped Postgres advisory lock on a dedicated direct connection
+ * so two operators cannot concurrently pay to renew the same cohort.
+ */
+export class PostgresAdvisoryLock {
+  private sql: ReturnType<typeof postgres> | null = null;
+  private reserved: Awaited<ReturnType<ReturnType<typeof postgres>['reserve']>> | null = null;
+
+  constructor(private readonly databaseUrl: string) {}
+
+  async acquire(): Promise<void> {
+    this.sql = postgres(this.databaseUrl, { max: 1, idle_timeout: 0 });
+    this.reserved = await this.sql.reserve();
+    const rows = await this.reserved`
+      SELECT pg_try_advisory_lock(${RENEWAL_ADVISORY_LOCK_KEY}::bigint) AS acquired
+    `;
+    if (!rows[0]?.acquired) {
+      await this.release();
+      throw new Error(
+        'Another renewal run holds the Postgres session advisory lock; wait for it to finish before starting a concurrent run',
+      );
+    }
+  }
+
+  async release(): Promise<void> {
+    if (this.reserved) {
+      try {
+        await this.reserved`
+          SELECT pg_advisory_unlock(${RENEWAL_ADVISORY_LOCK_KEY}::bigint)
+        `;
+      } catch {
+        // Best-effort unlock before closing the session.
+      }
+      try {
+        this.reserved.release();
+      } catch {
+        // Ignore release errors.
+      }
+      this.reserved = null;
+    }
+    if (this.sql) {
+      try {
+        await this.sql.end({ timeout: 5 });
+      } catch {
+        // Ignore shutdown errors.
+      }
+      this.sql = null;
+    }
+  }
+}
+
+/**
+ * Zero-DDL Postgres client for reading vector_entries and committing renewed
+ * expiry metadata without touching metadata_synced_at or failing on concurrent
+ * user updates (e.g. importance) or deletes.
+ */
+export class PostgresRenewalDb implements RenewalDb {
+  private readonly sql: ReturnType<typeof postgres>;
+
+  constructor(databaseUrl: string, maxConnections = 8) {
+    this.sql = postgres(databaseUrl, { max: Math.max(2, maxConnections), idle_timeout: 20 });
+  }
+
+  async serverVersion(): Promise<string> {
+    const [row] = await this.sql`SELECT version()`;
+    return String(row?.version ?? '');
+  }
+
+  async loadDeleteTrackingSet(): Promise<Set<string>> {
+    const [probe] = await this.sql`SELECT to_regclass('delete_blobs_tracking') IS NOT NULL AS exists`;
+    if (!probe?.exists) return new Set();
+    const rows = await this.sql`
+      SELECT owner, blob_id
+      FROM delete_blobs_tracking
+      WHERE state = ANY(${DELETE_TRACKING_SKIP_STATES as unknown as string[]})
+    `;
+    const set = new Set<string>();
+    for (const row of rows) {
+      set.add(ownerBlobKey(String(row.owner), String(row.blob_id)));
+    }
+    return set;
+  }
+
+  async fetchCandidateBatch(params: {
+    afterId: string | null;
+    limit: number;
+    maxEndEpoch: number | null;
+  }): Promise<VectorCandidateRow[]> {
+    const rows = await this.sql`
+      SELECT v.id,
+             v.owner,
+             v.namespace,
+             v.blob_id,
+             v.end_epoch,
+             COALESCE(v.blob_size_bytes, 0)::int AS blob_size_bytes,
+             a.account_id
+      FROM vector_entries v
+      LEFT JOIN accounts a ON lower(a.owner) = lower(v.owner)
+      LEFT JOIN memory_tombstones t ON t.memory_id = v.id
+      WHERE t.memory_id IS NULL
+        AND (${params.afterId}::text IS NULL OR v.id > ${params.afterId})
+        AND (${params.maxEndEpoch}::int IS NULL OR v.end_epoch IS NULL OR v.end_epoch <= ${params.maxEndEpoch})
+      ORDER BY v.id ASC
+      LIMIT ${params.limit}
+    `;
+    return rows.map((r: any) => ({
+      id: String(r.id),
+      owner: String(r.owner),
+      namespace: String(r.namespace),
+      blob_id: String(r.blob_id),
+      end_epoch: r.end_epoch === null || r.end_epoch === undefined ? null : Number(r.end_epoch),
+      blob_size_bytes: Number(r.blob_size_bytes ?? 0),
+      account_id: r.account_id ? String(r.account_id) : null,
+    }));
+  }
+
+  /**
+   * Commit renewed expiry metadata for all vector_entries rows sharing (owner, blob_id).
+   * - Never touches metadata_synced_at (preserves NULL for server metadata backfill).
+   * - Never fails on concurrent user updates to mutable columns (e.g. importance).
+   * - Tolerates concurrent user deletion (reports missingIds instead of crashing after payment).
+   * - Only advances end_epoch monotonically (never regresses a higher end_epoch).
+   */
+  async updateRenewedEntries(params: {
+    vectorEntryIds: string[];
+    owner: string;
+    blobId: string;
+    newEndEpoch: number;
+    expiresAt: Date;
+  }): Promise<{ updatedIds: string[]; missingIds: string[]; mismatchedIds: string[] }> {
+    const normOwner = normalizeOwnerKey(params.owner);
+    return this.sql.begin(async (tx: any) => {
+      const existing = (await tx`
+        SELECT id, owner, blob_id, end_epoch
+        FROM vector_entries
+        WHERE id = ANY(${params.vectorEntryIds})
+        FOR UPDATE
+      `) as Array<{ id: string; owner: string; blob_id: string; end_epoch: number | null }>;
+
+      const byId = new Map(existing.map((r) => [String(r.id), r]));
+      const missingIds: string[] = [];
+      const mismatchedIds: string[] = [];
+      const eligibleIds: string[] = [];
+
+      for (const id of params.vectorEntryIds) {
+        const row = byId.get(id);
+        if (!row) {
+          missingIds.push(id);
+          continue;
+        }
+        if (normalizeOwnerKey(String(row.owner)) !== normOwner || String(row.blob_id) !== params.blobId) {
+          mismatchedIds.push(id);
+          continue;
+        }
+        eligibleIds.push(id);
+      }
+
+      if (mismatchedIds.length > 0) {
+        throw new Error(
+          `Immutable owner/blob_id mismatch on vector_entries [${mismatchedIds.join(', ')}] during db_commit`,
+        );
+      }
+
+      const updatedIds: string[] = [];
+      if (eligibleIds.length > 0) {
+        const updated = (await tx`
+          UPDATE vector_entries
+          SET end_epoch = GREATEST(COALESCE(end_epoch, 0), ${params.newEndEpoch}),
+              expires_at = CASE
+                WHEN end_epoch IS NULL OR end_epoch < ${params.newEndEpoch} OR expires_at IS NULL
+                THEN ${params.expiresAt}
+                ELSE expires_at
+              END,
+              expiry_synced_at = NOW(),
+              updated_at = CASE
+                WHEN end_epoch IS DISTINCT FROM GREATEST(COALESCE(end_epoch, 0), ${params.newEndEpoch})
+                  OR expires_at IS NULL
+                THEN NOW()
+                ELSE updated_at
+              END
+          WHERE id = ANY(${eligibleIds})
+            AND blob_id = ${params.blobId}
+          RETURNING id
+        `) as Array<{ id: string }>;
+        for (const r of updated) updatedIds.push(String(r.id));
+      }
+
+      return { updatedIds, missingIds, mismatchedIds };
+    });
+  }
+
+  async fetchEntriesByIds(ids: string[]): Promise<VectorVerificationRow[]> {
+    if (ids.length === 0) return [];
+    const rows = await this.sql`
+      SELECT id, owner, namespace, blob_id, end_epoch, expires_at, created_at
+      FROM vector_entries
+      WHERE id = ANY(${ids})
+    `;
+    return rows.map((r: any) => ({
+      id: String(r.id),
+      owner: String(r.owner),
+      namespace: String(r.namespace),
+      blob_id: String(r.blob_id),
+      end_epoch: r.end_epoch === null || r.end_epoch === undefined ? null : Number(r.end_epoch),
+      expires_at: r.expires_at ? new Date(r.expires_at).toISOString() : null,
+      created_at: new Date(r.created_at).toISOString(),
+    }));
+  }
+
+  async close(): Promise<void> {
+    await this.sql.end({ timeout: 5 });
+  }
+}

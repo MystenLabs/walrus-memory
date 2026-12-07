@@ -1,0 +1,108 @@
+# MemWal Memory Renewal Runner
+
+Production-safe CLI for renewing expiring Walrus Blob objects for existing MemWal memories without re-encrypting ciphertext.
+
+## How it works
+
+Each eligible unique `(owner, blob_id)` pair goes through a resumable 2-transaction flow:
+
+1. **Plan / Prepare:** Reads `vector_entries` using keyset pagination, excludes tombstones, active `delete_blobs_tracking` rows (when the table exists), accounts without `account_id`, and opted-out owners (`--opt-out-file`), resolves on-chain leases via the sidecar (reducing duplicate `blob_id` entries by maximum `storageEndEpoch`), and downloads encrypted ciphertext with backoff retries on 429/5xx/network errors.
+2. **Register (`renew.register`):** Pays Walrus storage + upload relay tip from the assigned writer's address balance (no owned-coin fallback) and creates a new deletable Walrus `Blob` with identical original metadata attributes.
+3. **Upload & Certify + Transfer (`renew.certify_transfer`):** Uploads unchanged ciphertext to the Walrus upload relay, certifies the new `Blob`, and transfers ownership directly to the original memory owner. Unchanged-ciphertext renewals do not invoke `seal_encrypt_fence`, so historical memories from accounts that rotated `access_counter_version` remain renewable.
+4. **Verify & Commit:** Re-reads the certified `Blob` object, attributes, and aggregator bytes, then updates `vector_entries.end_epoch`, `expires_at`, and `expiry_synced_at` without touching `metadata_synced_at` or failing on concurrent user updates/deletes.
+
+All run state, per-memory checkpoints, transaction journals, and skip lists are stored in a **local SQLite database** (`.memwal-renewal/renewal.sqlite`, overridable via `--state-dir` or `MEMWAL_RENEWAL_STATE_DIR`). No tables or columns are created in Postgres.
+
+## Prerequisites
+
+- **Node.js 22.13+** (uses built-in `node:sqlite` and `node:test`).
+- **Sui CLI** configured with the target network active (`sui client active-env` must match `--network`) and the writer wallet keys loaded in the local keystore. Private keys never enter Node.
+- **Sidecar provenance registration:** Every renewal writer address must be registered in the sidecar's `SERVER_SUI_ADDRESS_SET` before running. Otherwise `/api/restore` rejects renewed Blobs and the server's expiry refresh sweep ignores them. Preflight verifies this automatically via `GET $SIDECAR_URL/ready`.
+- **Direct Postgres URL:** Postgres session advisory locks (`pg_try_advisory_lock`) prevent concurrent operators from paying for the same cohort. Supply a direct Postgres connection URL (not a `-pooler` endpoint).
+- **Writer funding:** Each writer wallet requires settled address-balance SUI and WAL on the target network. Live runs require at least 2 distinct writers.
+
+## Setup
+
+Install dependencies from the committed lockfile without lifecycle scripts:
+
+```sh
+npm ci --prefix tools/renewal --ignore-scripts --no-audit --no-fund
+```
+
+Create a public writers file (never commit private keys; use `sui keytool list --json` for canonical 33-byte flagged Ed25519 base64 public keys):
+
+```json
+[
+  {
+    "fundingAlias": "renewal-writer-1",
+    "fundingPublicKey": "AA...",
+    "fundingAddress": "0x..."
+  },
+  {
+    "fundingAlias": "renewal-writer-2",
+    "fundingPublicKey": "AA...",
+    "fundingAddress": "0x..."
+  }
+]
+```
+
+## Usage
+
+Secrets are read strictly from environment variables and are never written to disk:
+
+```sh
+export DATABASE_URL='postgresql://user:pass@ep-direct-host.aws.neon.tech/memwal?sslmode=require'
+export SIDECAR_URL='https://sidecar.example.com'
+export SIDECAR_AUTH_TOKEN='...'
+```
+
+### 1. Read-only plan
+
+Scans the real cohort, prints skip counts, live Walrus WAL cost (`walrus.storageCost`), SUI estimate, writer count, and ETA without modifying Postgres or SQLite:
+
+```sh
+npm --prefix tools/renewal run renewal -- plan \
+  --network testnet \
+  --count 100 \
+  --renewal-epochs 5 \
+  --max-end-epoch 55 \
+  --writers-file ./writers.public.json \
+  --opt-out-file ./opt-out.txt \
+  --allow-production
+```
+
+### 2. Execute / resume a run
+
+```sh
+npm --prefix tools/renewal run renewal -- run \
+  --network testnet \
+  --count 100 \
+  --renewal-epochs 5 \
+  --max-end-epoch 55 \
+  --writers-file ./writers.public.json \
+  --opt-out-file ./opt-out.txt \
+  --workers 8 \
+  --chain-concurrency 4 \
+  --allow-production \
+  --execute
+```
+
+Interrupting with `SIGINT`/`SIGTERM` stops scheduling new work and waits for in-flight transactions to journal before releasing locks. Re-running the same command resumes the latest incomplete run, reconciles any pending prepared transactions before sending new ones, and skips already-renewed memories.
+
+Pass `--new-run` to start a new run ID (cross-run deduplication still skips `(owner, blob_id)` pairs already renewed in local SQLite).
+
+### 3. Inspect status & re-verify
+
+```sh
+npm --prefix tools/renewal run renewal -- status --network testnet
+npm --prefix tools/renewal run renewal -- verify --network testnet --run-id <RUN_ID> --allow-production
+```
+
+Sanitized outputs (`report.json` and `skips.json`) are written under `<state-dir>/runs/<run-id>/` with mode `0600`.
+
+## Offline checks
+
+```sh
+npm --prefix tools/renewal run typecheck
+npm --prefix tools/renewal test
+```

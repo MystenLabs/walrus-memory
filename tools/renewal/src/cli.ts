@@ -1,0 +1,508 @@
+#!/usr/bin/env node
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify, parseArgs } from 'node:util';
+import { LiveChainClient } from './chain.js';
+import { buildLivePlan, loadOptOutOwners, prepareLiveCohort } from './cohort.js';
+import { PostgresAdvisoryLock, PostgresRenewalDb } from './db.js';
+import { MetadataWorkerPool } from './metadata.js';
+import {
+  MAX_WALRUS_EPOCHS,
+  assertChainIdentity,
+  assertDatabaseHostAllowed,
+  isForbiddenFetchUrl,
+  parseSidecarUrl,
+  resolveNetworkConfig,
+} from './network.js';
+import { migrateCohort, reconcilePending } from './renew.js';
+import { cleanError } from './retry.js';
+import { LocalRunLock, RenewalStore, jsonStable, resolveStateDir } from './store.js';
+import { verifyRun } from './verify.js';
+import {
+  AddressBalanceLedger,
+  CliSigner,
+  loadWritersFromFile,
+  validateWriters,
+  writersFingerprint,
+  type WriterSpec,
+} from './writers.js';
+
+const exec = promisify(execFile);
+
+export interface CliOptions {
+  command: 'plan' | 'run' | 'verify' | 'status';
+  network: 'mainnet' | 'testnet';
+  count: number;
+  renewalEpochs: number;
+  maxEndEpoch: number | null;
+  workers: number;
+  chainConcurrency: number;
+  metadataThreads: number;
+  maxPerMinute?: number;
+  runId?: string;
+  newRun: boolean;
+  execute: boolean;
+  allowProduction: boolean;
+  allowSingleWriter: boolean;
+  useAdvisoryLock: boolean;
+  skipProvenanceCheck: boolean;
+  stateDir: string;
+  writersFile?: string;
+  fundingAliases: string[];
+  fundingPublicKeys: string[];
+  optOutFile?: string;
+  suiGrpcUrl?: string;
+  walrusPackageId?: string;
+  walCoinType?: string;
+  relayUrl?: string;
+  walrusAggregatorUrl?: string;
+}
+
+function parsePositiveInt(raw: string | undefined, fallback: number, label: string, max: number): number {
+  if (raw === undefined) return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > max) {
+    throw new Error(`${label} must be an integer between 1 and ${max}, got ${raw}`);
+  }
+  return n;
+}
+
+function parseOptionalInt(raw: string | undefined, label: string): number | null {
+  if (raw === undefined) return null;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) {
+    throw new Error(`${label} must be a non-negative integer, got ${raw}`);
+  }
+  return n;
+}
+
+export function parseCliArgs(argv: string[]): CliOptions {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      network: { type: 'string', default: 'testnet' },
+      count: { type: 'string' },
+      'renewal-epochs': { type: 'string' },
+      'max-end-epoch': { type: 'string' },
+      workers: { type: 'string' },
+      'chain-concurrency': { type: 'string' },
+      'metadata-threads': { type: 'string' },
+      'max-per-minute': { type: 'string' },
+      'run-id': { type: 'string' },
+      'new-run': { type: 'boolean', default: false },
+      execute: { type: 'boolean', default: false },
+      'allow-production': { type: 'boolean', default: false },
+      'allow-single-writer': { type: 'boolean', default: false },
+      'no-advisory-lock': { type: 'boolean', default: false },
+      'skip-provenance-check': { type: 'boolean', default: false },
+      'state-dir': { type: 'string' },
+      'writers-file': { type: 'string' },
+      'funding-alias': { type: 'string', multiple: true },
+      'funding-public-key': { type: 'string', multiple: true },
+      'opt-out-file': { type: 'string' },
+      'sui-grpc-url': { type: 'string' },
+      'walrus-package-id': { type: 'string' },
+      'wal-coin-type': { type: 'string' },
+      'relay-url': { type: 'string' },
+      'walrus-aggregator-url': { type: 'string' },
+      help: { type: 'boolean', short: 'h', default: false },
+    },
+  });
+
+  if (values.help || positionals.length === 0) {
+    printUsage();
+    process.exit(0);
+  }
+
+  const command = positionals[0];
+  if (command !== 'plan' && command !== 'run' && command !== 'verify' && command !== 'status') {
+    throw new Error(`Unknown command ${JSON.stringify(command)}; expected plan, run, verify, or status`);
+  }
+
+  const network = values.network;
+  if (network !== 'mainnet' && network !== 'testnet') {
+    throw new Error(`--network must be mainnet or testnet, got ${JSON.stringify(network)}`);
+  }
+
+  const defaultEpochs = network === 'mainnet' ? 15 : 5;
+  const maxPerMinute = values['max-per-minute']
+    ? parsePositiveInt(values['max-per-minute'], 60, '--max-per-minute', 10_000)
+    : undefined;
+
+  return {
+    command,
+    network,
+    count: parsePositiveInt(values.count, 100, '--count', 500_000),
+    renewalEpochs: parsePositiveInt(
+      values['renewal-epochs'],
+      defaultEpochs,
+      '--renewal-epochs',
+      MAX_WALRUS_EPOCHS,
+    ),
+    maxEndEpoch: parseOptionalInt(values['max-end-epoch'], '--max-end-epoch'),
+    workers: parsePositiveInt(values.workers, 8, '--workers', 16),
+    chainConcurrency: parsePositiveInt(values['chain-concurrency'], 4, '--chain-concurrency', 8),
+    metadataThreads: parsePositiveInt(values['metadata-threads'], 4, '--metadata-threads', 8),
+    maxPerMinute,
+    runId: values['run-id']?.trim() || undefined,
+    newRun: Boolean(values['new-run']),
+    execute: Boolean(values.execute),
+    allowProduction: Boolean(values['allow-production']),
+    allowSingleWriter: Boolean(values['allow-single-writer']),
+    useAdvisoryLock: !values['no-advisory-lock'],
+    skipProvenanceCheck: Boolean(values['skip-provenance-check']),
+    stateDir: resolveStateDir(values['state-dir']),
+    writersFile: values['writers-file']?.trim() || undefined,
+    fundingAliases: values['funding-alias'] ?? [],
+    fundingPublicKeys: values['funding-public-key'] ?? [],
+    optOutFile: values['opt-out-file']?.trim() || undefined,
+    suiGrpcUrl: values['sui-grpc-url']?.trim() || undefined,
+    walrusPackageId: values['walrus-package-id']?.trim() || undefined,
+    walCoinType: values['wal-coin-type']?.trim() || undefined,
+    relayUrl: values['relay-url']?.trim() || undefined,
+    walrusAggregatorUrl: values['walrus-aggregator-url']?.trim() || undefined,
+  };
+}
+
+function printUsage(): void {
+  console.log(`Usage: npm run renewal -- <plan|run|verify|status> [options]
+
+Commands:
+  plan     Read-only cohort scan, skip breakdown, live Walrus WAL cost, SUI estimate, and ETA.
+  run      Preflight, reconcile, prepare, renew, verify, and write sanitized report (--execute required).
+  verify   Re-run live DB, on-chain, and multi-writer cost verification for an existing --run-id.
+  status   Print local SQLite run progress and skip summary (no DB/chain access required).
+
+Required env (plan/run/verify):
+  DATABASE_URL        Direct Postgres URL (secrets stay in env, never written to disk)
+  SIDECAR_URL         MemWal sidecar base URL
+  SIDECAR_AUTH_TOKEN  Optional bearer token for sidecar /walrus/query-blobs
+
+Key options:
+  --network <testnet|mainnet>     Target network (default: testnet)
+  --count <N>                     Max unique blobs to renew in this run (default: 100)
+  --renewal-epochs <N>            Target Walrus storage epochs (default: 15 mainnet, 5 testnet; max 53)
+  --max-end-epoch <N>             Only renew blobs expiring on or before Walrus epoch N
+  --writers-file <path>           JSON array of { fundingAlias, fundingPublicKey, fundingAddress? }
+  --funding-alias <alias>         Repeatable paired with --funding-public-key
+  --funding-public-key <b64>      Repeatable canonical 33-byte flagged Ed25519 public key
+  --opt-out-file <path>           JSON array or newline-delimited list of opted-out Sui owner addresses
+  --workers <1..16>               Concurrent memory workers (default: 8)
+  --chain-concurrency <1..8>      Concurrent Sui transactions (default: 4)
+  --metadata-threads <1..8>       WASM metadata worker threads (default: 4)
+  --max-per-minute <N>            Optional rate limit on chain transactions per minute
+  --run-id <id>                   Resume or inspect an exact run ID
+  --new-run                       Start a fresh run ID instead of resuming the latest incomplete run
+  --execute                       Required to submit transactions or mutate vector_entries
+  --allow-production              Required for any non-localhost DATABASE_URL host
+  --no-advisory-lock              Disable Postgres session advisory lock (default: enabled)
+  --state-dir <dir>               Local SQLite & scratch directory (default: .memwal-renewal)
+`);
+}
+
+async function resolveWritersFromCli(opts: CliOptions): Promise<WriterSpec[]> {
+  const requireMultiple = !opts.allowSingleWriter;
+  if (opts.writersFile) {
+    return loadWritersFromFile(opts.writersFile, { requireMultiple });
+  }
+  if (opts.fundingAliases.length > 0 || opts.fundingPublicKeys.length > 0) {
+    if (opts.fundingAliases.length !== opts.fundingPublicKeys.length) {
+      throw new Error('Repeat --funding-alias and --funding-public-key the same number of times');
+    }
+    const raw = opts.fundingAliases.map((alias, idx) => ({
+      fundingAlias: alias,
+      fundingPublicKey: opts.fundingPublicKeys[idx],
+    }));
+    return validateWriters(raw, { requireMultiple });
+  }
+  throw new Error(
+    'Provide writers via --writers-file <path> or repeated --funding-alias/--funding-public-key pairs',
+  );
+}
+
+function installFetchGuard(network: 'mainnet' | 'testnet', sidecarOrigin: string): void {
+  const nativeFetch = globalThis.fetch;
+  globalThis.fetch = async (input: any, init?: any) => {
+    const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (isForbiddenFetchUrl(rawUrl, network, sidecarOrigin)) {
+      throw new Error(`Forbidden service or cross-network request blocked: ${rawUrl}`);
+    }
+    return nativeFetch(input, init);
+  };
+}
+
+function logEvent(event: string, data: Record<string, unknown> = {}): void {
+  console.log(jsonStable({ at: new Date().toISOString(), event, ...data }));
+}
+
+async function main(): Promise<void> {
+  const opts = parseCliArgs(process.argv.slice(2));
+  const store = new RenewalStore(opts.stateDir);
+
+  try {
+    if (opts.command === 'status') {
+      const run = opts.runId
+        ? store.getRun(opts.runId)
+        : store.getLatestIncompleteRun(opts.network);
+      if (!run) {
+        console.log(jsonStable({ status: 'no_matching_run', network: opts.network, stateDir: opts.stateDir }));
+        return;
+      }
+      const memories = store.listMemories(run.runId);
+      const skips = store.listSkips(run.runId);
+      const pendingPrepared = store.listPendingPrepared(run.runId);
+      console.log(
+        jsonStable({
+          runId: run.runId,
+          network: run.network,
+          status: run.status,
+          renewalEpochs: run.renewalEpochs,
+          maxEndEpoch: run.maxEndEpoch,
+          writerCount: run.writers.length,
+          counts: {
+            total: memories.length,
+            seeded: memories.filter((m) => m.stage === 'seeded').length,
+            migrated: memories.filter((m) => m.stage === 'migrated').length,
+            skipped: memories.filter((m) => m.stage === 'skipped').length,
+            failedAfterPayment: memories.filter((m) => m.stage === 'failed_after_payment').length,
+          },
+          pendingPrepared: pendingPrepared.length,
+          skipsTotal: skips.length,
+          lastError: run.lastError,
+        }),
+      );
+      return;
+    }
+
+    const databaseUrl = process.env.DATABASE_URL?.trim();
+    const rawSidecarUrl = process.env.SIDECAR_URL?.trim();
+    const sidecarAuthToken = process.env.SIDECAR_AUTH_TOKEN?.trim() || undefined;
+    if (!databaseUrl) throw new Error('DATABASE_URL environment variable is required');
+    if (!rawSidecarUrl) throw new Error('SIDECAR_URL environment variable is required');
+
+    const networkConfig = resolveNetworkConfig(opts.network, {
+      suiGrpcUrl: opts.suiGrpcUrl,
+      walrusPackageId: opts.walrusPackageId,
+      walCoinType: opts.walCoinType,
+      relayUrl: opts.relayUrl,
+      walrusAggregatorUrl: opts.walrusAggregatorUrl,
+    });
+    const sidecar = parseSidecarUrl(rawSidecarUrl);
+    installFetchGuard(networkConfig.network, sidecar.origin);
+
+    const requireDirectLock = opts.command === 'run' && opts.useAdvisoryLock;
+    assertDatabaseHostAllowed(databaseUrl, opts.allowProduction, requireDirectLock);
+
+    const db = new PostgresRenewalDb(databaseUrl, Math.max(4, opts.workers));
+    const chain = new LiveChainClient(networkConfig);
+
+    try {
+      const actualChainId = await chain.getChainIdentifier();
+      const chainCheck = assertChainIdentity(actualChainId, networkConfig);
+      logEvent('network_verified', { network: networkConfig.network, ...chainCheck });
+
+      if (opts.command === 'plan') {
+        const writers = await resolveWritersFromCli(opts);
+        const optOutOwners = await loadOptOutOwners(opts.optOutFile);
+        if (!opts.skipProvenanceCheck) {
+          await chain.checkSidecarReadiness(
+            sidecar.baseUrl,
+            writers.map((w) => w.fundingAddress),
+          );
+        }
+        const plan = await buildLivePlan({
+          db,
+          chain,
+          store,
+          sidecarBaseUrl: sidecar.baseUrl,
+          sidecarAuthToken,
+          limit: opts.count,
+          renewalEpochs: opts.renewalEpochs,
+          maxEndEpoch: opts.maxEndEpoch,
+          optOutOwners,
+          writers,
+          workers: opts.workers,
+          chainConcurrency: opts.chainConcurrency,
+        });
+        console.log(jsonStable(plan));
+        return;
+      }
+
+      if (opts.command === 'verify') {
+        if (!opts.runId) throw new Error('verify requires --run-id <id>');
+        const runDir = path.join(opts.stateDir, 'runs', opts.runId);
+        const report = await verifyRun({
+          db,
+          chain,
+          store,
+          runId: opts.runId,
+          runDir,
+        });
+        console.log(jsonStable(report));
+        if (!report.passed) process.exitCode = 1;
+        return;
+      }
+
+      // `run` command: requires --execute, active Sui CLI env match, sidecar provenance,
+      // local lock + Postgres session advisory lock.
+      if (!opts.execute) {
+        throw new Error('Mutating `run` requires --execute (use `plan` for read-only estimation)');
+      }
+
+      const writers = await resolveWritersFromCli(opts);
+      const activeEnv = (await exec('sui', ['client', 'active-env'])).stdout.trim();
+      if (activeEnv !== networkConfig.network) {
+        throw new Error(
+          `Sui CLI active-env is ${JSON.stringify(activeEnv)}, expected ${JSON.stringify(networkConfig.network)}`,
+        );
+      }
+      if (!opts.skipProvenanceCheck) {
+        await chain.checkSidecarReadiness(
+          sidecar.baseUrl,
+          writers.map((w) => w.fundingAddress),
+        );
+      }
+
+      const localLock = new LocalRunLock(opts.stateDir);
+      localLock.acquire();
+      const advisoryLock = opts.useAdvisoryLock ? new PostgresAdvisoryLock(databaseUrl) : null;
+      const metadataPool = new MetadataWorkerPool(opts.metadataThreads);
+      const abortController = new AbortController();
+      const onSignal = (sig: NodeJS.Signals) => {
+        logEvent('shutdown_signal_received', { signal: sig });
+        abortController.abort();
+      };
+      process.once('SIGINT', onSignal);
+      process.once('SIGTERM', onSignal);
+
+      let runId = opts.runId;
+      try {
+        if (advisoryLock) await advisoryLock.acquire();
+
+        if (!runId && !opts.newRun) {
+          const incomplete = store.getLatestIncompleteRun(networkConfig.network);
+          if (incomplete) runId = incomplete.runId;
+        }
+        runId ??= `renew-${networkConfig.network}-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
+
+        const fp = writersFingerprint(writers);
+        const { resumed } = store.createOrResumeRun({
+          runId,
+          network: networkConfig.network,
+          renewalEpochs: opts.renewalEpochs,
+          maxEndEpoch: opts.maxEndEpoch,
+          targetCount: opts.count,
+          writersFingerprint: fp,
+          writers,
+        });
+
+        const runDir = path.join(opts.stateDir, 'runs', runId);
+        const dbVersion = await db.serverVersion();
+        const balancesBefore = await chain.getWriterBalances(writers.map((w) => w.fundingAddress));
+        logEvent('preflight_complete', {
+          runId,
+          resumed,
+          network: networkConfig.network,
+          databaseVersion: dbVersion,
+          writers: writers.map((w) => w.fundingAddress),
+          balancesBefore,
+        });
+
+        const signers = new Map(
+          writers.map((w) => [w.fundingAddress, new CliSigner(w.fundingAlias, w.fundingPublicKey)]),
+        );
+        const ledger = new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), chain);
+        const engineDeps = {
+          db,
+          chain,
+          store,
+          metadataPool,
+          signers,
+          ledger,
+          runId,
+          runDir,
+          renewalEpochs: opts.renewalEpochs,
+          workers: opts.workers,
+          chainConcurrency: opts.chainConcurrency,
+          maxPerMinute: opts.maxPerMinute,
+          execute: opts.execute,
+          signal: abortController.signal,
+          onMetric: logEvent,
+        };
+
+        await reconcilePending(engineDeps);
+
+        const optOutOwners = await loadOptOutOwners(opts.optOutFile);
+        await prepareLiveCohort({
+          db,
+          chain,
+          store,
+          runId,
+          runDir,
+          sidecarBaseUrl: sidecar.baseUrl,
+          sidecarAuthToken,
+          limit: opts.count,
+          renewalEpochs: opts.renewalEpochs,
+          maxEndEpoch: opts.maxEndEpoch,
+          optOutOwners,
+          writers,
+          onMetric: logEvent,
+        });
+
+        const batchSummary = await migrateCohort(engineDeps);
+        const balancesAfter = await chain.getWriterBalances(writers.map((w) => w.fundingAddress));
+        const report = await verifyRun({
+          db,
+          chain,
+          store,
+          runId,
+          runDir,
+          balancesBefore,
+          balancesAfter,
+        });
+
+        if (batchSummary.stoppedBySystemicError || !report.passed || abortController.signal.aborted) {
+          const reason =
+            batchSummary.stoppedBySystemicError ??
+            (abortController.signal.aborted
+              ? 'Interrupted by signal; re-run to resume cleanly'
+              : `Verification incomplete (pending=${report.counts.pendingSeeded}, failedAfterPayment=${report.counts.failedAfterPayment}, dbFailures=${report.dbAudit.failures.length}, chainFailures=${report.chainAudit.failures.length})`);
+          store.markRunStatus(runId, 'failed', reason);
+          logEvent('run_stopped', { runId, reason, reportPath: path.join(runDir, 'report.json') });
+          process.exitCode = 1;
+        } else {
+          store.markRunStatus(runId, 'complete', null);
+          logEvent('run_complete', {
+            runId,
+            migrated: report.counts.migrated,
+            skipped: report.counts.skipped,
+            totalSuiGas: report.costAudit.totalSuiGas,
+            totalWal: report.costAudit.totalWal,
+            reportPath: path.join(runDir, 'report.json'),
+          });
+        }
+      } finally {
+        process.off('SIGINT', onSignal);
+        process.off('SIGTERM', onSignal);
+        await metadataPool.close();
+        if (advisoryLock) await advisoryLock.release();
+        localLock.release();
+      }
+    } finally {
+      await db.close();
+    }
+  } finally {
+    store.close();
+  }
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isMain) {
+  main().catch((error) => {
+    console.error(jsonStable({ at: new Date().toISOString(), event: 'fatal', error: cleanError(error) }));
+    process.exit(1);
+  });
+}

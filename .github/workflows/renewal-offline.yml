@@ -1,0 +1,36 @@
+name: Renewal Runner Offline
+
+on:
+  push:
+    branches:
+      - dev
+      - main
+    paths:
+      - "tools/renewal/**"
+      - ".github/workflows/renewal-offline.yml"
+  pull_request:
+    paths:
+      - "tools/renewal/**"
+      - ".github/workflows/renewal-offline.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install pinned dependencies without lifecycle scripts
+        run: npm ci --prefix tools/renewal --ignore-scripts --no-audit --no-fund
+      - name: Typecheck
+        run: npm --prefix tools/renewal run typecheck
+      - name: Offline unit and integration tests
+        run: npm --prefix tools/renewal test

@@ -1,0 +1,143 @@
+import assert from 'node:assert/strict';
+import { Worker } from 'node:worker_threads';
+
+export interface EncodedMetadata {
+  blobId: string;
+  rootHash: Uint8Array;
+  unencodedLength: string;
+  encodingType: string;
+}
+
+interface PendingTask {
+  id: number;
+  bytes: Uint8Array;
+  numShards: number;
+  resolve: (value: EncodedMetadata) => void;
+  reject: (reason: Error) => void;
+}
+
+interface WorkerSlot {
+  worker: Worker;
+  busy: boolean;
+  current?: PendingTask;
+}
+
+/**
+ * Bounded worker-thread pool for Walrus RS2 metadata encoding.
+ * Keeps CPU-heavy WASM hashing off the main event loop without disk caching.
+ */
+export class MetadataWorkerPool {
+  private readonly slots: WorkerSlot[] = [];
+  private readonly queue: PendingTask[] = [];
+  private nextId = 1;
+  private closed = false;
+  private initPromise?: Promise<void>;
+
+  constructor(readonly threads: number) {
+    assert.ok(
+      Number.isInteger(threads) && threads >= 1 && threads <= 8,
+      `metadataThreads must be an integer between 1 and 8, got ${threads}`,
+    );
+  }
+
+  private async ensureInitialized(): Promise<void> {
+    if (this.closed) throw new Error('MetadataWorkerPool is closed');
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = Promise.all(
+      Array.from({ length: this.threads }, () => this.spawnWorker()),
+    ).then(() => {});
+    return this.initPromise;
+  }
+
+  private spawnWorker(): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const worker = new Worker(new URL('./metadata-worker.mjs', import.meta.url));
+      const slot: WorkerSlot = { worker, busy: false };
+      let ready = false;
+
+      worker.on('message', (msg: any) => {
+        if (msg?.type === 'ready') {
+          ready = true;
+          this.slots.push(slot);
+          resolve();
+          return;
+        }
+        const task = slot.current;
+        slot.current = undefined;
+        slot.busy = false;
+        if (task) {
+          if (msg?.type === 'result') {
+            task.resolve({
+              blobId: String(msg.result.blobId),
+              rootHash: new Uint8Array(msg.result.rootHash),
+              unencodedLength: String(msg.result.unencodedLength),
+              encodingType: String(msg.result.encodingType),
+            });
+          } else {
+            task.reject(new Error(String(msg?.error ?? 'Metadata worker error')));
+          }
+        }
+        this.pump();
+      });
+
+      const onFailure = (error: Error) => {
+        if (!ready) reject(error);
+        const task = slot.current;
+        slot.current = undefined;
+        slot.busy = false;
+        if (task) task.reject(error);
+        const idx = this.slots.indexOf(slot);
+        if (idx >= 0) this.slots.splice(idx, 1);
+      };
+
+      worker.on('error', onFailure);
+      worker.on('exit', (code) => {
+        if (!this.closed) onFailure(new Error(`Metadata worker exited unexpectedly (${code})`));
+      });
+    });
+  }
+
+  private pump(): void {
+    if (this.closed) return;
+    for (const slot of this.slots) {
+      if (slot.busy) continue;
+      const next = this.queue.shift();
+      if (!next) return;
+      slot.busy = true;
+      slot.current = next;
+      slot.worker.postMessage({ id: next.id, bytes: next.bytes, numShards: next.numShards });
+    }
+  }
+
+  async compute(params: {
+    bytes: Uint8Array;
+    numShards: number;
+    expectedBlobId: string;
+  }): Promise<EncodedMetadata> {
+    await this.ensureInitialized();
+    const result = await new Promise<EncodedMetadata>((resolve, reject) => {
+      this.queue.push({
+        id: this.nextId++,
+        bytes: params.bytes,
+        numShards: params.numShards,
+        resolve,
+        reject,
+      });
+      this.pump();
+    });
+    assert.equal(result.blobId, params.expectedBlobId, 'Computed blobId does not match source blobId');
+    assert.equal(BigInt(result.unencodedLength), BigInt(params.bytes.length), 'Computed unencodedLength mismatch');
+    assert.equal(result.rootHash.length, 32, 'Computed rootHash must be 32 bytes');
+    assert.equal(result.encodingType, 'RS2', 'Unexpected Walrus encodingType');
+    return result;
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    for (const task of this.queue.splice(0)) {
+      task.reject(new Error('MetadataWorkerPool closed'));
+    }
+    await Promise.allSettled(this.slots.map((s) => s.worker.terminate()));
+    this.slots.length = 0;
+  }
+}
