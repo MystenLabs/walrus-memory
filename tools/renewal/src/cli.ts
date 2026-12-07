@@ -249,21 +249,35 @@ async function resolveWritersFromCli(opts: CliOptions): Promise<WriterSpec[]> {
   );
 }
 
-const DEFAULT_FETCH_TIMEOUT_MS = 60_000;
+export const DEFAULT_FETCH_TIMEOUT_MS = 60_000;
 
-function installFetchGuard(network: 'mainnet' | 'testnet', sidecarOrigin?: string): void {
-  const nativeFetch = globalThis.fetch;
-  globalThis.fetch = async (input: any, init?: any) => {
+export function createGuardedFetch(
+  nativeFetch: typeof fetch,
+  network: 'mainnet' | 'testnet',
+  sidecarOrigin?: string,
+  defaultTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+): typeof fetch {
+  return (async (input: any, init?: any) => {
     const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     if (isForbiddenFetchUrl(rawUrl, network, sidecarOrigin)) {
       throw new Error(`Forbidden service or cross-network request blocked: ${rawUrl}`);
     }
-    const nextInit =
-      init?.signal !== undefined
-        ? init
-        : { ...(init ?? {}), signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS) };
-    return nativeFetch(input, nextInit);
-  };
+    if (init?.signal != null) {
+      return nativeFetch(input, init);
+    }
+    if (input instanceof Request && input.signal != null) {
+      if (init && 'signal' in init) {
+        const { signal: _nullSignal, ...restInit } = init;
+        return nativeFetch(input, restInit);
+      }
+      return nativeFetch(input, init);
+    }
+    return nativeFetch(input, { ...(init ?? {}), signal: AbortSignal.timeout(defaultTimeoutMs) });
+  }) as typeof fetch;
+}
+
+function installFetchGuard(network: 'mainnet' | 'testnet', sidecarOrigin?: string): void {
+  globalThis.fetch = createGuardedFetch(globalThis.fetch, network, sidecarOrigin);
 }
 
 function logEvent(event: string, data: Record<string, unknown> = {}): void {

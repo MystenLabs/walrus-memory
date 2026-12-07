@@ -2,7 +2,13 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { Transaction, coinWithBalance } from '@mysten/sui/transactions';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
-import { assertSidecarProvenance, reduceSidecarLeases } from '../src/chain.js';
+import {
+  LiveChainClient,
+  assertSidecarProvenance,
+  reduceSidecarLeases,
+  withRpcTimeout,
+} from '../src/chain.js';
+import { createGuardedFetch } from '../src/cli.js';
 import { DELETE_TRACKING_SKIP_STATES, PostgresAdvisoryLock } from '../src/db.js';
 import {
   NETWORK_DEFAULTS,
@@ -14,6 +20,7 @@ import {
 } from '../src/network.js';
 import { isSystemicError } from '../src/renew.js';
 import {
+  SystemicRunError,
   TransientExhaustedError,
   isConfirmedNotFoundError,
   isDefaultRetryableError,
@@ -93,6 +100,131 @@ describe('network config and safety guards', () => {
       isForbiddenFetchUrl('https://aggregator.walrus-mainnet.walrus.space/v1/blobs/x', 'testnet', sidecarOrigin),
       true,
     );
+  });
+
+  it('createGuardedFetch attaches a timeout when init.signal is null/undefined while preserving explicit and Request signals', async () => {
+    const seen: Array<{ input: unknown; init: Record<string, unknown> | undefined }> = [];
+    const fakeNativeFetch = (async (input: unknown, init?: Record<string, unknown>) => {
+      seen.push({ input, init });
+      return new Response('ok', { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const sidecarOrigin = 'https://memwal-sidecar-prod.up.railway.app';
+    const guarded = createGuardedFetch(fakeNativeFetch, 'mainnet', sidecarOrigin, 5_000);
+
+    // 1. @protobuf-ts/grpcweb-transport passes `signal: null` -> must attach a live AbortSignal timeout.
+    await guarded('https://fullnode.mainnet.sui.io:443/sui.rpc.v2.LedgerService/GetObject', {
+      method: 'POST',
+      signal: null,
+    } as RequestInit);
+    assert.ok(seen[0].init?.signal instanceof AbortSignal, 'signal: null must receive an AbortSignal timeout');
+
+    // 2. Omitted init/signal -> must attach a live AbortSignal timeout.
+    await guarded(`${sidecarOrigin}/ready`);
+    assert.ok(seen[1].init?.signal instanceof AbortSignal, 'omitted signal must receive an AbortSignal timeout');
+
+    // 3. Explicit caller AbortSignal (e.g. @mysten/walrus 120s upload relay) -> must be preserved untouched.
+    const explicitController = new AbortController();
+    await guarded('https://upload-relay.mainnet.walrus.space/v1/blob-upload-relay', {
+      method: 'POST',
+      signal: explicitController.signal,
+    });
+    assert.equal(seen[2].init?.signal, explicitController.signal);
+
+    // 4. Request with its own signal (even if init also passes signal: null) -> must preserve Request.signal.
+    const reqController = new AbortController();
+    const req = new Request('https://upload-relay.mainnet.walrus.space/v1/tip-config', {
+      signal: reqController.signal,
+    });
+    await guarded(req, { signal: null } as RequestInit);
+    assert.equal(seen[3].input, req);
+    assert.equal(seen[3].init && 'signal' in seen[3].init, false);
+    assert.equal(req.signal.aborted, false);
+    reqController.abort();
+    assert.equal(req.signal.aborted, true);
+
+    // 5. Forbidden host / cross-network host is still rejected even when signal is null.
+    await assert.rejects(
+      () => guarded('https://api.enoki.mystenlabs.com/v1/foo', { signal: null } as RequestInit),
+      /Forbidden service or cross-network request blocked/,
+    );
+    await assert.rejects(
+      () => guarded('https://fullnode.testnet.sui.io:443', { signal: null } as RequestInit),
+      /Forbidden service or cross-network request blocked/,
+    );
+  });
+
+  it('withRpcTimeout and LiveChainClient enforce per-read timeouts and immediate AbortSignal cancellation', async () => {
+    // Direct withRpcTimeout: times out with TimeoutError and aborts immediately on signal.
+    let lateReject!: (err: Error) => void;
+    const stalledWithLateRejection = new Promise<never>((_res, rej) => {
+      lateReject = rej;
+    });
+    await assert.rejects(
+      () => withRpcTimeout('test.timeout', stalledWithLateRejection, 15),
+      (err: unknown) => err instanceof Error && err.name === 'TimeoutError' && /timed out after 15ms/.test(err.message),
+    );
+    // Late rejection after timeout must NOT cause an unhandledRejection.
+    lateReject(new Error('late transport failure'));
+
+    const acDirect = new AbortController();
+    setTimeout(() => acDirect.abort(new Error('SIGINT shutdown')), 15);
+    const directStart = Date.now();
+    await assert.rejects(
+      () => withRpcTimeout('test.abort', new Promise<never>(() => {}), 10_000, acDirect.signal),
+      /SIGINT shutdown/,
+    );
+    assert.ok(Date.now() - directStart < 1_000, 'withRpcTimeout must abort immediately on signal');
+
+    // LiveChainClient read timeout enforcement across getObject, fetchBlobMetadata, and getTransactionOrNull.
+    const mainnet = resolveNetworkConfig('mainnet');
+    const timeoutClient = new LiveChainClient(mainnet, globalThis.fetch, 60_000, 15);
+    (timeoutClient.sui.core as any).getObject = () => new Promise(() => {});
+    (timeoutClient.sui as any).getDynamicField = () => new Promise(() => {});
+    (timeoutClient.sui.core as any).getTransaction = () => new Promise(() => {});
+
+    await Promise.all([
+      assert.rejects(() => timeoutClient.getObject('0x1'), TransientExhaustedError),
+      assert.rejects(() => timeoutClient.fetchBlobMetadata('0x1'), TransientExhaustedError),
+      assert.rejects(
+        () => timeoutClient.getTransactionOrNull('digest-timeout', { confirmNotFoundAttempts: 1 }),
+        SystemicRunError,
+      ),
+    ]);
+
+    // LiveChainClient immediate AbortSignal cancellation even when rpcReadTimeoutMs is large.
+    const abortClient = new LiveChainClient(mainnet, globalThis.fetch, 60_000, 10_000);
+    let getObjectCalls = 0;
+    let getDynamicFieldCalls = 0;
+    let getTransactionCalls = 0;
+    (abortClient.sui.core as any).getObject = () => {
+      getObjectCalls += 1;
+      return new Promise(() => {});
+    };
+    (abortClient.sui as any).getDynamicField = () => {
+      getDynamicFieldCalls += 1;
+      return new Promise(() => {});
+    };
+    (abortClient.sui.core as any).getTransaction = () => {
+      getTransactionCalls += 1;
+      return new Promise(() => {});
+    };
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error('operator SIGINT')), 20);
+    const abortStart = Date.now();
+    await Promise.all([
+      assert.rejects(() => abortClient.getObject('0x2', { signal: ac.signal }), /operator SIGINT/),
+      assert.rejects(() => abortClient.fetchBlobMetadata('0x2', { signal: ac.signal }), /operator SIGINT/),
+      assert.rejects(
+        () => abortClient.getTransactionOrNull('digest-abort', { signal: ac.signal }),
+        /operator SIGINT/,
+      ),
+    ]);
+    assert.ok(Date.now() - abortStart < 1_000, 'LiveChainClient reads must cancel immediately on signal');
+    assert.equal(getObjectCalls, 1, 'aborted getObject must not retry');
+    assert.equal(getDynamicFieldCalls, 1, 'aborted fetchBlobMetadata must not retry');
+    assert.equal(getTransactionCalls, 1, 'aborted getTransactionOrNull must not retry');
   });
 
   it('refuses any non-localhost DB host without --allow-production and rejects pooler hosts for advisory locks', () => {

@@ -240,7 +240,7 @@ export async function verifyRun(params: {
         m.sourceMetadata;
 
       try {
-        const obj = await params.chain.getObject(m.newObjectId);
+        const obj = await params.chain.getObject(m.newObjectId, { signal: params.signal });
         const endEpoch = assertValidBlobObject(
           obj,
           {
@@ -258,7 +258,9 @@ export async function verifyRun(params: {
         if (endEpoch <= m.sourceEndEpoch) {
           throw new Error(`On-chain end_epoch ${endEpoch} <= sourceEndEpoch ${m.sourceEndEpoch}`);
         }
-        const liveMetadata = await params.chain.fetchBlobMetadata(m.newObjectId);
+        const liveMetadata = await params.chain.fetchBlobMetadata(m.newObjectId, {
+          signal: params.signal,
+        });
         assert.deepEqual(liveMetadata, expectedMetadata, 'On-chain Blob metadata does not match original');
       } catch (error) {
         if (

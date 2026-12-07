@@ -24,8 +24,27 @@ const RPC_EXEC_TIMEOUT_MS = 60_000;
 const RECONCILE_NOT_FOUND_CONFIRM_ATTEMPTS = 3;
 const RECONCILE_NOT_FOUND_CONFIRM_DELAY_MS = 500;
 
-async function withRpcTimeout<T>(label: string, promise: Promise<T>, timeoutMs: number): Promise<T> {
+function makeRpcAbortError(label: string, signal: AbortSignal): Error {
+  const reason = signal.reason;
+  if (reason instanceof Error) return reason;
+  const err = new Error(typeof reason === 'string' && reason ? reason : `${label} aborted`);
+  err.name = 'AbortError';
+  return err;
+}
+
+export async function withRpcTimeout<T>(
+  label: string,
+  promise: Promise<T>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<T> {
+  // Prevent unhandled rejections if timeout or abort wins before the underlying RPC settles.
+  promise.catch(() => {});
+  if (signal?.aborted) {
+    throw makeRpcAbortError(label, signal);
+  }
   let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
   try {
     return await Promise.race([
       promise,
@@ -35,10 +54,15 @@ async function withRpcTimeout<T>(label: string, promise: Promise<T>, timeoutMs: 
           err.name = 'TimeoutError';
           reject(err);
         }, timeoutMs);
+        if (signal) {
+          onAbort = () => reject(makeRpcAbortError(label, signal));
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
       }),
     ]);
   } finally {
     if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
   }
 }
 
@@ -94,10 +118,10 @@ export interface ChainClient extends BalanceReader {
   getEpochSchedule(): Promise<EpochSchedule>;
   getSystemState(): Promise<{ epoch: number; numShards: number }>;
   estimateStorageCost(sizeBytes: number, epochs: number): Promise<StoragePriceQuote>;
-  getObject(objectId: string, options?: { retryNotFound?: boolean }): Promise<any>;
+  getObject(objectId: string, options?: { retryNotFound?: boolean; signal?: AbortSignal }): Promise<any>;
   fetchBlobMetadata(
     objectId: string,
-    options?: { retryNotFound?: boolean },
+    options?: { retryNotFound?: boolean; signal?: AbortSignal },
   ): Promise<Record<string, string>>;
   getWriterBalances(addresses: string[]): Promise<Record<string, { suiMist: string; walFrost: string }>>;
   getTransactionOrNull(
@@ -281,6 +305,7 @@ export class LiveChainClient implements ChainClient {
     readonly network: NetworkConfig,
     private readonly fetchImpl: typeof fetch = globalThis.fetch,
     private readonly walrusMaxAgeMs = WALRUS_CLIENT_MAX_AGE_MS,
+    private readonly rpcReadTimeoutMs = RPC_READ_TIMEOUT_MS,
   ) {
     this.sui = new SuiGrpcClient({ network: network.network, baseUrl: network.suiGrpcUrl });
   }
@@ -314,14 +339,22 @@ export class LiveChainClient implements ChainClient {
 
   async getChainIdentifier(): Promise<string> {
     const res = await withBackoffRetry('sui.getChainIdentifier', () =>
-      this.sui.core.getChainIdentifier(),
+      withRpcTimeout(
+        'sui.getChainIdentifier',
+        this.sui.core.getChainIdentifier(),
+        this.rpcReadTimeoutMs,
+      ),
     );
     return String(res.chainIdentifier);
   }
 
   async getCurrentSuiEpoch(): Promise<bigint> {
     const res = await withBackoffRetry('sui.getCurrentSystemState', () =>
-      this.sui.core.getCurrentSystemState(),
+      withRpcTimeout(
+        'sui.getCurrentSystemState',
+        this.sui.core.getCurrentSystemState(),
+        this.rpcReadTimeoutMs,
+      ),
     );
     return BigInt(res.systemState.epoch);
   }
@@ -360,7 +393,11 @@ export class LiveChainClient implements ChainClient {
 
   async getAddressBalance(owner: string, coinType: string): Promise<bigint> {
     const res = await withBackoffRetry('sui.getBalance', () =>
-      this.sui.core.getBalance({ owner: normalizeSuiAddress(owner), coinType }),
+      withRpcTimeout(
+        'sui.getBalance',
+        this.sui.core.getBalance({ owner: normalizeSuiAddress(owner), coinType }),
+        this.rpcReadTimeoutMs,
+      ),
     );
     return BigInt(res.balance.addressBalance);
   }
@@ -380,21 +417,29 @@ export class LiveChainClient implements ChainClient {
     return out;
   }
 
-  async getObject(objectId: string, options: { retryNotFound?: boolean } = {}): Promise<any> {
+  async getObject(
+    objectId: string,
+    options: { retryNotFound?: boolean; signal?: AbortSignal } = {},
+  ): Promise<any> {
     return withBackoffRetry(
       `sui.getObject(${objectId})`,
       async () => {
-        const res = await this.sui.core.getObject({
-          objectId,
-          include: { json: true, previousTransaction: true },
-          signal: AbortSignal.timeout(RPC_READ_TIMEOUT_MS),
-        });
+        const res = await withRpcTimeout(
+          `sui.getObject(${objectId})`,
+          this.sui.core.getObject({
+            objectId,
+            include: { json: true, previousTransaction: true },
+          }),
+          this.rpcReadTimeoutMs,
+          options.signal,
+        );
         if (!res.object) {
           throw Object.assign(new Error(`Object ${objectId} not found`), { code: 'NOT_FOUND' });
         }
         return res.object;
       },
       {
+        signal: options.signal,
         shouldRetry: (error) =>
           isDefaultRetryableError(error) ||
           (Boolean(options.retryNotFound) && isConfirmedNotFoundError(error)),
@@ -404,29 +449,35 @@ export class LiveChainClient implements ChainClient {
 
   async fetchBlobMetadata(
     objectId: string,
-    options: { retryNotFound?: boolean } = {},
+    options: { retryNotFound?: boolean; signal?: AbortSignal } = {},
   ): Promise<Record<string, string>> {
     try {
       return await withBackoffRetry(
         `sui.getDynamicField(${objectId})`,
         async () => {
-          const dynField = await (this.sui as any).getDynamicField({
-            parentId: objectId,
-            name: METADATA_FIELD_NAME_GRPC,
-            signal: AbortSignal.timeout(RPC_READ_TIMEOUT_MS),
-          });
+          const dynField = await withRpcTimeout<any>(
+            `sui.getDynamicField(${objectId})`,
+            (this.sui as any).getDynamicField({
+              parentId: objectId,
+              name: METADATA_FIELD_NAME_GRPC,
+            }),
+            this.rpcReadTimeoutMs,
+            options.signal,
+          );
           const valueBcs = dynField?.dynamicField?.value?.bcs;
           if (!valueBcs) return {};
           const parsed = WALRUS_METADATA_BCS.parse(valueBcs);
           return Object.fromEntries(parsed.metadata.entries());
         },
         {
+          signal: options.signal,
           shouldRetry: (error) =>
             isDefaultRetryableError(error) ||
             (Boolean(options.retryNotFound) && isConfirmedNotFoundError(error)),
         },
       );
     } catch (error) {
+      if (options.signal?.aborted) throw error;
       // Only treat confirmed NOT_FOUND on an existing source object as "no metadata DF".
       // Transient RPC/timeout errors and replica-lag retries propagate instead of wiping metadata.
       if (!options.retryNotFound && isConfirmedNotFoundError(error)) {
@@ -453,13 +504,15 @@ export class LiveChainClient implements ChainClient {
         return await withBackoffRetry(
           `sui.getTransaction(${digest})`,
           () =>
-            this.sui.core.getTransaction({
-              digest,
-              include: { effects: true, transaction: true, objectTypes: true, events: true },
-              signal: options.signal
-                ? AbortSignal.any([AbortSignal.timeout(RPC_READ_TIMEOUT_MS), options.signal])
-                : AbortSignal.timeout(RPC_READ_TIMEOUT_MS),
-            }),
+            withRpcTimeout(
+              `sui.getTransaction(${digest})`,
+              this.sui.core.getTransaction({
+                digest,
+                include: { effects: true, transaction: true, objectTypes: true, events: true },
+              }),
+              this.rpcReadTimeoutMs,
+              options.signal,
+            ),
           { signal: options.signal },
         );
       } catch (error) {

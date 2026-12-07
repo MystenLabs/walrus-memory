@@ -808,7 +808,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
     if (!existingReg) {
       let sourceObject: any;
       try {
-        sourceObject = await deps.chain.getObject(row.sourceObjectId);
+        sourceObject = await deps.chain.getObject(row.sourceObjectId, { signal: runAbort.signal });
       } catch (error) {
         if (isConfirmedNotFoundError(error)) {
           throw new PerMemorySkipError(
@@ -835,7 +835,9 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
       }
       assert.equal(extractBlobId(sourceObject), row.blobId, 'Source object blobId mismatch');
       assert.equal(String(sourceObject.json?.size), String(bytes.length), 'Source object size mismatch');
-      const liveMetadata = await deps.chain.fetchBlobMetadata(row.sourceObjectId);
+      const liveMetadata = await deps.chain.fetchBlobMetadata(row.sourceObjectId, {
+        signal: runAbort.signal,
+      });
       if (Object.keys(row.sourceMetadata).length > 0 && Object.keys(liveMetadata).length === 0) {
         throw new SystemicRunError(
           `Refusing to wipe non-empty sourceMetadata for ${row.sourceObjectId} with empty dynamic-field read`,
@@ -1040,7 +1042,10 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
       }
     } else if (!certified) {
       // Before uploading/re-certifying, check if a prior certify+transfer already succeeded on chain.
-      const preCertObj = await deps.chain.getObject(registered.blobObjectId, { retryNotFound: true });
+      const preCertObj = await deps.chain.getObject(registered.blobObjectId, {
+        retryNotFound: true,
+        signal: runAbort.signal,
+      });
       const preCertOwner = extractAddressOwner(preCertObj);
       const isAlreadyTransferredAndCertified =
         preCertOwner === normalizeSuiAddress(row.owner) &&
@@ -1053,6 +1058,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
           deps.chain.getEpochSchedule(),
           deps.chain.fetchBlobMetadata(registered.blobObjectId, {
             retryNotFound: Object.keys(metadata).length > 0,
+            signal: runAbort.signal,
           }),
         ]);
         const adoptedEndEpoch = assertValidBlobObject(
@@ -1103,6 +1109,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
         );
         const preCertMeta = await deps.chain.fetchBlobMetadata(registered.blobObjectId, {
           retryNotFound: Object.keys(metadata).length > 0,
+          signal: runAbort.signal,
         });
         assert.deepEqual(preCertMeta, metadata, 'Registered metadata mismatch before certification');
 
@@ -1178,9 +1185,10 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
 
     // 5. Post-certify on-chain + aggregator readback verification.
     const [newObject, newMetadata, schedule, readback] = await Promise.all([
-      deps.chain.getObject(certified.blobObjectId, { retryNotFound: true }),
+      deps.chain.getObject(certified.blobObjectId, { retryNotFound: true, signal: deps.signal }),
       deps.chain.fetchBlobMetadata(certified.blobObjectId, {
         retryNotFound: Object.keys(metadata).length > 0,
+        signal: deps.signal,
       }),
       deps.chain.getEpochSchedule(),
       fetchBlobWithRetry(`${deps.chain.network.walrusAggregatorUrl}/v1/blobs/${row.blobId}`, {

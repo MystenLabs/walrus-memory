@@ -549,7 +549,9 @@ export async function prepareLiveCohort(params: {
 
     const bytes = fetched.bytes;
     const sha256 = createHash('sha256').update(bytes).digest('hex');
-    const sourceMetadata = await params.chain.fetchBlobMetadata(candidate.sourceObjectId);
+    const sourceMetadata = await params.chain.fetchBlobMetadata(candidate.sourceObjectId, {
+      signal: params.signal,
+    });
     const seq = nextSeq;
     const writer = params.writers[seq % params.writers.length];
 
