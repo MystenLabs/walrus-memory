@@ -5,15 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { Ed25519Keypair } from '@mysten/sui/keypairs/ed25519';
-import { Transaction } from '@mysten/sui/transactions';
+import { Transaction, coinWithBalance } from '@mysten/sui/transactions';
 import { normalizeStructTag, normalizeSuiAddress } from '@mysten/sui/utils';
 import { blobIdFromInt, blobIdToInt } from '@mysten/walrus';
 import type { ChainClient } from '../src/chain.js';
 import { parseCliArgs } from '../src/cli.js';
 import type { RenewalDb, VectorVerificationRow } from '../src/db.js';
 import type { MetadataWorkerPool } from '../src/metadata.js';
-import { resolveNetworkConfig } from '../src/network.js';
+import { SUI_COIN_TYPE, resolveNetworkConfig } from '../src/network.js';
 import { migrateCohort, reconcilePending } from '../src/renew.js';
+import { SystemicRunError } from '../src/retry.js';
 import { RenewalStore } from '../src/store.js';
 import { verifyRun } from '../src/verify.js';
 import { AddressBalanceLedger, writersFingerprint } from '../src/writers.js';
@@ -28,8 +29,108 @@ function makeSigner(alias: string) {
   };
 }
 
-describe('CLI argument defaults', () => {
-  it('sets metadataThreads >= 1 by default and network-appropriate renewalEpochs', () => {
+/**
+ * Real offline Sui client plugin (no Transaction.prototype.build monkey-patch!).
+ * Resolves CoinWithBalance intents into real FundsWithdrawal inputs, resolves
+ * UnresolvedObject inputs into ImmOrOwnedObject refs, and fills gasPrice/gasBudget
+ * so enforceAddressBalanceCoinIntents + ValidDuring expiration execute for real.
+ */
+function makeOfflineResolveSuiClient(balancesBySenderCoin: Map<string, bigint>) {
+  return {
+    core: {
+      getReferenceGasPrice: async () => ({ referenceGasPrice: '1000' }),
+      listCoins: async () => ({ objects: [], hasNextPage: false, cursor: null }),
+      getObjects: async () => ({ objects: [] }),
+      getBalance: async ({ owner, coinType }: { owner: string; coinType: string }) => {
+        const key = `${normalizeSuiAddress(owner)}|${normalizeStructTag(coinType)}`;
+        const val = balancesBySenderCoin.get(key) ?? 100_000_000_000n;
+        return {
+          balance: {
+            coinType,
+            balance: val.toString(),
+            coinBalance: '0',
+            addressBalance: val.toString(),
+          },
+        };
+      },
+      resolveTransactionPlugin: () => {
+        return async (txData: any, options: any, next: () => Promise<void>) => {
+          // Resolve UnresolvedObject inputs into deterministic object refs.
+          for (const input of txData.inputs) {
+            if (input.$kind === 'UnresolvedObject') {
+              const id = normalizeSuiAddress(input.UnresolvedObject.objectId);
+              delete input.UnresolvedObject;
+              input.$kind = 'Object';
+              input.Object = {
+                $kind: 'ImmOrOwnedObject',
+                ImmOrOwnedObject: {
+                  objectId: id,
+                  version: '1',
+                  digest: '11111111111111111111111111111111',
+                },
+              };
+            }
+          }
+
+          // Resolve CoinWithBalance intents into FundsWithdrawal inputs + coin::redeem_funds MoveCall.
+          for (let i = 0; i < txData.commands.length; i++) {
+            const cmd = txData.commands[i];
+            if (cmd.$kind === '$Intent' && cmd.$Intent.name === 'CoinWithBalance') {
+              const rawType = String(cmd.$Intent.data.type);
+              const coinType = rawType === 'gas' ? SUI_COIN_TYPE : normalizeStructTag(rawType);
+              const balance = String(cmd.$Intent.data.balance);
+              const inputIdx = txData.inputs.length;
+              txData.inputs.push({
+                $kind: 'FundsWithdrawal',
+                FundsWithdrawal: {
+                  reservation: { $kind: 'MaxAmountU64', MaxAmountU64: balance },
+                  typeArg: { $kind: 'Balance', Balance: coinType },
+                  withdrawFrom: { $kind: 'Sender', Sender: true },
+                },
+              });
+              txData.commands[i] = {
+                $kind: 'MoveCall',
+                MoveCall: {
+                  package: normalizeSuiAddress('0x2'),
+                  module: 'coin',
+                  function: 'redeem_funds',
+                  typeArguments: [coinType],
+                  arguments: [{ $kind: 'Input', Input: inputIdx }],
+                },
+              };
+            }
+          }
+
+          if (!options.onlyTransactionKind) {
+            txData.gasData.owner ??= txData.sender;
+            txData.gasData.price ??= '1000';
+            txData.gasData.budget ??= '20000000';
+            txData.gasData.payment ??= [];
+          }
+          await next();
+        };
+      },
+    },
+  };
+}
+
+function decodeTxMeta(bytes: Uint8Array): { kind: string; blobId: string; size?: number; epochs?: number; blobObjectId?: string; sender: string } {
+  const data = Transaction.from(bytes).getData();
+  const mockCmd = data.commands.find(
+    (c: any) => c.$kind === 'MoveCall' && c.MoveCall?.module === 'mock_walrus',
+  ) as any;
+  assert.ok(mockCmd, 'Expected mock_walrus MoveCall in transaction');
+  const pureInputIdx = mockCmd.MoveCall.arguments[0].Input;
+  const pureInput = data.inputs[pureInputIdx] as any;
+  const rawBytes = Buffer.from(pureInput.Pure.bytes, 'base64');
+  let lenBytes = 0;
+  while (lenBytes < rawBytes.length && (rawBytes[lenBytes] & 0x80) !== 0) lenBytes++;
+  const meta = JSON.parse(rawBytes.subarray(lenBytes + 1).toString('utf8'));
+  return { ...meta, sender: normalizeSuiAddress(String(data.sender)) };
+}
+
+describe('CLI argument validation and defaults', () => {
+  it('sets metadataThreads >= 1 by default and validates flags strictly', () => {
     const testnet = parseCliArgs(['run', '--network', 'testnet']);
     assert.equal(testnet.metadataThreads, 4);
     assert.equal(testnet.renewalEpochs, 5);
@@ -40,11 +141,17 @@ describe('CLI argument defaults', () => {
     assert.equal(mainnet.renewalEpochs, 15);
     assert.equal(mainnet.count, 250);
     assert.equal(mainnet.maxEndEpoch, 55);
+
+    assert.throws(() => parseCliArgs(['run', 'mainnet']), /extra positional/);
+    assert.throws(() => parseCliArgs(['plan', '--max-end-epoch', '']), /non-negative integer/);
+    assert.throws(() => parseCliArgs(['run', '--max-per-minute', '']), /integer between 1/);
+    assert.throws(() => parseCliArgs(['run', '--new-run', '--run-id', 'abc']), /cannot be combined/);
+    assert.throws(() => parseCliArgs(['verify', '--run-id', '../escape']), /Invalid --run-id/);
   });
 });
 
-describe('reconcilePending non-deadlocking recovery', () => {
-  it('marks FailedTransaction and expired prepared rows without deadlocking future runs', async () => {
+describe('reconcilePending recovery and outage safety', () => {
+  it('marks FailedTransaction and confirmed-NOT_FOUND expired rows, and refuses to drop tx on RPC outage', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-reconcile-'));
     const store = new RenewalStore(dir);
     try {
@@ -61,7 +168,6 @@ describe('reconcilePending non-deadlocking recovery', () => {
         writers: [w1.spec, w2.spec],
       });
 
-      // Build a real serialized tx with an expired Epoch=10 expiration.
       const tx = new Transaction();
       tx.setSender(w1.spec.fundingAddress);
       tx.setGasOwner(w1.spec.fundingAddress);
@@ -96,10 +202,12 @@ describe('reconcilePending non-deadlocking recovery', () => {
         },
       });
 
+      let simulateOutage = true;
       const chain: ChainClient = {
         network: net,
         sui: {} as any,
-        walrus: {} as any,
+        getWalrusClient() { return {} as any; },
+        invalidateWalrusClient() {},
         async getChainIdentifier() { return net.chainId; },
         async getCurrentSuiEpoch() { return 50n; },
         async getEpochSchedule() { return { epoch: 50, durationMs: 1_209_600_000, observedAt: new Date() }; },
@@ -109,21 +217,29 @@ describe('reconcilePending non-deadlocking recovery', () => {
         async getWriterBalances() { return {}; },
         async getObject() { return {}; },
         async fetchBlobMetadata() { return {}; },
-        async getTransaction(digest) {
-          if (digest === 'DigestFailed111') return { FailedTransaction: { status: { error: 'MoveAbort' } } };
-          throw new Error('Transaction not found');
+        async getTransactionOrNull(digest) {
+          if (simulateOutage) throw new SystemicRunError('503 UNAVAILABLE');
+          if (digest === 'DigestFailed111') {
+            return {
+              FailedTransaction: {
+                status: { error: 'MoveAbort' },
+                effects: { gasUsed: { computationCost: '1500000', storageCost: '0', storageRebate: '0' } },
+              },
+            };
+          }
+          return null;
         },
         async executeTransaction() { throw new Error('Should not execute expired tx'); },
         async waitForTransaction() { throw new Error('Should not wait'); },
         async checkSidecarReadiness() { return { suiNetwork: 'mainnet', serverKeyAddresses: [], chainIdentifier: net.chainId, walrusPackageId: net.walrusPackageId }; },
-        async querySidecarLeases() { return { leasesByBlobId: new Map(), nonexistentBlobIds: new Set(), currentEpoch: 50 }; },
+        async querySidecarLeases() { return { leasesByBlobId: new Map(), currentEpoch: 50 }; },
       };
 
       const ledger = new AddressBalanceLedger(
         new Set([w1.spec.fundingAddress, w2.spec.fundingAddress]),
         chain,
       );
-      const summary = await reconcilePending({
+      const deps = {
         db: {} as RenewalDb,
         chain,
         store,
@@ -139,12 +255,22 @@ describe('reconcilePending non-deadlocking recovery', () => {
         workers: 2,
         chainConcurrency: 2,
         execute: true,
-      });
+      };
 
+      // During RPC outage, reconcile MUST throw SystemicRunError and NOT mark expired_unsubmitted!
+      await assert.rejects(() => reconcilePending(deps), SystemicRunError);
+      assert.equal(store.listPendingPrepared('rec-1').length, 2);
+
+      // Once RPC recovers with confirmed NOT_FOUND + FailedTransaction, reconcile resolves cleanly.
+      simulateOutage = false;
+      const summary = await reconcilePending(deps);
       assert.equal(summary.checked, 2);
       assert.equal(summary.failedOnChain, 1);
       assert.equal(summary.expiredUnsubmitted, 1);
       assert.equal(store.listPendingPrepared('rec-1').length, 0);
+      const onChain = store.listOnChainJournal('rec-1');
+      assert.equal(onChain.length, 1);
+      assert.equal(onChain[0].payload.netGasMist, '1500000');
     } finally {
       store.close();
       await rm(dir, { recursive: true, force: true });
@@ -152,8 +278,8 @@ describe('reconcilePending non-deadlocking recovery', () => {
   });
 });
 
-describe('migrateCohort isolation, resume, no seal_encrypt_fence, and multi-writer verifyRun', () => {
-  it('isolates pre-payment and post-payment failures, resumes without double-paying, and verifies across 2 writers', async () => {
+describe('migrateCohort and verifyRun (real Transaction.build, no monkey-patch)', () => {
+  it('binds ValidDuring, tracks SUI tips + WAL, isolates failures, resumes safely, and enforces verifyRun checks', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-migrate-'));
     const store = new RenewalStore(dir);
     try {
@@ -180,15 +306,16 @@ describe('migrateCohort isolation, resume, no seal_encrypt_fence, and multi-writ
       const blob2 = blobIdFromInt(1003n);
       const blob3 = blobIdFromInt(1004n);
       const items = [
-        { seq: 0, blobId: blob0, vecId: 'v0', sourceObj: '0x0000000000000000000000000000000000000000000000000000000000000100', bytes: new Uint8Array([10, 11, 12]), writer: w1.spec.fundingAddress },
-        { seq: 1, blobId: blob1, vecId: 'v1', sourceObj: '0x0000000000000000000000000000000000000000000000000000000000000101', bytes: new Uint8Array([20, 21, 22]), writer: w2.spec.fundingAddress },
-        // seq 2: disappears before registration -> must be skipped without blocking seq 0/1/3
-        { seq: 2, blobId: blob2, vecId: 'v2', sourceObj: '0x0000000000000000000000000000000000000000000000000000000000000102', bytes: new Uint8Array([30, 31, 32]), writer: w1.spec.fundingAddress },
-        // seq 3: fails relay upload once AFTER registration -> must become failed_after_payment, then resume WITHOUT re-registering!
-        { seq: 3, blobId: blob3, vecId: 'v3', sourceObj: '0x0000000000000000000000000000000000000000000000000000000000000103', bytes: new Uint8Array([40, 41, 42]), writer: w2.spec.fundingAddress },
+        { seq: 0, blobId: blob0, vecId: 'v0', sourceObj: normalizeSuiAddress('0x100'), bytes: new Uint8Array([10, 11, 12]), writer: w1.spec.fundingAddress },
+        { seq: 1, blobId: blob1, vecId: 'v1', sourceObj: normalizeSuiAddress('0x101'), bytes: new Uint8Array([20, 21, 22]), writer: w2.spec.fundingAddress },
+        // seq 2: confirmed NOT_FOUND before registration -> skipped cleanly
+        { seq: 2, blobId: blob2, vecId: 'v2', sourceObj: normalizeSuiAddress('0x102'), bytes: new Uint8Array([30, 31, 32]), writer: w1.spec.fundingAddress },
+        // seq 3: fails relay upload once AFTER registration -> failed_after_payment, resumes without double-paying!
+        { seq: 3, blobId: blob3, vecId: 'v3', sourceObj: normalizeSuiAddress('0x103'), bytes: new Uint8Array([40, 41, 42]), writer: w2.spec.fundingAddress },
       ];
 
       const dbState = new Map<string, VectorVerificationRow>();
+      const tombstones = new Set<string>();
       const onChainObjects = new Map<string, any>();
       const blobBytesMap = new Map<string, Uint8Array>();
 
@@ -201,7 +328,6 @@ describe('migrateCohort isolation, resume, no seal_encrypt_fence, and multi-writ
           owner,
           blobId: item.blobId,
           vectorEntryIds: [item.vecId],
-          accountId: normalizeSuiAddress('0xacc'),
           namespace: 'default',
           sourceObjectId: item.sourceObj,
           sourceEndEpoch: 52,
@@ -240,18 +366,19 @@ describe('migrateCohort isolation, resume, no seal_encrypt_fence, and multi-writ
       let nextObjCounter = 500;
       const executedTxMap = new Map<string, any>();
       let sawSealEncryptFence = false;
+      let sawValidDuringCount = 0;
 
       const stubDb: RenewalDb = {
         async serverVersion() { return 'PostgreSQL 17.0 stub'; },
-        async loadDeleteTrackingSet() { return new Set(); },
+        async fetchDeleteTrackedKeys() { return new Set(); },
         async fetchCandidateBatch() { return []; },
         async updateRenewedEntries({ vectorEntryIds, newEndEpoch, expiresAt }) {
           const updatedIds: string[] = [];
           const missingIds: string[] = [];
           for (const vid of vectorEntryIds) {
-            // Simulate concurrent user delete on v1 after payment: must not crash!
             if (vid === 'v1') {
               dbState.delete(vid);
+              tombstones.add(vid);
               missingIds.push(vid);
               continue;
             }
@@ -269,24 +396,35 @@ describe('migrateCohort isolation, resume, no seal_encrypt_fence, and multi-writ
         async fetchEntriesByIds(ids) {
           return ids.map((id) => dbState.get(id)).filter((r): r is VectorVerificationRow => Boolean(r));
         },
+        async fetchTombstoneIds(ids) {
+          return new Set(ids.filter((id) => tombstones.has(id)));
+        },
         async close() {},
       };
 
       const fakeWalrus: any = {
-        sendUploadRelayTip: () => () => {},
+        sendUploadRelayTip: () => (t: Transaction) => {
+          // Real CoinWithBalance SUI tip intent (500,000 MIST) to test SUI tip accounting!
+          t.add(coinWithBalance({ type: SUI_COIN_TYPE, balance: 500_000n }));
+        },
         registerBlob:
           ({ blobId, size, epochs }: { blobId: string; size: number; epochs: number }) =>
           (t: Transaction) => {
+            // Real CoinWithBalance WAL payment intent (1,500,000 FROST) to test WAL extraction!
+            const walCoin = t.add(coinWithBalance({ type: net.walCoinType, balance: 1_500_000n }));
             return t.moveCall({
-              target: '0x2::mock::register',
-              arguments: [t.pure.string(JSON.stringify({ kind: 'register', blobId, size, epochs }))],
+              target: '0x2::mock_walrus::register',
+              arguments: [
+                t.pure.string(JSON.stringify({ kind: 'register', blobId, size, epochs })),
+                walCoin,
+              ],
             });
           },
         writeBlobToUploadRelay: async ({ blobId }: { blobId: string }) => {
           if (blobId === blob3) {
             seq3UploadAttempts += 1;
             if (seq3UploadAttempts === 1) {
-              throw new Error('Synthetic post-payment relay failure');
+              throw new Error('Synthetic post-payment relay rejection');
             }
           }
           return {
@@ -301,234 +439,342 @@ describe('migrateCohort isolation, resume, no seal_encrypt_fence, and multi-writ
         certifyBlobTransaction: ({ blobId, blobObjectId }: { blobId: string; blobObjectId: string }) => {
           const tx = new Transaction();
           tx.moveCall({
-            target: '0x2::mock::certify',
+            target: '0x2::mock_walrus::certify',
             arguments: [tx.pure.string(JSON.stringify({ kind: 'certify', blobId, blobObjectId }))],
           });
           return tx;
         },
       };
 
-      const fakeSui: any = {
-        core: {
-          getReferenceGasPrice: async () => ({ referenceGasPrice: '1000' }),
-          getBalance: async () => ({ balance: { addressBalance: '100000000000' } }),
-          resolveTransactionPlugin: () => async (_data: any, _opts: any, next: () => Promise<void>) => next(),
+      const fakeSui = makeOfflineResolveSuiClient(new Map());
+
+      const stubChain: ChainClient = {
+        network: net,
+        sui: fakeSui as any,
+        getWalrusClient() { return fakeWalrus; },
+        invalidateWalrusClient() {},
+        async getChainIdentifier() { return net.chainId; },
+        async getCurrentSuiEpoch() { return 50n; },
+        async getEpochSchedule() { return { epoch: 50, durationMs: 1_209_600_000, observedAt: new Date() }; },
+        async getSystemState() { return { epoch: 50, numShards: 1000 }; },
+        async estimateStorageCost() { return { storageCost: 1_000_000n, writeCost: 500_000n, totalCost: 1_500_000n }; },
+        async getAddressBalance() { return 100_000_000_000n; },
+        async getWriterBalances(addrs) {
+          return Object.fromEntries(addrs.map((a) => [normalizeSuiAddress(a), { suiMist: '100000000000', walFrost: '100000000000' }]));
+        },
+        async getObject(objectId) {
+          const obj = onChainObjects.get(objectId);
+          if (!obj) throw Object.assign(new Error(`Object ${objectId} not found`), { code: 'NOT_FOUND' });
+          return obj;
+        },
+        async fetchBlobMetadata() {
+          return { memwal_owner: owner, memwal_namespace: 'default' };
+        },
+        async getTransactionOrNull(digest) { return executedTxMap.get(digest) ?? null; },
+        async executeTransaction(bytes) {
+          const built = Transaction.from(bytes);
+          const data = built.getData();
+          assert.equal(data.expiration?.$kind, 'ValidDuring', 'Every address-balance tx must bind ValidDuring');
+          sawValidDuringCount += 1;
+          if (
+            data.commands.some(
+              (c: any) =>
+                c.$kind === 'MoveCall' && String(c.MoveCall?.function ?? '').includes('seal_encrypt_fence'),
+            )
+          ) {
+            sawSealEncryptFence = true;
+          }
+          const digest = await built.getDigest();
+          const meta = decodeTxMeta(bytes);
+          let createdId: string | null = null;
+          if (meta.kind === 'register') {
+            registerCounts.set(meta.blobId, (registerCounts.get(meta.blobId) ?? 0) + 1);
+            createdId = normalizeSuiAddress(`0x${(nextObjCounter++).toString(16)}`);
+            onChainObjects.set(createdId, {
+              objectId: createdId,
+              objectType: `${net.walrusPackageId}::blob::Blob`,
+              owner: { AddressOwner: meta.sender },
+              json: {
+                blob_id: blobIdToInt(meta.blobId).toString(),
+                size: String(meta.size),
+                deletable: true,
+                certified_epoch: null,
+                storage: { end_epoch: 50 + meta.epochs! },
+              },
+            });
+          } else if (meta.kind === 'certify') {
+            const obj = onChainObjects.get(meta.blobObjectId!);
+            obj.json.certified_epoch = 50;
+            obj.owner = { AddressOwner: owner };
+          }
+          const txObj = {
+            digest,
+            status: { success: true },
+            effects: {
+              status: { success: true },
+              gasUsed: { computationCost: '2000000', storageCost: '3000000', storageRebate: '1000000' },
+              changedObjects: createdId
+                ? [{ objectId: createdId, idOperation: 'Created', outputState: 'ObjectWrite' }]
+                : [],
+            },
+            objectTypes: createdId
+              ? { [createdId]: normalizeStructTag(`${net.walrusPackageId}::blob::Blob`) }
+              : {},
+            events: [],
+          };
+          const wrapped = { Transaction: txObj };
+          executedTxMap.set(digest, wrapped);
+          return wrapped;
+        },
+        async waitForTransaction(digest) {
+          return executedTxMap.get(digest);
+        },
+        async checkSidecarReadiness() {
+          return { suiNetwork: 'mainnet', serverKeyAddresses: [w1.spec.fundingAddress, w2.spec.fundingAddress], chainIdentifier: net.chainId, walrusPackageId: net.walrusPackageId };
+        },
+        async querySidecarLeases() {
+          return { leasesByBlobId: new Map(), currentEpoch: 50 };
         },
       };
 
-      const origBuild = Transaction.prototype.build;
-      const builtMetaByDigest = new Map<string, any>();
-      Transaction.prototype.build = async function (this: Transaction, options?: any) {
-        const data = this.getData();
-        const mockCmd = data.commands.find(
-          (c: any) => c.$kind === 'MoveCall' && c.MoveCall?.module === 'mock',
-        );
-        if (!mockCmd) return origBuild.call(this, options);
-        if (
-          data.commands.some(
-            (c: any) =>
-              c.$kind === 'MoveCall' && String(c.MoveCall?.function ?? '').includes('seal_encrypt_fence'),
-          )
-        ) {
-          sawSealEncryptFence = true;
-        }
-        const pureInput = data.inputs.find((inp: any) => inp.$kind === 'Pure');
-        const rawBytes = Buffer.from(pureInput!.Pure!.bytes, 'base64');
-        // Strip ULEB128 string length prefix to read JSON payload.
-        let lenBytes = 0;
-        while (lenBytes < rawBytes.length && (rawBytes[lenBytes] & 0x80) !== 0) lenBytes++;
-        const meta = JSON.parse(rawBytes.subarray(lenBytes + 1).toString('utf8'));
-        const sender = data.sender ?? w1.spec.fundingAddress;
-        const cleanTx = new Transaction();
-        cleanTx.setSender(sender);
-        cleanTx.setGasOwner(sender);
-        cleanTx.setGasPayment([]);
-        cleanTx.setGasBudget(20_000_000);
-        cleanTx.setGasPrice(1_000);
-        cleanTx.setExpiration({
-          ValidDuring: {
-            minEpoch: 50,
-            maxEpoch: 55,
-            minTimestamp: null,
-            maxTimestamp: null,
-            chain: net.chainId,
-            nonce: nextObjCounter++,
+      const stubPool = {
+        async compute({ bytes, expectedBlobId }: { bytes: Uint8Array; expectedBlobId: string }) {
+          return {
+            blobId: expectedBlobId,
+            rootHash: new Uint8Array(32).fill(7),
+            unencodedLength: String(bytes.length),
+            encodingType: 'RS2',
+          };
+        },
+        async close() {},
+      } as unknown as MetadataWorkerPool;
+
+      const ledger = new AddressBalanceLedger(
+        new Set([w1.spec.fundingAddress, w2.spec.fundingAddress]),
+        stubChain,
+      );
+      const engineDeps = {
+        db: stubDb,
+        chain: stubChain,
+        store,
+        metadataPool: stubPool,
+        signers: new Map([
+          [w1.spec.fundingAddress, w1.signer],
+          [w2.spec.fundingAddress, w2.signer],
+        ]),
+        ledger,
+        runId,
+        runDir,
+        renewalEpochs: 15,
+        workers: 2,
+        chainConcurrency: 2,
+        execute: true,
+        retryOptions: {
+          maxAttempts: 2,
+          baseDelayMs: 1,
+          sleep: async () => {},
+          fetchImpl: async (url: string | URL | Request) => {
+            const bid = String(url).split('/').pop()!;
+            const b = blobBytesMap.get(bid);
+            return b ? new Response(new Uint8Array(b), { status: 200 }) : new Response('404', { status: 404 });
           },
-        });
-        cleanTx.pure.string(JSON.stringify({ meta, nonce: nextObjCounter++ }));
-        const bytes = await origBuild.call(cleanTx);
-        const digest = await Transaction.from(bytes).getDigest();
-        builtMetaByDigest.set(digest, { ...meta, sender });
-        return bytes;
+        },
       };
 
-      try {
-        const stubChain: ChainClient = {
-          network: net,
-          sui: fakeSui,
-          walrus: fakeWalrus,
-          async getChainIdentifier() { return net.chainId; },
-          async getCurrentSuiEpoch() { return 50n; },
-          async getEpochSchedule() { return { epoch: 50, durationMs: 1_209_600_000, observedAt: new Date() }; },
-          async getSystemState() { return { epoch: 50, numShards: 1000 }; },
-          async estimateStorageCost() { return { storageCost: 1_000_000n, writeCost: 100_000n, totalCost: 1_100_000n }; },
-          async getAddressBalance() { return 100_000_000_000n; },
-          async getWriterBalances(addrs) {
-            return Object.fromEntries(addrs.map((a) => [normalizeSuiAddress(a), { suiMist: '100000000000', walFrost: '100000000000' }]));
-          },
-          async getObject(objectId) {
-            const obj = onChainObjects.get(objectId);
-            if (!obj) throw new Error(`Object ${objectId} not found`);
-            return obj;
-          },
-          async fetchBlobMetadata() {
-            return { memwal_owner: owner, memwal_namespace: 'default' };
-          },
-          async getTransaction(digest) { return executedTxMap.get(digest) ?? null; },
-          async executeTransaction(bytes) {
-            const digest = await Transaction.from(bytes).getDigest();
-            const meta = builtMetaByDigest.get(digest);
-            let createdId: string | null = null;
-            if (meta?.kind === 'register') {
-              registerCounts.set(meta.blobId, (registerCounts.get(meta.blobId) ?? 0) + 1);
-              createdId = normalizeSuiAddress(`0x${(nextObjCounter++).toString(16)}`);
-              onChainObjects.set(createdId, {
-                objectId: createdId,
-                objectType: `${net.walrusPackageId}::blob::Blob`,
-                owner: { AddressOwner: meta.sender },
-                json: {
-                  blob_id: blobIdToInt(meta.blobId).toString(),
-                  size: String(meta.size),
-                  deletable: true,
-                  certified_epoch: null,
-                  storage: { end_epoch: 50 + meta.epochs },
-                },
-              });
-            } else if (meta?.kind === 'certify') {
-              const obj = onChainObjects.get(meta.blobObjectId);
-              obj.json.certified_epoch = 50;
-              obj.owner = { AddressOwner: owner };
-            }
-            const txObj = {
-              digest,
-              status: { success: true },
-              effects: {
-                status: { success: true },
-                gasUsed: { computationCost: '2000000', storageCost: '3000000', storageRebate: '1000000' },
-                changedObjects: createdId
-                  ? [{ objectId: createdId, idOperation: 'Created', outputState: 'ObjectWrite' }]
-                  : [],
-              },
-              objectTypes: createdId
-                ? { [createdId]: normalizeStructTag(`${net.walrusPackageId}::blob::Blob`) }
-                : {},
-              events: [],
-            };
-            const wrapped = { Transaction: txObj };
-            executedTxMap.set(digest, wrapped);
-            return wrapped;
-          },
-          async waitForTransaction(digest) {
-            return executedTxMap.get(digest);
-          },
-          async checkSidecarReadiness() {
-            return { suiNetwork: 'mainnet', serverKeyAddresses: [w1.spec.fundingAddress, w2.spec.fundingAddress], chainIdentifier: net.chainId, walrusPackageId: net.walrusPackageId };
-          },
-          async querySidecarLeases() {
-            return { leasesByBlobId: new Map(), nonexistentBlobIds: new Set(), currentEpoch: 50 };
-          },
-        };
+      // Pass 1: seq 0 & 1 migrate, seq 2 skipped (confirmed NOT_FOUND), seq 3 failed_after_payment.
+      const pass1 = await migrateCohort(engineDeps);
+      assert.equal(
+        pass1.migrated,
+        2,
+        JSON.stringify({
+          pass1,
+          stages: store.listMemories(runId).map((m) => ({
+            seq: m.seq,
+            stage: m.stage,
+            skipReason: m.skipReason,
+            lastError: m.lastError,
+          })),
+        }),
+      );
+      assert.equal(pass1.skipped, 1);
+      assert.equal(pass1.failedAfterPayment, 1);
+      assert.equal(pass1.stoppedBySystemicError, null);
+      assert.equal(sawSealEncryptFence, false, 'unchanged-ciphertext renewal must never call seal_encrypt_fence');
+      assert.ok(sawValidDuringCount >= 5, 'real ValidDuring expiration must be bound on every tx');
 
-        const stubPool = {
-          async compute({ bytes, expectedBlobId }: { bytes: Uint8Array; expectedBlobId: string }) {
-            return {
-              blobId: expectedBlobId,
-              rootHash: new Uint8Array(32).fill(7),
-              unencodedLength: String(bytes.length),
-              encodingType: 'RS2',
-            };
-          },
-          async close() {},
-        } as unknown as MetadataWorkerPool;
+      // Pass 2 (resume): seq 3 finishes without re-registering.
+      const pass2 = await migrateCohort(engineDeps);
+      assert.equal(pass2.migrated, 3);
+      assert.equal(pass2.skipped, 1);
+      assert.equal(pass2.failedAfterPayment, 0);
+      assert.equal(registerCounts.get(blob3), 1, 'must never double-pay registration on resume');
 
-        const ledger = new AddressBalanceLedger(
-          new Set([w1.spec.fundingAddress, w2.spec.fundingAddress]),
-          stubChain,
-        );
-        const engineDeps = {
-          db: stubDb,
-          chain: stubChain,
-          store,
-          metadataPool: stubPool,
-          signers: new Map([
-            [w1.spec.fundingAddress, w1.signer],
-            [w2.spec.fundingAddress, w2.signer],
-          ]),
-          ledger,
-          runId,
-          runDir,
-          renewalEpochs: 15,
-          workers: 2,
-          chainConcurrency: 2,
-          execute: true,
-          retryOptions: {
-            maxAttempts: 2,
-            baseDelayMs: 1,
-            sleep: async () => {},
-            fetchImpl: async (url: string | URL | Request) => {
-              const bid = String(url).split('/').pop()!;
-              const b = blobBytesMap.get(bid);
-              return b ? new Response(new Uint8Array(b), { status: 200 }) : new Response('404', { status: 404 });
+      // Multi-writer verification passes across BOTH writers, including SUI upload-relay tips + WAL!
+      const report = await verifyRun({
+        db: stubDb,
+        chain: stubChain,
+        store,
+        runId,
+        runDir,
+      });
+      assert.equal(report.passed, true);
+      assert.equal(report.counts.migrated, 3);
+      assert.equal(report.counts.skipped, 1);
+      assert.equal(report.counts.pendingPrepared, 0);
+      assert.equal(report.dbAudit.concurrentDeletesTolerated, 1);
+      assert.equal(report.chainAudit.checkedBlobs, 3);
+      assert.equal(report.costAudit.writers.length, 2);
+      assert.equal(report.costAudit.totalSuiGasMist, '24000000');
+      assert.equal(report.costAudit.totalSuiTipMist, '1500000');
+      assert.equal(report.costAudit.totalSuiMist, '25500000');
+      assert.equal(report.costAudit.totalWalFrost, '4500000');
+
+      // Negative verifyRun #1: cross-network mismatch MUST throw before touching report.json!
+      const testnetChain: ChainClient = { ...stubChain, network: resolveNetworkConfig('testnet') };
+      await assert.rejects(
+        () => verifyRun({ db: stubDb, chain: testnetChain, store, runId, runDir }),
+        /belongs to network mainnet/,
+      );
+
+      // Negative verifyRun #2: unexplained missing DB row (no tombstone!) MUST fail dbAudit!
+      dbState.delete('v0');
+      const failedDbReport = await verifyRun({ db: stubDb, chain: stubChain, store, runId, runDir });
+      assert.equal(failedDbReport.passed, false);
+      assert.equal(failedDbReport.dbAudit.failures.length, 1);
+      assert.match(failedDbReport.dbAudit.failures[0].error, /missing from Postgres/);
+
+      // Negative verifyRun #3: open pending prepared journal entry MUST fail verifyRun!
+      store.appendJournal({
+        runId,
+        owner,
+        blobId: blob0,
+        phase: 'renew.register',
+        state: 'prepared',
+        digest: 'OpenPreparedDigest',
+        payload: { digest: 'OpenPreparedDigest', sender: w1.spec.fundingAddress, bytes: '' },
+      });
+      const pendingReport = await verifyRun({ db: stubDb, chain: stubChain, store, runId, runDir });
+      assert.equal(pendingReport.passed, false);
+      assert.equal(pendingReport.counts.pendingPrepared, 1);
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('marks ambiguous renew.register submission failed_after_payment (never skipped) and halts', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-ambiguous-'));
+    const store = new RenewalStore(dir);
+    try {
+      const w1 = makeSigner('w1');
+      const w2 = makeSigner('w2');
+      const net = resolveNetworkConfig('mainnet');
+      const runId = 'amb-1';
+      const runDir = path.join(dir, 'runs', runId);
+      await mkdir(path.join(runDir, 'ciphertext'), { recursive: true });
+      store.createOrResumeRun({
+        runId,
+        network: 'mainnet',
+        renewalEpochs: 15,
+        maxEndEpoch: null,
+        targetCount: 1,
+        writersFingerprint: writersFingerprint([w1.spec, w2.spec]),
+        writers: [w1.spec, w2.spec],
+      });
+
+      const owner = normalizeSuiAddress('0xbeef');
+      const blob0 = blobIdFromInt(2001n);
+      const srcObj = normalizeSuiAddress('0x200');
+      const bytes = new Uint8Array([1, 2, 3, 4]);
+      await writeFile(path.join(runDir, 'ciphertext', '0.bin'), bytes);
+      store.seedMemory({
+        runId,
+        seq: 0,
+        owner,
+        blobId: blob0,
+        vectorEntryIds: ['v0'],
+        namespace: 'default',
+        sourceObjectId: srcObj,
+        sourceEndEpoch: 52,
+        ciphertextSha256: createHash('sha256').update(bytes).digest('hex'),
+        ciphertextBytes: bytes.length,
+        sourceMetadata: { memwal_owner: owner },
+        writerAddress: w1.spec.fundingAddress,
+      });
+
+      const fakeSui = makeOfflineResolveSuiClient(new Map());
+      const fakeWalrus: any = {
+        sendUploadRelayTip: () => () => {},
+        registerBlob: () => (t: Transaction) =>
+          t.moveCall({ target: '0x2::mock_walrus::register', arguments: [t.pure.string('{}')] }),
+      };
+
+      const chain: ChainClient = {
+        network: net,
+        sui: fakeSui as any,
+        getWalrusClient() { return fakeWalrus; },
+        invalidateWalrusClient() {},
+        async getChainIdentifier() { return net.chainId; },
+        async getCurrentSuiEpoch() { return 50n; },
+        async getEpochSchedule() { return { epoch: 50, durationMs: 1_209_600_000, observedAt: new Date() }; },
+        async getSystemState() { return { epoch: 50, numShards: 1000 }; },
+        async estimateStorageCost() { return { storageCost: 0n, writeCost: 0n, totalCost: 0n }; },
+        async getAddressBalance() { return 100_000_000_000n; },
+        async getWriterBalances() { return {}; },
+        async getObject() {
+          return {
+            objectId: srcObj,
+            objectType: `${net.walrusPackageId}::blob::Blob`,
+            owner: { AddressOwner: owner },
+            json: {
+              blob_id: blobIdToInt(blob0).toString(),
+              size: String(bytes.length),
+              deletable: true,
+              certified_epoch: 40,
+              storage: { end_epoch: 52 },
             },
-          },
-        };
+          };
+        },
+        async fetchBlobMetadata() { return { memwal_owner: owner }; },
+        async getTransactionOrNull() { return null; },
+        async executeTransaction() {
+          throw Object.assign(new Error('Request timed out after submission'), { name: 'TimeoutError' });
+        },
+        async waitForTransaction() { return null; },
+        async checkSidecarReadiness() { return { suiNetwork: 'mainnet', serverKeyAddresses: [], chainIdentifier: net.chainId, walrusPackageId: net.walrusPackageId }; },
+        async querySidecarLeases() { return { leasesByBlobId: new Map(), currentEpoch: 50 }; },
+      };
 
-        // Pass 1: seq 0 & 1 migrate (even though v1 was concurrently deleted!), seq 2 skipped, seq 3 failed_after_payment.
-        const pass1 = await migrateCohort(engineDeps);
-        assert.equal(
-          pass1.migrated,
-          2,
-          JSON.stringify({
-            pass1,
-            stages: store.listMemories(runId).map((m) => ({
-              seq: m.seq,
-              stage: m.stage,
-              skipReason: m.skipReason,
-              lastError: m.lastError,
-            })),
-          }),
-        );
-        assert.equal(pass1.skipped, 1);
-        assert.equal(pass1.failedAfterPayment, 1);
-        assert.equal(pass1.stoppedBySystemicError, null);
-        assert.equal(sawSealEncryptFence, false, 'unchanged-ciphertext renewal must never call seal_encrypt_fence');
+      const stubPool = {
+        async compute({ bytes: b, expectedBlobId }: { bytes: Uint8Array; expectedBlobId: string }) {
+          return { blobId: expectedBlobId, rootHash: new Uint8Array(32).fill(9), unencodedLength: String(b.length), encodingType: 'RS2' };
+        },
+        async close() {},
+      } as unknown as MetadataWorkerPool;
 
-        // Pass 2 (resume): seq 3 completes using its already-finalized registration WITHOUT double-registering!
-        const pass2 = await migrateCohort(engineDeps);
-        assert.equal(pass2.migrated, 3);
-        assert.equal(pass2.skipped, 1);
-        assert.equal(pass2.failedAfterPayment, 0);
-        assert.equal(registerCounts.get(blob3), 1, 'must never double-pay registration on resume');
+      const summary = await migrateCohort({
+        db: {} as RenewalDb,
+        chain,
+        store,
+        metadataPool: stubPool,
+        signers: new Map([
+          [w1.spec.fundingAddress, w1.signer],
+          [w2.spec.fundingAddress, w2.signer],
+        ]),
+        ledger: new AddressBalanceLedger(new Set([w1.spec.fundingAddress, w2.spec.fundingAddress]), chain),
+        runId,
+        runDir,
+        renewalEpochs: 15,
+        workers: 1,
+        chainConcurrency: 1,
+        execute: true,
+      });
 
-        // Multi-writer live verification passes across BOTH writers and tolerates v1 concurrent delete.
-        const report = await verifyRun({
-          db: stubDb,
-          chain: stubChain,
-          store,
-          runId,
-          runDir,
-        });
-        assert.equal(report.passed, true);
-        assert.equal(report.counts.migrated, 3);
-        assert.equal(report.counts.skipped, 1);
-        assert.equal(report.dbAudit.concurrentDeletesTolerated, 1);
-        assert.equal(report.chainAudit.checkedBlobs, 3);
-        assert.equal(report.costAudit.writers.length, 2);
-        // 3 memories * 2 txs * 4,000,000 net gas = 24,000,000 MIST total across the 2 writers.
-        assert.equal(report.costAudit.totalSuiGasMist, '24000000');
-      } finally {
-        Transaction.prototype.build = origBuild;
-      }
+      assert.equal(summary.skipped, 0, 'ambiguous register must NEVER be marked skipped');
+      assert.equal(summary.failedAfterPayment, 1);
+      assert.ok(summary.stoppedBySystemicError, 'ambiguous register must stop the run for reconciliation');
+      assert.equal(store.getMemory(runId, owner, blob0)?.stage, 'failed_after_payment');
+      assert.equal(store.listPendingPrepared(runId).length, 1);
     } finally {
       store.close();
       await rm(dir, { recursive: true, force: true });

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { fromBase58, normalizeStructTag } from '@mysten/sui/utils';
+import { fromBase58, normalizeStructTag, normalizeSuiAddress } from '@mysten/sui/utils';
 
 export type NetworkName = 'mainnet' | 'testnet';
 
@@ -52,10 +52,12 @@ export interface NetworkOverrides {
   walrusAggregatorUrl?: string;
 }
 
-const OTHER_NETWORK_PATTERNS: Readonly<Record<NetworkName, RegExp>> = {
-  mainnet: /\b(testnet|devnet|localnet)\b|walrus-testnet|\.testnet\./i,
-  testnet: /\b(mainnet|devnet|localnet)\b|walrus-mainnet|\.mainnet\./i,
+const OTHER_NETWORK_HOST_PATTERNS: Readonly<Record<NetworkName, RegExp>> = {
+  mainnet: /(^|[.-])(testnet|devnet|localnet)([.-]|$)|walrus-testnet/i,
+  testnet: /(^|[.-])(mainnet|devnet|localnet)([.-]|$)|walrus-mainnet/i,
 };
+
+const FORBIDDEN_SERVICE_HOST_PATTERN = /(^|\.)(enoki\.mystenlabs\.com|openai\.com|openrouter\.ai)$|enoki|openai|openrouter/i;
 
 function stripTrailingSlash(url: string): string {
   return url.replace(/\/+$/, '');
@@ -72,7 +74,7 @@ function validateEndpointUrl(label: string, raw: string, network: NetworkName): 
     parsed.protocol === 'https:' || parsed.protocol === 'http:',
     `${label} must use http or https protocol`,
   );
-  if (OTHER_NETWORK_PATTERNS[network].test(parsed.href)) {
+  if (OTHER_NETWORK_HOST_PATTERNS[network].test(parsed.hostname)) {
     throw new Error(`${label} (${parsed.origin}) conflicts with --network ${network}`);
   }
   return stripTrailingSlash(parsed.href);
@@ -86,17 +88,26 @@ export function resolveNetworkConfig(
     throw new Error(`Unsupported --network ${JSON.stringify(network)}; expected mainnet or testnet`);
   }
   const base = NETWORK_DEFAULTS[network];
+  const opposite = NETWORK_DEFAULTS[network === 'mainnet' ? 'testnet' : 'mainnet'];
+
   const walCoinType = overrides.walCoinType
     ? normalizeStructTag(overrides.walCoinType)
     : base.walCoinType;
-  const oppositeWal = NETWORK_DEFAULTS[network === 'mainnet' ? 'testnet' : 'mainnet'].walCoinType;
-  if (walCoinType === oppositeWal) {
+  if (walCoinType === opposite.walCoinType) {
     throw new Error(`WAL coin type conflicts with --network ${network}`);
   }
+
+  const walrusPackageId = overrides.walrusPackageId
+    ? normalizeSuiAddress(overrides.walrusPackageId)
+    : base.walrusPackageId;
+  if (walrusPackageId === normalizeSuiAddress(opposite.walrusPackageId)) {
+    throw new Error(`walrusPackageId conflicts with --network ${network}`);
+  }
+
   return {
     ...base,
     suiGrpcUrl: validateEndpointUrl('suiGrpcUrl', overrides.suiGrpcUrl || base.suiGrpcUrl, network),
-    walrusPackageId: overrides.walrusPackageId || base.walrusPackageId,
+    walrusPackageId,
     walCoinType,
     relayUrl: validateEndpointUrl('relayUrl', overrides.relayUrl || base.relayUrl, network),
     walrusAggregatorUrl: validateEndpointUrl(
@@ -135,9 +146,9 @@ export function isForbiddenFetchUrl(
   } catch {
     return true;
   }
-  if (/enoki|openai|openrouter/i.test(parsed.href)) return true;
+  if (FORBIDDEN_SERVICE_HOST_PATTERN.test(parsed.hostname)) return true;
   if (allowedSidecarOrigin && parsed.origin === allowedSidecarOrigin) return false;
-  return OTHER_NETWORK_PATTERNS[network].test(parsed.href);
+  return OTHER_NETWORK_HOST_PATTERNS[network].test(parsed.hostname);
 }
 
 const LOCAL_DB_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);

@@ -6,19 +6,19 @@ Production-safe CLI for renewing expiring Walrus Blob objects for existing MemWa
 
 Each eligible unique `(owner, blob_id)` pair goes through a resumable 2-transaction flow:
 
-1. **Plan / Prepare:** Reads `vector_entries` using keyset pagination, excludes tombstones, active `delete_blobs_tracking` rows (when the table exists), accounts without `account_id`, and opted-out owners (`--opt-out-file`), resolves on-chain leases via the sidecar (reducing duplicate `blob_id` entries by maximum `storageEndEpoch`), and downloads encrypted ciphertext with backoff retries on 429/5xx/network errors.
-2. **Register (`renew.register`):** Pays Walrus storage + upload relay tip from the assigned writer's address balance (no owned-coin fallback) and creates a new deletable Walrus `Blob` with identical original metadata attributes.
-3. **Upload & Certify + Transfer (`renew.certify_transfer`):** Uploads unchanged ciphertext to the Walrus upload relay, certifies the new `Blob`, and transfers ownership directly to the original memory owner. Unchanged-ciphertext renewals do not invoke `seal_encrypt_fence`, so historical memories from accounts that rotated `access_counter_version` remain renewable.
-4. **Verify & Commit:** Re-reads the certified `Blob` object, attributes, and aggregator bytes, then updates `vector_entries.end_epoch`, `expires_at`, and `expiry_synced_at` without touching `metadata_synced_at` or failing on concurrent user updates/deletes.
+1. **Plan / Prepare:** Reads `vector_entries` using keyset pagination, excludes tombstones, active `delete_blobs_tracking` rows (`deleting`, `deleted`, `deleted_external` when the legacy table exists), and opted-out owners (`--opt-out-file`), resolves authoritative on-chain leases via the sidecar (reducing duplicate `blob_id` entries by maximum `storageEndEpoch`), and downloads encrypted ciphertext with backoff retries on 408/425/429/5xx/network errors.
+2. **Register (`renew.register`):** Binds a deterministic one-epoch `ValidDuring` address-balance expiration, pays Walrus storage + upload relay tip from the assigned writer's address balance (no owned-coin fallback), and creates a new deletable Walrus `Blob` with identical original metadata attributes.
+3. **Upload & Certify + Transfer (`renew.certify_transfer`):** Uploads unchanged ciphertext to the Walrus upload relay (with backoff retry), certifies the new `Blob`, and transfers ownership directly to the original memory owner. Unchanged-ciphertext renewals do not invoke `seal_encrypt_fence`, so historical memories from accounts that rotated `access_counter_version` remain renewable.
+4. **Verify & Commit:** Re-reads the certified `Blob` object, attributes, and aggregator bytes, then monotonically updates `vector_entries.end_epoch`, `expires_at`, and `expiry_synced_at` across all sibling rows matching `(owner, blob_id)` without touching `metadata_synced_at` or failing on concurrent user updates/deletes.
 
-All run state, per-memory checkpoints, transaction journals, and skip lists are stored in a **local SQLite database** (`.memwal-renewal/renewal.sqlite`, overridable via `--state-dir` or `MEMWAL_RENEWAL_STATE_DIR`). No tables or columns are created in Postgres.
+All run state, per-memory checkpoints, transaction journals, and skip lists are stored in a **local SQLite database** (`.memwal-renewal/renewal.sqlite`, overridable via `--state-dir` or `MEMWAL_RENEWAL_STATE_DIR`). Read-only commands (`plan`, `status`, `verify`) never create or mutate SQLite. No tables or columns are created in Postgres.
 
 ## Prerequisites
 
 - **Node.js 22.13+** (uses built-in `node:sqlite` and `node:test`).
 - **Sui CLI** configured with the target network active (`sui client active-env` must match `--network`) and the writer wallet keys loaded in the local keystore. Private keys never enter Node.
 - **Sidecar provenance registration:** Every renewal writer address must be registered in the sidecar's `SERVER_SUI_ADDRESS_SET` before running. Otherwise `/api/restore` rejects renewed Blobs and the server's expiry refresh sweep ignores them. Preflight verifies this automatically via `GET $SIDECAR_URL/ready`.
-- **Direct Postgres URL:** Postgres session advisory locks (`pg_try_advisory_lock`) prevent concurrent operators from paying for the same cohort. Supply a direct Postgres connection URL (not a `-pooler` endpoint).
+- **Direct Postgres URL:** Postgres session advisory locks (`pg_try_advisory_lock`) prevent concurrent operators from paying for the same cohort and abort the run immediately if the lock connection drops. Supply a direct Postgres connection URL (not a `-pooler` endpoint).
 - **Writer funding:** Each writer wallet requires settled address-balance SUI and WAL on the target network. Live runs require at least 2 distinct writers.
 
 ## Setup
@@ -58,7 +58,7 @@ export SIDECAR_AUTH_TOKEN='...'
 
 ### 1. Read-only plan
 
-Scans the real cohort, prints skip counts, live Walrus WAL cost (`walrus.storageCost`), SUI estimate, writer count, and ETA without modifying Postgres or SQLite:
+Scans the real cohort, prints skip counts, live Walrus WAL cost (`walrus.storageCost`), SUI estimate, writer count, and ETA without modifying Postgres or creating/mutating SQLite:
 
 ```sh
 npm --prefix tools/renewal run renewal -- plan \
@@ -87,7 +87,7 @@ npm --prefix tools/renewal run renewal -- run \
   --execute
 ```
 
-Interrupting with `SIGINT`/`SIGTERM` stops scheduling new work and waits for in-flight transactions to journal before releasing locks. Re-running the same command resumes the latest incomplete run, reconciles any pending prepared transactions before sending new ones, and skips already-renewed memories.
+Interrupting with `SIGINT`/`SIGTERM` stops scheduling new work and waits for in-flight transactions to journal before releasing locks. Re-running with the original `--count`, `--renewal-epochs`, `--max-end-epoch`, and writers resumes the latest incomplete run, reconciles any pending prepared transactions before sending new ones, and skips already-renewed memories.
 
 Pass `--new-run` to start a new run ID (cross-run deduplication still skips `(owner, blob_id)` pairs already renewed in local SQLite).
 

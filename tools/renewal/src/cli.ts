@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify, parseArgs } from 'node:util';
+import { parseArgs, promisify } from 'node:util';
 import { LiveChainClient } from './chain.js';
 import { buildLivePlan, loadOptOutOwners, prepareLiveCohort } from './cohort.js';
 import { PostgresAdvisoryLock, PostgresRenewalDb } from './db.js';
@@ -18,7 +18,13 @@ import {
 } from './network.js';
 import { migrateCohort, reconcilePending } from './renew.js';
 import { cleanError } from './retry.js';
-import { LocalRunLock, RenewalStore, jsonStable, resolveStateDir } from './store.js';
+import {
+  LocalRunLock,
+  RenewalStore,
+  jsonStable,
+  resolveStateDir,
+  validateRunId,
+} from './store.js';
 import { verifyRun } from './verify.js';
 import {
   AddressBalanceLedger,
@@ -62,18 +68,26 @@ export interface CliOptions {
 
 function parsePositiveInt(raw: string | undefined, fallback: number, label: string, max: number): number {
   if (raw === undefined) return fallback;
-  const n = Number(raw);
+  const trimmed = raw.trim();
+  if (!trimmed || !/^\d+$/.test(trimmed)) {
+    throw new Error(`${label} must be an integer between 1 and ${max}, got ${JSON.stringify(raw)}`);
+  }
+  const n = Number(trimmed);
   if (!Number.isInteger(n) || n < 1 || n > max) {
-    throw new Error(`${label} must be an integer between 1 and ${max}, got ${raw}`);
+    throw new Error(`${label} must be an integer between 1 and ${max}, got ${JSON.stringify(raw)}`);
   }
   return n;
 }
 
-function parseOptionalInt(raw: string | undefined, label: string): number | null {
+function parseOptionalNonNegInt(raw: string | undefined, label: string): number | null {
   if (raw === undefined) return null;
-  const n = Number(raw);
+  const trimmed = raw.trim();
+  if (!trimmed || !/^\d+$/.test(trimmed)) {
+    throw new Error(`${label} must be a non-negative integer, got ${JSON.stringify(raw)}`);
+  }
+  const n = Number(trimmed);
   if (!Number.isInteger(n) || n < 0) {
-    throw new Error(`${label} must be a non-negative integer, got ${raw}`);
+    throw new Error(`${label} must be a non-negative integer, got ${JSON.stringify(raw)}`);
   }
   return n;
 }
@@ -117,6 +131,12 @@ export function parseCliArgs(argv: string[]): CliOptions {
     process.exit(0);
   }
 
+  if (positionals.length > 1) {
+    throw new Error(
+      `Unexpected extra positional argument(s): ${positionals.slice(1).join(' ')}. Use flags such as --network mainnet.`,
+    );
+  }
+
   const command = positionals[0];
   if (command !== 'plan' && command !== 'run' && command !== 'verify' && command !== 'status') {
     throw new Error(`Unknown command ${JSON.stringify(command)}; expected plan, run, verify, or status`);
@@ -127,10 +147,16 @@ export function parseCliArgs(argv: string[]): CliOptions {
     throw new Error(`--network must be mainnet or testnet, got ${JSON.stringify(network)}`);
   }
 
+  const runId = values['run-id'] !== undefined ? validateRunId(values['run-id']) : undefined;
+  if (values['new-run'] && runId) {
+    throw new Error('--new-run cannot be combined with --run-id');
+  }
+
   const defaultEpochs = network === 'mainnet' ? 15 : 5;
-  const maxPerMinute = values['max-per-minute']
-    ? parsePositiveInt(values['max-per-minute'], 60, '--max-per-minute', 10_000)
-    : undefined;
+  const maxPerMinute =
+    values['max-per-minute'] !== undefined
+      ? parsePositiveInt(values['max-per-minute'], 60, '--max-per-minute', 10_000)
+      : undefined;
 
   return {
     command,
@@ -142,12 +168,12 @@ export function parseCliArgs(argv: string[]): CliOptions {
       '--renewal-epochs',
       MAX_WALRUS_EPOCHS,
     ),
-    maxEndEpoch: parseOptionalInt(values['max-end-epoch'], '--max-end-epoch'),
+    maxEndEpoch: parseOptionalNonNegInt(values['max-end-epoch'], '--max-end-epoch'),
     workers: parsePositiveInt(values.workers, 8, '--workers', 16),
     chainConcurrency: parsePositiveInt(values['chain-concurrency'], 4, '--chain-concurrency', 8),
     metadataThreads: parsePositiveInt(values['metadata-threads'], 4, '--metadata-threads', 8),
     maxPerMinute,
-    runId: values['run-id']?.trim() || undefined,
+    runId,
     newRun: Boolean(values['new-run']),
     execute: Boolean(values.execute),
     allowProduction: Boolean(values['allow-production']),
@@ -176,10 +202,10 @@ Commands:
   verify   Re-run live DB, on-chain, and multi-writer cost verification for an existing --run-id.
   status   Print local SQLite run progress and skip summary (no DB/chain access required).
 
-Required env (plan/run/verify):
-  DATABASE_URL        Direct Postgres URL (secrets stay in env, never written to disk)
-  SIDECAR_URL         MemWal sidecar base URL
-  SIDECAR_AUTH_TOKEN  Optional bearer token for sidecar /walrus/query-blobs
+Required env:
+  DATABASE_URL        Direct Postgres URL (plan/run/verify; secrets stay in env, never written to disk)
+  SIDECAR_URL         MemWal sidecar base URL (plan/run only)
+  SIDECAR_AUTH_TOKEN  Optional bearer token for sidecar /walrus/query-blobs (plan/run)
 
 Key options:
   --network <testnet|mainnet>     Target network (default: testnet)
@@ -223,7 +249,7 @@ async function resolveWritersFromCli(opts: CliOptions): Promise<WriterSpec[]> {
   );
 }
 
-function installFetchGuard(network: 'mainnet' | 'testnet', sidecarOrigin: string): void {
+function installFetchGuard(network: 'mainnet' | 'testnet', sidecarOrigin?: string): void {
   const nativeFetch = globalThis.fetch;
   globalThis.fetch = async (input: any, init?: any) => {
     const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
@@ -240,13 +266,12 @@ function logEvent(event: string, data: Record<string, unknown> = {}): void {
 
 async function main(): Promise<void> {
   const opts = parseCliArgs(process.argv.slice(2));
-  const store = new RenewalStore(opts.stateDir);
+  const readOnlyCommand = opts.command !== 'run';
+  const store = new RenewalStore(opts.stateDir, { readOnly: readOnlyCommand });
 
   try {
     if (opts.command === 'status') {
-      const run = opts.runId
-        ? store.getRun(opts.runId)
-        : store.getLatestIncompleteRun(opts.network);
+      const run = opts.runId ? store.getRun(opts.runId) : store.getLatestRun(opts.network);
       if (!run) {
         console.log(jsonStable({ status: 'no_matching_run', network: opts.network, stateDir: opts.stateDir }));
         return;
@@ -261,6 +286,7 @@ async function main(): Promise<void> {
           status: run.status,
           renewalEpochs: run.renewalEpochs,
           maxEndEpoch: run.maxEndEpoch,
+          targetCount: run.targetCount,
           writerCount: run.writers.length,
           counts: {
             total: memories.length,
@@ -278,10 +304,7 @@ async function main(): Promise<void> {
     }
 
     const databaseUrl = process.env.DATABASE_URL?.trim();
-    const rawSidecarUrl = process.env.SIDECAR_URL?.trim();
-    const sidecarAuthToken = process.env.SIDECAR_AUTH_TOKEN?.trim() || undefined;
     if (!databaseUrl) throw new Error('DATABASE_URL environment variable is required');
-    if (!rawSidecarUrl) throw new Error('SIDECAR_URL environment variable is required');
 
     const networkConfig = resolveNetworkConfig(opts.network, {
       suiGrpcUrl: opts.suiGrpcUrl,
@@ -290,8 +313,16 @@ async function main(): Promise<void> {
       relayUrl: opts.relayUrl,
       walrusAggregatorUrl: opts.walrusAggregatorUrl,
     });
-    const sidecar = parseSidecarUrl(rawSidecarUrl);
-    installFetchGuard(networkConfig.network, sidecar.origin);
+
+    let sidecar: { baseUrl: string; origin: string } | undefined;
+    const sidecarAuthToken = process.env.SIDECAR_AUTH_TOKEN?.trim() || undefined;
+    if (opts.command === 'plan' || opts.command === 'run') {
+      const rawSidecarUrl = process.env.SIDECAR_URL?.trim();
+      if (!rawSidecarUrl) throw new Error('SIDECAR_URL environment variable is required');
+      sidecar = parseSidecarUrl(rawSidecarUrl);
+    }
+
+    installFetchGuard(networkConfig.network, sidecar?.origin);
 
     const requireDirectLock = opts.command === 'run' && opts.useAdvisoryLock;
     assertDatabaseHostAllowed(databaseUrl, opts.allowProduction, requireDirectLock);
@@ -309,7 +340,7 @@ async function main(): Promise<void> {
         const optOutOwners = await loadOptOutOwners(opts.optOutFile);
         if (!opts.skipProvenanceCheck) {
           await chain.checkSidecarReadiness(
-            sidecar.baseUrl,
+            sidecar!.baseUrl,
             writers.map((w) => w.fundingAddress),
           );
         }
@@ -317,7 +348,7 @@ async function main(): Promise<void> {
           db,
           chain,
           store,
-          sidecarBaseUrl: sidecar.baseUrl,
+          sidecarBaseUrl: sidecar!.baseUrl,
           sidecarAuthToken,
           limit: opts.count,
           renewalEpochs: opts.renewalEpochs,
@@ -341,13 +372,12 @@ async function main(): Promise<void> {
           runId: opts.runId,
           runDir,
         });
-        console.log(jsonStable(report));
+        const { records: _records, ...summary } = report;
+        console.log(jsonStable({ ...summary, reportPath: path.join(runDir, 'report.json') }));
         if (!report.passed) process.exitCode = 1;
         return;
       }
 
-      // `run` command: requires --execute, active Sui CLI env match, sidecar provenance,
-      // local lock + Postgres session advisory lock.
       if (!opts.execute) {
         throw new Error('Mutating `run` requires --execute (use `plan` for read-only estimation)');
       }
@@ -361,36 +391,54 @@ async function main(): Promise<void> {
       }
       if (!opts.skipProvenanceCheck) {
         await chain.checkSidecarReadiness(
-          sidecar.baseUrl,
+          sidecar!.baseUrl,
           writers.map((w) => w.fundingAddress),
         );
       }
 
       const localLock = new LocalRunLock(opts.stateDir);
       localLock.acquire();
-      const advisoryLock = opts.useAdvisoryLock ? new PostgresAdvisoryLock(databaseUrl) : null;
-      const metadataPool = new MetadataWorkerPool(opts.metadataThreads);
       const abortController = new AbortController();
-      const onSignal = (sig: NodeJS.Signals) => {
-        logEvent('shutdown_signal_received', { signal: sig });
-        abortController.abort();
-      };
-      process.once('SIGINT', onSignal);
-      process.once('SIGTERM', onSignal);
+      let advisoryLockLossReason: string | null = null;
+      const advisoryLock = opts.useAdvisoryLock
+        ? new PostgresAdvisoryLock(databaseUrl, (reason) => {
+            advisoryLockLossReason = reason;
+            logEvent('advisory_lock_lost', { reason });
+            abortController.abort();
+          })
+        : null;
+      const metadataPool = new MetadataWorkerPool(opts.metadataThreads);
 
-      let runId = opts.runId;
+      let signalReceived = false;
+      const onSignal = (sig: NodeJS.Signals) => {
+        if (!signalReceived) {
+          signalReceived = true;
+          logEvent('shutdown_signal_received', {
+            signal: sig,
+            note: 'Draining in-flight work and releasing locks cleanly',
+          });
+          abortController.abort();
+        } else {
+          logEvent('shutdown_signal_ignored', { signal: sig, note: 'Cleanup already in progress' });
+        }
+      };
+      process.on('SIGINT', onSignal);
+      process.on('SIGTERM', onSignal);
+
+      let activeRunId: string | undefined = opts.runId;
+      let runCreated = false;
       try {
         if (advisoryLock) await advisoryLock.acquire();
 
-        if (!runId && !opts.newRun) {
+        if (!activeRunId && !opts.newRun) {
           const incomplete = store.getLatestIncompleteRun(networkConfig.network);
-          if (incomplete) runId = incomplete.runId;
+          if (incomplete) activeRunId = incomplete.runId;
         }
-        runId ??= `renew-${networkConfig.network}-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
+        activeRunId ??= `renew-${networkConfig.network}-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
 
         const fp = writersFingerprint(writers);
         const { resumed } = store.createOrResumeRun({
-          runId,
+          runId: activeRunId,
           network: networkConfig.network,
           renewalEpochs: opts.renewalEpochs,
           maxEndEpoch: opts.maxEndEpoch,
@@ -398,12 +446,13 @@ async function main(): Promise<void> {
           writersFingerprint: fp,
           writers,
         });
+        runCreated = true;
 
-        const runDir = path.join(opts.stateDir, 'runs', runId);
+        const runDir = path.join(opts.stateDir, 'runs', activeRunId);
         const dbVersion = await db.serverVersion();
         const balancesBefore = await chain.getWriterBalances(writers.map((w) => w.fundingAddress));
         logEvent('preflight_complete', {
-          runId,
+          runId: activeRunId,
           resumed,
           network: networkConfig.network,
           databaseVersion: dbVersion,
@@ -422,7 +471,7 @@ async function main(): Promise<void> {
           metadataPool,
           signers,
           ledger,
-          runId,
+          runId: activeRunId,
           runDir,
           renewalEpochs: opts.renewalEpochs,
           workers: opts.workers,
@@ -440,15 +489,16 @@ async function main(): Promise<void> {
           db,
           chain,
           store,
-          runId,
+          runId: activeRunId,
           runDir,
-          sidecarBaseUrl: sidecar.baseUrl,
+          sidecarBaseUrl: sidecar!.baseUrl,
           sidecarAuthToken,
           limit: opts.count,
           renewalEpochs: opts.renewalEpochs,
           maxEndEpoch: opts.maxEndEpoch,
           optOutOwners,
           writers,
+          signal: abortController.signal,
           onMetric: logEvent,
         });
 
@@ -458,32 +508,48 @@ async function main(): Promise<void> {
           db,
           chain,
           store,
-          runId,
+          runId: activeRunId,
           runDir,
           balancesBefore,
           balancesAfter,
+          signal: abortController.signal,
         });
 
-        if (batchSummary.stoppedBySystemicError || !report.passed || abortController.signal.aborted) {
+        if (
+          advisoryLockLossReason ||
+          batchSummary.stoppedBySystemicError ||
+          !report.passed ||
+          abortController.signal.aborted
+        ) {
           const reason =
+            advisoryLockLossReason ??
             batchSummary.stoppedBySystemicError ??
             (abortController.signal.aborted
               ? 'Interrupted by signal; re-run to resume cleanly'
-              : `Verification incomplete (pending=${report.counts.pendingSeeded}, failedAfterPayment=${report.counts.failedAfterPayment}, dbFailures=${report.dbAudit.failures.length}, chainFailures=${report.chainAudit.failures.length})`);
-          store.markRunStatus(runId, 'failed', reason);
-          logEvent('run_stopped', { runId, reason, reportPath: path.join(runDir, 'report.json') });
+              : `Verification incomplete (pending=${report.counts.pendingSeeded}, pendingPrepared=${report.counts.pendingPrepared}, failedAfterPayment=${report.counts.failedAfterPayment}, dbFailures=${report.dbAudit.failures.length}, chainFailures=${report.chainAudit.failures.length})`);
+          store.markRunStatus(activeRunId, 'failed', reason);
+          logEvent('run_stopped', { runId: activeRunId, reason, reportPath: path.join(runDir, 'report.json') });
           process.exitCode = 1;
         } else {
-          store.markRunStatus(runId, 'complete', null);
+          store.markRunStatus(activeRunId, 'complete', null);
           logEvent('run_complete', {
-            runId,
+            runId: activeRunId,
             migrated: report.counts.migrated,
             skipped: report.counts.skipped,
-            totalSuiGas: report.costAudit.totalSuiGas,
+            totalSui: report.costAudit.totalSui,
             totalWal: report.costAudit.totalWal,
             reportPath: path.join(runDir, 'report.json'),
           });
         }
+      } catch (error) {
+        if (runCreated && activeRunId) {
+          try {
+            store.markRunStatus(activeRunId, 'failed', cleanError(error));
+          } catch {
+            // Preserve original exception.
+          }
+        }
+        throw error;
       } finally {
         process.off('SIGINT', onSignal);
         process.off('SIGTERM', onSignal);
@@ -499,7 +565,9 @@ async function main(): Promise<void> {
   }
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+const isMain =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isMain) {
   main().catch((error) => {
     console.error(jsonStable({ at: new Date().toISOString(), event: 'fatal', error: cleanError(error) }));

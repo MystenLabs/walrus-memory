@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
@@ -5,15 +6,18 @@ import type { ChainClient } from './chain.js';
 import { assertValidBlobObject } from './chain.js';
 import type { RenewalDb } from './db.js';
 import { normalizeOwnerKey } from './db.js';
-import { cleanError } from './retry.js';
-import type { RenewalStore } from './store.js';
+import { cleanError, isConfirmedNotFoundError } from './retry.js';
+import type { MemoryRecord, RenewalStore } from './store.js';
 import { jsonStable } from './store.js';
 
 export interface WriterCostSummary {
   writerAddress: string;
   registerTxCount: number;
   certifyTxCount: number;
+  failedTxCount: number;
   suiGasMist: string;
+  suiTipMist: string;
+  totalSuiMist: string;
   walFrost: string;
   balanceBefore?: { suiMist: string; walFrost: string };
   balanceAfter?: { suiMist: string; walFrost: string };
@@ -30,6 +34,7 @@ export interface VerificationReport {
     skipped: number;
     failedAfterPayment: number;
     pendingSeeded: number;
+    pendingPrepared: number;
   };
   dbAudit: {
     checkedVectorEntries: number;
@@ -38,11 +43,14 @@ export interface VerificationReport {
   };
   chainAudit: {
     checkedBlobs: number;
+    deletedBlobsTolerated: number;
     failures: Array<{ owner: string; blobId: string; objectId: string; error: string }>;
   };
   costAudit: {
     totalSuiGasMist: string;
-    totalSuiGas: string;
+    totalSuiTipMist: string;
+    totalSuiMist: string;
+    totalSui: string;
     totalWalFrost: string;
     totalWal: string;
     writers: WriterCostSummary[];
@@ -60,15 +68,18 @@ export interface VerificationReport {
     certifyDigest: string | null;
     registerGasMist: string | null;
     certifyGasMist: string | null;
+    suiTipMist: string | null;
     walCostFrost: string | null;
     stage: string;
     skipReason: string | null;
   }>;
 }
 
+const CHAIN_AUDIT_CONCURRENCY = 4;
+
 /**
- * Live-capable verification across Postgres, Sui on-chain Blob objects,
- * and multi-writer SUI/WAL cost accounting.
+ * Live-capable verification across Postgres, Sui on-chain Blob objects + metadata,
+ * and multi-writer SUI (gas + upload-relay tips + failed txs) / WAL cost accounting.
  */
 export async function verifyRun(params: {
   db: RenewalDb;
@@ -78,14 +89,22 @@ export async function verifyRun(params: {
   runDir: string;
   balancesBefore?: Record<string, { suiMist: string; walFrost: string }>;
   balancesAfter?: Record<string, { suiMist: string; walFrost: string }>;
-  verifyChain?: boolean;
+  signal?: AbortSignal;
 }): Promise<VerificationReport> {
   const run = params.store.getRun(params.runId);
   if (!run) throw new Error(`Run ${params.runId} not found in local SQLite store`);
 
+  // Prevent cross-network verification from checking the wrong RPC and overwriting report.json.
+  if (run.network !== params.chain.network.network) {
+    throw new Error(
+      `Run ${params.runId} belongs to network ${run.network}, cannot verify against --network ${params.chain.network.network}`,
+    );
+  }
+
   const memories = params.store.listMemories(params.runId);
   const skips = params.store.listSkips(params.runId);
-  const finalizedJournal = params.store.listFinalizedJournal(params.runId);
+  const onChainJournal = params.store.listOnChainJournal(params.runId);
+  const pendingPrepared = params.store.listPendingPrepared(params.runId);
 
   const migrated = memories.filter((m) => m.stage === 'migrated');
   const skipped = memories.filter((m) => m.stage === 'skipped');
@@ -97,10 +116,24 @@ export async function verifyRun(params: {
   const dbRows = await params.db.fetchEntriesByIds(allMigratedVectorIds);
   const dbById = new Map(dbRows.map((r) => [r.id, r]));
 
+  const missingVectorIds = allMigratedVectorIds.filter((id) => !dbById.has(id));
+  const tombstoneIds =
+    missingVectorIds.length > 0 ? await params.db.fetchTombstoneIds(missingVectorIds) : new Set<string>();
+
   const dbFailures: VerificationReport['dbAudit']['failures'] = [];
   let concurrentDeletesTolerated = 0;
+  const fullyDeletedMemories = new Set<string>();
 
   for (const m of migrated) {
+    if (m.newEndEpoch === null || m.newEndEpoch <= m.sourceEndEpoch) {
+      dbFailures.push({
+        vectorEntryId: m.vectorEntryIds[0] ?? '',
+        owner: m.owner,
+        blobId: m.blobId,
+        error: `Renewed end_epoch (${m.newEndEpoch}) did not advance past sourceEndEpoch (${m.sourceEndEpoch})`,
+      });
+    }
+
     const dbCommits = params.store.getJournalEntries(
       params.runId,
       m.owner,
@@ -115,14 +148,21 @@ export async function verifyRun(params: {
           : [],
       ),
     );
+
+    let confirmedDeletedForMemory = 0;
     for (const vid of m.vectorEntryIds) {
       const row = dbById.get(vid);
       if (!row) {
-        if (knownDeleted.has(vid)) {
+        if (knownDeleted.has(vid) || tombstoneIds.has(vid)) {
           concurrentDeletesTolerated += 1;
+          confirmedDeletedForMemory += 1;
         } else {
-          // User may have deleted the memory after db_commit; record as tolerated if gone.
-          concurrentDeletesTolerated += 1;
+          dbFailures.push({
+            vectorEntryId: vid,
+            owner: m.owner,
+            blobId: m.blobId,
+            error: `Vector entry ${vid} missing from Postgres without a tombstone or recorded concurrent delete`,
+          });
         }
         continue;
       }
@@ -150,15 +190,31 @@ export async function verifyRun(params: {
           error: `end_epoch in DB (${row.end_epoch}) < renewed end_epoch (${m.newEndEpoch})`,
         });
       }
+      if (!row.expires_at) {
+        dbFailures.push({
+          vectorEntryId: vid,
+          owner: m.owner,
+          blobId: m.blobId,
+          error: `expires_at is NULL in Postgres after renewal`,
+        });
+      }
+    }
+
+    if (m.vectorEntryIds.length > 0 && confirmedDeletedForMemory === m.vectorEntryIds.length) {
+      fullyDeletedMemories.add(`${m.owner}\0${m.blobId}`);
     }
   }
 
-  // 2. Live on-chain verification for renewed Blob objects.
+  // 2. Live on-chain verification (Blob fields + metadata attributes, bounded concurrency).
   const chainFailures: VerificationReport['chainAudit']['failures'] = [];
   let checkedBlobs = 0;
-  if (params.verifyChain !== false && migrated.length > 0) {
+  let deletedBlobsTolerated = 0;
+
+  if (migrated.length > 0 && !params.signal?.aborted) {
     const schedule = await params.chain.getEpochSchedule();
-    for (const m of migrated) {
+    let idx = 0;
+
+    const verifyOneBlob = async (m: MemoryRecord) => {
       if (!m.newObjectId || m.newEndEpoch === null) {
         chainFailures.push({
           owner: m.owner,
@@ -166,9 +222,20 @@ export async function verifyRun(params: {
           objectId: m.newObjectId ?? '',
           error: 'Migrated record missing newObjectId or newEndEpoch',
         });
-        continue;
+        return;
       }
       checkedBlobs += 1;
+      const encodedEntries = params.store.getJournalEntries(
+        params.runId,
+        m.owner,
+        m.blobId,
+        'renew.flow',
+        'encoded',
+      );
+      const expectedMetadata =
+        (encodedEntries[0]?.payload?.metadata as Record<string, string> | undefined) ??
+        m.sourceMetadata;
+
       try {
         const obj = await params.chain.getObject(m.newObjectId);
         const endEpoch = assertValidBlobObject(
@@ -185,7 +252,19 @@ export async function verifyRun(params: {
         if (endEpoch < m.newEndEpoch) {
           throw new Error(`On-chain end_epoch ${endEpoch} < recorded ${m.newEndEpoch}`);
         }
+        if (endEpoch <= m.sourceEndEpoch) {
+          throw new Error(`On-chain end_epoch ${endEpoch} <= sourceEndEpoch ${m.sourceEndEpoch}`);
+        }
+        const liveMetadata = await params.chain.fetchBlobMetadata(m.newObjectId);
+        assert.deepEqual(liveMetadata, expectedMetadata, 'On-chain Blob metadata does not match original');
       } catch (error) {
+        if (
+          isConfirmedNotFoundError(error) &&
+          fullyDeletedMemories.has(`${m.owner}\0${m.blobId}`)
+        ) {
+          deletedBlobsTolerated += 1;
+          return;
+        }
         chainFailures.push({
           owner: m.owner,
           blobId: m.blobId,
@@ -193,26 +272,46 @@ export async function verifyRun(params: {
           error: cleanError(error),
         });
       }
-    }
+    };
+
+    await Promise.all(
+      Array.from({ length: Math.min(CHAIN_AUDIT_CONCURRENCY, migrated.length) }, async () => {
+        while (!params.signal?.aborted && idx < migrated.length) {
+          const item = migrated[idx++];
+          await verifyOneBlob(item);
+        }
+      }),
+    );
   }
 
-  // 3. Multi-writer cost accounting across ALL configured writers.
+  // 3. Multi-writer cost accounting across ALL configured writers (gas + SUI tips + failed tx gas + WAL).
   const perWriter = new Map<
     string,
-    { registerTxCount: number; certifyTxCount: number; suiGasMist: bigint; walFrost: bigint }
+    {
+      registerTxCount: number;
+      certifyTxCount: number;
+      failedTxCount: number;
+      suiGasMist: bigint;
+      suiTipMist: bigint;
+      walFrost: bigint;
+    }
   >();
   for (const w of run.writers) {
     perWriter.set(normalizeSuiAddress(w.fundingAddress), {
       registerTxCount: 0,
       certifyTxCount: 0,
+      failedTxCount: 0,
       suiGasMist: 0n,
+      suiTipMist: 0n,
       walFrost: 0n,
     });
   }
 
   let totalSuiGasMist = 0n;
+  let totalSuiTipMist = 0n;
   let totalWalFrost = 0n;
-  for (const j of finalizedJournal) {
+
+  for (const j of onChainJournal) {
     const rawSender = j.payload.sender;
     const sender =
       typeof rawSender === 'string' && rawSender.length > 0
@@ -220,24 +319,44 @@ export async function verifyRun(params: {
         : 'unknown';
     let bucket = perWriter.get(sender);
     if (!bucket) {
-      bucket = { registerTxCount: 0, certifyTxCount: 0, suiGasMist: 0n, walFrost: 0n };
+      bucket = {
+        registerTxCount: 0,
+        certifyTxCount: 0,
+        failedTxCount: 0,
+        suiGasMist: 0n,
+        suiTipMist: 0n,
+        walFrost: 0n,
+      };
       perWriter.set(sender, bucket);
     }
     const gas = BigInt(String(j.payload.netGasMist ?? '0'));
+    bucket.suiGasMist += gas;
+    totalSuiGasMist += gas;
+
+    if (j.state === 'failed_on_chain') {
+      bucket.failedTxCount += 1;
+      continue;
+    }
+
+    const tip = BigInt(String(j.payload.suiTipMist ?? '0'));
     const wal = BigInt(String(j.payload.walFrost ?? '0'));
     if (j.phase === 'renew.register') bucket.registerTxCount += 1;
     if (j.phase === 'renew.certify_transfer') bucket.certifyTxCount += 1;
-    bucket.suiGasMist += gas;
+    bucket.suiTipMist += tip;
     bucket.walFrost += wal;
-    totalSuiGasMist += gas;
+    totalSuiTipMist += tip;
     totalWalFrost += wal;
   }
 
+  const totalSuiMist = totalSuiGasMist + totalSuiTipMist;
   const writersSummary: WriterCostSummary[] = [...perWriter.entries()].map(([addr, stats]) => ({
     writerAddress: addr,
     registerTxCount: stats.registerTxCount,
     certifyTxCount: stats.certifyTxCount,
+    failedTxCount: stats.failedTxCount,
     suiGasMist: stats.suiGasMist.toString(),
+    suiTipMist: stats.suiTipMist.toString(),
+    totalSuiMist: (stats.suiGasMist + stats.suiTipMist).toString(),
     walFrost: stats.walFrost.toString(),
     balanceBefore: params.balancesBefore?.[addr],
     balanceAfter: params.balancesAfter?.[addr],
@@ -249,8 +368,10 @@ export async function verifyRun(params: {
   }
 
   const passed =
+    !params.signal?.aborted &&
     pendingSeeded.length === 0 &&
     failedAfterPayment.length === 0 &&
+    pendingPrepared.length === 0 &&
     dbFailures.length === 0 &&
     chainFailures.length === 0;
 
@@ -265,6 +386,7 @@ export async function verifyRun(params: {
       skipped: skipped.length,
       failedAfterPayment: failedAfterPayment.length,
       pendingSeeded: pendingSeeded.length,
+      pendingPrepared: pendingPrepared.length,
     },
     dbAudit: {
       checkedVectorEntries: allMigratedVectorIds.length,
@@ -273,11 +395,14 @@ export async function verifyRun(params: {
     },
     chainAudit: {
       checkedBlobs,
+      deletedBlobsTolerated,
       failures: chainFailures,
     },
     costAudit: {
       totalSuiGasMist: totalSuiGasMist.toString(),
-      totalSuiGas: (Number(totalSuiGasMist) / 1e9).toFixed(6),
+      totalSuiTipMist: totalSuiTipMist.toString(),
+      totalSuiMist: totalSuiMist.toString(),
+      totalSui: (Number(totalSuiMist) / 1e9).toFixed(6),
       totalWalFrost: totalWalFrost.toString(),
       totalWal: (Number(totalWalFrost) / 1e9).toFixed(6),
       writers: writersSummary,
@@ -295,6 +420,7 @@ export async function verifyRun(params: {
       certifyDigest: m.certifyDigest,
       registerGasMist: m.registerGasMist,
       certifyGasMist: m.certifyGasMist,
+      suiTipMist: m.suiTipMist,
       walCostFrost: m.walCostFrost,
       stage: m.stage,
       skipReason: m.skipReason,

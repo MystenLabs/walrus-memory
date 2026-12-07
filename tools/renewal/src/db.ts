@@ -4,16 +4,11 @@ import postgres from 'postgres';
 // Deterministic 64-bit Postgres session advisory lock key ("MEMWALRE").
 export const RENEWAL_ADVISORY_LOCK_KEY = '5567943435898061381';
 
-// Real CHECK-constraint states in delete_blobs_tracking that indicate a blob
-// is actively deleting, already deleted, expired, or no longer owned.
-// Note: 'deletable' is the default state inserted by the trigger for all live blobs.
-export const DELETE_TRACKING_SKIP_STATES = [
-  'deleting',
-  'deleted',
-  'deleted_external',
-  'not_owner',
-  'expired',
-] as const;
+// Matches services/server/src/storage/db.rs:240: only the three states where
+// the Walrus Blob is actively being deleted or already gone. 'expired' is NOT
+// filtered because the reconciler sets it EXPIRY_MARGIN_EPOCHS (~14d on mainnet)
+// ahead of real expiry; authoritative on-chain expiry check runs separately.
+export const DELETE_TRACKING_SKIP_STATES = ['deleting', 'deleted', 'deleted_external'] as const;
 
 export interface VectorCandidateRow {
   id: string;
@@ -22,7 +17,6 @@ export interface VectorCandidateRow {
   blob_id: string;
   end_epoch: number | null;
   blob_size_bytes: number;
-  account_id: string | null;
 }
 
 export interface VectorVerificationRow {
@@ -37,7 +31,7 @@ export interface VectorVerificationRow {
 
 export interface RenewalDb {
   serverVersion(): Promise<string>;
-  loadDeleteTrackingSet(): Promise<Set<string>>;
+  fetchDeleteTrackedKeys(pairs: Array<{ owner: string; blobId: string }>): Promise<Set<string>>;
   fetchCandidateBatch(params: {
     afterId: string | null;
     limit: number;
@@ -51,6 +45,7 @@ export interface RenewalDb {
     expiresAt: Date;
   }): Promise<{ updatedIds: string[]; missingIds: string[]; mismatchedIds: string[] }>;
   fetchEntriesByIds(ids: string[]): Promise<VectorVerificationRow[]>;
+  fetchTombstoneIds(ids: string[]): Promise<Set<string>>;
   close(): Promise<void>;
 }
 
@@ -64,16 +59,53 @@ export function ownerBlobKey(owner: string, blobId: string): string {
 
 /**
  * Holds a session-scoped Postgres advisory lock on a dedicated direct connection
- * so two operators cannot concurrently pay to renew the same cohort.
+ * (`max_lifetime: 0`, TCP keep-alive, close detection + periodic lock heartbeat)
+ * so two operators cannot concurrently pay to renew the same cohort, and any
+ * dropped socket aborts the run immediately rather than continuing unlocked.
  */
 export class PostgresAdvisoryLock {
   private sql: ReturnType<typeof postgres> | null = null;
   private reserved: Awaited<ReturnType<ReturnType<typeof postgres>['reserve']>> | null = null;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private releasing = false;
+  private lost = false;
 
-  constructor(private readonly databaseUrl: string) {}
+  constructor(
+    private readonly databaseUrl: string,
+    private readonly onLoss?: (reason: string) => void,
+    private readonly heartbeatMs = 15_000,
+  ) {}
+
+  get isLost(): boolean {
+    return this.lost;
+  }
+
+  private notifyLoss(reason: string): void {
+    if (this.releasing || this.lost) return;
+    this.lost = true;
+    this.stopHeartbeat();
+    this.onLoss?.(reason);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
 
   async acquire(): Promise<void> {
-    this.sql = postgres(this.databaseUrl, { max: 1, idle_timeout: 0 });
+    this.releasing = false;
+    this.lost = false;
+    this.sql = postgres(this.databaseUrl, {
+      max: 1,
+      idle_timeout: 0,
+      max_lifetime: 0,
+      keep_alive: 30,
+      onclose: () => {
+        this.notifyLoss('Postgres advisory lock connection closed unexpectedly');
+      },
+    });
     this.reserved = await this.sql.reserve();
     const rows = await this.reserved`
       SELECT pg_try_advisory_lock(${RENEWAL_ADVISORY_LOCK_KEY}::bigint) AS acquired
@@ -84,9 +116,36 @@ export class PostgresAdvisoryLock {
         'Another renewal run holds the Postgres session advisory lock; wait for it to finish before starting a concurrent run',
       );
     }
+    this.heartbeatTimer = setInterval(() => {
+      void this.checkLockHeld();
+    }, this.heartbeatMs);
+    this.heartbeatTimer.unref();
+  }
+
+  private async checkLockHeld(): Promise<void> {
+    if (this.releasing || this.lost || !this.reserved) return;
+    try {
+      const rows = await this.reserved`
+        SELECT EXISTS (
+          SELECT 1 FROM pg_locks
+          WHERE locktype = 'advisory'
+            AND pid = pg_backend_pid()
+            AND granted = true
+            AND ((classid::bigint << 32) | (objid::bigint & 4294967295)) = ${RENEWAL_ADVISORY_LOCK_KEY}::bigint
+        ) AS held
+      `;
+      if (!rows[0]?.held) {
+        this.notifyLoss('Postgres session advisory lock is no longer held by this session');
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.notifyLoss(`Postgres advisory lock heartbeat failed: ${msg}`);
+    }
   }
 
   async release(): Promise<void> {
+    this.releasing = true;
+    this.stopHeartbeat();
     if (this.reserved) {
       try {
         await this.reserved`
@@ -120,6 +179,7 @@ export class PostgresAdvisoryLock {
  */
 export class PostgresRenewalDb implements RenewalDb {
   private readonly sql: ReturnType<typeof postgres>;
+  private hasDeleteTrackingTable: boolean | null = null;
 
   constructor(databaseUrl: string, maxConnections = 8) {
     this.sql = postgres(databaseUrl, { max: Math.max(2, maxConnections), idle_timeout: 20 });
@@ -130,13 +190,28 @@ export class PostgresRenewalDb implements RenewalDb {
     return String(row?.version ?? '');
   }
 
-  async loadDeleteTrackingSet(): Promise<Set<string>> {
-    const [probe] = await this.sql`SELECT to_regclass('delete_blobs_tracking') IS NOT NULL AS exists`;
-    if (!probe?.exists) return new Set();
+  /**
+   * Bounded lookup against delete_blobs_tracking for only the current batch's blob_ids.
+   * Probes to_regclass once so v1-new DBs without the legacy table never fail.
+   */
+  async fetchDeleteTrackedKeys(
+    pairs: Array<{ owner: string; blobId: string }>,
+  ): Promise<Set<string>> {
+    if (pairs.length === 0) return new Set();
+    if (this.hasDeleteTrackingTable === null) {
+      const [probe] = await this.sql`
+        SELECT to_regclass('delete_blobs_tracking') IS NOT NULL AS exists
+      `;
+      this.hasDeleteTrackingTable = Boolean(probe?.exists);
+    }
+    if (!this.hasDeleteTrackingTable) return new Set();
+
+    const uniqueBlobIds = [...new Set(pairs.map((p) => p.blobId))];
     const rows = await this.sql`
       SELECT owner, blob_id
       FROM delete_blobs_tracking
-      WHERE state = ANY(${DELETE_TRACKING_SKIP_STATES as unknown as string[]})
+      WHERE blob_id = ANY(${uniqueBlobIds})
+        AND state = ANY(${DELETE_TRACKING_SKIP_STATES as unknown as string[]})
     `;
     const set = new Set<string>();
     for (const row of rows) {
@@ -156,10 +231,8 @@ export class PostgresRenewalDb implements RenewalDb {
              v.namespace,
              v.blob_id,
              v.end_epoch,
-             COALESCE(v.blob_size_bytes, 0)::int AS blob_size_bytes,
-             a.account_id
+             COALESCE(v.blob_size_bytes, 0)::int AS blob_size_bytes
       FROM vector_entries v
-      LEFT JOIN accounts a ON lower(a.owner) = lower(v.owner)
       LEFT JOIN memory_tombstones t ON t.memory_id = v.id
       WHERE t.memory_id IS NULL
         AND (${params.afterId}::text IS NULL OR v.id > ${params.afterId})
@@ -174,12 +247,12 @@ export class PostgresRenewalDb implements RenewalDb {
       blob_id: String(r.blob_id),
       end_epoch: r.end_epoch === null || r.end_epoch === undefined ? null : Number(r.end_epoch),
       blob_size_bytes: Number(r.blob_size_bytes ?? 0),
-      account_id: r.account_id ? String(r.account_id) : null,
     }));
   }
 
   /**
-   * Commit renewed expiry metadata for all vector_entries rows sharing (owner, blob_id).
+   * Commit renewed expiry metadata for ALL vector_entries rows sharing (owner, blob_id),
+   * including trailing sibling rows that fell past a --count/page boundary.
    * - Never touches metadata_synced_at (preserves NULL for server metadata backfill).
    * - Never fails on concurrent user updates to mutable columns (e.g. importance).
    * - Tolerates concurrent user deletion (reports missingIds instead of crashing after payment).
@@ -194,17 +267,19 @@ export class PostgresRenewalDb implements RenewalDb {
   }): Promise<{ updatedIds: string[]; missingIds: string[]; mismatchedIds: string[] }> {
     const normOwner = normalizeOwnerKey(params.owner);
     return this.sql.begin(async (tx: any) => {
-      const existing = (await tx`
+      // Lock all rows matching this blob_id plus any requested vectorEntryIds in deterministic id order.
+      const locked = (await tx`
         SELECT id, owner, blob_id, end_epoch
         FROM vector_entries
-        WHERE id = ANY(${params.vectorEntryIds})
+        WHERE blob_id = ${params.blobId} OR id = ANY(${params.vectorEntryIds})
+        ORDER BY id ASC
         FOR UPDATE
       `) as Array<{ id: string; owner: string; blob_id: string; end_epoch: number | null }>;
 
-      const byId = new Map(existing.map((r) => [String(r.id), r]));
+      const byId = new Map(locked.map((r) => [String(r.id), r]));
       const missingIds: string[] = [];
       const mismatchedIds: string[] = [];
-      const eligibleIds: string[] = [];
+      const eligibleIdSet = new Set<string>();
 
       for (const id of params.vectorEntryIds) {
         const row = byId.get(id);
@@ -216,7 +291,7 @@ export class PostgresRenewalDb implements RenewalDb {
           mismatchedIds.push(id);
           continue;
         }
-        eligibleIds.push(id);
+        eligibleIdSet.add(id);
       }
 
       if (mismatchedIds.length > 0) {
@@ -225,6 +300,14 @@ export class PostgresRenewalDb implements RenewalDb {
         );
       }
 
+      // Also include any sibling rows sharing the exact canonical (owner, blob_id).
+      for (const row of locked) {
+        if (normalizeOwnerKey(String(row.owner)) === normOwner && String(row.blob_id) === params.blobId) {
+          eligibleIdSet.add(String(row.id));
+        }
+      }
+
+      const eligibleIds = [...eligibleIdSet];
       const updatedIds: string[] = [];
       if (eligibleIds.length > 0) {
         const updated = (await tx`
@@ -269,6 +352,14 @@ export class PostgresRenewalDb implements RenewalDb {
       expires_at: r.expires_at ? new Date(r.expires_at).toISOString() : null,
       created_at: new Date(r.created_at).toISOString(),
     }));
+  }
+
+  async fetchTombstoneIds(ids: string[]): Promise<Set<string>> {
+    if (ids.length === 0) return new Set();
+    const rows = await this.sql`
+      SELECT memory_id FROM memory_tombstones WHERE memory_id = ANY(${ids})
+    `;
+    return new Set(rows.map((r: any) => String(r.memory_id)));
   }
 
   async close(): Promise<void> {

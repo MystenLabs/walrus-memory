@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, openSync, closeSync, unlinkSync, chmodSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
@@ -40,7 +48,6 @@ export interface MemoryRecord {
   owner: string;
   blobId: string;
   vectorEntryIds: string[];
-  accountId: string;
   namespace: string;
   sourceObjectId: string;
   sourceEndEpoch: number;
@@ -55,6 +62,7 @@ export interface MemoryRecord {
   certifyDigest: string | null;
   registerGasMist: string | null;
   certifyGasMist: string | null;
+  suiTipMist: string | null;
   walCostFrost: string | null;
   skipReason: string | null;
   lastError: string | null;
@@ -106,8 +114,6 @@ CREATE TABLE IF NOT EXISTS memories (
   seq INTEGER NOT NULL,
   owner TEXT NOT NULL,
   blob_id TEXT NOT NULL,
-  vector_entry_ids_json TEXT NOT NULL,
-  account_id TEXT NOT NULL,
   namespace TEXT NOT NULL,
   source_object_id TEXT NOT NULL,
   source_end_epoch INTEGER NOT NULL,
@@ -122,6 +128,7 @@ CREATE TABLE IF NOT EXISTS memories (
   certify_digest TEXT NULL,
   register_gas_mist TEXT NULL,
   certify_gas_mist TEXT NULL,
+  sui_tip_mist TEXT NULL,
   wal_cost_frost TEXT NULL,
   skip_reason TEXT NULL,
   last_error TEXT NULL,
@@ -143,6 +150,8 @@ CREATE TABLE IF NOT EXISTS memory_vector_entries (
   PRIMARY KEY (run_id, vector_entry_id),
   FOREIGN KEY (run_id, owner, blob_id) REFERENCES memories(run_id, owner, blob_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_mve_owner_blob ON memory_vector_entries(run_id, owner, blob_id);
 
 CREATE TABLE IF NOT EXISTS journal (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -174,6 +183,18 @@ CREATE TABLE IF NOT EXISTS skips (
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_skips_unique ON skips(run_id, vector_entry_id);
 `;
+
+const SAFE_RUN_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+
+export function validateRunId(runId: string): string {
+  const trimmed = runId.trim();
+  if (!SAFE_RUN_ID_RE.test(trimmed) || trimmed === '.' || trimmed === '..' || trimmed.includes('..')) {
+    throw new Error(
+      `Invalid --run-id ${JSON.stringify(runId)}; must match ${SAFE_RUN_ID_RE} without '..'`,
+    );
+  }
+  return trimmed;
+}
 
 export function jsonStable(value: unknown): string {
   return JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
@@ -231,12 +252,25 @@ export class LocalRunLock {
 }
 
 export class RenewalStore {
-  private readonly db: DatabaseSync;
+  private readonly db: DatabaseSync | null;
   readonly dbPath: string;
+  readonly readOnly: boolean;
 
-  constructor(stateDir: string) {
-    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  constructor(stateDir: string, options: { readOnly?: boolean } = {}) {
+    this.readOnly = Boolean(options.readOnly);
     this.dbPath = path.join(stateDir, 'renewal.sqlite');
+
+    if (this.readOnly) {
+      if (!existsSync(this.dbPath)) {
+        this.db = null;
+        return;
+      }
+      this.db = new DatabaseSync(this.dbPath, { readOnly: true });
+      this.db.exec('PRAGMA busy_timeout = 5000;');
+      return;
+    }
+
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(this.dbPath);
     if (existsSync(this.dbPath)) {
       try {
@@ -245,15 +279,31 @@ export class RenewalStore {
         // Best-effort permission tightening.
       }
     }
+    // Set busy_timeout BEFORE switching journal_mode so lock contention waits cleanly.
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA synchronous = FULL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
-    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec(SCHEMA_SQL);
   }
 
+  private writableDb(): DatabaseSync {
+    if (this.readOnly || !this.db) {
+      throw new Error('RenewalStore was opened read-only');
+    }
+    return this.db;
+  }
+
+  private safeRollback(db: DatabaseSync): void {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Avoid masking the original error if transaction was already rolled back.
+    }
+  }
+
   close(): void {
-    this.db.close();
+    this.db?.close();
   }
 
   createOrResumeRun(params: {
@@ -265,8 +315,15 @@ export class RenewalStore {
     writersFingerprint: string;
     writers: WriterSpec[];
   }): { run: RunRecord; resumed: boolean } {
+    const db = this.writableDb();
+    validateRunId(params.runId);
     const existing = this.getRun(params.runId);
     if (existing) {
+      if (existing.status === 'complete') {
+        throw new Error(
+          `Saved run ${params.runId} is already complete; pass --new-run to start a new renewal cycle`,
+        );
+      }
       if (existing.network !== params.network) {
         throw new Error(
           `Saved run ${params.runId} is bound to network ${existing.network}, cannot resume with ${params.network}`,
@@ -282,10 +339,20 @@ export class RenewalStore {
           `Saved run ${params.runId} is bound to renewalEpochs=${existing.renewalEpochs}, got ${params.renewalEpochs}`,
         );
       }
+      if (existing.maxEndEpoch !== params.maxEndEpoch) {
+        throw new Error(
+          `Saved run ${params.runId} is bound to maxEndEpoch=${existing.maxEndEpoch}, got ${params.maxEndEpoch}; repeat the original --max-end-epoch when resuming`,
+        );
+      }
+      if (existing.targetCount !== params.targetCount) {
+        throw new Error(
+          `Saved run ${params.runId} is bound to count=${existing.targetCount}, got ${params.targetCount}; repeat the original --count when resuming`,
+        );
+      }
       if (existing.status === 'failed') {
-        this.db
-          .prepare(`UPDATE runs SET status = 'running', last_error = NULL WHERE run_id = ?`)
-          .run(params.runId);
+        db.prepare(`UPDATE runs SET status = 'running', last_error = NULL WHERE run_id = ?`).run(
+          params.runId,
+        );
         existing.status = 'running';
         existing.lastError = null;
       }
@@ -293,25 +360,24 @@ export class RenewalStore {
     }
 
     const createdAt = nowIso();
-    this.db
-      .prepare(
-        `INSERT INTO runs (run_id, network, renewal_epochs, max_end_epoch, target_count, writers_fingerprint, writers_json, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)`,
-      )
-      .run(
-        params.runId,
-        params.network,
-        params.renewalEpochs,
-        params.maxEndEpoch,
-        params.targetCount,
-        params.writersFingerprint,
-        jsonStable(params.writers),
-        createdAt,
-      );
+    db.prepare(
+      `INSERT INTO runs (run_id, network, renewal_epochs, max_end_epoch, target_count, writers_fingerprint, writers_json, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)`,
+    ).run(
+      params.runId,
+      params.network,
+      params.renewalEpochs,
+      params.maxEndEpoch,
+      params.targetCount,
+      params.writersFingerprint,
+      jsonStable(params.writers),
+      createdAt,
+    );
     return { run: this.getRun(params.runId)!, resumed: false };
   }
 
   getRun(runId: string): RunRecord | null {
+    if (!this.db) return null;
     const row = this.db.prepare('SELECT * FROM runs WHERE run_id = ?').get(runId) as
       | Record<string, any>
       | undefined;
@@ -332,6 +398,7 @@ export class RenewalStore {
   }
 
   getLatestIncompleteRun(network: NetworkName): RunRecord | null {
+    if (!this.db) return null;
     const row = this.db
       .prepare(
         `SELECT run_id FROM runs WHERE network = ? AND status != 'complete' ORDER BY created_at DESC LIMIT 1`,
@@ -340,18 +407,24 @@ export class RenewalStore {
     return row?.run_id ? this.getRun(row.run_id) : null;
   }
 
-  markRunStatus(runId: string, status: RunRecord['status'], lastError: string | null = null): void {
-    const completedAt = status === 'complete' ? nowIso() : null;
-    this.db
-      .prepare(`UPDATE runs SET status = ?, completed_at = COALESCE(?, completed_at), last_error = ? WHERE run_id = ?`)
-      .run(status, completedAt, lastError, runId);
+  getLatestRun(network: NetworkName): RunRecord | null {
+    if (!this.db) return null;
+    const row = this.db
+      .prepare(`SELECT run_id FROM runs WHERE network = ? ORDER BY created_at DESC LIMIT 1`)
+      .get(network) as { run_id?: string } | undefined;
+    return row?.run_id ? this.getRun(row.run_id) : null;
   }
 
-  /**
-   * Cross-run deduplication: returns the latest completed new_end_epoch for (owner, blobId)
-   * on the same network, or null if not previously renewed in this local store.
-   */
+  markRunStatus(runId: string, status: RunRecord['status'], lastError: string | null = null): void {
+    const db = this.writableDb();
+    const completedAt = status === 'complete' ? nowIso() : null;
+    db.prepare(
+      `UPDATE runs SET status = ?, completed_at = COALESCE(?, completed_at), last_error = ? WHERE run_id = ?`,
+    ).run(status, completedAt, lastError, runId);
+  }
+
   priorRenewedEndEpoch(network: NetworkName, owner: string, blobId: string): number | null {
+    if (!this.db) return null;
     const normOwner = normalizeSuiAddress(owner);
     const row = this.db
       .prepare(
@@ -365,6 +438,7 @@ export class RenewalStore {
   }
 
   countRunMemories(runId: string): number {
+    if (!this.db) return 0;
     const row = this.db
       .prepare(`SELECT COUNT(*) AS c FROM memories WHERE run_id = ?`)
       .get(runId) as { c: number };
@@ -372,17 +446,27 @@ export class RenewalStore {
   }
 
   maxRunSeq(runId: string): number {
+    if (!this.db) return -1;
     const row = this.db
       .prepare(`SELECT COALESCE(MAX(seq), -1) AS m FROM memories WHERE run_id = ?`)
       .get(runId) as { m: number };
     return Number(row.m);
   }
 
+  /**
+   * True when vector_entry_id is already tracked in this run (either seeded or already skipped),
+   * preventing redundant aggregator downloads on resume.
+   */
   hasVectorEntryInRun(runId: string, vectorEntryId: string): boolean {
-    const row = this.db
+    if (!this.db) return false;
+    const inMem = this.db
       .prepare(`SELECT 1 AS ok FROM memory_vector_entries WHERE run_id = ? AND vector_entry_id = ?`)
       .get(runId, vectorEntryId) as { ok?: number } | undefined;
-    return Boolean(row?.ok);
+    if (inMem?.ok) return true;
+    const inSkips = this.db
+      .prepare(`SELECT 1 AS ok FROM skips WHERE run_id = ? AND vector_entry_id = ?`)
+      .get(runId, vectorEntryId) as { ok?: number } | undefined;
+    return Boolean(inSkips?.ok);
   }
 
   seedMemory(input: {
@@ -391,7 +475,6 @@ export class RenewalStore {
     owner: string;
     blobId: string;
     vectorEntryIds: string[];
-    accountId: string;
     namespace: string;
     sourceObjectId: string;
     sourceEndEpoch: number;
@@ -400,79 +483,94 @@ export class RenewalStore {
     sourceMetadata: Record<string, string>;
     writerAddress: string;
   }): boolean {
+    const db = this.writableDb();
     const normOwner = normalizeSuiAddress(input.owner);
     const normWriter = normalizeSuiAddress(input.writerAddress);
     const now = nowIso();
-    this.db.exec('BEGIN IMMEDIATE');
+    db.exec('BEGIN IMMEDIATE');
     try {
-      const existing = this.db
-        .prepare(`SELECT vector_entry_ids_json FROM memories WHERE run_id = ? AND owner = ? AND blob_id = ?`)
-        .get(input.runId, normOwner, input.blobId) as { vector_entry_ids_json?: string } | undefined;
+      const existing = db
+        .prepare(`SELECT stage FROM memories WHERE run_id = ? AND owner = ? AND blob_id = ?`)
+        .get(input.runId, normOwner, input.blobId) as { stage?: string } | undefined;
 
       if (existing) {
-        const merged = [...new Set([...(JSON.parse(existing.vector_entry_ids_json!) as string[]), ...input.vectorEntryIds])];
-        this.db
-          .prepare(
-            `UPDATE memories SET vector_entry_ids_json = ?, updated_at = ? WHERE run_id = ? AND owner = ? AND blob_id = ?`,
-          )
-          .run(jsonStable(merged), now, input.runId, normOwner, input.blobId);
-        const insVec = this.db.prepare(
+        // Never mutate an already-migrated row's vector entries (db_commit already ran).
+        if (existing.stage === 'migrated') {
+          db.exec('COMMIT');
+          return false;
+        }
+        const insVec = db.prepare(
           `INSERT OR IGNORE INTO memory_vector_entries (run_id, vector_entry_id, owner, blob_id) VALUES (?, ?, ?, ?)`,
         );
         for (const vid of input.vectorEntryIds) {
           insVec.run(input.runId, vid, normOwner, input.blobId);
         }
-        this.db.exec('COMMIT');
+        db.prepare(
+          `UPDATE memories SET updated_at = ? WHERE run_id = ? AND owner = ? AND blob_id = ?`,
+        ).run(now, input.runId, normOwner, input.blobId);
+        db.exec('COMMIT');
         return false;
       }
 
-      this.db
-        .prepare(
-          `INSERT INTO memories (
-             run_id, seq, owner, blob_id, vector_entry_ids_json, account_id, namespace,
-             source_object_id, source_end_epoch, ciphertext_sha256, ciphertext_bytes,
-             source_metadata_json, writer_address, stage, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'seeded', ?, ?)`,
-        )
-        .run(
-          input.runId,
-          input.seq,
-          normOwner,
-          input.blobId,
-          jsonStable([...new Set(input.vectorEntryIds)]),
-          input.accountId,
-          input.namespace,
-          input.sourceObjectId,
-          input.sourceEndEpoch,
-          input.ciphertextSha256,
-          input.ciphertextBytes,
-          jsonStable(input.sourceMetadata),
-          normWriter,
-          now,
-          now,
-        );
-      const insVec = this.db.prepare(
+      db.prepare(
+        `INSERT INTO memories (
+           run_id, seq, owner, blob_id, namespace,
+           source_object_id, source_end_epoch, ciphertext_sha256, ciphertext_bytes,
+           source_metadata_json, writer_address, stage, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'seeded', ?, ?)`,
+      ).run(
+        input.runId,
+        input.seq,
+        normOwner,
+        input.blobId,
+        input.namespace,
+        input.sourceObjectId,
+        input.sourceEndEpoch,
+        input.ciphertextSha256,
+        input.ciphertextBytes,
+        jsonStable(input.sourceMetadata),
+        normWriter,
+        now,
+        now,
+      );
+      const insVec = db.prepare(
         `INSERT OR IGNORE INTO memory_vector_entries (run_id, vector_entry_id, owner, blob_id) VALUES (?, ?, ?, ?)`,
       );
       for (const vid of input.vectorEntryIds) {
         insVec.run(input.runId, vid, normOwner, input.blobId);
       }
-      this.db.exec('COMMIT');
+      db.exec('COMMIT');
       return true;
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      this.safeRollback(db);
       throw error;
     }
   }
 
-  private mapMemoryRow(row: Record<string, any>): MemoryRecord {
+  private vectorIdsByKey(runId: string): Map<string, string[]> {
+    const out = new Map<string, string[]>();
+    if (!this.db) return out;
+    const rows = this.db
+      .prepare(
+        `SELECT owner, blob_id, vector_entry_id FROM memory_vector_entries WHERE run_id = ? ORDER BY vector_entry_id ASC`,
+      )
+      .all(runId) as Array<{ owner: string; blob_id: string; vector_entry_id: string }>;
+    for (const r of rows) {
+      const k = `${r.owner}\0${r.blob_id}`;
+      const list = out.get(k) ?? [];
+      list.push(String(r.vector_entry_id));
+      out.set(k, list);
+    }
+    return out;
+  }
+
+  private mapMemoryRow(row: Record<string, any>, vectorEntryIds: string[]): MemoryRecord {
     return {
       runId: String(row.run_id),
       seq: Number(row.seq),
       owner: String(row.owner),
       blobId: String(row.blob_id),
-      vectorEntryIds: JSON.parse(String(row.vector_entry_ids_json)) as string[],
-      accountId: String(row.account_id),
+      vectorEntryIds,
       namespace: String(row.namespace),
       sourceObjectId: String(row.source_object_id),
       sourceEndEpoch: Number(row.source_end_epoch),
@@ -487,6 +585,7 @@ export class RenewalStore {
       certifyDigest: row.certify_digest ? String(row.certify_digest) : null,
       registerGasMist: row.register_gas_mist ? String(row.register_gas_mist) : null,
       certifyGasMist: row.certify_gas_mist ? String(row.certify_gas_mist) : null,
+      suiTipMist: row.sui_tip_mist ? String(row.sui_tip_mist) : null,
       walCostFrost: row.wal_cost_frost ? String(row.wal_cost_frost) : null,
       skipReason: row.skip_reason ? String(row.skip_reason) : null,
       lastError: row.last_error ? String(row.last_error) : null,
@@ -497,24 +596,37 @@ export class RenewalStore {
   }
 
   listMemories(runId: string, stages?: MemoryStage[]): MemoryRecord[] {
-    if (stages && stages.length > 0) {
-      const placeholders = stages.map(() => '?').join(',');
-      const rows = this.db
-        .prepare(`SELECT * FROM memories WHERE run_id = ? AND stage IN (${placeholders}) ORDER BY seq ASC`)
-        .all(runId, ...stages) as Array<Record<string, any>>;
-      return rows.map((r) => this.mapMemoryRow(r));
-    }
-    const rows = this.db
-      .prepare(`SELECT * FROM memories WHERE run_id = ? ORDER BY seq ASC`)
-      .all(runId) as Array<Record<string, any>>;
-    return rows.map((r) => this.mapMemoryRow(r));
+    if (!this.db) return [];
+    const vecMap = this.vectorIdsByKey(runId);
+    const rows =
+      stages && stages.length > 0
+        ? (this.db
+            .prepare(
+              `SELECT * FROM memories WHERE run_id = ? AND stage IN (${stages.map(() => '?').join(',')}) ORDER BY seq ASC`,
+            )
+            .all(runId, ...stages) as Array<Record<string, any>>)
+        : (this.db
+            .prepare(`SELECT * FROM memories WHERE run_id = ? ORDER BY seq ASC`)
+            .all(runId) as Array<Record<string, any>>);
+    return rows.map((r) => this.mapMemoryRow(r, vecMap.get(`${r.owner}\0${r.blob_id}`) ?? []));
   }
 
   getMemory(runId: string, owner: string, blobId: string): MemoryRecord | null {
+    if (!this.db) return null;
+    const normOwner = normalizeSuiAddress(owner);
     const row = this.db
       .prepare(`SELECT * FROM memories WHERE run_id = ? AND owner = ? AND blob_id = ?`)
-      .get(runId, normalizeSuiAddress(owner), blobId) as Record<string, any> | undefined;
-    return row ? this.mapMemoryRow(row) : null;
+      .get(runId, normOwner, blobId) as Record<string, any> | undefined;
+    if (!row) return null;
+    const vecRows = this.db
+      .prepare(
+        `SELECT vector_entry_id FROM memory_vector_entries WHERE run_id = ? AND owner = ? AND blob_id = ? ORDER BY vector_entry_id ASC`,
+      )
+      .all(runId, normOwner, blobId) as Array<{ vector_entry_id: string }>;
+    return this.mapMemoryRow(
+      row,
+      vecRows.map((v) => String(v.vector_entry_id)),
+    );
   }
 
   markMemoryMigrated(params: {
@@ -527,39 +639,41 @@ export class RenewalStore {
     certifyDigest: string;
     registerGasMist: string;
     certifyGasMist: string;
+    suiTipMist: string;
     walCostFrost: string;
   }): void {
+    const db = this.writableDb();
     const now = nowIso();
-    this.db
-      .prepare(
-        `UPDATE memories
-         SET stage = 'migrated',
-             new_object_id = ?,
-             new_end_epoch = ?,
-             register_digest = ?,
-             certify_digest = ?,
-             register_gas_mist = ?,
-             certify_gas_mist = ?,
-             wal_cost_frost = ?,
-             last_error = NULL,
-             updated_at = ?,
-             migrated_at = ?
-         WHERE run_id = ? AND owner = ? AND blob_id = ?`,
-      )
-      .run(
-        params.newObjectId,
-        params.newEndEpoch,
-        params.registerDigest,
-        params.certifyDigest,
-        params.registerGasMist,
-        params.certifyGasMist,
-        params.walCostFrost,
-        now,
-        now,
-        params.runId,
-        normalizeSuiAddress(params.owner),
-        params.blobId,
-      );
+    db.prepare(
+      `UPDATE memories
+       SET stage = 'migrated',
+           new_object_id = ?,
+           new_end_epoch = ?,
+           register_digest = ?,
+           certify_digest = ?,
+           register_gas_mist = ?,
+           certify_gas_mist = ?,
+           sui_tip_mist = ?,
+           wal_cost_frost = ?,
+           last_error = NULL,
+           updated_at = ?,
+           migrated_at = ?
+       WHERE run_id = ? AND owner = ? AND blob_id = ?`,
+    ).run(
+      params.newObjectId,
+      params.newEndEpoch,
+      params.registerDigest,
+      params.certifyDigest,
+      params.registerGasMist,
+      params.certifyGasMist,
+      params.suiTipMist,
+      params.walCostFrost,
+      now,
+      now,
+      params.runId,
+      normalizeSuiAddress(params.owner),
+      params.blobId,
+    );
   }
 
   markMemorySkipped(
@@ -571,22 +685,21 @@ export class RenewalStore {
     vectorEntryIds: string[],
     detail: Record<string, unknown> = {},
   ): void {
+    const db = this.writableDb();
     const normOwner = normalizeSuiAddress(owner);
     const now = nowIso();
-    this.db.exec('BEGIN IMMEDIATE');
+    db.exec('BEGIN IMMEDIATE');
     try {
-      this.db
-        .prepare(
-          `UPDATE memories SET stage = 'skipped', skip_reason = ?, last_error = ?, updated_at = ?
-           WHERE run_id = ? AND owner = ? AND blob_id = ?`,
-        )
-        .run(reason, errorMessage, now, runId, normOwner, blobId);
+      db.prepare(
+        `UPDATE memories SET stage = 'skipped', skip_reason = ?, last_error = ?, updated_at = ?
+         WHERE run_id = ? AND owner = ? AND blob_id = ?`,
+      ).run(reason, errorMessage, now, runId, normOwner, blobId);
       for (const vid of vectorEntryIds) {
-        this.recordSkipRaw(runId, vid, normOwner, blobId, reason, detail, now);
+        this.recordSkipRaw(db, runId, vid, normOwner, blobId, reason, detail, now);
       }
-      this.db.exec('COMMIT');
+      db.exec('COMMIT');
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      this.safeRollback(db);
       throw error;
     }
   }
@@ -597,23 +710,22 @@ export class RenewalStore {
     blobId: string,
     errorMessage: string,
   ): void {
-    this.db
-      .prepare(
-        `UPDATE memories SET stage = 'failed_after_payment', last_error = ?, updated_at = ?
-         WHERE run_id = ? AND owner = ? AND blob_id = ?`,
-      )
-      .run(errorMessage, nowIso(), runId, normalizeSuiAddress(owner), blobId);
+    const db = this.writableDb();
+    db.prepare(
+      `UPDATE memories SET stage = 'failed_after_payment', last_error = ?, updated_at = ?
+       WHERE run_id = ? AND owner = ? AND blob_id = ?`,
+    ).run(errorMessage, nowIso(), runId, normalizeSuiAddress(owner), blobId);
   }
 
   recordMemoryError(runId: string, owner: string, blobId: string, errorMessage: string): void {
-    this.db
-      .prepare(
-        `UPDATE memories SET last_error = ?, updated_at = ? WHERE run_id = ? AND owner = ? AND blob_id = ?`,
-      )
-      .run(errorMessage, nowIso(), runId, normalizeSuiAddress(owner), blobId);
+    const db = this.writableDb();
+    db.prepare(
+      `UPDATE memories SET last_error = ?, updated_at = ? WHERE run_id = ? AND owner = ? AND blob_id = ?`,
+    ).run(errorMessage, nowIso(), runId, normalizeSuiAddress(owner), blobId);
   }
 
   private recordSkipRaw(
+    db: DatabaseSync,
     runId: string,
     vectorEntryId: string,
     normOwner: string,
@@ -622,12 +734,10 @@ export class RenewalStore {
     detail: Record<string, unknown>,
     createdAt: string,
   ): void {
-    this.db
-      .prepare(
-        `INSERT OR IGNORE INTO skips (run_id, vector_entry_id, owner, blob_id, reason, detail_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(runId, vectorEntryId, normOwner, blobId, reason, jsonStable(detail), createdAt);
+    db.prepare(
+      `INSERT OR IGNORE INTO skips (run_id, vector_entry_id, owner, blob_id, reason, detail_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(runId, vectorEntryId, normOwner, blobId, reason, jsonStable(detail), createdAt);
   }
 
   recordSkip(params: {
@@ -638,10 +748,12 @@ export class RenewalStore {
     reason: string;
     detail?: Record<string, unknown>;
   }): void {
+    const db = this.writableDb();
     const normOwner = /^0x[0-9a-fA-F]{1,64}$/.test(params.owner)
       ? normalizeSuiAddress(params.owner)
       : params.owner;
     this.recordSkipRaw(
+      db,
       params.runId,
       params.vectorEntryId,
       normOwner,
@@ -653,6 +765,7 @@ export class RenewalStore {
   }
 
   listSkips(runId: string): SkipRecord[] {
+    if (!this.db) return [];
     const rows = this.db
       .prepare(`SELECT * FROM skips WHERE run_id = ? ORDER BY id ASC`)
       .all(runId) as Array<Record<string, any>>;
@@ -677,7 +790,8 @@ export class RenewalStore {
     digest?: string | null;
     payload: Record<string, unknown>;
   }): number {
-    const result = this.db
+    const db = this.writableDb();
+    const result = db
       .prepare(
         `INSERT INTO journal (run_id, owner, blob_id, phase, state, digest, payload_json, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -702,6 +816,7 @@ export class RenewalStore {
     phase: string,
     state?: JournalState,
   ): JournalRecord[] {
+    if (!this.db) return [];
     const normOwner = normalizeSuiAddress(owner);
     const rows = state
       ? (this.db
@@ -717,18 +832,25 @@ export class RenewalStore {
     return rows.map((r) => this.mapJournalRow(r));
   }
 
-  listFinalizedJournal(runId: string): JournalRecord[] {
+  /**
+   * Returns all on-chain terminal tx records (`finalized` and `failed_on_chain`)
+   * so cost audits include gas spent on failed transactions as well as succeeded ones.
+   */
+  listOnChainJournal(runId: string): JournalRecord[] {
+    if (!this.db) return [];
     const rows = this.db
-      .prepare(`SELECT * FROM journal WHERE run_id = ? AND state = 'finalized' ORDER BY id ASC`)
+      .prepare(
+        `SELECT * FROM journal WHERE run_id = ? AND state IN ('finalized', 'failed_on_chain') ORDER BY id ASC`,
+      )
       .all(runId) as Array<Record<string, any>>;
     return rows.map((r) => this.mapJournalRow(r));
   }
 
-  /**
-   * Unresolved `prepared` transactions: neither finalized nor marked
-   * failed_on_chain / expired_unsubmitted / aborted_before_submit.
-   */
-  listPendingPrepared(runId: string, filter?: { owner: string; blobId: string; phase: string }): JournalRecord[] {
+  listPendingPrepared(
+    runId: string,
+    filter?: { owner: string; blobId: string; phase: string },
+  ): JournalRecord[] {
+    if (!this.db) return [];
     const terminalStates = `('finalized', 'failed_on_chain', 'expired_unsubmitted', 'aborted_before_submit')`;
     if (filter) {
       const rows = this.db

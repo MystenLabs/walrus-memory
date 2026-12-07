@@ -22,22 +22,36 @@ interface WorkerSlot {
   current?: PendingTask;
 }
 
+export interface MetadataWorkerPoolOptions {
+  workerUrl?: URL;
+  maxRestarts?: number;
+}
+
 /**
  * Bounded worker-thread pool for Walrus RS2 metadata encoding.
- * Keeps CPU-heavy WASM hashing off the main event loop without disk caching.
+ * Rejects in-flight and queued work cleanly on close() or unrecoverable worker crash.
  */
 export class MetadataWorkerPool {
   private readonly slots: WorkerSlot[] = [];
+  private readonly allWorkers = new Set<Worker>();
   private readonly queue: PendingTask[] = [];
+  private readonly workerUrl: URL;
+  private readonly maxRestarts: number;
+  private restartsUsed = 0;
   private nextId = 1;
   private closed = false;
   private initPromise?: Promise<void>;
 
-  constructor(readonly threads: number) {
+  constructor(
+    readonly threads: number,
+    options: MetadataWorkerPoolOptions = {},
+  ) {
     assert.ok(
       Number.isInteger(threads) && threads >= 1 && threads <= 8,
       `metadataThreads must be an integer between 1 and 8, got ${threads}`,
     );
+    this.workerUrl = options.workerUrl ?? new URL('./metadata-worker.mjs', import.meta.url);
+    this.maxRestarts = options.maxRestarts ?? threads * 2;
   }
 
   private async ensureInitialized(): Promise<void> {
@@ -46,20 +60,35 @@ export class MetadataWorkerPool {
     this.initPromise = Promise.all(
       Array.from({ length: this.threads }, () => this.spawnWorker()),
     ).then(() => {});
-    return this.initPromise;
+    try {
+      await this.initPromise;
+    } catch (error) {
+      this.initPromise = undefined;
+      throw error;
+    }
   }
 
   private spawnWorker(): Promise<void> {
+    if (this.closed) return Promise.reject(new Error('MetadataWorkerPool is closed'));
     return new Promise<void>((resolve, reject) => {
-      const worker = new Worker(new URL('./metadata-worker.mjs', import.meta.url));
+      const worker = new Worker(this.workerUrl);
+      this.allWorkers.add(worker);
       const slot: WorkerSlot = { worker, busy: false };
       let ready = false;
+      let handledFailure = false;
 
       worker.on('message', (msg: any) => {
         if (msg?.type === 'ready') {
           ready = true;
+          if (this.closed) {
+            void worker.terminate();
+            this.allWorkers.delete(worker);
+            reject(new Error('MetadataWorkerPool closed during worker initialization'));
+            return;
+          }
           this.slots.push(slot);
           resolve();
+          this.pump();
           return;
         }
         const task = slot.current;
@@ -81,20 +110,50 @@ export class MetadataWorkerPool {
       });
 
       const onFailure = (error: Error) => {
-        if (!ready) reject(error);
+        if (handledFailure) return;
+        handledFailure = true;
+        this.allWorkers.delete(worker);
+        const idx = this.slots.indexOf(slot);
+        if (idx >= 0) this.slots.splice(idx, 1);
+
         const task = slot.current;
         slot.current = undefined;
         slot.busy = false;
         if (task) task.reject(error);
-        const idx = this.slots.indexOf(slot);
-        if (idx >= 0) this.slots.splice(idx, 1);
+        if (!ready) reject(error);
+
+        if (this.closed) return;
+
+        // Bounded respawn when pool is still active; if restart budget is exhausted
+        // and no live workers remain, fail all queued tasks so callers never hang.
+        if (ready && this.restartsUsed < this.maxRestarts) {
+          this.restartsUsed += 1;
+          void this.spawnWorker().catch((respawnErr) => {
+            if (this.slots.length === 0) {
+              this.rejectAllQueued(
+                respawnErr instanceof Error ? respawnErr : new Error(String(respawnErr)),
+              );
+            }
+          });
+          return;
+        }
+
+        if (this.slots.length === 0) {
+          this.rejectAllQueued(error);
+        }
       };
 
       worker.on('error', onFailure);
       worker.on('exit', (code) => {
-        if (!this.closed) onFailure(new Error(`Metadata worker exited unexpectedly (${code})`));
+        onFailure(new Error(`Metadata worker exited (${code})`));
       });
     });
+  }
+
+  private rejectAllQueued(error: Error): void {
+    for (const task of this.queue.splice(0)) {
+      task.reject(error);
+    }
   }
 
   private pump(): void {
@@ -105,7 +164,13 @@ export class MetadataWorkerPool {
       if (!next) return;
       slot.busy = true;
       slot.current = next;
-      slot.worker.postMessage({ id: next.id, bytes: next.bytes, numShards: next.numShards });
+      try {
+        slot.worker.postMessage({ id: next.id, bytes: next.bytes, numShards: next.numShards });
+      } catch (error) {
+        slot.busy = false;
+        slot.current = undefined;
+        next.reject(error instanceof Error ? error : new Error(String(error)));
+      }
     }
   }
 
@@ -115,6 +180,10 @@ export class MetadataWorkerPool {
     expectedBlobId: string;
   }): Promise<EncodedMetadata> {
     await this.ensureInitialized();
+    if (this.closed) throw new Error('MetadataWorkerPool is closed');
+    if (this.slots.length === 0) {
+      throw new Error('MetadataWorkerPool has no live workers');
+    }
     const result = await new Promise<EncodedMetadata>((resolve, reject) => {
       this.queue.push({
         id: this.nextId++,
@@ -134,10 +203,16 @@ export class MetadataWorkerPool {
 
   async close(): Promise<void> {
     this.closed = true;
-    for (const task of this.queue.splice(0)) {
-      task.reject(new Error('MetadataWorkerPool closed'));
+    const closedErr = new Error('MetadataWorkerPool closed');
+    this.rejectAllQueued(closedErr);
+    for (const slot of this.slots.splice(0)) {
+      const task = slot.current;
+      slot.current = undefined;
+      slot.busy = false;
+      if (task) task.reject(closedErr);
     }
-    await Promise.allSettled(this.slots.map((s) => s.worker.terminate()));
-    this.slots.length = 0;
+    const workers = [...this.allWorkers];
+    this.allWorkers.clear();
+    await Promise.allSettled(workers.map((w) => w.terminate()));
   }
 }

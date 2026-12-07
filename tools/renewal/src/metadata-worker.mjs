@@ -40,11 +40,12 @@ parentPort.on('message', ({ id, bytes, numShards }) => {
         encodingType: String(encodingType),
       },
     });
-  } catch {
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
     parentPort.postMessage({
       type: 'error',
       id,
-      error: 'Walrus metadata computation failed',
+      error: `Walrus metadata computation failed: ${message.slice(0, 300)}`,
     });
   }
 });

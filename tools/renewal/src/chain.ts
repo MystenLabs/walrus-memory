@@ -1,12 +1,23 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { bcs } from '@mysten/sui/bcs';
 import { SuiGrpcClient } from '@mysten/sui/grpc';
 import { normalizeStructTag, normalizeSuiAddress } from '@mysten/sui/utils';
 import { WalrusClient, blobIdFromInt } from '@mysten/walrus';
 import type { NetworkConfig } from './network.js';
 import { SUI_COIN_TYPE } from './network.js';
-import { isRetryableHttpStatus, withBackoffRetry } from './retry.js';
+import {
+  SystemicRunError,
+  cleanError,
+  isConfirmedNotFoundError,
+  isDefaultRetryableError,
+  isRetryableHttpStatus,
+  withBackoffRetry,
+} from './retry.js';
 import type { BalanceReader } from './writers.js';
+
+const WALRUS_CLIENT_MAX_AGE_MS = 60_000;
+const SIDECAR_QUERY_CHUNK_SIZE = 100;
 
 const WALRUS_METADATA_BCS = bcs.struct('Metadata', {
   metadata: bcs.map(bcs.string(), bcs.string()),
@@ -34,7 +45,6 @@ export interface SidecarLease {
 
 export interface SidecarLeaseResponse {
   leasesByBlobId: Map<string, SidecarLease>;
-  nonexistentBlobIds: Set<string>;
   currentEpoch: number | null;
 }
 
@@ -54,16 +64,20 @@ export interface StoragePriceQuote {
 export interface ChainClient extends BalanceReader {
   readonly network: NetworkConfig;
   readonly sui: SuiGrpcClient;
-  readonly walrus: WalrusClient;
+  getWalrusClient(): WalrusClient;
+  invalidateWalrusClient(): void;
   getChainIdentifier(): Promise<string>;
   getCurrentSuiEpoch(): Promise<bigint>;
   getEpochSchedule(): Promise<EpochSchedule>;
   getSystemState(): Promise<{ epoch: number; numShards: number }>;
   estimateStorageCost(sizeBytes: number, epochs: number): Promise<StoragePriceQuote>;
-  getObject(objectId: string): Promise<any>;
-  fetchBlobMetadata(objectId: string): Promise<Record<string, string>>;
+  getObject(objectId: string, options?: { retryNotFound?: boolean }): Promise<any>;
+  fetchBlobMetadata(
+    objectId: string,
+    options?: { retryNotFound?: boolean },
+  ): Promise<Record<string, string>>;
   getWriterBalances(addresses: string[]): Promise<Record<string, { suiMist: string; walFrost: string }>>;
-  getTransaction(digest: string): Promise<any>;
+  getTransactionOrNull(digest: string): Promise<any | null>;
   executeTransaction(bytes: Uint8Array, signature: string): Promise<any>;
   waitForTransaction(digest: string): Promise<any>;
   checkSidecarReadiness(sidecarBaseUrl: string, writerAddresses: string[]): Promise<SidecarReadiness>;
@@ -75,11 +89,35 @@ export interface ChainClient extends BalanceReader {
   }): Promise<SidecarLeaseResponse>;
 }
 
+/**
+ * Deterministic one-epoch `ValidDuring` expiration required by Sui for
+ * address-balance gas (`gasPayment = []`) and `FundsWithdrawal` inputs.
+ */
+export function addressBalanceExpiration(
+  epoch: bigint,
+  transactionKind: Uint8Array,
+  chainId: string,
+  rebuild = '',
+) {
+  const hash = createHash('sha256').update(transactionKind);
+  if (rebuild) hash.update(rebuild);
+  const bounded = String(epoch);
+  return {
+    ValidDuring: {
+      minEpoch: bounded,
+      maxEpoch: bounded,
+      minTimestamp: null,
+      maxTimestamp: null,
+      chain: chainId,
+      nonce: hash.digest().readUInt32BE(0),
+    },
+  } as const;
+}
+
 export function extractAddressOwner(object: any): string | null {
   const raw =
     object?.owner?.AddressOwner ??
     object?.owner?.address ??
-    object?.owner?.owner ??
     (object?.owner?.$kind === 'AddressOwner' ? object.owner.AddressOwner : null);
   return typeof raw === 'string' && raw.length > 0 ? normalizeSuiAddress(raw) : null;
 }
@@ -170,9 +208,9 @@ export function reduceSidecarLeases(
 }
 
 /**
- * Verify sidecar /ready reports matching network/chain/Walrus package AND that
- * every renewal writer address is present in SERVER_SUI_ADDRESS_SET so /api/restore
- * and expiry refresh sweeps trust renewed Blobs.
+ * Fail-closed verification that sidecar /ready reports matching network, chain,
+ * Walrus package, AND that every renewal writer address is present in
+ * SERVER_SUI_ADDRESS_SET so /api/restore and expiry refresh sweeps trust renewed Blobs.
  */
 export function assertSidecarProvenance(
   ready: SidecarReadiness,
@@ -184,17 +222,17 @@ export function assertSidecarProvenance(
       `Sidecar SUI_NETWORK=${ready.suiNetwork} does not match --network ${expected.network}`,
     );
   }
-  if (ready.chainIdentifier && ready.chainIdentifier !== expected.chainId) {
+  if (!ready.chainIdentifier || ready.chainIdentifier !== expected.chainId) {
     throw new Error(
-      `Sidecar chainIdentifier ${ready.chainIdentifier} does not match ${expected.network} (${expected.chainId})`,
+      `Sidecar chainIdentifier ${JSON.stringify(ready.chainIdentifier)} does not match ${expected.network} (${expected.chainId})`,
     );
   }
   if (
-    ready.walrusPackageId &&
+    !ready.walrusPackageId ||
     normalizeSuiAddress(ready.walrusPackageId) !== normalizeSuiAddress(expected.walrusPackageId)
   ) {
     throw new Error(
-      `Sidecar WALRUS_PACKAGE_ID ${ready.walrusPackageId} does not match ${expected.walrusPackageId}`,
+      `Sidecar WALRUS_PACKAGE_ID ${JSON.stringify(ready.walrusPackageId)} does not match ${expected.walrusPackageId}`,
     );
   }
   const trusted = new Set(ready.serverKeyAddresses.map((addr) => normalizeSuiAddress(addr)));
@@ -212,43 +250,62 @@ export function assertSidecarProvenance(
 
 export class LiveChainClient implements ChainClient {
   readonly sui: SuiGrpcClient;
-  readonly walrus: WalrusClient;
+  private walrusInstance: WalrusClient | null = null;
+  private walrusCreatedAtMs = 0;
 
   constructor(
     readonly network: NetworkConfig,
     private readonly fetchImpl: typeof fetch = globalThis.fetch,
+    private readonly walrusMaxAgeMs = WALRUS_CLIENT_MAX_AGE_MS,
   ) {
     this.sui = new SuiGrpcClient({ network: network.network, baseUrl: network.suiGrpcUrl });
-    this.walrus = new WalrusClient({
-      network: network.network,
-      suiClient: this.sui,
-      uploadRelay: {
-        host: network.relayUrl,
-        sendTip: { max: 10_000_000 },
-        timeout: 120_000,
-      },
-      storageNodeClientOptions: { timeout: 30_000 },
-    });
   }
 
-  private freshWalrusReader(): WalrusClient {
-    return new WalrusClient({ network: this.network.network, suiClient: this.sui });
+  /**
+   * TTL-managed WalrusClient so cached storage/write prices and committee state
+   * track live mainnet drift and epoch boundaries.
+   */
+  getWalrusClient(): WalrusClient {
+    const now = Date.now();
+    if (!this.walrusInstance || now - this.walrusCreatedAtMs >= this.walrusMaxAgeMs) {
+      this.walrusInstance = new WalrusClient({
+        network: this.network.network,
+        suiClient: this.sui,
+        uploadRelay: {
+          host: this.network.relayUrl,
+          sendTip: { max: 10_000_000 },
+          timeout: 120_000,
+        },
+        storageNodeClientOptions: { timeout: 30_000 },
+      });
+      this.walrusCreatedAtMs = now;
+    }
+    return this.walrusInstance;
+  }
+
+  invalidateWalrusClient(): void {
+    this.walrusInstance = null;
+    this.walrusCreatedAtMs = 0;
   }
 
   async getChainIdentifier(): Promise<string> {
-    const res = await this.sui.core.getChainIdentifier();
+    const res = await withBackoffRetry('sui.getChainIdentifier', () =>
+      this.sui.core.getChainIdentifier(),
+    );
     return String(res.chainIdentifier);
   }
 
   async getCurrentSuiEpoch(): Promise<bigint> {
-    const res = await this.sui.core.getCurrentSystemState();
+    const res = await withBackoffRetry('sui.getCurrentSystemState', () =>
+      this.sui.core.getCurrentSystemState(),
+    );
     return BigInt(res.systemState.epoch);
   }
 
   async getEpochSchedule(): Promise<EpochSchedule> {
     return withBackoffRetry('walrus.epochSchedule', async () => {
-      const reader = this.freshWalrusReader();
-      const [staking, system] = await Promise.all([reader.stakingState(), reader.systemState()]);
+      const client = this.getWalrusClient();
+      const [staking, system] = await Promise.all([client.stakingState(), client.systemState()]);
       const epoch = Number(system.committee.epoch);
       const durationMs = Number(staking.epoch_duration);
       assert.ok(Number.isInteger(epoch) && Number.isSafeInteger(durationMs) && durationMs > 0);
@@ -258,8 +315,7 @@ export class LiveChainClient implements ChainClient {
 
   async getSystemState(): Promise<{ epoch: number; numShards: number }> {
     return withBackoffRetry('walrus.systemState', async () => {
-      const reader = this.freshWalrusReader();
-      const system = await reader.systemState();
+      const system = await this.getWalrusClient().systemState();
       const epoch = Number(system.committee.epoch);
       const numShards = Number(system.committee.n_shards);
       assert.ok(Number.isInteger(epoch) && Number.isInteger(numShards) && numShards > 0);
@@ -269,7 +325,7 @@ export class LiveChainClient implements ChainClient {
 
   async estimateStorageCost(sizeBytes: number, epochs: number): Promise<StoragePriceQuote> {
     const quote = await withBackoffRetry('walrus.storageCost', () =>
-      this.walrus.storageCost(Math.max(1, sizeBytes), epochs),
+      this.getWalrusClient().storageCost(Math.max(1, sizeBytes), epochs),
     );
     return {
       storageCost: BigInt(quote.storageCost),
@@ -300,41 +356,82 @@ export class LiveChainClient implements ChainClient {
     return out;
   }
 
-  async getObject(objectId: string): Promise<any> {
-    return withBackoffRetry(`sui.getObject(${objectId})`, async () => {
-      const res = await this.sui.core.getObject({
-        objectId,
-        include: { json: true, previousTransaction: true },
-      });
-      assert.ok(res.object, `Object ${objectId} missing from gRPC response`);
-      return res.object;
-    });
-  }
-
-  async fetchBlobMetadata(objectId: string): Promise<Record<string, string>> {
-    return withBackoffRetry(`sui.getDynamicField(${objectId})`, async () => {
-      try {
-        const dynField = await (this.sui as any).getDynamicField({
-          parentId: objectId,
-          name: METADATA_FIELD_NAME_GRPC,
+  async getObject(objectId: string, options: { retryNotFound?: boolean } = {}): Promise<any> {
+    return withBackoffRetry(
+      `sui.getObject(${objectId})`,
+      async () => {
+        const res = await this.sui.core.getObject({
+          objectId,
+          include: { json: true, previousTransaction: true },
         });
-        const valueBcs = dynField?.dynamicField?.value?.bcs;
-        if (!valueBcs) return {};
-        const parsed = WALRUS_METADATA_BCS.parse(valueBcs);
-        return Object.fromEntries(parsed.metadata.entries());
-      } catch (error: any) {
-        const msg = String(error?.message ?? error);
-        if (/not found|does not exist|dynamic field/i.test(msg)) return {};
-        throw error;
-      }
-    });
+        if (!res.object) {
+          throw Object.assign(new Error(`Object ${objectId} not found`), { code: 'NOT_FOUND' });
+        }
+        return res.object;
+      },
+      {
+        shouldRetry: (error) =>
+          isDefaultRetryableError(error) ||
+          (Boolean(options.retryNotFound) && isConfirmedNotFoundError(error)),
+      },
+    );
   }
 
-  async getTransaction(digest: string): Promise<any> {
-    return this.sui.core.getTransaction({
-      digest,
-      include: { effects: true, transaction: true, objectTypes: true, events: true },
-    });
+  async fetchBlobMetadata(
+    objectId: string,
+    options: { retryNotFound?: boolean } = {},
+  ): Promise<Record<string, string>> {
+    try {
+      return await withBackoffRetry(
+        `sui.getDynamicField(${objectId})`,
+        async () => {
+          const dynField = await (this.sui as any).getDynamicField({
+            parentId: objectId,
+            name: METADATA_FIELD_NAME_GRPC,
+          });
+          const valueBcs = dynField?.dynamicField?.value?.bcs;
+          if (!valueBcs) return {};
+          const parsed = WALRUS_METADATA_BCS.parse(valueBcs);
+          return Object.fromEntries(parsed.metadata.entries());
+        },
+        {
+          shouldRetry: (error) =>
+            isDefaultRetryableError(error) ||
+            (Boolean(options.retryNotFound) && isConfirmedNotFoundError(error)),
+        },
+      );
+    } catch (error) {
+      // Only treat confirmed NOT_FOUND on an existing source object as "no metadata DF".
+      // Transient RPC/timeout errors and replica-lag retries propagate instead of wiping metadata.
+      if (!options.retryNotFound && isConfirmedNotFoundError(error)) {
+        return {};
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Look up a transaction with backoff retries on transient RPC errors.
+   * Returns null ONLY on confirmed NOT_FOUND; any other lookup error throws
+   * SystemicRunError so reconciliation never mistakes an outage for an unsubmitted tx.
+   */
+  async getTransactionOrNull(digest: string): Promise<any | null> {
+    try {
+      return await withBackoffRetry(`sui.getTransaction(${digest})`, () =>
+        this.sui.core.getTransaction({
+          digest,
+          include: { effects: true, transaction: true, objectTypes: true, events: true },
+        }),
+      );
+    } catch (error) {
+      if (isConfirmedNotFoundError(error)) {
+        return null;
+      }
+      throw new SystemicRunError(
+        `Unable to verify transaction ${digest} on chain: ${cleanError(error)}`,
+        { cause: error },
+      );
+    }
   }
 
   async executeTransaction(bytes: Uint8Array, signature: string): Promise<any> {
@@ -390,34 +487,46 @@ export class LiveChainClient implements ChainClient {
     if (params.sidecarAuthToken) {
       headers.authorization = `Bearer ${params.sidecarAuthToken}`;
     }
-    const body = await withBackoffRetry(`sidecar.query-blobs(${params.owner})`, async () => {
-      const response = await this.fetchImpl(`${params.sidecarBaseUrl}/walrus/query-blobs`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          owner: params.owner,
-          blobIds: params.blobIds,
-          includeStorageLease: true,
-          limit: params.blobIds.length,
-        }),
-        signal: AbortSignal.timeout(120_000),
+
+    const allBlobs: Array<{ blobId: string; objectId: string; storageEndEpoch: number }> = [];
+    let currentEpoch: number | null = null;
+
+    for (let i = 0; i < params.blobIds.length; i += SIDECAR_QUERY_CHUNK_SIZE) {
+      const chunk = params.blobIds.slice(i, i + SIDECAR_QUERY_CHUNK_SIZE);
+      const body = await withBackoffRetry(`sidecar.query-blobs(${params.owner})`, async () => {
+        const response = await this.fetchImpl(`${params.sidecarBaseUrl}/walrus/query-blobs`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            owner: params.owner,
+            blobIds: chunk,
+            includeStorageLease: true,
+            limit: chunk.length,
+          }),
+          signal: AbortSignal.timeout(120_000),
+        });
+        if (isRetryableHttpStatus(response.status)) {
+          throw new Error(`Sidecar /walrus/query-blobs returned HTTP ${response.status}`);
+        }
+        if (response.status !== 200) {
+          throw new Error(`Sidecar /walrus/query-blobs failed with HTTP ${response.status}`);
+        }
+        return (await response.json()) as {
+          blobs?: Array<{ blobId: string; objectId: string; storageEndEpoch: number }>;
+          currentEpoch?: number;
+        };
       });
-      if (isRetryableHttpStatus(response.status)) {
-        throw new Error(`Sidecar /walrus/query-blobs returned HTTP ${response.status}`);
+      if (typeof body.currentEpoch === 'number') {
+        currentEpoch = currentEpoch === null ? body.currentEpoch : Math.max(currentEpoch, body.currentEpoch);
       }
-      if (response.status !== 200) {
-        throw new Error(`Sidecar /walrus/query-blobs failed with HTTP ${response.status}`);
+      if (Array.isArray(body.blobs)) {
+        allBlobs.push(...body.blobs);
       }
-      return (await response.json()) as {
-        blobs?: Array<{ blobId: string; objectId: string; storageEndEpoch: number }>;
-        nonexistentBlobIds?: string[];
-        currentEpoch?: number;
-      };
-    });
+    }
+
     return {
-      leasesByBlobId: reduceSidecarLeases(body.blobs ?? []),
-      nonexistentBlobIds: new Set(body.nonexistentBlobIds ?? []),
-      currentEpoch: typeof body.currentEpoch === 'number' ? body.currentEpoch : null,
+      leasesByBlobId: reduceSidecarLeases(allBlobs),
+      currentEpoch,
     };
   }
 }

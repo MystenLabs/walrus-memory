@@ -45,6 +45,32 @@ export function isRetryableHttpStatus(status: number): boolean {
   return status === 408 || status === 425 || status === 429 || (status >= 500 && status <= 599);
 }
 
+/**
+ * Returns true ONLY for confirmed gRPC/RPC NOT_FOUND responses (status code 5 / NOT_FOUND),
+ * never for timeouts, UNAVAILABLE, 429, 5xx, or network errors.
+ */
+export function isConfirmedNotFoundError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { code?: unknown; status?: unknown; message?: unknown };
+  if (err.code === 5 || err.code === 'NOT_FOUND' || err.status === 'NOT_FOUND') return true;
+  const msg = typeof err.message === 'string' ? err.message : String(error);
+  if (/\b(UNAVAILABLE|DEADLINE_EXCEEDED|INTERNAL|RESOURCE_EXHAUSTED|429|500|502|503|504)\b/i.test(msg)) {
+    return false;
+  }
+  return /\bNOT_FOUND\b|\bnot found\b|\bdoes not exist\b/i.test(msg);
+}
+
+export function isDefaultRetryableError(error: unknown): boolean {
+  if (error instanceof PerMemorySkipError || error instanceof SystemicRunError) return false;
+  const err = error as { code?: unknown; name?: unknown; message?: unknown } | null;
+  if (err?.name === 'TimeoutError' || err?.name === 'AbortError') return true;
+  if (err?.code === 'UNAVAILABLE' || err?.code === 14 || err?.code === 4 || err?.code === 8) return true;
+  const msg = cleanError(error);
+  return /\b(408|425|429|5\d\d)\b|timeout|aborted|ECONNRESET|ETIMEDOUT|ENOTFOUND|EPIPE|UND_ERR|UNAVAILABLE|DEADLINE_EXCEEDED|RESOURCE_EXHAUSTED|CongestedObjects|fetch failed|network error/i.test(
+    msg,
+  );
+}
+
 function retryDelayMs(
   attempt: number,
   baseDelayMs: number,
@@ -73,10 +99,9 @@ export type BlobFetchResult =
 
 /**
  * Download ciphertext bytes from the Walrus aggregator.
- * Retries 429, 5xx, and network/timeout errors with backoff.
+ * Retries 408/425/429/5xx and network/timeout errors with backoff.
  * Returns `not_found` ONLY for verified 404/410 responses; throws
- * TransientExhaustedError if transient failures persist so healthy
- * memories are never permanently skipped.
+ * TransientExhaustedError if transient failures persist.
  */
 export async function fetchBlobWithRetry(
   url: string,
@@ -130,7 +155,7 @@ export async function fetchBlobWithRetry(
         await sleep(retryDelayMs(attempt, baseDelayMs, maxDelayMs));
         continue;
       }
-      const detail = error instanceof Error ? error.message : String(error);
+      const detail = cleanError(error);
       throw new TransientExhaustedError(
         `Aggregator network error after ${maxAttempts} attempts for ${url}: ${detail}`,
         lastStatus,
@@ -143,6 +168,8 @@ export async function fetchBlobWithRetry(
 
 /**
  * Generic retry helper for JSON HTTP calls (sidecar) and idempotent RPC reads.
+ * Throws TransientExhaustedError when retries are exhausted on a retryable error,
+ * and rethrows non-retryable errors immediately.
  */
 export async function withBackoffRetry<T>(
   label: string,
@@ -159,15 +186,7 @@ export async function withBackoffRetry<T>(
   const baseDelayMs = options.baseDelayMs ?? 400;
   const maxDelayMs = options.maxDelayMs ?? 10_000;
   const sleep = options.sleep ?? defaultSleep;
-  const shouldRetry =
-    options.shouldRetry ??
-    ((error: unknown) => {
-      if (error instanceof PerMemorySkipError || error instanceof SystemicRunError) return false;
-      const msg = error instanceof Error ? error.message : String(error);
-      return /429|500|502|503|504|timeout|aborted|ECONNRESET|ETIMEDOUT|ENOTFOUND|UNAVAILABLE|fetch failed|not found/i.test(
-        msg,
-      );
-    });
+  const shouldRetry = options.shouldRetry ?? isDefaultRetryableError;
 
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -175,8 +194,15 @@ export async function withBackoffRetry<T>(
       return await fn();
     } catch (error) {
       lastError = error;
-      if (attempt >= maxAttempts || !shouldRetry(error)) {
+      if (!shouldRetry(error)) {
         throw error;
+      }
+      if (attempt >= maxAttempts) {
+        throw new TransientExhaustedError(
+          `${label} failed after ${maxAttempts} attempts: ${cleanError(error)}`,
+          undefined,
+          { cause: error },
+        );
       }
       await sleep(retryDelayMs(attempt, baseDelayMs, maxDelayMs));
     }

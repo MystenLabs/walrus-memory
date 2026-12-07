@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import { Ed25519Keypair } from '@mysten/sui/keypairs/ed25519';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
 import { assertSidecarProvenance, reduceSidecarLeases } from '../src/chain.js';
+import { DELETE_TRACKING_SKIP_STATES } from '../src/db.js';
 import {
   NETWORK_DEFAULTS,
   SUI_COIN_TYPE,
@@ -11,6 +12,11 @@ import {
   isForbiddenFetchUrl,
   resolveNetworkConfig,
 } from '../src/network.js';
+import {
+  TransientExhaustedError,
+  isConfirmedNotFoundError,
+  withBackoffRetry,
+} from '../src/retry.js';
 import { AddressBalanceLedger, validateWriters, writersFingerprint } from '../src/writers.js';
 
 function makeWriter(alias: string) {
@@ -37,7 +43,7 @@ describe('network config and safety guards', () => {
     assert.throws(() => assertChainIdentity(mainnet.chainId, testnet), /Chain identifier mismatch/);
   });
 
-  it('rejects cross-network endpoint URLs and WAL coin types', () => {
+  it('rejects cross-network endpoint URLs, WAL coin types, and walrusPackageId overrides', () => {
     assert.throws(
       () => resolveNetworkConfig('mainnet', { suiGrpcUrl: 'https://fullnode.testnet.sui.io:443' }),
       /conflicts with --network mainnet/,
@@ -47,15 +53,27 @@ describe('network config and safety guards', () => {
       /conflicts with --network mainnet/,
     );
     assert.throws(
+      () =>
+        resolveNetworkConfig('mainnet', {
+          walrusPackageId: NETWORK_DEFAULTS.testnet.walrusPackageId,
+        }),
+      /walrusPackageId conflicts with --network mainnet/,
+    );
+    assert.throws(
       () => resolveNetworkConfig('testnet', { relayUrl: 'https://upload-relay.mainnet.walrus.space' }),
       /conflicts with --network testnet/,
     );
   });
 
-  it('allows explicitly configured Railway sidecar origin while blocking forbidden services', () => {
+  it('checks hostnames in isForbiddenFetchUrl and allows explicitly configured Railway sidecar origin', () => {
     const sidecarOrigin = 'https://memwal-sidecar-prod.up.railway.app';
     assert.equal(
       isForbiddenFetchUrl(`${sidecarOrigin}/walrus/query-blobs`, 'mainnet', sidecarOrigin),
+      false,
+    );
+    // Neutral hostname with "testnet" only in path/query must not false-positive.
+    assert.equal(
+      isForbiddenFetchUrl('https://aggregator.example.com/v1/blobs/testnet-id', 'mainnet', sidecarOrigin),
       false,
     );
     assert.equal(
@@ -107,6 +125,52 @@ describe('network config and safety guards', () => {
       true,
     );
   });
+
+  it('restricts DELETE_TRACKING_SKIP_STATES to deleting/deleted/deleted_external only', () => {
+    assert.deepEqual([...DELETE_TRACKING_SKIP_STATES], ['deleting', 'deleted', 'deleted_external']);
+  });
+});
+
+describe('retry and NOT_FOUND classification', () => {
+  it('throws TransientExhaustedError when withBackoffRetry exhausts retryable errors', async () => {
+    let attempts = 0;
+    await assert.rejects(
+      () =>
+        withBackoffRetry(
+          'test.rpc',
+          async () => {
+            attempts += 1;
+            throw new Error('503 Service Unavailable (CongestedObjects)');
+          },
+          { maxAttempts: 3, baseDelayMs: 1, sleep: async () => {} },
+        ),
+      TransientExhaustedError,
+    );
+    assert.equal(attempts, 3);
+
+    // Non-retryable error rethrows immediately on attempt 1.
+    let nonRetryAttempts = 0;
+    await assert.rejects(
+      () =>
+        withBackoffRetry(
+          'test.bad',
+          async () => {
+            nonRetryAttempts += 1;
+            throw new Error('Invalid argument');
+          },
+          { maxAttempts: 3, baseDelayMs: 1, sleep: async () => {} },
+        ),
+      /Invalid argument/,
+    );
+    assert.equal(nonRetryAttempts, 1);
+  });
+
+  it('distinguishes confirmed NOT_FOUND from transient RPC errors', () => {
+    assert.equal(isConfirmedNotFoundError(Object.assign(new Error('missing'), { code: 5 })), true);
+    assert.equal(isConfirmedNotFoundError(new Error('Transaction 0xabc not found')), true);
+    assert.equal(isConfirmedNotFoundError(new Error('503 UNAVAILABLE')), false);
+    assert.equal(isConfirmedNotFoundError(new Error('DEADLINE_EXCEEDED: object not found')), false);
+  });
 });
 
 describe('multi-writer validation, provenance, and balance reservations', () => {
@@ -146,13 +210,11 @@ describe('multi-writer validation, provenance, and balance reservations', () => 
       gasData: { owner: w1.fundingAddress, payment: [], budget: 80n },
       inputs: [],
     });
-    // Writer 2 still has full 100n available even though writer 1 reserved 80n.
     const release2 = await ledger.reserveForTransaction({
       sender: w2.fundingAddress,
       gasData: { owner: w2.fundingAddress, payment: [], budget: 80n },
       inputs: [],
     });
-    // Writer 1 cannot reserve another 30n (80 + 30 > 100).
     await assert.rejects(
       () =>
         ledger.reserveForTransaction({
@@ -168,10 +230,26 @@ describe('multi-writer validation, provenance, and balance reservations', () => 
     assert.equal(ledger.outstanding(w2.fundingAddress, SUI_COIN_TYPE), 0n);
   });
 
-  it('enforces sidecar SERVER_SUI_ADDRESS_SET provenance and max(storageEndEpoch) lease reduction', () => {
+  it('fails closed on missing sidecar identity, enforces SERVER_SUI_ADDRESS_SET, and takes max(storageEndEpoch)', () => {
     const mainnet = resolveNetworkConfig('mainnet');
     const w1 = makeWriter('w1');
     const w2 = makeWriter('w2');
+
+    // Fail closed when uploadExecutionIdentity is absent.
+    assert.throws(
+      () =>
+        assertSidecarProvenance(
+          {
+            suiNetwork: 'mainnet',
+            chainIdentifier: '',
+            walrusPackageId: mainnet.walrusPackageId,
+            serverKeyAddresses: [w1.fundingAddress, w2.fundingAddress],
+          },
+          mainnet,
+          [w1.fundingAddress, w2.fundingAddress],
+        ),
+      /chainIdentifier/,
+    );
 
     assert.throws(
       () =>

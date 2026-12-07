@@ -8,6 +8,7 @@ import { Transaction } from '@mysten/sui/transactions';
 import { fromBase64, normalizeStructTag, normalizeSuiAddress } from '@mysten/sui/utils';
 import type { ChainClient } from './chain.js';
 import {
+  addressBalanceExpiration,
   assertValidBlobObject,
   computeExpiryDate,
   extractAddressOwner,
@@ -17,13 +18,16 @@ import {
 import { computeRequestedEpochs } from './cohort.js';
 import type { RenewalDb } from './db.js';
 import type { MetadataWorkerPool } from './metadata.js';
-import { MAX_WALRUS_EPOCHS } from './network.js';
+import { MAX_WALRUS_EPOCHS, SUI_COIN_TYPE } from './network.js';
 import {
   PerMemorySkipError,
   SystemicRunError,
   TransientExhaustedError,
   cleanError,
   fetchBlobWithRetry,
+  isConfirmedNotFoundError,
+  isDefaultRetryableError,
+  withBackoffRetry,
   type RetryOptions,
 } from './retry.js';
 import type { JournalRecord, MemoryRecord, RenewalStore } from './store.js';
@@ -94,8 +98,8 @@ export function extractCreatedBlobObjectId(receipt: any, walrusPackageId: string
   return String(matches[0].objectId);
 }
 
-export function extractWalWithdrawalFrost(txData: any, walCoinType: string): bigint {
-  const target = normalizeStructTag(walCoinType);
+export function extractCoinWithdrawal(txData: any, coinType: string): bigint {
+  const target = normalizeStructTag(coinType);
   let total = 0n;
   for (const input of txData?.inputs ?? []) {
     const w = input?.FundsWithdrawal;
@@ -107,13 +111,28 @@ export function extractWalWithdrawalFrost(txData: any, walCoinType: string): big
   return total;
 }
 
-function transactionOf(result: any): { kind: 'ok'; tx: any } | { kind: 'failed'; status: unknown } {
+export function extractWalWithdrawalFrost(txData: any, walCoinType: string): bigint {
+  return extractCoinWithdrawal(txData, walCoinType);
+}
+
+function transactionOf(result: any): { kind: 'ok'; tx: any } | { kind: 'failed'; status: unknown; gasUsed?: any } {
   if (result?.Transaction?.status?.success === true) return { kind: 'ok', tx: result.Transaction };
-  if (result?.FailedTransaction) return { kind: 'failed', status: result.FailedTransaction.status };
+  if (result?.FailedTransaction) {
+    return {
+      kind: 'failed',
+      status: result.FailedTransaction.status,
+      gasUsed: result.FailedTransaction.effects?.gasUsed,
+    };
+  }
   if (result?.Transaction?.effects?.status?.success === true) {
     return { kind: 'ok', tx: result.Transaction };
   }
   throw new Error(`Unexpected transaction response shape: ${JSON.stringify(result).slice(0, 300)}`);
+}
+
+function shouldInvalidateWalrusOnError(error: unknown): boolean {
+  const msg = cleanError(error);
+  return /destroy_zero|balance::split|epoch|committee|storage price/i.test(msg);
 }
 
 async function isPreparedExpired(data: any, chain: ChainClient): Promise<boolean> {
@@ -139,10 +158,11 @@ async function isPreparedExpired(data: any, chain: ChainClient): Promise<boolean
   throw new SystemicRunError('Unknown saved transaction expiration format; refusing blind replay');
 }
 
-function isSystemicError(error: unknown): boolean {
+export function isSystemicError(error: unknown): boolean {
   if (error instanceof SystemicRunError || error instanceof TransientExhaustedError) return true;
+  if (isDefaultRetryableError(error)) return true;
   const msg = cleanError(error);
-  return /Insufficient settled|Insufficient .* address balance|keytool|ECONNREFUSED|ECONNRESET|ETIMEDOUT|database|postgres|Shard parameters changed|Chain identifier mismatch|Forbidden service/i.test(
+  return /Insufficient settled|Insufficient .* address balance|keytool|ECONNREFUSED|ECONNRESET|ETIMEDOUT|CONNECTION_CLOSED|CONNECT_TIMEOUT|too many clients|database|postgres|Shard parameters changed|Chain identifier mismatch|Forbidden service|advisory lock/i.test(
     msg,
   );
 }
@@ -194,10 +214,11 @@ class RateLimiter {
 
 /**
  * Reconcile every unresolved `prepared` journal entry before sending any new transactions.
+ * - Retries transient lookup RPC errors and NEVER treats non-NOT_FOUND errors as unsubmitted.
  * - Already finalized on-chain -> journals `finalized`.
- * - Failed on-chain (`FailedTransaction`) -> journals `failed_on_chain` (non-deadlocking).
- * - Missing on-chain & expired -> journals `expired_unsubmitted` (non-deadlocking).
- * - Missing on-chain & still valid -> exact-byte replay when `--execute` is set.
+ * - Failed on-chain (`FailedTransaction`) -> journals `failed_on_chain` with gas used.
+ * - Confirmed NOT_FOUND & expired -> journals `expired_unsubmitted`.
+ * - Confirmed NOT_FOUND & still valid -> exact-byte replay when `--execute` is set.
  */
 export async function reconcilePending(deps: RenewEngineDeps): Promise<ReconcileSummary> {
   const pending = deps.store.listPendingPrepared(deps.runId);
@@ -210,23 +231,18 @@ export async function reconcilePending(deps: RenewEngineDeps): Promise<Reconcile
   };
 
   for (const entry of pending) {
+    if (deps.signal?.aborted) {
+      throw new SystemicRunError('Reconciliation interrupted by shutdown signal');
+    }
+
     const digest = entry.digest ?? String(entry.payload.digest ?? '');
     assert.ok(digest, `Prepared journal entry #${entry.id} is missing digest`);
 
-    let result: any = null;
-    try {
-      result = await deps.chain.getTransaction(digest);
-    } catch (error) {
-      deps.onMetric?.('reconcile_lookup_miss', {
-        owner: entry.owner,
-        blobId: entry.blobId,
-        phase: entry.phase,
-        digest,
-        error: cleanError(error),
-      });
-    }
+    // Throws SystemicRunError on transient/non-NOT_FOUND RPC errors; returns null ONLY on confirmed NOT_FOUND.
+    const result = await deps.chain.getTransactionOrNull(digest);
 
     if (result?.FailedTransaction) {
+      const gas = netGasMist(result.FailedTransaction.effects?.gasUsed);
       deps.store.appendJournal({
         runId: deps.runId,
         owner: entry.owner,
@@ -237,6 +253,7 @@ export async function reconcilePending(deps: RenewEngineDeps): Promise<Reconcile
         payload: {
           digest,
           sender: entry.payload.sender,
+          netGasMist: gas.toString(),
           status: result.FailedTransaction.status,
           reconciledAt: new Date().toISOString(),
         },
@@ -263,7 +280,7 @@ export async function reconcilePending(deps: RenewEngineDeps): Promise<Reconcile
       continue;
     }
 
-    // Not found on-chain: inspect exact saved BCS bytes and expiration.
+    // Confirmed NOT_FOUND on-chain: inspect exact saved BCS bytes and expiration.
     const savedB64 = entry.payload.bytes;
     if (typeof savedB64 !== 'string' || !savedB64) {
       throw new SystemicRunError(
@@ -331,6 +348,7 @@ export async function reconcilePending(deps: RenewEngineDeps): Promise<Reconcile
           payload: {
             digest,
             sender,
+            netGasMist: netGasMist(parsedExec.gasUsed).toString(),
             status: parsedExec.status,
             reconciledAt: new Date().toISOString(),
           },
@@ -351,6 +369,7 @@ export async function reconcilePending(deps: RenewEngineDeps): Promise<Reconcile
           payload: {
             digest,
             sender,
+            netGasMist: netGasMist(parsedFinal.gasUsed).toString(),
             status: parsedFinal.status,
             reconciledAt: new Date().toISOString(),
           },
@@ -391,6 +410,7 @@ function recordFinalizedFromChain(
       digest,
       sender: entry.payload.sender,
       walFrost: entry.payload.walFrost ?? '0',
+      suiTipMist: entry.payload.suiTipMist ?? '0',
       gasUsed: finalTx.effects?.gasUsed,
       netGasMist: netGasMist(finalTx.effects?.gasUsed).toString(),
       effects: finalTx.effects,
@@ -409,7 +429,9 @@ function recordFinalizedFromChain(
 
 /**
  * Execute the full renewal loop for all seeded / failed_after_payment memories in a run.
- * Isolates per-memory failures so one bad memory never wedges the rest of the batch.
+ * - Explicit `PerMemorySkipError` before any registration attempt skips cleanly and continues.
+ * - Ambiguous/post-payment failures NEVER mark `skipped` and preserve checkpoints for resume.
+ * - Unexpected pre-payment errors (RPC/chain/DB) halt cleanly without permanently skipping healthy memories.
  */
 export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatchSummary> {
   assert.ok(deps.execute, 'migrateCohort requires --execute');
@@ -430,11 +452,34 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
   let skippedNow = 0;
   let failedAfterPaymentNow = 0;
 
+  const getFinalized = (row: MemoryRecord, phase: string): JournalRecord | undefined => {
+    const entries = deps.store.getJournalEntries(deps.runId, row.owner, row.blobId, phase, 'finalized');
+    assert.ok(entries.length <= 1, `Multiple finalized ${phase} receipts for ${row.owner}/${row.blobId}`);
+    return entries[0];
+  };
+
+  const hasRegisterPaidOrAmbiguous = (row: MemoryRecord): boolean => {
+    if (getFinalized(row, 'renew.register')) return true;
+    return (
+      deps.store.listPendingPrepared(deps.runId, {
+        owner: row.owner,
+        blobId: row.blobId,
+        phase: 'renew.register',
+      }).length > 0
+    );
+  };
+
+  const getFlowStep = (row: MemoryRecord, state: 'encoded' | 'registered' | 'uploaded' | 'certified') => {
+    const entries = deps.store.getJournalEntries(deps.runId, row.owner, row.blobId, 'renew.flow', state);
+    assert.ok(entries.length <= 1, `Multiple ${state} checkpoints for ${row.owner}/${row.blobId}`);
+    return entries[0]?.payload;
+  };
+
   const submitTx = async (
     row: MemoryRecord,
     phase: 'renew.register' | 'renew.certify_transfer',
     tx: Transaction,
-  ): Promise<{ digest: string; transaction: any; netGas: bigint; walFrost: bigint }> => {
+  ): Promise<{ digest: string; transaction: any; netGas: bigint; walFrost: bigint; suiTipMist: bigint }> => {
     return chainSem.run(async () => {
       if (rateLimiter) await rateLimiter.acquire();
       const pending = deps.store.listPendingPrepared(deps.runId, {
@@ -457,12 +502,31 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
       enforceAddressBalanceCoinIntents(tx);
       tx.setGasPayment([]);
 
+      // Bind deterministic one-epoch ValidDuring expiration required by Sui for
+      // address-balance gas (`gasPayment = []`) and `FundsWithdrawal` inputs.
+      const priorAttempts = deps.store.getJournalEntries(deps.runId, row.owner, row.blobId, phase, 'prepared');
+      const rebuildTag =
+        priorAttempts.length > 0 ? `${phase}:retry:${priorAttempts.length}:${priorAttempts.at(-1)?.digest ?? ''}` : '';
+      const [suiEpoch, transactionKind] = await Promise.all([
+        deps.chain.getCurrentSuiEpoch(),
+        tx.build({ client: deps.chain.sui, onlyTransactionKind: true }),
+      ]);
+      tx.setExpiration(
+        addressBalanceExpiration(suiEpoch, transactionKind, deps.chain.network.chainId, rebuildTag),
+      );
+
       const bytes = await tx.build({ client: deps.chain.sui });
       const built = Transaction.from(bytes);
       const digest = await built.getDigest();
       const data = built.getData();
       assert.deepEqual(data.gasData.payment ?? [], [], 'Writer must use address-balance gas');
+      assert.equal(
+        data.expiration?.$kind,
+        'ValidDuring',
+        'Address-balance transaction must carry a ValidDuring expiration',
+      );
       const walFrost = extractWalWithdrawalFrost(data, deps.chain.network.walCoinType);
+      const suiTipMist = extractCoinWithdrawal(data, SUI_COIN_TYPE);
 
       const release = await deps.ledger.reserveForTransaction(data);
       let submittedToChain = false;
@@ -478,6 +542,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
             digest,
             sender,
             walFrost: walFrost.toString(),
+            suiTipMist: suiTipMist.toString(),
             bytes: Buffer.from(bytes).toString('base64'),
             expiration: data.expiration,
           },
@@ -488,6 +553,9 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
         const execResult = await deps.chain.executeTransaction(bytes, signed.signature);
         const parsedExec = transactionOf(execResult);
         if (parsedExec.kind === 'failed') {
+          if (shouldInvalidateWalrusOnError(JSON.stringify(parsedExec.status))) {
+            deps.chain.invalidateWalrusClient();
+          }
           deps.store.appendJournal({
             runId: deps.runId,
             owner: row.owner,
@@ -495,7 +563,12 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
             phase,
             state: 'failed_on_chain',
             digest,
-            payload: { digest, sender, status: parsedExec.status },
+            payload: {
+              digest,
+              sender,
+              netGasMist: netGasMist(parsedExec.gasUsed).toString(),
+              status: parsedExec.status,
+            },
           });
           throw new Error(`On-chain ${phase} failed (${digest}): ${JSON.stringify(parsedExec.status)}`);
         }
@@ -503,6 +576,9 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
         const waited = await deps.chain.waitForTransaction(digest);
         const parsedFinal = transactionOf(waited);
         if (parsedFinal.kind === 'failed') {
+          if (shouldInvalidateWalrusOnError(JSON.stringify(parsedFinal.status))) {
+            deps.chain.invalidateWalrusClient();
+          }
           deps.store.appendJournal({
             runId: deps.runId,
             owner: row.owner,
@@ -510,7 +586,12 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
             phase,
             state: 'failed_on_chain',
             digest,
-            payload: { digest, sender, status: parsedFinal.status },
+            payload: {
+              digest,
+              sender,
+              netGasMist: netGasMist(parsedFinal.gasUsed).toString(),
+              status: parsedFinal.status,
+            },
           });
           throw new Error(`Finalized ${phase} failed (${digest}): ${JSON.stringify(parsedFinal.status)}`);
         }
@@ -527,6 +608,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
             digest,
             sender,
             walFrost: walFrost.toString(),
+            suiTipMist: suiTipMist.toString(),
             gasUsed: parsedFinal.tx.effects?.gasUsed,
             netGasMist: gas.toString(),
             effects: parsedFinal.tx.effects,
@@ -534,11 +616,12 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
             events: parsedFinal.tx.events,
           },
         });
-        return { digest, transaction: parsedFinal.tx, netGas: gas, walFrost };
+        return { digest, transaction: parsedFinal.tx, netGas: gas, walFrost, suiTipMist };
       } catch (error) {
+        if (shouldInvalidateWalrusOnError(error)) {
+          deps.chain.invalidateWalrusClient();
+        }
         if (!submittedToChain) {
-          // Signing failed before the transaction left this machine; mark aborted so
-          // future resumes do not deadlock trying to reconcile an unsubmitted tx.
           deps.store.appendJournal({
             runId: deps.runId,
             owner: row.owner,
@@ -556,28 +639,22 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
     });
   };
 
-  const getFinalized = (row: MemoryRecord, phase: string): JournalRecord | undefined => {
-    const entries = deps.store.getJournalEntries(deps.runId, row.owner, row.blobId, phase, 'finalized');
-    assert.ok(entries.length <= 1, `Multiple finalized ${phase} receipts for ${row.owner}/${row.blobId}`);
-    return entries[0];
-  };
-
-  const getFlowStep = (row: MemoryRecord, state: 'encoded' | 'registered' | 'uploaded' | 'certified') => {
-    const entries = deps.store.getJournalEntries(deps.runId, row.owner, row.blobId, 'renew.flow', state);
-    assert.ok(entries.length <= 1, `Multiple ${state} checkpoints for ${row.owner}/${row.blobId}`);
-    return entries[0]?.payload;
-  };
-
   const migrateOne = async (row: MemoryRecord): Promise<void> => {
     const existingReg = getFinalized(row, 'renew.register');
     const existingCert = getFinalized(row, 'renew.certify_transfer');
 
-    // Load ciphertext from local run scratch (written during prepare) or re-fetch with retry.
+    // Load ciphertext from local run scratch; re-fetch if missing or truncated/corrupted on disk.
     const cipherFile = path.join(deps.runDir, 'ciphertext', `${row.seq}.bin`);
-    let bytes: Uint8Array;
+    let bytes: Uint8Array | null = null;
     try {
-      bytes = new Uint8Array(await readFile(cipherFile));
+      const candidate = new Uint8Array(await readFile(cipherFile));
+      if (createHash('sha256').update(candidate).digest('hex') === row.ciphertextSha256) {
+        bytes = candidate;
+      }
     } catch {
+      // Missing local scratch file; will re-download below.
+    }
+    if (!bytes) {
       const fetched = await fetchBlobWithRetry(
         `${deps.chain.network.walrusAggregatorUrl}/v1/blobs/${row.blobId}`,
         deps.retryOptions,
@@ -598,19 +675,22 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
     const bytesSha = createHash('sha256').update(bytes).digest('hex');
     if (bytesSha !== row.ciphertextSha256) {
       throw new SystemicRunError(
-        `Local ciphertext SHA-256 mismatch for ${row.owner}/${row.blobId} (expected ${row.ciphertextSha256}, got ${bytesSha})`,
+        `Ciphertext SHA-256 mismatch for ${row.owner}/${row.blobId} (expected ${row.ciphertextSha256}, got ${bytesSha})`,
       );
     }
 
+    // Single Walrus systemState read per memory when needed.
+    const sysState = !existingReg ? await deps.chain.getSystemState() : null;
+
     // Re-read authoritative on-chain source object & metadata before any payment.
+    let liveSourceEnd = row.sourceEndEpoch;
     let metadata = row.sourceMetadata;
     if (!existingReg) {
       let sourceObject: any;
       try {
         sourceObject = await deps.chain.getObject(row.sourceObjectId);
       } catch (error) {
-        const msg = cleanError(error);
-        if (/not found|deleted/i.test(msg)) {
+        if (isConfirmedNotFoundError(error)) {
           throw new PerMemorySkipError(
             'missing_object',
             `Source object ${row.sourceObjectId} disappeared before registration`,
@@ -618,13 +698,12 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
         }
         throw error;
       }
-      const currentSys = await deps.chain.getSystemState();
-      const sourceEnd = extractBlobEndEpoch(sourceObject);
-      if (currentSys.epoch >= sourceEnd) {
+      liveSourceEnd = extractBlobEndEpoch(sourceObject);
+      if (sysState!.epoch >= liveSourceEnd) {
         throw new PerMemorySkipError(
           'expired',
-          `Source blob ${row.sourceObjectId} expired at epoch ${sourceEnd} (current ${currentSys.epoch})`,
-          { currentEpoch: currentSys.epoch, sourceEndEpoch: sourceEnd },
+          `Source blob ${row.sourceObjectId} expired at epoch ${liveSourceEnd} (current ${sysState!.epoch})`,
+          { currentEpoch: sysState!.epoch, sourceEndEpoch: liveSourceEnd },
         );
       }
       const liveOwner = extractAddressOwner(sourceObject);
@@ -636,7 +715,13 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
       }
       assert.equal(extractBlobId(sourceObject), row.blobId, 'Source object blobId mismatch');
       assert.equal(String(sourceObject.json?.size), String(bytes.length), 'Source object size mismatch');
-      metadata = await deps.chain.fetchBlobMetadata(row.sourceObjectId);
+      const liveMetadata = await deps.chain.fetchBlobMetadata(row.sourceObjectId);
+      if (Object.keys(row.sourceMetadata).length > 0 && Object.keys(liveMetadata).length === 0) {
+        throw new SystemicRunError(
+          `Refusing to wipe non-empty sourceMetadata for ${row.sourceObjectId} with empty dynamic-field read`,
+        );
+      }
+      metadata = liveMetadata;
     }
 
     // 1. Immutable lease plan (journaled before registration).
@@ -661,22 +746,21 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
 
     if (!plan) {
       assert.ok(!existingReg, 'Finalized registration exists without a saved lease plan');
-      const sys = await deps.chain.getSystemState();
-      const requestedEpochs = computeRequestedEpochs(deps.renewalEpochs, row.sourceEndEpoch, sys.epoch);
+      const requestedEpochs = computeRequestedEpochs(deps.renewalEpochs, liveSourceEnd, sysState!.epoch);
       if (requestedEpochs < 1 || requestedEpochs > MAX_WALRUS_EPOCHS) {
         throw new PerMemorySkipError(
           'at_max_horizon',
           `Requested lease (${requestedEpochs} epochs) exceeds Walrus 1..${MAX_WALRUS_EPOCHS} limit`,
-          { currentEpoch: sys.epoch, sourceEndEpoch: row.sourceEndEpoch, requestedEpochs },
+          { currentEpoch: sysState!.epoch, sourceEndEpoch: liveSourceEnd, requestedEpochs },
         );
       }
       plan = {
         inputObjectId: row.sourceObjectId,
-        inputEndEpoch: row.sourceEndEpoch,
-        currentEpoch: sys.epoch,
-        numShards: sys.numShards,
+        inputEndEpoch: liveSourceEnd,
+        currentEpoch: sysState!.epoch,
+        numShards: sysState!.numShards,
         requestedEpochs,
-        targetEndEpoch: sys.epoch + requestedEpochs,
+        targetEndEpoch: sysState!.epoch + requestedEpochs,
       };
       deps.store.appendJournal({
         runId: deps.runId,
@@ -688,7 +772,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
       });
     }
 
-    // 2. Encode metadata + generate durable nonce.
+    // 2. Encode metadata + generate durable nonce (persists exact registered attributes).
     let encoded = getFlowStep(row, 'encoded') as
       | {
           blobId: string;
@@ -697,6 +781,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
           numShards: number;
           unencodedSize: number;
           ciphertextSha256: string;
+          metadata?: Record<string, string>;
         }
       | undefined;
 
@@ -714,6 +799,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
         numShards: plan.numShards,
         unencodedSize: bytes.length,
         ciphertextSha256: row.ciphertextSha256,
+        metadata,
       };
       deps.store.appendJournal({
         runId: deps.runId,
@@ -723,6 +809,8 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
         state: 'encoded',
         payload: encoded,
       });
+    } else if (encoded.metadata) {
+      metadata = encoded.metadata;
     }
 
     const nonce = fromBase64(encoded.nonce);
@@ -757,22 +845,22 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
         });
       }
     } else {
-      const currentSys = await deps.chain.getSystemState();
-      if (currentSys.numShards !== encoded.numShards) {
+      if (sysState!.numShards !== encoded.numShards) {
         throw new SystemicRunError(
-          `Shard parameters changed (${encoded.numShards} -> ${currentSys.numShards}); preserving checkpoint and stopping`,
+          `Shard parameters changed (${encoded.numShards} -> ${sysState!.numShards}); preserving checkpoint and stopping`,
         );
       }
+      const walrus = deps.chain.getWalrusClient();
       const tx = new Transaction();
       tx.add(
-        deps.chain.walrus.sendUploadRelayTip({
+        walrus.sendUploadRelayTip({
           size: bytes.length,
           blobDigest: new Uint8Array(Buffer.from(row.ciphertextSha256, 'hex')),
           nonce,
         }),
       );
       const blob = tx.add(
-        deps.chain.walrus.registerBlob({
+        walrus.registerBlob({
           size: bytes.length,
           epochs: plan.requestedEpochs,
           blobId: encoded.blobId,
@@ -829,86 +917,122 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
         });
       }
     } else {
-      let uploaded = getFlowStep(row, 'uploaded') as
-        | { blobId: string; blobObjectId: string; txDigest: string; certificate: string; nonce: string }
-        | undefined;
-      if (!uploaded) {
-        const relayResp = await deps.chain.walrus.writeBlobToUploadRelay({
-          blobId: encoded.blobId,
-          blob: bytes,
-          nonce,
-          txDigest: registered.txDigest,
-          blobObjectId: registered.blobObjectId,
-          deletable: true,
-          encodingType: 'RS2',
-        });
-        assert.equal(relayResp.blobId, encoded.blobId);
-        const certificate = RelayCertificate.serialize(relayResp.certificate).toBase64();
-        uploaded = {
+      // Before uploading/re-certifying, check if a prior certify+transfer already succeeded on chain.
+      const preCertObj = await deps.chain.getObject(registered.blobObjectId, { retryNotFound: true });
+      const preCertOwner = extractAddressOwner(preCertObj);
+      const isAlreadyTransferredAndCertified =
+        preCertOwner === normalizeSuiAddress(row.owner) &&
+        preCertObj.json?.certified_epoch !== null &&
+        preCertObj.json?.certified_epoch !== undefined;
+
+      if (isAlreadyTransferredAndCertified) {
+        const adoptedDigest = String(preCertObj.previousTransaction ?? 'adopted-on-chain');
+        certified = {
           blobId: encoded.blobId,
           blobObjectId: registered.blobObjectId,
-          txDigest: registered.txDigest,
-          certificate,
-          nonce: encoded.nonce,
+          certifyDigest: adoptedDigest,
         };
         deps.store.appendJournal({
           runId: deps.runId,
           owner: row.owner,
           blobId: row.blobId,
           phase: 'renew.flow',
-          state: 'uploaded',
-          payload: uploaded,
+          state: 'certified',
+          digest: adoptedDigest,
+          payload: { ...certified, adoptedFromChain: true },
         });
+      } else {
+        assert.equal(
+          preCertOwner,
+          normalizeSuiAddress(row.writerAddress),
+          'Registered Blob must still be owned by its assigned writer before certification',
+        );
+        assert.equal(String(preCertObj.json?.size), String(bytes.length));
+        assert.equal(preCertObj.json?.deletable, true);
+        assert.equal(extractBlobId(preCertObj), row.blobId);
+        assert.ok(
+          extractBlobEndEpoch(preCertObj) >= plan.targetEndEpoch &&
+            extractBlobEndEpoch(preCertObj) > plan.inputEndEpoch,
+          'Registered Blob lease does not meet target end epoch',
+        );
+        const preCertMeta = await deps.chain.fetchBlobMetadata(registered.blobObjectId, {
+          retryNotFound: Object.keys(metadata).length > 0,
+        });
+        assert.deepEqual(preCertMeta, metadata, 'Registered metadata mismatch before certification');
+
+        let uploaded = getFlowStep(row, 'uploaded') as
+          | { blobId: string; blobObjectId: string; txDigest: string; certificate: string; nonce: string }
+          | undefined;
+        if (!uploaded) {
+          const relayResp = await withBackoffRetry(
+            `walrus.writeBlobToUploadRelay(${encoded.blobId})`,
+            () =>
+              deps.chain.getWalrusClient().writeBlobToUploadRelay({
+                blobId: encoded!.blobId,
+                blob: bytes!,
+                nonce,
+                txDigest: registered!.txDigest,
+                blobObjectId: registered!.blobObjectId,
+                deletable: true,
+                encodingType: 'RS2',
+              }),
+            {
+              shouldRetry: (error) =>
+                isDefaultRetryableError(error) ||
+                /not found|indexing|transaction.*unknown|tip/i.test(cleanError(error)),
+            },
+          );
+          assert.equal(relayResp.blobId, encoded.blobId);
+          const certificate = RelayCertificate.serialize(relayResp.certificate).toBase64();
+          uploaded = {
+            blobId: encoded.blobId,
+            blobObjectId: registered.blobObjectId,
+            txDigest: registered.txDigest,
+            certificate,
+            nonce: encoded.nonce,
+          };
+          deps.store.appendJournal({
+            runId: deps.runId,
+            owner: row.owner,
+            blobId: row.blobId,
+            phase: 'renew.flow',
+            state: 'uploaded',
+            payload: uploaded,
+          });
+        }
+
+        const tx = deps.chain.getWalrusClient().certifyBlobTransaction({
+          blobId: encoded.blobId,
+          blobObjectId: registered.blobObjectId,
+          certificate: uploaded.certificate,
+          deletable: true,
+        });
+        tx.transferObjects([tx.object(registered.blobObjectId)], normalizeSuiAddress(row.owner));
+        const res = await submitTx(row, 'renew.certify_transfer', tx);
+        certified = {
+          blobId: encoded.blobId,
+          blobObjectId: registered.blobObjectId,
+          certifyDigest: res.digest,
+        };
+        deps.store.appendJournal({
+          runId: deps.runId,
+          owner: row.owner,
+          blobId: row.blobId,
+          phase: 'renew.flow',
+          state: 'certified',
+          digest: res.digest,
+          payload: certified,
+        });
+        certReceipt = getFinalized(row, 'renew.certify_transfer');
       }
-
-      const [preCertObj, preCertMeta] = await Promise.all([
-        deps.chain.getObject(registered.blobObjectId),
-        deps.chain.fetchBlobMetadata(registered.blobObjectId),
-      ]);
-      assert.equal(
-        extractAddressOwner(preCertObj),
-        normalizeSuiAddress(row.writerAddress),
-        'Registered Blob must still be owned by its assigned writer before certification',
-      );
-      assert.equal(String(preCertObj.json?.size), String(bytes.length));
-      assert.equal(preCertObj.json?.deletable, true);
-      assert.equal(extractBlobId(preCertObj), row.blobId);
-      assert.ok(
-        extractBlobEndEpoch(preCertObj) >= plan.targetEndEpoch &&
-          extractBlobEndEpoch(preCertObj) > row.sourceEndEpoch,
-        'Registered Blob lease does not meet target end epoch',
-      );
-      assert.deepEqual(preCertMeta, metadata, 'Registered metadata mismatch before certification');
-
-      const tx = deps.chain.walrus.certifyBlobTransaction({
-        blobId: encoded.blobId,
-        blobObjectId: registered.blobObjectId,
-        certificate: uploaded.certificate,
-        deletable: true,
-      });
-      tx.transferObjects([tx.object(registered.blobObjectId)], normalizeSuiAddress(row.owner));
-      const res = await submitTx(row, 'renew.certify_transfer', tx);
-      certified = {
-        blobId: encoded.blobId,
-        blobObjectId: registered.blobObjectId,
-        certifyDigest: res.digest,
-      };
-      deps.store.appendJournal({
-        runId: deps.runId,
-        owner: row.owner,
-        blobId: row.blobId,
-        phase: 'renew.flow',
-        state: 'certified',
-        digest: res.digest,
-        payload: certified,
-      });
-      certReceipt = getFinalized(row, 'renew.certify_transfer');
     }
 
     // 5. Post-certify on-chain + aggregator readback verification.
     const [newObject, newMetadata, schedule, readback] = await Promise.all([
-      deps.chain.getObject(certified.blobObjectId),
-      deps.chain.fetchBlobMetadata(certified.blobObjectId),
+      deps.chain.getObject(certified.blobObjectId, { retryNotFound: true }),
+      deps.chain.fetchBlobMetadata(certified.blobObjectId, {
+        retryNotFound: Object.keys(metadata).length > 0,
+      }),
       deps.chain.getEpochSchedule(),
       fetchBlobWithRetry(
         `${deps.chain.network.walrusAggregatorUrl}/v1/blobs/${row.blobId}`,
@@ -926,7 +1050,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
       },
       schedule.epoch,
     );
-    assert.ok(newEndEpoch > row.sourceEndEpoch, 'Renewed Blob must have later end_epoch');
+    assert.ok(newEndEpoch > plan.inputEndEpoch, 'Renewed Blob must have later end_epoch');
     assert.ok(newEndEpoch >= plan.targetEndEpoch, 'Renewed Blob must meet immutable lease plan');
     assert.deepEqual(newMetadata, metadata, 'Renewed Blob metadata must match original');
     assert.equal(readback.status, 'ok', 'Renewed Blob must remain readable from aggregator');
@@ -936,8 +1060,8 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
       'Aggregator readback SHA-256 mismatch',
     );
 
-    // 6. Safe live Postgres commit (preserves metadata_synced_at, tolerates concurrent
-    // importance updates and concurrent user deletes).
+    // 6. Safe live Postgres commit (monotonically updates all sibling rows for (owner, blob_id),
+    // preserves metadata_synced_at, tolerates concurrent importance updates and deletes).
     const expiresAt = computeExpiryDate(newEndEpoch, schedule);
     const dbResult = await deps.db.updateRenewedEntries({
       vectorEntryIds: row.vectorEntryIds,
@@ -949,6 +1073,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
 
     const regGasMist = String(regReceipt?.payload?.netGasMist ?? '0');
     const certGasMist = String(certReceipt?.payload?.netGasMist ?? '0');
+    const suiTipMist = String(regReceipt?.payload?.suiTipMist ?? '0');
     const walFrost = String(regReceipt?.payload?.walFrost ?? '0');
 
     deps.store.appendJournal({
@@ -960,7 +1085,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
       payload: {
         oldObjectId: row.sourceObjectId,
         newObjectId: certified.blobObjectId,
-        oldEndEpoch: row.sourceEndEpoch,
+        oldEndEpoch: plan.inputEndEpoch,
         newEndEpoch,
         expiresAt: expiresAt.toISOString(),
         updatedVectorEntryIds: dbResult.updatedIds,
@@ -978,6 +1103,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
       certifyDigest: certified.certifyDigest,
       registerGasMist: regGasMist,
       certifyGasMist: certGasMist,
+      suiTipMist,
       walCostFrost: walFrost,
     });
 
@@ -986,7 +1112,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
       blobId: row.blobId,
       oldObjectId: row.sourceObjectId,
       newObjectId: certified.blobObjectId,
-      oldEndEpoch: row.sourceEndEpoch,
+      oldEndEpoch: plan.inputEndEpoch,
       newEndEpoch,
       updatedVectorEntries: dbResult.updatedIds.length,
       concurrentDeletes: dbResult.missingIds.length,
@@ -1005,9 +1131,20 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
           migratedNow += 1;
         } catch (error) {
           const msg = cleanError(error);
-          const hasPaid = Boolean(getFinalized(row, 'renew.register'));
+          const paidOrAmbiguous = hasRegisterPaidOrAmbiguous(row);
+          const hasOpenPrepared =
+            deps.store.listPendingPrepared(deps.runId, {
+              owner: row.owner,
+              blobId: row.blobId,
+              phase: 'renew.register',
+            }).length > 0 ||
+            deps.store.listPendingPrepared(deps.runId, {
+              owner: row.owner,
+              blobId: row.blobId,
+              phase: 'renew.certify_transfer',
+            }).length > 0;
 
-          if (error instanceof PerMemorySkipError && !hasPaid) {
+          if (error instanceof PerMemorySkipError && !paidOrAmbiguous) {
             deps.store.markMemorySkipped(
               deps.runId,
               row.owner,
@@ -1027,10 +1164,10 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
             continue;
           }
 
-          if (isSystemicError(error)) {
+          if (hasOpenPrepared || isSystemicError(error)) {
             stopped = true;
             systemicError ??= error;
-            if (hasPaid) {
+            if (paidOrAmbiguous) {
               deps.store.markMemoryFailedAfterPayment(deps.runId, row.owner, row.blobId, msg);
               failedAfterPaymentNow += 1;
             } else {
@@ -1039,42 +1176,37 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
             deps.onMetric?.('systemic_stop', {
               owner: row.owner,
               blobId: row.blobId,
-              hasPaid,
+              paidOrAmbiguous,
+              hasOpenPrepared,
               error: msg,
             });
             break;
           }
 
-          if (!hasPaid) {
-            // Lasting per-memory pre-payment failure (e.g. corrupt source object):
-            // skip this memory so healthy memories complete.
-            deps.store.markMemorySkipped(
-              deps.runId,
-              row.owner,
-              row.blobId,
-              'pre_payment_error',
-              msg,
-              row.vectorEntryIds,
-              { error: msg },
-            );
-            skippedNow += 1;
-            deps.onMetric?.('memory_skipped', {
+          if (!paidOrAmbiguous) {
+            // Unexpected pre-payment failure (not an explicit PerMemorySkipError):
+            // stop cleanly instead of permanently skipping a healthy memory.
+            stopped = true;
+            systemicError ??= error;
+            deps.store.recordMemoryError(deps.runId, row.owner, row.blobId, msg);
+            deps.onMetric?.('systemic_stop', {
               owner: row.owner,
               blobId: row.blobId,
-              reason: 'pre_payment_error',
+              paidOrAmbiguous: false,
               error: msg,
             });
-          } else {
-            // Post-payment failure: preserve paid checkpoint as failed_after_payment
-            // so resume finishes it without double-spending, while healthy memories continue.
-            deps.store.markMemoryFailedAfterPayment(deps.runId, row.owner, row.blobId, msg);
-            failedAfterPaymentNow += 1;
-            deps.onMetric?.('memory_failed_after_payment', {
-              owner: row.owner,
-              blobId: row.blobId,
-              error: msg,
-            });
+            break;
           }
+
+          // Post-payment non-systemic failure: preserve paid checkpoint as failed_after_payment
+          // so resume finishes it without double-spending while healthy memories continue.
+          deps.store.markMemoryFailedAfterPayment(deps.runId, row.owner, row.blobId, msg);
+          failedAfterPaymentNow += 1;
+          deps.onMetric?.('memory_failed_after_payment', {
+            owner: row.owner,
+            blobId: row.blobId,
+            error: msg,
+          });
         }
       }
     }),

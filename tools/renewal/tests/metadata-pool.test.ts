@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { SuiGrpcClient } from '@mysten/sui/grpc';
 import { WalrusClient } from '@mysten/walrus';
 import { MetadataWorkerPool } from '../src/metadata.js';
 
-describe('MetadataWorkerPool (real WASM)', () => {
+describe('MetadataWorkerPool (real WASM and lifecycle)', () => {
   it('computes RS2 metadata matching WalrusClient.computeBlobMetadata across worker threads', async () => {
     const bytes = new Uint8Array(Buffer.from('hello-memwal-renewal-wasm-test-payload'));
     const numShards = 1000;
@@ -31,6 +35,55 @@ describe('MetadataWorkerPool (real WASM)', () => {
       );
     } finally {
       await pool.close();
+    }
+  });
+
+  it('rejects in-flight and queued tasks cleanly on worker crash or close() without hanging', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-worker-'));
+    try {
+      const slowWorkerPath = path.join(dir, 'slow-worker.mjs');
+      await writeFile(
+        slowWorkerPath,
+        `import { parentPort } from 'node:worker_threads';
+         parentPort.postMessage({ type: 'ready' });
+         parentPort.on('message', () => { /* intentionally hang until terminated */ });`,
+      );
+      const pool1 = new MetadataWorkerPool(1, { workerUrl: pathToFileURL(slowWorkerPath) });
+      const inFlightCheck = assert.rejects(
+        pool1.compute({ bytes: new Uint8Array([1, 2, 3]), numShards: 1000, expectedBlobId: 'any' }),
+        /MetadataWorkerPool closed/,
+      );
+      const queuedCheck = assert.rejects(
+        pool1.compute({ bytes: new Uint8Array([4, 5, 6]), numShards: 1000, expectedBlobId: 'any' }),
+        /MetadataWorkerPool closed/,
+      );
+      await new Promise((r) => setTimeout(r, 50));
+      await pool1.close();
+      await Promise.all([inFlightCheck, queuedCheck]);
+
+      const crashWorkerPath = path.join(dir, 'crash-worker.mjs');
+      await writeFile(
+        crashWorkerPath,
+        `import { parentPort } from 'node:worker_threads';
+         parentPort.postMessage({ type: 'ready' });
+         parentPort.on('message', () => { process.exit(2); });`,
+      );
+      const pool2 = new MetadataWorkerPool(1, {
+        workerUrl: pathToFileURL(crashWorkerPath),
+        maxRestarts: 0,
+      });
+      const c1Check = assert.rejects(
+        pool2.compute({ bytes: new Uint8Array([1]), numShards: 1000, expectedBlobId: 'a' }),
+        /exited/,
+      );
+      const c2Check = assert.rejects(
+        pool2.compute({ bytes: new Uint8Array([2]), numShards: 1000, expectedBlobId: 'b' }),
+        /exited/,
+      );
+      await Promise.all([c1Check, c2Check]);
+      await pool2.close();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

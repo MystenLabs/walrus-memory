@@ -1,7 +1,6 @@
-import { createHash } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { readFile } from 'node:fs/promises';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
 import type { ChainClient, SidecarLease } from './chain.js';
 import type { RenewalDb, VectorCandidateRow } from './db.js';
@@ -14,18 +13,15 @@ import type { WriterSpec } from './writers.js';
 export type SkipReason =
   | 'opted_out'
   | 'delete_blobs_tracking'
-  | 'no_account'
   | 'missing_object'
   | 'expired'
   | 'already_renewed'
   | 'at_max_horizon'
-  | 'lease_desync'
   | 'unavailable';
 
 export interface EligibleBlobCandidate {
   owner: string;
   blobId: string;
-  accountId: string;
   namespace: string;
   vectorEntryIds: string[];
   sourceObjectId: string;
@@ -129,8 +125,9 @@ export function computeRequestedEpochs(
 /**
  * Shared read-only cohort scanner used by BOTH `plan` and `prepare`.
  * Uses keyset pagination (`v.id > afterId`), deduplicates by `(owner, blob_id)`,
- * probes `delete_blobs_tracking`, applies opt-out filtering, queries the sidecar
- * with max(storageEndEpoch) reduction, and enforces `--max-end-epoch` + cross-run dedup.
+ * bounds `delete_blobs_tracking` queries to the current batch, applies opt-out filtering,
+ * queries the sidecar with max(storageEndEpoch) reduction, trusts authoritative on-chain
+ * `chainEnd`, and enforces `--max-end-epoch` + cross-run dedup.
  */
 export async function scanEligibleCohort(params: {
   db: RenewalDb;
@@ -145,8 +142,8 @@ export async function scanEligibleCohort(params: {
   optOutOwners: ReadonlySet<string>;
   existingCount?: number;
   pageSize?: number;
+  signal?: AbortSignal;
 }): Promise<CohortScanResult> {
-  const deleteSet = await params.db.loadDeleteTrackingSet();
   const systemState = await params.chain.getSystemState();
   let currentEpoch = systemState.epoch;
 
@@ -159,7 +156,7 @@ export async function scanEligibleCohort(params: {
   let scannedRows = 0;
   let afterId: string | null = null;
 
-  while (eligibleByKey.size < remainingNeeded) {
+  while (eligibleByKey.size < remainingNeeded && !params.signal?.aborted) {
     const batch = await params.db.fetchCandidateBatch({
       afterId,
       limit: pageSize,
@@ -169,6 +166,10 @@ export async function scanEligibleCohort(params: {
     afterId = batch[batch.length - 1].id;
     scannedRows += batch.length;
 
+    const deleteSet = await params.db.fetchDeleteTrackedKeys(
+      batch.map((r) => ({ owner: r.owner, blobId: r.blob_id })),
+    );
+
     const toQueryByOwner = new Map<string, Set<string>>();
     const preFiltered: VectorCandidateRow[] = [];
 
@@ -176,12 +177,11 @@ export async function scanEligibleCohort(params: {
       const normOwner = normalizeOwnerKey(row.owner);
       const obKey = ownerBlobKey(normOwner, row.blob_id);
 
-      // If resuming this run and vector_entry_id is already recorded, skip silently.
+      // Skip vector_entry_ids already seeded OR already skipped in this run.
       if (params.store && params.runId && params.store.hasVectorEntryInRun(params.runId, row.id)) {
         continue;
       }
 
-      // If this (owner, blob_id) is already accepted in this scan, attach vectorEntryId to it.
       const existingCandidate = eligibleByKey.get(obKey);
       if (existingCandidate) {
         if (!existingCandidate.vectorEntryIds.includes(row.id)) {
@@ -212,19 +212,6 @@ export async function scanEligibleCohort(params: {
         continue;
       }
 
-      if (!row.account_id) {
-        skips.push({
-          vectorEntryId: row.id,
-          owner: normOwner,
-          blobId: row.blob_id,
-          reason: 'no_account',
-          detail: {},
-        });
-        continue;
-      }
-
-      // Cross-run dedup: if a previous completed run in local SQLite already renewed
-      // this (owner, blob_id) past maxEndEpoch (or at least currentEpoch + renewalEpochs).
       if (params.store) {
         const priorEnd = params.store.priorRenewedEndEpoch(
           params.chain.network.network,
@@ -255,6 +242,7 @@ export async function scanEligibleCohort(params: {
 
     const leaseByOwnerBlob = new Map<string, SidecarLease>();
     for (const [owner, blobIds] of toQueryByOwner) {
+      if (params.signal?.aborted) break;
       const response = await params.chain.querySidecarLeases({
         sidecarBaseUrl: params.sidecarBaseUrl,
         sidecarAuthToken: params.sidecarAuthToken,
@@ -268,6 +256,8 @@ export async function scanEligibleCohort(params: {
         leaseByOwnerBlob.set(ownerBlobKey(owner, blobId), lease);
       }
     }
+
+    if (params.signal?.aborted) break;
 
     for (const row of preFiltered) {
       const normOwner = normalizeOwnerKey(row.owner);
@@ -295,6 +285,7 @@ export async function scanEligibleCohort(params: {
         continue;
       }
 
+      // Authoritative on-chain storage end epoch (DB end_epoch may lag behind chain).
       const chainEnd = lease.storageEndEpoch;
       if (currentEpoch >= chainEnd) {
         skips.push({
@@ -318,17 +309,6 @@ export async function scanEligibleCohort(params: {
         continue;
       }
 
-      if (row.end_epoch !== null && Number(row.end_epoch) !== chainEnd) {
-        skips.push({
-          vectorEntryId: row.id,
-          owner: normOwner,
-          blobId: row.blob_id,
-          reason: 'lease_desync',
-          detail: { vectorEndEpoch: row.end_epoch, chainEndEpoch: chainEnd },
-        });
-        continue;
-      }
-
       const requestedEpochs = computeRequestedEpochs(params.renewalEpochs, chainEnd, currentEpoch);
       if (requestedEpochs > MAX_WALRUS_EPOCHS) {
         skips.push({
@@ -344,7 +324,6 @@ export async function scanEligibleCohort(params: {
       eligibleByKey.set(obKey, {
         owner: normOwner,
         blobId: row.blob_id,
-        accountId: row.account_id!,
         namespace: row.namespace,
         vectorEntryIds: [row.id],
         sourceObjectId: lease.objectId,
@@ -368,7 +347,7 @@ export async function scanEligibleCohort(params: {
 /**
  * Read-only live plan: reads the actual cohort, prices every eligible unique blob
  * against current Walrus system state (`walrus.storageCost`), and estimates ETA
- * from the resolved writer set.
+ * from the resolved writer set. Never mutates Postgres or SQLite.
  */
 export async function buildLivePlan(params: {
   db: RenewalDb;
@@ -426,7 +405,6 @@ export async function buildLivePlan(params: {
   const avgBytes = eligibleUniqueBlobs > 0 ? Math.round(totalBytes / eligibleUniqueBlobs) : 0;
   const totalSuiMist = DEFAULT_SUI_MIST_PER_RENEW * BigInt(eligibleUniqueBlobs);
 
-  // Conservative throughput heuristic bounded by both chainConcurrency and writer count.
   const effectiveParallelism = Math.max(1, Math.min(params.chainConcurrency, params.writers.length * 2));
   const itemsPerMinute = effectiveParallelism * 12;
   const estimatedMinutes =
@@ -458,9 +436,15 @@ export async function buildLivePlan(params: {
   };
 }
 
+async function atomicWriteFile(filePath: string, bytes: Uint8Array): Promise<void> {
+  const tmpPath = `${filePath}.${randomUUID()}.tmp`;
+  await writeFile(tmpPath, bytes, { mode: 0o600 });
+  await rename(tmpPath, filePath);
+}
+
 /**
  * Resume-safe cohort preparation: seeds up to `limit` unique `(owner, blob_id)`
- * items into local SQLite and downloads ciphertext with retry/backoff.
+ * items into local SQLite and atomically writes ciphertext with retry/backoff.
  */
 export async function prepareLiveCohort(params: {
   db: RenewalDb;
@@ -476,6 +460,7 @@ export async function prepareLiveCohort(params: {
   optOutOwners: ReadonlySet<string>;
   writers: WriterSpec[];
   retryOptions?: RetryOptions;
+  signal?: AbortSignal;
   onMetric?: (event: string, data: Record<string, unknown>) => void;
 }): Promise<{
   totalSeeded: number;
@@ -518,6 +503,7 @@ export async function prepareLiveCohort(params: {
     maxEndEpoch: params.maxEndEpoch,
     optOutOwners: params.optOutOwners,
     existingCount,
+    signal: params.signal,
   });
 
   for (const skip of scan.skips) {
@@ -535,6 +521,8 @@ export async function prepareLiveCohort(params: {
   let newlySeeded = 0;
 
   for (const candidate of scan.eligible) {
+    if (params.signal?.aborted) break;
+
     const fetched = await fetchBlobWithRetry(
       `${aggregator}/v1/blobs/${candidate.blobId}`,
       params.retryOptions,
@@ -559,13 +547,15 @@ export async function prepareLiveCohort(params: {
     const seq = nextSeq;
     const writer = params.writers[seq % params.writers.length];
 
+    // Write ciphertext atomically BEFORE recording the seeded row in SQLite.
+    await atomicWriteFile(path.join(cipherDir, `${seq}.bin`), bytes);
+
     const inserted = params.store.seedMemory({
       runId: params.runId,
       seq,
       owner: candidate.owner,
       blobId: candidate.blobId,
       vectorEntryIds: candidate.vectorEntryIds,
-      accountId: candidate.accountId,
       namespace: candidate.namespace,
       sourceObjectId: candidate.sourceObjectId,
       sourceEndEpoch: candidate.sourceEndEpoch,
@@ -576,7 +566,6 @@ export async function prepareLiveCohort(params: {
     });
 
     if (inserted) {
-      await writeFile(path.join(cipherDir, `${seq}.bin`), bytes, { mode: 0o600 });
       nextSeq += 1;
       newlySeeded += 1;
     }
