@@ -2059,6 +2059,212 @@ pub async fn mcp_rate_limit_middleware(
 }
 
 // ============================================================
+// Signed REST API — pre-authentication admission rate limiting
+// ============================================================
+
+fn signed_preauth_ip_rate_keys(ip: std::net::IpAddr) -> (String, String) {
+    let ip = McpRateLimitConfig::normalize_ip(ip);
+    (
+        format!("rate:signed:preauth:ip:min:{ip}"),
+        format!("rate:signed:preauth:ip:hr:{ip}"),
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SignedPreauthDenial {
+    IpBurst,
+    IpSustained,
+}
+
+/// Pre-authentication source-IP admission windows for signed REST
+/// routes (`/api/*` and signed `/v1/owners/*`).
+///
+/// Only per-IP sliding windows (`rate:signed:preauth:ip:min:{ip}`,
+/// `rate:signed:preauth:ip:hr:{ip}`) are evaluated here. Global upstream Sui
+/// RPC concurrency is bounded separately by `DelegateVerifyCache`'s
+/// `rpc_semaphore`, avoiding a shared global pre-auth window where a few noisy
+/// external IPs could lock out legitimate traffic across SDK keys, Console,
+/// and MCP.
+///
+/// If `ip_min` admits and `ip_hr` denies (or errors), `ip_min` is rolled back
+/// so sustained rejections past the hourly cap do not accumulate in the minute
+/// window.
+pub(crate) async fn check_signed_preauth_windows<C>(
+    redis: &mut C,
+    config: &McpRateLimitConfig,
+    ip: Option<std::net::IpAddr>,
+) -> Result<Option<SignedPreauthDenial>, redis::RedisError>
+where
+    C: redis::aio::ConnectionLike,
+{
+    let Some(ip) = ip else {
+        return Ok(None);
+    };
+
+    let now = chrono::Utc::now().timestamp_millis() as f64;
+    let min_start = now - 60_000.0;
+    let hr_start = now - 3_600_000.0;
+    let (ip_min, ip_hr) = signed_preauth_ip_rate_keys(ip);
+    let request_id = Uuid::new_v4().to_string();
+
+    match check_and_record_window_with_id(
+        redis,
+        &ip_min,
+        min_start,
+        now,
+        config.per_minute,
+        1,
+        120,
+        &request_id,
+    )
+    .await?
+    {
+        WindowCheckResult::Denied => return Ok(Some(SignedPreauthDenial::IpBurst)),
+        WindowCheckResult::Allowed => {}
+    }
+
+    match check_and_record_window_with_id(
+        redis,
+        &ip_hr,
+        hr_start,
+        now + 0.1,
+        config.per_hour,
+        1,
+        3700,
+        &request_id,
+    )
+    .await
+    {
+        Ok(WindowCheckResult::Denied) => {
+            if let Err(e) = rollback_window_entries(redis, &ip_min, &request_id, 1).await {
+                tracing::warn!(
+                    "signed preauth [sustained] rollback of minute entry failed: {}",
+                    e
+                );
+            }
+            Ok(Some(SignedPreauthDenial::IpSustained))
+        }
+        Err(e) => {
+            let _ = rollback_window_entries(redis, &ip_min, &request_id, 1).await;
+            Err(e)
+        }
+        Ok(WindowCheckResult::Allowed) => Ok(None),
+    }
+}
+
+fn signed_preauth_denial_response(
+    config: &McpRateLimitConfig,
+    denial: SignedPreauthDenial,
+) -> Response {
+    match denial {
+        SignedPreauthDenial::IpBurst => {
+            rate_limit_response("signed_preauth_ip_burst", config.per_minute, "min", 60)
+        }
+        SignedPreauthDenial::IpSustained => {
+            rate_limit_response("signed_preauth_ip_sustained", config.per_hour, "hour", 300)
+        }
+    }
+}
+
+fn is_valid_read_api_owner_bearer(headers: &axum::http::HeaderMap, secret: &[u8]) -> bool {
+    if secret.is_empty() {
+        return false;
+    }
+    let Some(token) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    let Ok(claims) =
+        crate::owner_token_auth::verify_token(secret, token, chrono::Utc::now().timestamp())
+    else {
+        return false;
+    };
+    claims
+        .permissions
+        .iter()
+        .any(|p| p == crate::owner_token_auth::PERMISSION_MEMORIES_READ)
+}
+
+async fn signed_preauth_rate_limit_inner(
+    state: Arc<AppState>,
+    request: Request,
+    next: Next,
+    allow_owner_bearer: bool,
+) -> Response {
+    if state.config.rate_limit.bench_bypass_enabled {
+        return next.run(request).await;
+    }
+
+    if allow_owner_bearer
+        && is_valid_read_api_owner_bearer(
+            request.headers(),
+            state.config.owner_token_secret.as_bytes(),
+        )
+    {
+        return next.run(request).await;
+    }
+
+    let direct_peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| McpRateLimitConfig::normalize_ip(ci.0.ip()));
+    let ip =
+        McpRateLimitConfig::normalize_ip(rate_limit_peer_addr(&request, &state.config.client_ip));
+    let is_internal_loopback = direct_peer.is_some_and(|p| p.is_loopback()) && ip.is_loopback();
+    let ip_window = if is_internal_loopback { None } else { Some(ip) };
+    let config = &state.config.mcp_rate_limit;
+    let mut redis = state.redis.clone();
+
+    match check_signed_preauth_windows(&mut redis, config, ip_window).await {
+        Ok(None) => next.run(request).await,
+        Ok(Some(denial)) => {
+            tracing::warn!("signed preauth rate limit [{:?}]: ip={} denied", denial, ip);
+            signed_preauth_denial_response(config, denial)
+        }
+        Err(e) => {
+            tracing::error!("signed preauth rate limit: Redis error: {}", e);
+            rate_limiter_unavailable_response()
+        }
+    }
+}
+
+/// Outermost pre-authentication rate limiter for `protected_routes` (`/api/*`).
+///
+/// Runs outside `auth::verify_signature` so source-IP floods of unregistered
+/// delegate keys are rejected with `429` before body buffering, Ed25519
+/// signature verification, Redis nonce writes, or Sui RPC lookups. Does not
+/// exempt `Authorization: Bearer` tokens because `verify_signature` ignores
+/// bearer auth. Fails closed with `503` on Redis error.
+pub async fn signed_preauth_rate_limit_middleware(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    signed_preauth_rate_limit_inner(state, request, next, false).await
+}
+
+/// Outermost pre-authentication rate limiter for `read_api_routes`
+/// (`/v1/owners/*`).
+///
+/// Runs outside `auth::verify_read_api_auth` so signed-request source-IP
+/// floods are bounded before authentication. Verified Console owner-scoped
+/// `Authorization: Bearer` tokens with `memories.read` bypass this per-IP
+/// admission cap because Console calls from a small set of shared server IPs
+/// and is authenticated locally via HMAC before `verify_read_api_auth`
+/// validates account active status against Postgres/cache/Sui. Fails closed
+/// with `503` on Redis error.
+pub async fn read_api_preauth_rate_limit_middleware(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    signed_preauth_rate_limit_inner(state, request, next, true).await
+}
+
+// ============================================================
 // Owner Token — issuance rate limiting
 // ============================================================
 
@@ -2763,10 +2969,9 @@ mod tests {
             0
         );
         // Cooldown bucket (limit 1) must deny a back-to-back resend.
-        let cooldown_retry =
-            check_verification_send_limits(&redis, &limits, &owner, &address_hash)
-                .await
-                .unwrap();
+        let cooldown_retry = check_verification_send_limits(&redis, &limits, &owner, &address_hash)
+            .await
+            .unwrap();
         assert!(
             cooldown_retry > 0,
             "resend cooldown must deny the second send"
@@ -3549,6 +3754,19 @@ mod tests {
                     })
                     .collect();
                 Box::pin(async move {
+                    if args.first().map(String::as_str) == Some("ZREM") {
+                        let key = &args[1];
+                        let to_remove: std::collections::HashSet<&str> =
+                            args[2..].iter().map(String::as_str).collect();
+                        let mut guard = sets.lock().unwrap();
+                        if let Some(entries) = guard.get_mut(key) {
+                            let before_len = entries.len();
+                            entries.retain(|(_, member)| !to_remove.contains(member.as_str()));
+                            let removed = (before_len - entries.len()) as i64;
+                            return Ok(redis::Value::Int(removed));
+                        }
+                        return Ok(redis::Value::Int(0));
+                    }
                     // EVAL/EVALSHA <script_or_sha> 1 <key> <window_start> <now> <limit> <weight> <ttl> <request_id>
                     assert!(matches!(
                         args.first().map(String::as_str),
@@ -3668,6 +3886,95 @@ mod tests {
             preauth_global_denied,
             30 - config.global_per_minute as usize
         );
+
+        // 3. Signed REST pre-auth admission (`check_signed_preauth_windows`):
+        //    - An abusive IP sending unregistered delegate probes is capped at `per_minute`.
+        //    - A legitimate caller on a different IP retains its full per-IP budget.
+        let mut redis_signed = SlidingWindowMockRedis::default();
+        let signed_cfg = McpRateLimitConfig {
+            per_minute: 4,
+            per_hour: 40,
+            tenant_per_minute: 4,
+            tenant_per_hour: 40,
+            global_per_minute: 10,
+            global_per_hour: 100,
+        };
+        let attacker_ip: std::net::IpAddr = "203.0.113.99".parse().unwrap();
+        let legit_ip: std::net::IpAddr = "198.51.100.7".parse().unwrap();
+        let mut attacker_admitted = 0;
+        let mut attacker_denied = 0;
+        for _ in 0..15 {
+            match check_signed_preauth_windows(&mut redis_signed, &signed_cfg, Some(attacker_ip))
+                .await
+                .unwrap()
+            {
+                None => attacker_admitted += 1,
+                Some(SignedPreauthDenial::IpBurst) => attacker_denied += 1,
+                Some(other) => panic!("unexpected denial for attacker IP: {other:?}"),
+            }
+        }
+        assert_eq!(attacker_admitted, 4);
+        assert_eq!(attacker_denied, 11);
+
+        for _ in 0..4 {
+            assert_eq!(
+                check_signed_preauth_windows(&mut redis_signed, &signed_cfg, Some(legit_ip))
+                    .await
+                    .unwrap(),
+                None,
+                "legitimate caller on separate IP must retain pre-auth admission capacity"
+            );
+        }
+
+        // 4. Sustained hourly denial rolls back the just-recorded minute entry via ZREM
+        //    so hourly rejections do not pollute the minute window.
+        let mut redis_sustained = SlidingWindowMockRedis::default();
+        let sustained_cfg = McpRateLimitConfig {
+            per_minute: 5,
+            per_hour: 2,
+            ..signed_cfg
+        };
+        let sustained_ip: std::net::IpAddr = "198.51.100.42".parse().unwrap();
+        assert_eq!(
+            check_signed_preauth_windows(&mut redis_sustained, &sustained_cfg, Some(sustained_ip))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            check_signed_preauth_windows(&mut redis_sustained, &sustained_cfg, Some(sustained_ip))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            check_signed_preauth_windows(&mut redis_sustained, &sustained_cfg, Some(sustained_ip))
+                .await
+                .unwrap(),
+            Some(SignedPreauthDenial::IpSustained)
+        );
+        let (min_key, hr_key) = signed_preauth_ip_rate_keys(sustained_ip);
+        {
+            let sets = redis_sustained.sets.lock().unwrap();
+            assert_eq!(
+                sets.get(&min_key).map(Vec::len),
+                Some(2),
+                "sustained denial must roll back its minute-window entry via ZREM"
+            );
+            assert_eq!(sets.get(&hr_key).map(Vec::len), Some(2));
+        }
+
+        // 5. Internal loopback callers (`ip: None`) skip external source-IP windows.
+        let mut loopback_redis = SlidingWindowMockRedis::default();
+        for _ in 0..15 {
+            assert_eq!(
+                check_signed_preauth_windows(&mut loopback_redis, &signed_cfg, None)
+                    .await
+                    .unwrap(),
+                None,
+                "loopback caller without source IP must be admitted immediately"
+            );
+        }
     }
 
     #[tokio::test]

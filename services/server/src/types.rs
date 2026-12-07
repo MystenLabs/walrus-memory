@@ -1652,10 +1652,14 @@ impl AccountsRateLimitConfig {
 
 /// Rate limits for `/api/mcp`, `/api/mcp/sse`, and `/api/mcp/messages`.
 ///
-/// Redis keys are `rate:mcp:*`, not `rate:accounts:*`. The accounts-exists
-/// route is an anonymous address oracle and stays on its own small budget.
-/// Every client IP shares this one ceiling. There is no venue allowlist.
-/// Bearer tokens are not exempt.
+/// The per-IP `per_minute` and `per_hour` ceilings are also reused by signed
+/// REST pre-authentication admission (`rate:signed:preauth:ip:*` on `/api/*`
+/// and signed `/v1/owners/*`).
+///
+/// Redis keys for MCP are `rate:mcp:*`, not `rate:accounts:*`. The
+/// accounts-exists route is an anonymous address oracle and stays on its own
+/// small budget. Every client IP shares this one ceiling. There is no venue
+/// allowlist. Bearer tokens are not exempt on MCP routes.
 ///
 /// The deployment-wide caps must stay above the per-IP caps. If they were
 /// equal, one IP could spend the whole deployment's budget and every other
