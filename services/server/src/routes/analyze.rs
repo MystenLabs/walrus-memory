@@ -156,9 +156,15 @@ type PreparedFact = (String, f32, Vec<f32>, Vec<u8>);
 pub async fn analyze(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthInfo>,
+    charge: Option<Extension<rate_limit::DelegateKeyRateLimitCharge>>,
     Json(body): Json<AnalyzeRequest>,
 ) -> Result<(StatusCode, Json<AnalyzeAcceptedResponse>), AppError> {
-    reject_if_writes_paused(state.config.writes_paused)?;
+    let mut base_charge = charge.map(|Extension(c)| c);
+    let mut additional_charge: Option<rate_limit::DelegateKeyRateLimitCharge> = None;
+    let mut next_unenqueued_idx: usize = 0;
+
+    let result: Result<(StatusCode, Json<AnalyzeAcceptedResponse>), AppError> = async {
+        reject_if_writes_paused(state.config.writes_paused)?;
     if text_is_blank(&body.text) {
         return Err(AppError::BadRequest("Text cannot be empty".into()));
     }
@@ -454,8 +460,13 @@ pub async fn analyze(
         ));
     }
 
-    rate_limit::charge_explicit_weight(&state, &auth, reserved_additional_weight, "/api/analyze")
-        .await?;
+    additional_charge = rate_limit::charge_explicit_weight(
+        &state,
+        &auth,
+        reserved_additional_weight,
+        "/api/analyze",
+    )
+    .await?;
 
     // ── Benchmark-mode bypass: synchronous ingestion ──────────────────────
     //
@@ -738,6 +749,8 @@ pub async fn analyze(
                     );
                     let rewrite = match reuse {
                         AnalyzeJobReuse::Collapse => {
+                            next_unenqueued_idx = idx + 1;
+                            base_charge = None;
                             accepted_facts.push(AnalyzeAcceptedFact {
                                 text: fact_text,
                                 id: existing_id.clone(),
@@ -758,6 +771,8 @@ pub async fn analyze(
                                 .await
                             {
                                 Ok(true) => {
+                                    next_unenqueued_idx = idx + 1;
+                                    base_charge = None;
                                     accepted_facts.push(AnalyzeAcceptedFact {
                                         text: fact_text,
                                         id: existing_id.clone(),
@@ -835,6 +850,8 @@ pub async fn analyze(
                             .await;
                             match winner {
                                 Ok(Some(winner_id)) => {
+                                    next_unenqueued_idx = idx + 1;
+                                    base_charge = None;
                                     accepted_facts.push(AnalyzeAcceptedFact {
                                         text: fact_text,
                                         id: winner_id.clone(),
@@ -895,6 +912,8 @@ pub async fn analyze(
                         // unpaid failure, must not be overwritten with new
                         // ciphertext.
                         if reset.rows_affected() == 0 {
+                            next_unenqueued_idx = idx + 1;
+                            base_charge = None;
                             accepted_facts.push(AnalyzeAcceptedFact {
                                 text: fact_text,
                                 id: existing_id.clone(),
@@ -928,6 +947,9 @@ pub async fn analyze(
             return Err(AppError::Internal("No Sui keys configured".into()));
         };
         let encrypted_b64 = base64::engine::general_purpose::STANDARD.encode(&encrypted);
+        let fact_rate_limit_charge = additional_charge
+            .as_ref()
+            .and_then(|c| c.slice(idx as i64, 1));
 
         if let Err(e) = enqueue_wallet_job(
             &state,
@@ -944,6 +966,7 @@ pub async fn analyze(
                 remember_job_id: Some(upload_job_id.clone()),
                 prepare_claim_token: None,
                 epochs: state.config.walrus_storage_epochs,
+                rate_limit_charge: fact_rate_limit_charge,
             },
         )
         .await
@@ -973,7 +996,9 @@ pub async fn analyze(
             )));
         }
 
-        // Queued: jobs.rs owns this reservation from here on.
+        // Queued: jobs.rs owns this reservation and per-fact rate-limit slice from here on.
+        next_unenqueued_idx = idx + 1;
+        base_charge = None;
 
         tracing::info!(
             job_id = %upload_job_id,
@@ -1007,6 +1032,24 @@ pub async fn analyze(
             owner: owner.clone(),
         }),
     ))
+    }
+    .await;
+
+    if let Err(ref err) = result {
+        if super::remember::is_refundable_preparation_error(err) {
+            if let Some(ref charge) = base_charge {
+                rate_limit::refund_delegate_key_rate_limit(&state, charge).await;
+            }
+            if let Some(ref extra) = additional_charge {
+                let remaining = extra.weight.saturating_sub(next_unenqueued_idx as i64);
+                if let Some(unqueued_slice) = extra.slice(next_unenqueued_idx as i64, remaining) {
+                    rate_limit::refund_delegate_key_rate_limit(&state, &unqueued_slice).await;
+                }
+            }
+        }
+    }
+
+    result
 }
 
 #[cfg(test)]

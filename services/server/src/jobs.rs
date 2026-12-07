@@ -23,6 +23,7 @@ use crate::alerts::{
     WalrusGasPoolExhaustedAlert, WalrusObjectLockedAlert, WalrusPackageUpgradeDetectedAlert,
     WalrusUploadExhaustedAlert, WalrusWalletBalanceLowAlert, SIDECAR_WALRUS_DEP_VERSION,
 };
+use crate::rate_limit::DelegateKeyRateLimitCharge;
 use crate::storage::walrus::{
     DurableUploadAdvance, PreparedRegisterTransaction, SetMetadataBatchEntry, UploadBlobError,
     UploadExecutionIdentity, UploadJournal,
@@ -72,6 +73,10 @@ pub enum WalletOperation {
         /// Storage epochs for Walrus upload.
         #[serde(default = "default_epochs")]
         epochs: u32,
+        /// Per-delegate-key rate-limit charge slice to refund if this job fails
+        /// terminally due to infrastructure failure.
+        #[serde(default)]
+        rate_limit_charge: Option<DelegateKeyRateLimitCharge>,
     },
     /// Legacy metadata+transfer operation for rows created before `/walrus/upload`
     /// started doing metadata+transfer atomically.
@@ -120,6 +125,11 @@ pub enum WalletOperation {
         /// behavior) rather than failing.
         #[serde(default)]
         end_epoch: Option<i32>,
+        /// Per-delegate-key rate-limit charge slice carried from the originating
+        /// upload job so a terminal infrastructure failure during metadata/transfer
+        /// still refunds the caller's delegate-key budget.
+        #[serde(default)]
+        rate_limit_charge: Option<DelegateKeyRateLimitCharge>,
     },
     /// Finish a partially recovered upload after metadata+transfer has already
     /// succeeded. This keeps DB/vector retries from repeating an on-chain
@@ -153,6 +163,11 @@ pub enum WalletOperation {
         /// `None` rather than failing.
         #[serde(default)]
         end_epoch: Option<i32>,
+        /// Per-delegate-key rate-limit charge slice carried from the originating
+        /// upload job so a terminal infrastructure failure during metadata/transfer
+        /// still refunds the caller's delegate-key budget.
+        #[serde(default)]
+        rate_limit_charge: Option<DelegateKeyRateLimitCharge>,
     },
 }
 
@@ -197,15 +212,28 @@ pub(crate) async fn warm_blob_cache_after_upload(
     }
 }
 
+async fn maybe_refund_wallet_job_rate_limit(
+    state: &AppState,
+    error: &WalletJobError,
+    charge: Option<&DelegateKeyRateLimitCharge>,
+) {
+    let Some(charge) = charge else {
+        return;
+    };
+    if error.is_refundable_infra_failure() {
+        crate::rate_limit::refund_delegate_key_rate_limit(state, charge).await;
+    }
+}
+
 pub(crate) async fn update_remember_job_after_wallet_error(
     pool: &sqlx::PgPool,
     remember_job_id: Option<&str>,
     error: &WalletJobError,
     msg: &str,
     attempt_info: Option<WalletJobAttemptInfo>,
-) {
+) -> bool {
     let Some(jid) = remember_job_id else {
-        return;
+        return false;
     };
 
     // Aborting errors (Permanent or ObjectLockedUntilEpoch) get no further
@@ -223,45 +251,23 @@ pub(crate) async fn update_remember_job_after_wallet_error(
     let terminal = error.aborts_retries() || exhausted;
     let status = if terminal { "failed" } else { "running" };
 
-    // Terminal means no later attempt will ever insert the row, so the bytes
-    // this job reserved at admission must go back to the owner now rather than
-    // waiting out the TTL. Retryable errors keep the reservation: the next
-    // attempt still intends to write those bytes, and releasing early would let
-    // a concurrent burst overcommit while the retry is in flight.
-    //
-    // Safe to run even when a concurrent attempt already won and released:
-    // release is a delete by id, so a second call is a no-op.
-    if terminal {
-        crate::storage::db::release_storage_reservations_with_pool(pool, &[jid.to_string()]).await;
-    }
-
     // Guard against downgrading a row a concurrent attempt already finished or
-    // that `delete_by_namespace` already fenced as forgotten.
+    // failed, or that `delete_by_namespace` already fenced as forgotten.
     // Every pre-existing caller only runs while holding the per-job upload
     // lock (JobUploadLock), so it was never the current status writer's own
     // race to lose — but LockOutcome::Defer calls this specifically when it
     // does NOT hold the lock, i.e. exactly while another attempt of the same
-    // job may be concurrently writing 'uploaded'/'done' via
-    // persist_uploaded_state or insert_vector_and_mark_remember_done. Without
-    // this guard, a loser's write landing after the winner's can clobber a
-    // genuinely-succeeding row back to 'running' with a stale
-    // lock-contention error_msg — status/error_msg only, blob_id/
-    // blob_object_id are untouched, so no data loss, but a client polling
-    // GET /api/remember/:job_id (routes/remember.rs) would see a
-    // misleadingly stuck row until the unrelated staleness sweep.
-    // Likewise, once `delete_by_namespace` marks an in-flight job failed with
-    // `FORGOTTEN_IN_FLIGHT_JOB_ERROR` (or records its tombstone), that state
-    // is terminal: an in-flight attempt erroring out must never flip `status`
-    // back to `running` or overwrite the cancellation marker, which would let
-    // the next Apalis retry see `UploadResume::Upload` and re-upload/index into
-    // the forgotten namespace.
-    let _ = sqlx::query(
+    // job may be concurrently writing 'uploaded'/'done'/'failed'. Excluding
+    // 'failed' as well ensures a Defer loser can never resurrect a terminal
+    // failed row back to 'running', and ensures terminal failure transition
+    // (and any associated rate-limit refund) fires at most once per row.
+    let updated = sqlx::query(
         "UPDATE remember_jobs
          SET status = $1,
              error_msg = $2,
              updated_at = NOW()
          WHERE id = $3
-           AND status NOT IN ('uploaded', 'done')
+           AND status NOT IN ('uploaded', 'done', 'failed')
            AND COALESCE(error_msg, '') <> $4
            AND NOT EXISTS (
                SELECT 1 FROM memory_tombstones WHERE memory_id = remember_jobs.id::text
@@ -272,20 +278,35 @@ pub(crate) async fn update_remember_job_after_wallet_error(
     .bind(jid)
     .bind(crate::storage::db::FORGOTTEN_IN_FLIGHT_JOB_ERROR)
     .execute(pool)
-    .await;
+    .await
+    .map(|result| result.rows_affected())
+    .unwrap_or(0);
+
+    // Terminal means no later attempt will ever insert the row, so the bytes
+    // this job reserved at admission must go back to the owner now rather than
+    // waiting out the TTL. Retryable errors keep the reservation: the next
+    // attempt still intends to write those bytes, and releasing early would let
+    // a concurrent burst overcommit while the retry is in flight.
+    if terminal && updated > 0 {
+        crate::storage::db::release_storage_reservations_with_pool(pool, &[jid.to_string()]).await;
+    }
+
+    terminal && updated > 0
 }
 
 /// Record a metadata failure only while `status = 'uploaded'`, so the other
 /// helper still cannot clobber a winner or a forgotten job.
+/// Returns `true` iff this call genuinely transitioned an `'uploaded'` row to
+/// terminal `'failed'`.
 async fn record_uploaded_metadata_error(
     pool: &sqlx::PgPool,
     remember_job_id: Option<&str>,
     error: &WalletJobError,
     msg: &str,
     attempt_info: WalletJobAttemptInfo,
-) {
+) -> bool {
     let Some(jid) = remember_job_id else {
-        return;
+        return false;
     };
     let terminal = error.aborts_retries() || attempt_info.retries_exhausted(error);
     if terminal {
@@ -314,8 +335,9 @@ async fn record_uploaded_metadata_error(
         if updated > 0 {
             crate::storage::db::release_storage_reservations_with_pool(pool, &[jid.to_string()])
                 .await;
+            return true;
         }
-        return;
+        return false;
     }
     let _ = sqlx::query(
         "UPDATE remember_jobs
@@ -333,12 +355,14 @@ async fn record_uploaded_metadata_error(
     .bind(crate::storage::db::FORGOTTEN_IN_FLIGHT_JOB_ERROR)
     .execute(pool)
     .await;
+    false
 }
 
 /// Persist a failed metadata attempt, then pause before Apalis polls again.
 ///
 /// Apalis has no retry delay of its own. Without the pause, five attempts of
 /// the same dry-run land inside a couple of seconds.
+#[allow(clippy::too_many_arguments)]
 async fn finish_metadata_attempt_error(
     state: &AppState,
     remember_job_id: Option<&str>,
@@ -347,6 +371,7 @@ async fn finish_metadata_attempt_error(
     wallet_index: usize,
     err: WalletJobError,
     attempt_info: WalletJobAttemptInfo,
+    rate_limit_charge: Option<&DelegateKeyRateLimitCharge>,
 ) -> WalletJobError {
     let err = escalate_if_gas_pool_exhausted(err, attempt_info.current, attempt_info.max, 1);
     let msg = err.to_string();
@@ -360,7 +385,7 @@ async fn finish_metadata_attempt_error(
         &msg,
     )
     .await;
-    update_remember_job_after_wallet_error(
+    let transitioned_upload = update_remember_job_after_wallet_error(
         state.db.pool(),
         remember_job_id,
         &err,
@@ -368,8 +393,12 @@ async fn finish_metadata_attempt_error(
         Some(attempt_info),
     )
     .await;
-    record_uploaded_metadata_error(state.db.pool(), remember_job_id, &err, &msg, attempt_info)
-        .await;
+    let transitioned_uploaded =
+        record_uploaded_metadata_error(state.db.pool(), remember_job_id, &err, &msg, attempt_info)
+            .await;
+    if transitioned_upload || transitioned_uploaded {
+        maybe_refund_wallet_job_rate_limit(state, &err, rate_limit_charge).await;
+    }
     tracing::error!(
         "[wallet-job:set-metadata] job_id={} {} classification={} retryable={}",
         remember_job_id.unwrap_or("-"),
@@ -426,6 +455,7 @@ fn metadata_congestion_retry_job(
     account_id: Option<&str>,
     policy_package_id: Option<&str>,
     end_epoch: Option<i32>,
+    rate_limit_charge: Option<DelegateKeyRateLimitCharge>,
 ) -> WalletJob {
     WalletJob {
         wallet_index,
@@ -445,6 +475,7 @@ fn metadata_congestion_retry_job(
             account_id: account_id.map(str::to_string),
             policy_package_id: policy_package_id.map(str::to_string),
             end_epoch,
+            rate_limit_charge,
         },
     }
 }
@@ -472,6 +503,7 @@ async fn schedule_metadata_congestion_retry(
     account_id: Option<&str>,
     policy_package_id: Option<&str>,
     end_epoch: Option<i32>,
+    rate_limit_charge: Option<DelegateKeyRateLimitCharge>,
 ) -> Option<Result<(), Error>> {
     if !matches!(err, WalletJobError::UploadSlotCongestion(_))
         || congestion_requeues >= MAX_CONGESTION_REQUEUES
@@ -516,6 +548,7 @@ async fn schedule_metadata_congestion_retry(
         account_id,
         policy_package_id,
         end_epoch,
+        rate_limit_charge,
     );
     let mut storage = wallet_job_queue(state, &retry.operation);
     match storage
@@ -553,36 +586,60 @@ async fn mark_remember_job_failed(
     pool: &sqlx::PgPool,
     remember_job_id: Option<&str>,
     msg: &str,
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
     let Some(jid) = remember_job_id else {
-        return Ok(());
+        return Ok(false);
     };
 
-    let result = sqlx::query(
+    let newly_failed: Option<bool> = sqlx::query_scalar(
         "UPDATE remember_jobs
-         SET status = 'failed',
+         SET status = CASE
+                 WHEN remember_jobs.status = 'done' THEN remember_jobs.status
+                 ELSE 'failed'
+             END,
              error_msg = CASE
-                 WHEN COALESCE(error_msg, '') = $3
+                 WHEN remember_jobs.status = 'done' THEN remember_jobs.error_msg
+                 WHEN COALESCE(remember_jobs.error_msg, '') = $3
                    OR EXISTS (
                        SELECT 1 FROM memory_tombstones WHERE memory_id = remember_jobs.id::text
                    )
                  THEN $3
+                 WHEN remember_jobs.status = 'failed' THEN remember_jobs.error_msg
                  ELSE $1
              END,
              updated_at = NOW()
-         WHERE id = $2",
+         FROM (
+             SELECT
+                 id,
+                 (
+                     status NOT IN ('done', 'failed')
+                     AND COALESCE(error_msg, '') <> $3
+                     AND NOT EXISTS (
+                         SELECT 1 FROM memory_tombstones WHERE memory_id = remember_jobs.id::text
+                     )
+                 ) AS newly_failed
+             FROM remember_jobs
+             WHERE id = $2
+             FOR UPDATE
+         ) AS prev
+         WHERE remember_jobs.id = prev.id
+         RETURNING prev.newly_failed",
     )
     .bind(msg)
     .bind(jid)
     .bind(crate::storage::db::FORGOTTEN_IN_FLIGHT_JOB_ERROR)
-    .execute(pool)
+    .fetch_optional(pool)
     .await?;
 
-    if result.rows_affected() == 0 {
+    let Some(newly_failed) = newly_failed else {
         return Err(sqlx::Error::RowNotFound);
+    };
+
+    if newly_failed {
+        crate::storage::db::release_storage_reservations_with_pool(pool, &[jid.to_string()]).await;
     }
 
-    Ok(())
+    Ok(newly_failed)
 }
 
 fn remember_job_persist_failure_message(msg: &str, persist_err: &sqlx::Error) -> String {
@@ -604,7 +661,27 @@ async fn classify_wallet_remember_handoff_failure(
     // state cannot be persisted, keep the wallet handler retryable so the row
     // is not orphaned.
     match mark_remember_job_failed(pool, remember_job_id, &msg).await {
-        Ok(()) => WalletJobError::Permanent(msg),
+        Ok(_) => WalletJobError::Permanent(msg),
+        Err(persist_err) => {
+            WalletJobError::Transient(remember_job_persist_failure_message(&msg, &persist_err))
+        }
+    }
+}
+
+async fn classify_wallet_remember_handoff_failure_with_refund(
+    state: &AppState,
+    remember_job_id: Option<&str>,
+    msg: String,
+    rate_limit_charge: Option<&DelegateKeyRateLimitCharge>,
+) -> WalletJobError {
+    match mark_remember_job_failed(state.db.pool(), remember_job_id, &msg).await {
+        Ok(newly_failed) => {
+            let classified = WalletJobError::Permanent(msg);
+            if newly_failed {
+                maybe_refund_wallet_job_rate_limit(state, &classified, rate_limit_charge).await;
+            }
+            classified
+        }
         Err(persist_err) => {
             WalletJobError::Transient(remember_job_persist_failure_message(&msg, &persist_err))
         }
@@ -1271,6 +1348,7 @@ pub(crate) async fn execute_wallet_job(
             remember_job_id,
             prepare_claim_token,
             epochs,
+            rate_limit_charge,
         } => {
             let mut wallet_index = if congestion_requeues > 0 {
                 // The requeue already chose the signer. Do not walk the attempt
@@ -1284,11 +1362,27 @@ pub(crate) async fn execute_wallet_job(
                 ) {
                     Some(index) => index,
                     None => {
-                        return Err(WalletJobError::Permanent(
+                        let err = WalletJobError::Permanent(
                             "No Sui keys configured (set SERVER_SUI_PRIVATE_KEYS or SERVER_SUI_PRIVATE_KEY)"
                                 .into(),
+                        );
+                        let transitioned = update_remember_job_after_wallet_error(
+                            state.db.pool(),
+                            remember_job_id.as_deref(),
+                            &err,
+                            err.message(),
+                            Some(attempt_info),
                         )
-                        .into_apalis_error());
+                        .await;
+                        if transitioned {
+                            maybe_refund_wallet_job_rate_limit(
+                                state,
+                                &err,
+                                rate_limit_charge.as_ref(),
+                            )
+                            .await;
+                        }
+                        return Err(err.into_apalis_error());
                     }
                 }
             };
@@ -1399,6 +1493,7 @@ pub(crate) async fn execute_wallet_job(
                 epochs,
                 congestion_requeues,
                 attempt_info,
+                rate_limit_charge,
             )
             .await
         }
@@ -1417,6 +1512,7 @@ pub(crate) async fn execute_wallet_job(
             account_id,
             policy_package_id,
             end_epoch,
+            rate_limit_charge,
         } => {
             // Mark the wallet busy for least-loaded assignment. This job signs
             // on the key that owns the blob, but it must not hold the upload
@@ -1470,10 +1566,13 @@ pub(crate) async fn execute_wallet_job(
                             agent_id.as_deref(),
                             package_id.as_deref(),
                             end_epoch,
+                            None,
+                            None,
                         )
                         .await
                         {
                             let finalize_remember_job_id = remember_job_id.clone();
+                            let refund_charge = rate_limit_charge.clone();
                             if let Err(enqueue_err) = enqueue_finalize_uploaded_blob(
                                 state,
                                 enqueued_wallet_index,
@@ -1487,15 +1586,18 @@ pub(crate) async fn execute_wallet_job(
                                 agent_id.clone(),
                                 package_id.clone(),
                                 end_epoch,
+                                rate_limit_charge,
                             )
                             .await
                             {
-                                let classified = classify_wallet_remember_handoff_failure(
-                                    state.db.pool(),
-                                    finalize_remember_job_id.as_deref(),
-                                    enqueue_err.to_string(),
-                                )
-                                .await;
+                                let classified =
+                                    classify_wallet_remember_handoff_failure_with_refund(
+                                        state,
+                                        finalize_remember_job_id.as_deref(),
+                                        enqueue_err.to_string(),
+                                        refund_charge.as_ref(),
+                                    )
+                                    .await;
                                 tracing::error!(
                                     "[wallet-job:set-metadata] job_id={} {}",
                                     finalize_remember_job_id.as_deref().unwrap_or("-"),
@@ -1535,6 +1637,7 @@ pub(crate) async fn execute_wallet_job(
                         account_id.as_deref(),
                         policy_package_id.as_deref(),
                         end_epoch,
+                        rate_limit_charge.clone(),
                     )
                     .await
                     {
@@ -1550,6 +1653,7 @@ pub(crate) async fn execute_wallet_job(
                         enqueued_wallet_index,
                         err,
                         attempt_info,
+                        rate_limit_charge.as_ref(),
                     )
                     .await)
                 }
@@ -1566,6 +1670,7 @@ pub(crate) async fn execute_wallet_job(
             agent_id,
             package_id,
             end_epoch,
+            rate_limit_charge,
         } => {
             insert_vector_and_mark_remember_done(
                 state,
@@ -1580,6 +1685,8 @@ pub(crate) async fn execute_wallet_job(
                 agent_id.as_deref(),
                 package_id.as_deref(),
                 end_epoch,
+                Some(attempt_info),
+                rate_limit_charge.as_ref(),
             )
             .await
         }
@@ -1701,6 +1808,8 @@ async fn insert_vector_and_mark_remember_done(
     agent_id: Option<&str>,
     package_id: Option<&str>,
     end_epoch: Option<i32>,
+    attempt_info: Option<WalletJobAttemptInfo>,
+    rate_limit_charge: Option<&DelegateKeyRateLimitCharge>,
 ) -> Result<(), WalletJobError> {
     let vector_id = remember_job_id
         .map(str::to_owned)
@@ -1724,14 +1833,29 @@ async fn insert_vector_and_mark_remember_done(
     {
         let msg = format!("insert_vector failed: {}", e);
         let classified = WalletJobError::classify_sidecar_error(&msg);
-        update_remember_job_after_wallet_error(
+        let transitioned_upload = update_remember_job_after_wallet_error(
             state.db.pool(),
             remember_job_id,
             &classified,
             &msg,
-            None,
+            attempt_info,
         )
         .await;
+        let transitioned_uploaded = if let Some(info) = attempt_info {
+            record_uploaded_metadata_error(
+                state.db.pool(),
+                remember_job_id,
+                &classified,
+                &msg,
+                info,
+            )
+            .await
+        } else {
+            false
+        };
+        if transitioned_upload || transitioned_uploaded {
+            maybe_refund_wallet_job_rate_limit(state, &classified, rate_limit_charge).await;
+        }
         tracing::error!(
             "[wallet-job:upload] job_id={} {} classification={} retryable={}",
             remember_job_id.unwrap_or("-"),
@@ -1798,6 +1922,7 @@ async fn enqueue_finalize_uploaded_blob(
     agent_id: Option<String>,
     package_id: Option<String>,
     end_epoch: Option<i32>,
+    rate_limit_charge: Option<DelegateKeyRateLimitCharge>,
 ) -> Result<(), WalletJobError> {
     let job = WalletJob {
         wallet_index,
@@ -1813,6 +1938,7 @@ async fn enqueue_finalize_uploaded_blob(
             agent_id,
             package_id,
             end_epoch,
+            rate_limit_charge,
         },
     };
     let mut storage = wallet_job_queue(state, &job.operation);
@@ -2187,6 +2313,7 @@ fn build_resume_transfer_job(
     blob_size_bytes: i64,
     importance: f32,
     seal_policy_package_id: &str,
+    rate_limit_charge: Option<DelegateKeyRateLimitCharge>,
 ) -> WalletJob {
     WalletJob {
         wallet_index,
@@ -2210,6 +2337,7 @@ fn build_resume_transfer_job(
             // re-verification sweep backfills it on its next pass, same as
             // any other row that starts out with an unknown expiry.
             end_epoch: None,
+            rate_limit_charge,
         },
     }
 }
@@ -2235,7 +2363,9 @@ async fn resume_metadata_and_transfer(
     vector: &[f32],
     blob_size_bytes: i64,
     importance: f32,
+    rate_limit_charge: Option<DelegateKeyRateLimitCharge>,
 ) -> Result<(), WalletJobError> {
+    let refund_charge = rate_limit_charge.clone();
     let job = build_resume_transfer_job(
         wallet_index,
         remember_job_id,
@@ -2251,13 +2381,15 @@ async fn resume_metadata_and_transfer(
         blob_size_bytes,
         importance,
         &state.config.seal_policy_package_id,
+        rate_limit_charge,
     );
     let mut storage = wallet_job_queue(state, &job.operation);
     if let Err(e) = storage.push_request(wallet_job_request(job)).await {
-        let classified = classify_wallet_remember_handoff_failure(
-            state.db.pool(),
+        let classified = classify_wallet_remember_handoff_failure_with_refund(
+            state,
             Some(remember_job_id),
             format!("failed to enqueue metadata/transfer recovery job: {}", e),
+            refund_charge.as_ref(),
         )
         .await;
         tracing::error!(
@@ -2353,6 +2485,7 @@ async fn execute_durable_upload(
     agent_public_key: Option<&str>,
     remember_job_id: &str,
     epochs: u32,
+    rate_limit_charge: Option<DelegateKeyRateLimitCharge>,
 ) -> Result<(), WalletJobError> {
     let mut journal =
         load_upload_journal(state.db.pool(), remember_job_id, fallback_wallet_index).await?;
@@ -2526,6 +2659,7 @@ async fn execute_durable_upload(
                     vector,
                     encrypted.len() as i64,
                     importance,
+                    rate_limit_charge,
                 )
                 .await;
             }
@@ -2669,6 +2803,7 @@ async fn execute_upload_and_transfer(
     epochs: u32,
     congestion_requeues: u32,
     attempt_info: WalletJobAttemptInfo,
+    rate_limit_charge: Option<DelegateKeyRateLimitCharge>,
 ) -> Result<(), WalletJobError> {
     // Guard-read + mint + persist must be atomic per job: Apalis can run two
     // attempts of the same job, and both would mint. The permit is taken
@@ -2686,7 +2821,7 @@ async fn execute_upload_and_transfer(
         Err(error) => {
             // Admission failed before any paid side effect. Do not leave a
             // spent queue attempt reported as running until the stale sweep.
-            update_remember_job_after_wallet_error(
+            let transitioned = update_remember_job_after_wallet_error(
                 state.db.pool(),
                 remember_job_id.as_deref(),
                 &error,
@@ -2694,6 +2829,9 @@ async fn execute_upload_and_transfer(
                 Some(attempt_info),
             )
             .await;
+            if transitioned {
+                maybe_refund_wallet_job_rate_limit(state, &error, rate_limit_charge.as_ref()).await;
+            }
             if let Some(delay) = upload_retry_backoff(&error, attempt_info) {
                 tokio::time::sleep(delay).await;
             }
@@ -2766,6 +2904,7 @@ async fn execute_upload_and_transfer(
                                 remember_job_id,
                                 prepare_claim_token,
                                 epochs,
+                                rate_limit_charge,
                             },
                         }),
                         run_at,
@@ -2838,6 +2977,7 @@ async fn execute_upload_and_transfer(
         congestion_requeues,
         attempt_info,
         admission,
+        rate_limit_charge,
     )
     .await;
 
@@ -2865,6 +3005,7 @@ async fn execute_upload_and_transfer_locked(
     congestion_requeues: u32,
     attempt_info: WalletJobAttemptInfo,
     mut admission: Option<tokio::sync::SemaphorePermit<'static>>,
+    rate_limit_charge: Option<DelegateKeyRateLimitCharge>,
 ) -> Result<(), WalletJobError> {
     // ── Idempotency guard ──────────────────────────────────────
     // `upload_blob` mints a paid on-chain Walrus Blob. On a retry (Apalis
@@ -2928,6 +3069,7 @@ async fn execute_upload_and_transfer_locked(
                     &vector,
                     blob_size_bytes,
                     importance,
+                    rate_limit_charge,
                 )
                 .await;
             }
@@ -2967,6 +3109,8 @@ async fn execute_upload_and_transfer_locked(
                     // pass, same as any other row that starts out with an
                     // unknown expiry.
                     None,
+                    Some(attempt_info),
+                    rate_limit_charge.as_ref(),
                 )
                 .await;
             }
@@ -3062,6 +3206,7 @@ async fn execute_upload_and_transfer_locked(
             agent_public_key.as_deref(),
             jid,
             epochs,
+            rate_limit_charge.clone(),
         )
         .await
         {
@@ -3116,6 +3261,7 @@ async fn execute_upload_and_transfer_locked(
                                     remember_job_id,
                                     prepare_claim_token,
                                     epochs,
+                                    rate_limit_charge,
                                 },
                             }),
                             run_at,
@@ -3157,7 +3303,7 @@ async fn execute_upload_and_transfer_locked(
                     &msg,
                 )
                 .await;
-                update_remember_job_after_wallet_error(
+                let transitioned = update_remember_job_after_wallet_error(
                     state.db.pool(),
                     Some(jid.as_str()),
                     &err,
@@ -3165,6 +3311,10 @@ async fn execute_upload_and_transfer_locked(
                     Some(attempt_info),
                 )
                 .await;
+                if transitioned {
+                    maybe_refund_wallet_job_rate_limit(state, &err, rate_limit_charge.as_ref())
+                        .await;
+                }
                 tracing::error!(
                     "[wallet-job:upload] job_id={} {} classification={} retryable={}",
                     jid,
@@ -3243,6 +3393,7 @@ async fn execute_upload_and_transfer_locked(
 
             let job_id_for_log = remember_job_id.as_deref().unwrap_or("-").to_string();
             let recovery_remember_job_id = remember_job_id.clone();
+            let refund_charge = rate_limit_charge.clone();
             let mut storage = state.wallet_followup_storage.clone();
             if let Err(e) = storage
                 .push_request(wallet_job_request(WalletJob {
@@ -3263,14 +3414,16 @@ async fn execute_upload_and_transfer_locked(
                         account_id: Some(account_id.clone()),
                         policy_package_id: Some(state.config.seal_policy_package_id.clone()),
                         end_epoch,
+                        rate_limit_charge,
                     },
                 }))
                 .await
             {
-                let classified = classify_wallet_remember_handoff_failure(
-                    state.db.pool(),
+                let classified = classify_wallet_remember_handoff_failure_with_refund(
+                    state,
                     recovery_remember_job_id.as_deref(),
                     format!("failed to enqueue metadata/transfer recovery job: {}", e),
+                    refund_charge.as_ref(),
                 )
                 .await;
                 tracing::error!(
@@ -3346,6 +3499,7 @@ async fn execute_upload_and_transfer_locked(
                                 remember_job_id,
                                 prepare_claim_token,
                                 epochs,
+                                rate_limit_charge,
                             },
                         }),
                         run_at,
@@ -3430,7 +3584,7 @@ async fn execute_upload_and_transfer_locked(
                 &msg,
             )
             .await;
-            update_remember_job_after_wallet_error(
+            let transitioned = update_remember_job_after_wallet_error(
                 state.db.pool(),
                 remember_job_id.as_deref(),
                 &classified,
@@ -3438,6 +3592,10 @@ async fn execute_upload_and_transfer_locked(
                 Some(attempt_info),
             )
             .await;
+            if transitioned {
+                maybe_refund_wallet_job_rate_limit(state, &classified, rate_limit_charge.as_ref())
+                    .await;
+            }
             tracing::error!(
                 "[wallet-job:upload] job_id={} {} classification={} retryable={}",
                 remember_job_id.as_deref().unwrap_or("-"),
@@ -3496,6 +3654,8 @@ async fn execute_upload_and_transfer_locked(
         agent_public_key.as_deref(),
         Some(&package_id),
         upload.end_epoch,
+        Some(attempt_info),
+        rate_limit_charge.as_ref(),
     )
     .await
 }
@@ -4092,14 +4252,15 @@ impl WalletJobError {
         "registertransaction contains invalid transactiondata",
     ];
 
-    /// True if `msg` is a pool-wallet WAL shortfall. Deliberately the
-    /// substring half of `parse_wal_balance_alert_info` without its
-    /// `available < WAL_BALANCE_LOW_THRESHOLD_MIST` gate: that threshold
-    /// decides whether ops gets paged, and a shortfall on a large blob can
-    /// hold well over 2 WAL and still fail. Both are pool-wallet funding.
+    /// True if `msg` is a pool-wallet WAL shortfall. Covers both the legacy
+    /// SDK format (`Insufficient balance for coin type 0x...::wal::WAL`) and
+    /// the address-balance guard (`Insufficient 0x...::wal::WAL address balance`).
+    /// Deliberately decoupled from `WAL_BALANCE_LOW_THRESHOLD_MIST`: that
+    /// threshold decides whether ops gets paged, while a shortfall on a large
+    /// blob can hold well over 2 WAL and still fail.
     pub fn is_walrus_wal_shortfall(msg: &str) -> bool {
         let lower = msg.to_ascii_lowercase();
-        lower.contains("insufficient balance") && lower.contains("::wal::wal")
+        lower.contains("insufficient") && lower.contains("::wal::wal") && lower.contains("balance")
     }
 
     /// True if `msg` is a failure of the relayer's own pool wallets or upload
@@ -4112,6 +4273,34 @@ impl WalletJobError {
             || Self::is_upload_slot_congestion_error(msg)
             || Self::is_sidecar_upload_transport_error(msg)
             || Self::is_walrus_wal_shortfall(msg)
+    }
+
+    /// True if a `Permanent` wallet-job failure was caused by relayer-owned
+    /// infrastructure, queue handoff, keypool configuration, or sidecar
+    /// transaction-builder bugs rather than caller input or account policy.
+    fn is_refundable_permanent_infra_error(msg: &str) -> bool {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("no sui keys configured")
+            || lower.contains("failed to enqueue metadata/transfer recovery job:")
+            || lower.contains("failed to enqueue uploaded-blob finalization job:")
+            || lower.contains("wallet_mapping_mismatch")
+            || Self::is_register_transaction_shape_error(msg)
+    }
+
+    /// True if this terminal wallet-job failure was caused by relayer,
+    /// Walrus/Sui network, or backing infrastructure rather than invalid
+    /// caller input, storage quota, or deterministic account/contract policy,
+    /// and therefore qualifies for refunding the per-delegate-key rate-limit
+    /// budget.
+    pub fn is_refundable_infra_failure(&self) -> bool {
+        match self {
+            WalletJobError::GasPoolExhausted(_)
+            | WalletJobError::WalrusBalanceLow(_)
+            | WalletJobError::UploadSlotCongestion(_)
+            | WalletJobError::ObjectLockedUntilEpoch(_)
+            | WalletJobError::Transient(_) => true,
+            WalletJobError::Permanent(msg) => Self::is_refundable_permanent_infra_error(msg),
+        }
     }
 
     pub fn classify_sidecar_error(msg: &str) -> Self {
@@ -4337,6 +4526,12 @@ pub struct BulkRememberItem {
     /// drain cleanly at the neutral default.
     #[serde(default = "default_importance")]
     pub importance: f32,
+    /// Preparation claim token fencing stale bulk preparation tasks.
+    #[serde(default)]
+    pub prepare_claim_token: Option<String>,
+    /// Disjoint per-delegate-key rate-limit charge slice for this bulk item.
+    #[serde(default)]
+    pub rate_limit_charge: Option<DelegateKeyRateLimitCharge>,
 }
 
 /// Batch job payload — one BulkRememberJob per POST /api/remember/bulk call.
@@ -4422,8 +4617,9 @@ pub async fn execute_bulk_remember(
                     account_id: job.account_id.clone(),
                     agent_public_key: job.agent_public_key.clone(),
                     remember_job_id: Some(job_id.clone()),
-                    prepare_claim_token: None,
+                    prepare_claim_token: item.prepare_claim_token,
                     epochs: job.epochs,
+                    rate_limit_charge: item.rate_limit_charge,
                 },
             }))
             .await
@@ -5095,6 +5291,7 @@ the checkpoint it replied about",
                 agent_id: None,
                 package_id: None,
                 end_epoch: None,
+                rate_limit_charge: None,
             },
         };
         let mut value = serde_json::to_value(&job).expect("serialize");
@@ -5632,6 +5829,7 @@ the checkpoint it replied about",
                 agent_id: None,
                 package_id: None,
                 end_epoch: None,
+                rate_limit_charge: None,
             },
         });
 
@@ -5656,6 +5854,7 @@ the checkpoint it replied about",
                 remember_job_id: None,
                 prepare_claim_token: None,
                 epochs: 1,
+                rate_limit_charge: None,
             },
         };
         let metadata_job = metadata_congestion_retry_job(
@@ -5675,6 +5874,7 @@ the checkpoint it replied about",
             None,
             None,
             None,
+            None,
         );
         let finalize = WalletJob {
             wallet_index: 4,
@@ -5690,6 +5890,7 @@ the checkpoint it replied about",
                 agent_id: None,
                 package_id: None,
                 end_epoch: None,
+                rate_limit_charge: None,
             },
         };
 
@@ -6500,6 +6701,7 @@ the checkpoint it replied about",
             Some("0xacct"),
             Some("0xpolicy"),
             Some(12),
+            None,
         );
         assert_eq!(job.wallet_index, 4);
         assert_eq!(job.congestion_requeues, 3);
@@ -6648,6 +6850,7 @@ the checkpoint it replied about",
             123,
             0.5,
             "0xpolicy",
+            None,
         );
         match job.operation {
             WalletOperation::SetMetadataAndTransfer {
@@ -6913,5 +7116,251 @@ the checkpoint it replied about",
             .bind(&owner)
             .execute(&pool)
             .await;
+    }
+
+    #[test]
+    fn walrus_wal_shortfall_matches_address_balance_error() {
+        let msg = "durable Walrus upload failed (500): Insufficient 0x8270feb7375eee355e64fdb69c50abb6b5f9393a722883c1cf45f8e26048810a::wal::WAL address balance: required 5000000, available 1000000";
+        assert!(WalletJobError::is_walrus_wal_shortfall(msg));
+        assert!(WalletJobError::is_infrastructure_funding_error(msg));
+    }
+
+    #[test]
+    fn wallet_job_error_refundability_separates_infra_from_caller_errors() {
+        // Refundable infrastructure / network / relayer errors.
+        for err in [
+            WalletJobError::GasPoolExhausted("balance::split ENotEnough".into()),
+            WalletJobError::WalrusBalanceLow("Insufficient WAL balance".into()),
+            WalletJobError::UploadSlotCongestion(
+                "timed out waiting for wallet 0 upload slot".into(),
+            ),
+            WalletJobError::ObjectLockedUntilEpoch(PROD_OBJECT_LOCK_ERROR.into()),
+            WalletJobError::Transient("Enoki API error (429): rate limited".into()),
+            WalletJobError::Transient("Sponsored transaction has expired".into()),
+            WalletJobError::Transient(
+                "Insufficient 0x2::wal::WAL address balance: required 100, available 0".into(),
+            ),
+            WalletJobError::Permanent(
+                "No Sui keys configured (set SERVER_SUI_PRIVATE_KEYS or SERVER_SUI_PRIVATE_KEY)"
+                    .into(),
+            ),
+            WalletJobError::Permanent(
+                "failed to enqueue metadata/transfer recovery job: pool closed".into(),
+            ),
+            WalletJobError::Permanent("WALLET_MAPPING_MISMATCH: slot rotated".into()),
+            WalletJobError::Permanent(PROD_REGISTER_SHAPE_ERROR.into()),
+        ] {
+            assert!(
+                err.is_refundable_infra_failure(),
+                "expected refundable for {err:?}"
+            );
+        }
+
+        // Non-refundable caller/account/contract/input errors.
+        for err in [
+            WalletJobError::Permanent("MoveAbort(account_quarantined)".into()),
+            WalletJobError::Permanent("insert_vector failed: index row requires 9000 bytes".into()),
+            WalletJobError::Permanent(
+                "storage quota exceeded after reservation expired (used=10 bytes, max=5 bytes)"
+                    .into(),
+            ),
+            WalletJobError::Permanent("base64 decode failed: invalid padding".into()),
+            WalletJobError::Permanent("BLOB_OWNER_MISMATCH".into()),
+        ] {
+            assert!(
+                !err.is_refundable_infra_failure(),
+                "expected non-refundable for {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resume_and_congestion_jobs_preserve_rate_limit_charge() {
+        let charge = crate::rate_limit::DelegateKeyRateLimitCharge {
+            request_id: "req-carry".into(),
+            public_key: "pk-carry".into(),
+            owner: "0xowner".into(),
+            weight: 5,
+            member_offset: 0,
+            charged_in_fallback: false,
+        };
+        let resume = build_resume_transfer_job(
+            2,
+            "job-1",
+            "blob-1",
+            "0xobj".into(),
+            "0xowner",
+            "ns",
+            "0xpkg",
+            "0xacct",
+            Some("pk-carry"),
+            "Y2lwaGVy",
+            &[0.1],
+            6,
+            0.5,
+            "0xpolicy",
+            Some(charge.clone()),
+        );
+        match resume.operation {
+            WalletOperation::SetMetadataAndTransfer {
+                rate_limit_charge, ..
+            } => assert_eq!(rate_limit_charge.as_ref(), Some(&charge)),
+            other => panic!("unexpected op {other:?}"),
+        }
+
+        let retry = metadata_congestion_retry_job(
+            2,
+            1,
+            "0xobj",
+            "0xowner",
+            "ns",
+            Some("0xpkg"),
+            Some("pk-carry"),
+            Some("job-1"),
+            Some("blob-1"),
+            None,
+            Some(6),
+            0.5,
+            Some("Y2lwaGVy"),
+            Some("0xacct"),
+            Some("0xpolicy"),
+            Some(10),
+            Some(charge.clone()),
+        );
+        match retry.operation {
+            WalletOperation::SetMetadataAndTransfer {
+                rate_limit_charge, ..
+            } => assert_eq!(rate_limit_charge.as_ref(), Some(&charge)),
+            other => panic!("unexpected op {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn update_after_wallet_error_transitions_once_and_never_resurrects_failed() {
+        let pool = test_pool().await;
+        let job_id = format!("remember-job-{}", uuid::Uuid::new_v4());
+        insert_job_with_status(&pool, &job_id, "running", None).await;
+        seed_storage_reservation(&pool, &job_id).await;
+
+        let terminal_err = WalletJobError::GasPoolExhausted("gas pool empty".into());
+        let first = update_remember_job_after_wallet_error(
+            &pool,
+            Some(&job_id),
+            &terminal_err,
+            terminal_err.message(),
+            Some(WalletJobAttemptInfo { current: 1, max: 5 }),
+        )
+        .await;
+        assert!(
+            first,
+            "first terminal failure must transition running -> failed"
+        );
+        assert!(!reservation_exists(&pool, &job_id).await);
+
+        // Lock-contention Defer loser must NOT resurrect the failed row back to running.
+        let defer_err = WalletJobError::Transient("another attempt is in progress".into());
+        let defer_res = update_remember_job_after_wallet_error(
+            &pool,
+            Some(&job_id),
+            &defer_err,
+            defer_err.message(),
+            None,
+        )
+        .await;
+        assert!(!defer_res);
+
+        // Second terminal error on the already-failed row must return false (at-most-once).
+        let second = update_remember_job_after_wallet_error(
+            &pool,
+            Some(&job_id),
+            &terminal_err,
+            "duplicate terminal error",
+            Some(WalletJobAttemptInfo { current: 5, max: 5 }),
+        )
+        .await;
+        assert!(!second, "duplicate terminal failure must not re-transition");
+
+        let (status, error_msg): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_msg FROM remember_jobs WHERE id = $1")
+                .bind(&job_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "failed");
+        assert_eq!(error_msg.as_deref(), Some("gas pool empty"));
+
+        let _ = sqlx::query("DELETE FROM remember_jobs WHERE id = $1")
+            .bind(&job_id)
+            .execute(&pool)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn mark_remember_job_failed_transitions_once_and_preserves_done_and_forgotten() {
+        let pool = test_pool().await;
+        let uploaded_id = format!("remember-job-{}", uuid::Uuid::new_v4());
+        let done_id = format!("remember-job-{}", uuid::Uuid::new_v4());
+        let forgotten_id = format!("remember-job-{}", uuid::Uuid::new_v4());
+        insert_job_with_status(&pool, &uploaded_id, "uploaded", Some("blob-1")).await;
+        insert_job_with_status(&pool, &done_id, "done", Some("blob-2")).await;
+        sqlx::query(
+            "INSERT INTO remember_jobs (id, owner, namespace, status, error_msg)
+             VALUES ($1, '0xowner', 'ns', 'failed', $2)",
+        )
+        .bind(&forgotten_id)
+        .bind(crate::storage::db::FORGOTTEN_IN_FLIGHT_JOB_ERROR)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(
+            mark_remember_job_failed(&pool, Some(&uploaded_id), "handoff failed")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !mark_remember_job_failed(&pool, Some(&uploaded_id), "duplicate handoff failed")
+                .await
+                .unwrap(),
+            "already-failed row must not report newly_failed again"
+        );
+        assert!(
+            !mark_remember_job_failed(&pool, Some(&done_id), "late handoff error")
+                .await
+                .unwrap(),
+            "done row must not transition to failed"
+        );
+        assert!(
+            !mark_remember_job_failed(&pool, Some(&forgotten_id), "late handoff error")
+                .await
+                .unwrap(),
+            "forgotten row must not report newly_failed"
+        );
+
+        let done_status: String =
+            sqlx::query_scalar("SELECT status FROM remember_jobs WHERE id = $1")
+                .bind(&done_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(done_status, "done");
+
+        let forgotten_err: Option<String> =
+            sqlx::query_scalar("SELECT error_msg FROM remember_jobs WHERE id = $1")
+                .bind(&forgotten_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            forgotten_err.as_deref(),
+            Some(crate::storage::db::FORGOTTEN_IN_FLIGHT_JOB_ERROR)
+        );
+
+        for jid in [&uploaded_id, &done_id, &forgotten_id] {
+            let _ = sqlx::query("DELETE FROM remember_jobs WHERE id = $1")
+                .bind(jid)
+                .execute(&pool)
+                .await;
+        }
     }
 }

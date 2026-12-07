@@ -5,6 +5,7 @@ use axum::{
     response::Response,
 };
 use percent_encoding::percent_decode_str;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
@@ -316,6 +317,32 @@ where
     }
 }
 
+/// Remove the `weight` ZSET members (`{request_id}:{member_offset} .. {request_id}:{member_offset + weight - 1}`)
+/// previously recorded in `key`. Returns the number of entries actually removed.
+async fn rollback_window_entries_range<C>(
+    redis: &mut C,
+    key: &str,
+    request_id: &str,
+    member_offset: i64,
+    weight: i64,
+) -> Result<i64, redis::RedisError>
+where
+    C: redis::aio::ConnectionLike,
+{
+    if weight <= 0 || member_offset < 0 {
+        return Ok(0);
+    }
+    let Some(end) = member_offset.checked_add(weight) else {
+        return Ok(0);
+    };
+    let mut cmd = redis::cmd("ZREM");
+    cmd.arg(key);
+    for i in member_offset..end {
+        cmd.arg(format!("{request_id}:{i}"));
+    }
+    cmd.query_async(redis).await
+}
+
 /// Remove the `weight` ZSET members (`{request_id}:0 .. {request_id}:{weight-1}`)
 /// previously recorded in `key` when a subsequent rate-limit layer denies or errors.
 async fn rollback_window_entries<C>(
@@ -327,26 +354,208 @@ async fn rollback_window_entries<C>(
 where
     C: redis::aio::ConnectionLike,
 {
-    if weight <= 0 {
-        return Ok(());
-    }
-    let mut cmd = redis::cmd("ZREM");
-    cmd.arg(key);
-    for i in 0..weight {
-        cmd.arg(format!("{request_id}:{i}"));
-    }
-    let _: i64 = cmd.query_async(redis).await?;
+    rollback_window_entries_range(redis, key, request_id, 0, weight).await?;
     Ok(())
+}
+
+// ============================================================
+// Delegate-Key Rate-Limit Refund Tracking
+// ============================================================
+
+/// Tracks the per-delegate-key rate-limit entries charged for an authenticated
+/// write request so they can be refunded if the write fails terminally due to
+/// relayer or upstream infrastructure failure.
+///
+/// Only the per-delegate-key bucket (`rate:dk:{public_key}`) is refunded —
+/// per-account burst and sustained buckets remain untouched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegateKeyRateLimitCharge {
+    pub request_id: String,
+    pub public_key: String,
+    pub owner: String,
+    pub weight: i64,
+    #[serde(default)]
+    pub member_offset: i64,
+    #[serde(default)]
+    pub charged_in_fallback: bool,
+}
+
+impl DelegateKeyRateLimitCharge {
+    /// Return a disjoint sub-slice covering `[offset, offset + weight)` within
+    /// this charge, or `None` if out of bounds or empty.
+    pub fn slice(&self, offset: i64, weight: i64) -> Option<Self> {
+        if offset < 0 || weight <= 0 || self.member_offset < 0 || self.weight <= 0 {
+            return None;
+        }
+        let end = offset.checked_add(weight)?;
+        if end > self.weight {
+            return None;
+        }
+        let member_offset = self.member_offset.checked_add(offset)?;
+        Some(Self {
+            request_id: self.request_id.clone(),
+            public_key: self.public_key.clone(),
+            owner: self.owner.clone(),
+            weight,
+            member_offset,
+            charged_in_fallback: self.charged_in_fallback,
+        })
+    }
+
+    /// Partition this charge into pairwise-disjoint child slices for the
+    /// `pending_count` newly-scheduled items of a bulk request of size
+    /// `total_requested`.
+    ///
+    /// Guarantees:
+    /// - Total weight across all returned slices never exceeds `self.weight`.
+    /// - When some items collapsed idempotently (`pending_count < total_requested`),
+    ///   the refundable share scales proportionally so failing a small subset of
+    ///   pending items cannot refund budget spent by collapsed items.
+    /// - Every non-`None` slice covers distinct ZSET member offsets.
+    pub fn split_for_bulk(
+        &self,
+        total_requested: usize,
+        pending_count: usize,
+    ) -> Vec<Option<Self>> {
+        if pending_count == 0 {
+            return Vec::new();
+        }
+        if total_requested == 0 || self.weight <= 0 || self.member_offset < 0 {
+            return vec![None; pending_count];
+        }
+        let total_weight = self.weight as usize;
+        let refundable_budget = if pending_count >= total_requested {
+            total_weight
+        } else {
+            ((total_weight * pending_count) / total_requested)
+                .max(1)
+                .min(total_weight)
+        };
+        let base = refundable_budget / pending_count;
+        let rem = refundable_budget % pending_count;
+        let mut cursor: i64 = 0;
+        let mut out = Vec::with_capacity(pending_count);
+        for i in 0..pending_count {
+            let item_weight = (base + usize::from(i < rem)) as i64;
+            if item_weight > 0 {
+                out.push(self.slice(cursor, item_weight));
+                cursor += item_weight;
+            } else {
+                out.push(None);
+            }
+        }
+        out
+    }
+}
+
+/// Refund the per-delegate-key rate-limit budget for a charge whose write
+/// failed terminally due to infrastructure failure.
+///
+/// - Redis-charged requests remove only the exact `{request_id}:{offset..}`
+///   ZSET members from `rate:dk:{public_key}` via `ZREM`, which is naturally
+///   idempotent, bounded to the live 60-second window, and never touches the
+///   in-memory fallback bucket.
+/// - Fallback-charged requests credit only a live (<60s), unrefunded
+///   same-process charge in `state.fallback_rate_limit`, clamped to the
+///   owner's live effective delegate-key limit.
+///
+/// Best-effort and infallible: refund failures are logged and never disrupt
+/// terminal job error handling.
+pub async fn refund_delegate_key_rate_limit(
+    state: &AppState,
+    charge: &DelegateKeyRateLimitCharge,
+) -> i64 {
+    if state.config.rate_limit.bench_bypass_enabled
+        || charge.weight <= 0
+        || charge.member_offset < 0
+    {
+        return 0;
+    }
+
+    let dk_key = format!("rate:dk:{}", charge.public_key);
+    if !charge.charged_in_fallback {
+        let mut redis = state.redis.clone();
+        match rollback_window_entries_range(
+            &mut redis,
+            &dk_key,
+            &charge.request_id,
+            charge.member_offset,
+            charge.weight,
+        )
+        .await
+        {
+            Ok(removed) => {
+                if removed > 0 {
+                    tracing::info!(
+                        "rate limit [delegate-key]: refunded {} unit(s) for key={}... request_id={}",
+                        removed,
+                        &charge.public_key[..16.min(charge.public_key.len())],
+                        charge.request_id,
+                    );
+                }
+                return removed;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "rate limit [delegate-key]: Redis refund failed for key={}... request_id={}: {}",
+                    &charge.public_key[..16.min(charge.public_key.len())],
+                    charge.request_id,
+                    e,
+                );
+                return 0;
+            }
+        }
+    }
+
+    let Ok(policy) = state.owner_policies.policy_for(&charge.owner) else {
+        tracing::warn!(
+            owner = %charge.owner,
+            "rate limit [delegate-key]: fallback refund skipped (owner policy snapshot unavailable)"
+        );
+        return 0;
+    };
+    let budgets = effective_owner_budgets(
+        &state.config.rate_limit,
+        policy.as_ref(),
+        chrono::Utc::now(),
+    );
+    let live_capacity = budgets.max_requests_per_delegate_key as f64;
+    let mut fallback = state.fallback_rate_limit.lock().await;
+    let refunded = fallback.refund_delegate_key_charge(
+        &dk_key,
+        &charge.request_id,
+        charge.member_offset,
+        charge.weight,
+        live_capacity,
+    );
+    if refunded > 0 {
+        tracing::info!(
+            "rate limit [delegate-key]: refunded {} fallback unit(s) for key={}... request_id={}",
+            refunded,
+            &charge.public_key[..16.min(charge.public_key.len())],
+            charge.request_id,
+        );
+    }
+    refunded
 }
 
 // ============================================================
 // In-Memory Token Bucket Fallback
 // ============================================================
 
+const FALLBACK_DELEGATE_KEY_WINDOW: Duration = Duration::from_secs(60);
+const MAX_TRACKED_FALLBACK_CHARGES: usize = 8_192;
+
+struct FallbackDelegateKeyCharge {
+    charged_at: std::time::Instant,
+    refunded: Vec<bool>,
+}
+
 #[derive(Default)]
 pub struct InMemoryFallback {
     pub buckets: std::collections::HashMap<String, TokenBucket>,
     pub cleanup_counter: usize,
+    dk_charges: std::collections::HashMap<(String, String), FallbackDelegateKeyCharge>,
 }
 
 impl InMemoryFallback {
@@ -377,7 +586,91 @@ impl InMemoryFallback {
             let now = std::time::Instant::now();
             self.buckets
                 .retain(|_, b| now.duration_since(b.last_update).as_secs_f64() < 7200.0);
+            self.dk_charges
+                .retain(|_, c| now.duration_since(c.charged_at) < FALLBACK_DELEGATE_KEY_WINDOW);
         }
+    }
+
+    /// Record a live same-process fallback delegate-key charge so an eligible
+    /// infrastructure failure within the 60s window can refund up to the exact
+    /// unrefunded member slice.
+    pub fn record_delegate_key_charge(&mut self, dk_key: &str, request_id: &str, weight: i64) {
+        let Ok(len) = usize::try_from(weight) else {
+            return;
+        };
+        if len == 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self.dk_charges.len() >= MAX_TRACKED_FALLBACK_CHARGES {
+            self.dk_charges
+                .retain(|_, c| now.duration_since(c.charged_at) < FALLBACK_DELEGATE_KEY_WINDOW);
+            if self.dk_charges.len() >= MAX_TRACKED_FALLBACK_CHARGES {
+                return;
+            }
+        }
+        self.dk_charges.insert(
+            (dk_key.to_string(), request_id.to_string()),
+            FallbackDelegateKeyCharge {
+                charged_at: now,
+                refunded: vec![false; len],
+            },
+        );
+    }
+
+    /// Refund the unrefunded portion of `[member_offset, member_offset + weight)`
+    /// for a live same-process fallback delegate-key charge, clamped to
+    /// `live_capacity`. Returns the number of units actually refunded.
+    pub fn refund_delegate_key_charge(
+        &mut self,
+        dk_key: &str,
+        request_id: &str,
+        member_offset: i64,
+        weight: i64,
+        live_capacity: f64,
+    ) -> i64 {
+        if weight <= 0 || member_offset < 0 || live_capacity <= 0.0 {
+            return 0;
+        }
+        let Some(end) = member_offset.checked_add(weight) else {
+            return 0;
+        };
+        let (Ok(start_idx), Ok(end_idx)) = (usize::try_from(member_offset), usize::try_from(end))
+        else {
+            return 0;
+        };
+
+        let key = (dk_key.to_string(), request_id.to_string());
+        let now = std::time::Instant::now();
+        let (refunded_count, remove_entry) = {
+            let Some(entry) = self.dk_charges.get_mut(&key) else {
+                return 0;
+            };
+            if now.duration_since(entry.charged_at) >= FALLBACK_DELEGATE_KEY_WINDOW {
+                self.dk_charges.remove(&key);
+                return 0;
+            }
+            let capped_end = end_idx.min(entry.refunded.len());
+            let mut count = 0i64;
+            for slot in &mut entry.refunded[start_idx.min(capped_end)..capped_end] {
+                if !*slot {
+                    *slot = true;
+                    count += 1;
+                }
+            }
+            let all_refunded = entry.refunded.iter().all(|flag| *flag);
+            (count, all_refunded)
+        };
+        if remove_entry {
+            self.dk_charges.remove(&key);
+        }
+        if refunded_count > 0 {
+            if let Some(bucket) = self.buckets.get_mut(dk_key) {
+                let refill_rate = live_capacity / FALLBACK_DELEGATE_KEY_WINDOW.as_secs_f64();
+                bucket.refund(refunded_count as f64, live_capacity, refill_rate);
+            }
+        }
+        refunded_count
     }
 }
 
@@ -406,6 +699,17 @@ impl TokenBucket {
         let elapsed = now.duration_since(self.last_update).as_secs_f64();
         let projected = (self.tokens + elapsed * refill_rate_per_sec).min(capacity);
         self.tokens = projected - weight;
+        self.last_update = now;
+    }
+
+    pub fn refund(&mut self, weight: f64, capacity: f64, refill_rate_per_sec: f64) {
+        if weight <= 0.0 || capacity <= 0.0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let elapsed = now.duration_since(self.last_update).as_secs_f64();
+        let current = (self.tokens + elapsed * refill_rate_per_sec).min(capacity);
+        self.tokens = (current + weight).min(capacity);
         self.last_update = now;
     }
 }
@@ -508,6 +812,7 @@ pub(crate) enum WriteRateLimitDenial {
 /// (`rate:dk:{public_key}`, `rate:{owner}`, `rate:hr:{owner}`), rolling back
 /// any earlier layer's recorded ZSET members via `ZREM` if a later layer
 /// denies or encounters a Redis error.
+#[cfg(test)]
 pub(crate) async fn check_write_rate_limit_windows<C, B>(
     redis: &mut C,
     dk_key: &str,
@@ -521,9 +826,37 @@ where
     C: redis::aio::ConnectionLike,
     B: Into<RequestBudgets>,
 {
+    let request_id = Uuid::new_v4().to_string();
+    check_write_rate_limit_windows_with_id(
+        redis,
+        dk_key,
+        burst_key,
+        hourly_key,
+        now,
+        budgets,
+        weight,
+        &request_id,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn check_write_rate_limit_windows_with_id<C, B>(
+    redis: &mut C,
+    dk_key: &str,
+    burst_key: &str,
+    hourly_key: &str,
+    now: f64,
+    budgets: B,
+    weight: i64,
+    request_id: &str,
+) -> Result<Option<WriteRateLimitDenial>, redis::RedisError>
+where
+    C: redis::aio::ConnectionLike,
+    B: Into<RequestBudgets>,
+{
     let budgets = budgets.into();
     let (dk_window_start, burst_window_start, hourly_window_start) = sliding_window_starts(now);
-    let request_id = Uuid::new_v4().to_string();
 
     // Layer 1: Per-delegate-key (burst) — atomic check + record
     match check_and_record_window_with_id(
@@ -534,7 +867,7 @@ where
         budgets.max_requests_per_delegate_key,
         weight,
         120, // TTL 2 min
-        &request_id,
+        request_id,
     )
     .await
     {
@@ -555,14 +888,14 @@ where
         budgets.max_requests_per_minute,
         weight,
         120, // TTL 2 min
-        &request_id,
+        request_id,
     )
     .await
     {
         Ok(WindowCheckResult::Denied) => {
             // Roll back the delegate-key window entries recorded by Layer 1 so
             // an account-burst denial never spends per-delegate-key budget.
-            if let Err(e) = rollback_window_entries(redis, dk_key, &request_id, weight).await {
+            if let Err(e) = rollback_window_entries(redis, dk_key, request_id, weight).await {
                 tracing::warn!(
                     "rate limit [burst] rollback of delegate-key entry failed: {}",
                     e
@@ -572,7 +905,7 @@ where
         }
         Err(e) => {
             tracing::warn!("rate limit [burst] Redis error: {}", e);
-            let _ = rollback_window_entries(redis, dk_key, &request_id, weight).await;
+            let _ = rollback_window_entries(redis, dk_key, request_id, weight).await;
             return Err(e);
         }
         Ok(WindowCheckResult::Allowed) => {}
@@ -587,20 +920,20 @@ where
         budgets.max_requests_per_hour,
         weight,
         3700, // TTL ~1hr + buffer
-        &request_id,
+        request_id,
     )
     .await
     {
         Ok(WindowCheckResult::Denied) => {
             // Roll back both the delegate-key and account-burst entries recorded
             // by Layers 1 and 2 so an hourly denial never spends minute budgets.
-            if let Err(e) = rollback_window_entries(redis, dk_key, &request_id, weight).await {
+            if let Err(e) = rollback_window_entries(redis, dk_key, request_id, weight).await {
                 tracing::warn!(
                     "rate limit [sustained] rollback of delegate-key entry failed: {}",
                     e
                 );
             }
-            if let Err(e) = rollback_window_entries(redis, burst_key, &request_id, weight).await {
+            if let Err(e) = rollback_window_entries(redis, burst_key, request_id, weight).await {
                 tracing::warn!(
                     "rate limit [sustained] rollback of account-burst entry failed: {}",
                     e
@@ -610,8 +943,8 @@ where
         }
         Err(e) => {
             tracing::warn!("rate limit [sustained] Redis error: {}", e);
-            let _ = rollback_window_entries(redis, dk_key, &request_id, weight).await;
-            let _ = rollback_window_entries(redis, burst_key, &request_id, weight).await;
+            let _ = rollback_window_entries(redis, dk_key, request_id, weight).await;
+            let _ = rollback_window_entries(redis, burst_key, request_id, weight).await;
             return Err(e);
         }
         Ok(WindowCheckResult::Allowed) => {}
@@ -645,7 +978,7 @@ where
 /// Normalizes trailing slash in path before cost weight lookup.
 pub async fn rate_limit_middleware(
     State(state): State<Arc<AppState>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     // RATE_LIMIT_DISABLED=1 — see RateLimitConfig::bench_bypass_enabled.
@@ -685,6 +1018,7 @@ pub async fn rate_limit_middleware(
     let dk_key = format!("rate:dk:{}", auth.public_key);
     let burst_key = format!("rate:{}", auth.owner);
     let hourly_key = format!("rate:hr:{}", auth.owner);
+    let request_id = Uuid::new_v4().to_string();
 
     // --- Atomic check-and-record via Lua script for all 3 layers ---
     // Each layer is checked+recorded atomically, and any earlier layer's
@@ -692,7 +1026,7 @@ pub async fn rate_limit_middleware(
     // errors. If Redis is unavailable, we fall through to the in-memory
     // token-bucket fallback.
 
-    let redis_down = match check_write_rate_limit_windows(
+    let redis_down = match check_write_rate_limit_windows_with_id(
         &mut redis,
         &dk_key,
         &burst_key,
@@ -700,6 +1034,7 @@ pub async fn rate_limit_middleware(
         now,
         config,
         weight,
+        &request_id,
     )
     .await
     {
@@ -745,65 +1080,93 @@ pub async fn rate_limit_middleware(
     if redis_down {
         tracing::warn!("rate limit: Redis is unreachable, using in-memory fallback");
         crate::observability::record_rate_limit_fallback("authenticated");
-        let mut fallback = state.fallback_rate_limit.lock().await;
+        {
+            let mut fallback = state.fallback_rate_limit.lock().await;
 
-        if !fallback.can_consume(
-            &dk_key,
-            weight as f64,
-            config.max_requests_per_delegate_key as f64,
-            60.0,
-        ) {
-            return rate_limit_response(
-                "delegate_key",
-                config.max_requests_per_delegate_key,
-                "min",
-                60,
+            if !fallback.can_consume(
+                &dk_key,
+                weight as f64,
+                config.max_requests_per_delegate_key as f64,
+                60.0,
+            ) {
+                return rate_limit_response(
+                    "delegate_key",
+                    config.max_requests_per_delegate_key,
+                    "min",
+                    60,
+                );
+            }
+            if !fallback.can_consume(
+                &burst_key,
+                weight as f64,
+                config.max_requests_per_minute as f64,
+                60.0,
+            ) {
+                return rate_limit_response(
+                    "account_burst",
+                    config.max_requests_per_minute,
+                    "min",
+                    60,
+                );
+            }
+            if !fallback.can_consume(
+                &hourly_key,
+                weight as f64,
+                config.max_requests_per_hour as f64,
+                3600.0,
+            ) {
+                return rate_limit_response(
+                    "account_sustained",
+                    config.max_requests_per_hour,
+                    "hour",
+                    300,
+                );
+            }
+
+            fallback.consume(
+                &dk_key,
+                weight as f64,
+                config.max_requests_per_delegate_key as f64,
+                60.0,
             );
-        }
-        if !fallback.can_consume(
-            &burst_key,
-            weight as f64,
-            config.max_requests_per_minute as f64,
-            60.0,
-        ) {
-            return rate_limit_response("account_burst", config.max_requests_per_minute, "min", 60);
-        }
-        if !fallback.can_consume(
-            &hourly_key,
-            weight as f64,
-            config.max_requests_per_hour as f64,
-            3600.0,
-        ) {
-            return rate_limit_response(
-                "account_sustained",
-                config.max_requests_per_hour,
-                "hour",
-                300,
+            fallback.consume(
+                &burst_key,
+                weight as f64,
+                config.max_requests_per_minute as f64,
+                60.0,
             );
+            fallback.consume(
+                &hourly_key,
+                weight as f64,
+                config.max_requests_per_hour as f64,
+                3600.0,
+            );
+            fallback.record_delegate_key_charge(&dk_key, &request_id, weight);
         }
 
-        fallback.consume(
-            &dk_key,
-            weight as f64,
-            config.max_requests_per_delegate_key as f64,
-            60.0,
-        );
-        fallback.consume(
-            &burst_key,
-            weight as f64,
-            config.max_requests_per_minute as f64,
-            60.0,
-        );
-        fallback.consume(
-            &hourly_key,
-            weight as f64,
-            config.max_requests_per_hour as f64,
-            3600.0,
-        );
-
+        if weight > 0 {
+            request.extensions_mut().insert(DelegateKeyRateLimitCharge {
+                request_id,
+                public_key: auth.public_key.clone(),
+                owner: auth.owner.clone(),
+                weight,
+                member_offset: 0,
+                charged_in_fallback: true,
+            });
+        }
         return next.run(request).await;
     }
 
+    if weight > 0 {
+        request.extensions_mut().insert(DelegateKeyRateLimitCharge {
+            request_id,
+            public_key: auth.public_key.clone(),
+            owner: auth.owner.clone(),
+            weight,
+            member_offset: 0,
+            charged_in_fallback: false,
+        });
+    }
     next.run(request).await
 }
 
@@ -1297,14 +1660,15 @@ pub async fn charge_explicit_weight(
     auth: &AuthInfo,
     weight: i64,
     _path: &str,
-) -> Result<(), AppError> {
-    if weight <= 0 {
-        return Ok(());
+) -> Result<Option<DelegateKeyRateLimitCharge>, AppError> {
+    if state.config.rate_limit.bench_bypass_enabled || weight <= 0 {
+        return Ok(None);
     }
 
     let mut redis = state.redis.clone();
     let now = chrono::Utc::now().timestamp_millis() as f64;
     let (dk_window_start, burst_window_start, hourly_window_start) = sliding_window_starts(now);
+    let request_id = Uuid::new_v4().to_string();
 
     let dk_key = format!("rate:dk:{}", auth.public_key);
     let burst_key = format!("rate:{}", auth.owner);
@@ -1313,17 +1677,21 @@ pub async fn charge_explicit_weight(
     // Same sliding windows as the live limiter so this post-hoc charge
     // cannot prune in-window history. Limit is i64::MAX — we never deny
     // after the work is already done.
-    let _ = check_and_record_window(
-        &mut redis,
-        &dk_key,
-        dk_window_start,
-        now,
-        i64::MAX,
-        weight,
-        120,
-    )
-    .await;
-    let _ = check_and_record_window(
+    let dk_recorded = matches!(
+        check_and_record_window_with_id(
+            &mut redis,
+            &dk_key,
+            dk_window_start,
+            now,
+            i64::MAX,
+            weight,
+            120,
+            &request_id,
+        )
+        .await,
+        Ok(WindowCheckResult::Allowed)
+    );
+    let _ = check_and_record_window_with_id(
         &mut redis,
         &burst_key,
         burst_window_start,
@@ -1331,9 +1699,10 @@ pub async fn charge_explicit_weight(
         i64::MAX,
         weight,
         120,
+        &request_id,
     )
     .await;
-    let _ = check_and_record_window(
+    let _ = check_and_record_window_with_id(
         &mut redis,
         &hr_key,
         hourly_window_start,
@@ -1341,10 +1710,18 @@ pub async fn charge_explicit_weight(
         i64::MAX,
         weight,
         3700,
+        &request_id,
     )
     .await;
 
-    Ok(())
+    Ok(dk_recorded.then(|| DelegateKeyRateLimitCharge {
+        request_id,
+        public_key: auth.public_key.clone(),
+        owner: auth.owner.clone(),
+        weight,
+        member_offset: 0,
+        charged_in_fallback: false,
+    }))
 }
 
 // ============================================================
@@ -2763,10 +3140,9 @@ mod tests {
             0
         );
         // Cooldown bucket (limit 1) must deny a back-to-back resend.
-        let cooldown_retry =
-            check_verification_send_limits(&redis, &limits, &owner, &address_hash)
-                .await
-                .unwrap();
+        let cooldown_retry = check_verification_send_limits(&redis, &limits, &owner, &address_hash)
+            .await
+            .unwrap();
         assert!(
             cooldown_retry > 0,
             "resend cooldown must deny the second send"
@@ -4069,6 +4445,503 @@ mod tests {
 
         let _: i64 = redis::cmd("DEL")
             .arg(&[&dk_key, &burst_key, &hourly_key])
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn delegate_key_charge_split_for_bulk_is_disjoint_and_bounded() {
+        let base = DelegateKeyRateLimitCharge {
+            request_id: "req-bulk".into(),
+            public_key: "pk-1".into(),
+            owner: "0xowner".into(),
+            weight: 10,
+            member_offset: 0,
+            charged_in_fallback: false,
+        };
+
+        // 3 pending out of 3 requested: [4, 3, 3] covering 0..10 with no overlap.
+        let slices3 = base.split_for_bulk(3, 3);
+        assert_eq!(slices3.len(), 3);
+        let ranges3: Vec<(i64, i64)> = slices3
+            .into_iter()
+            .map(|s| {
+                let s = s.expect("non-empty slice");
+                (s.member_offset, s.member_offset + s.weight)
+            })
+            .collect();
+        assert_eq!(ranges3, vec![(0, 4), (4, 7), (7, 10)]);
+
+        // 20 pending out of 20 requested (> weight 10): first 10 get 1 each, rest None.
+        let slices20 = base.split_for_bulk(20, 20);
+        assert_eq!(slices20.len(), 20);
+        let non_empty: Vec<(i64, i64)> = slices20
+            .iter()
+            .filter_map(|s| s.as_ref().map(|c| (c.member_offset, c.weight)))
+            .collect();
+        assert_eq!(non_empty.len(), 10);
+        assert_eq!(non_empty.iter().map(|(_, w)| *w).sum::<i64>(), 10);
+        assert!(slices20[10..].iter().all(|s| s.is_none()));
+
+        // Partial idempotent collapse: 2 pending out of 10 requested -> refundable share is 2 (not 10).
+        let collapsed = base.split_for_bulk(10, 2);
+        let collapsed_ranges: Vec<(i64, i64)> = collapsed
+            .into_iter()
+            .map(|s| {
+                let s = s.expect("slice");
+                (s.member_offset, s.weight)
+            })
+            .collect();
+        assert_eq!(collapsed_ranges, vec![(0, 1), (1, 1)]);
+
+        // 1 pending out of 20 requested -> refundable share is clamped to at least 1.
+        let tiny = base.split_for_bulk(20, 1);
+        assert_eq!(tiny.len(), 1);
+        let only = tiny[0].as_ref().expect("single slice");
+        assert_eq!((only.member_offset, only.weight), (0, 1));
+
+        // 0 pending -> empty.
+        assert!(base.split_for_bulk(5, 0).is_empty());
+
+        // Out-of-bounds slices rejected.
+        assert!(base.slice(-1, 1).is_none());
+        assert!(base.slice(0, 0).is_none());
+        assert!(base.slice(8, 3).is_none());
+    }
+
+    #[test]
+    fn fallback_refund_clamps_to_live_capacity_and_is_idempotent() {
+        let mut fallback = InMemoryFallback::default();
+        let dk_key = "rate:dk:pk-fallback";
+
+        // Consume 10 out of capacity 30 and record the same-process charge.
+        assert!(fallback.can_consume(dk_key, 10.0, 30.0, 60.0));
+        fallback.consume(dk_key, 10.0, 30.0, 60.0);
+        fallback.record_delegate_key_charge(dk_key, "req-1", 10);
+
+        // Refund disjoint slice [0..4) under live capacity 30 -> 4 refunded.
+        assert_eq!(
+            fallback.refund_delegate_key_charge(dk_key, "req-1", 0, 4, 30.0),
+            4
+        );
+        // Repeating the exact same slice is a no-op.
+        assert_eq!(
+            fallback.refund_delegate_key_charge(dk_key, "req-1", 0, 4, 30.0),
+            0
+        );
+
+        // Owner policy drops live capacity down to 12: refunding remaining [4..10)
+        // must clamp the bucket to 12.0, never exceeding live capacity.
+        assert_eq!(
+            fallback.refund_delegate_key_charge(dk_key, "req-1", 4, 6, 12.0),
+            6
+        );
+        let tokens = fallback.buckets.get(dk_key).expect("bucket").tokens;
+        assert!(
+            tokens <= 12.0 + 1e-6,
+            "tokens ({tokens}) must clamp to live effective capacity 12.0"
+        );
+        // Bucket peek/consume must still strictly enforce the lowered capacity.
+        assert!(!fallback.can_consume(dk_key, 13.0, 12.0, 60.0));
+        assert!(fallback.can_consume(dk_key, 12.0, 12.0, 60.0));
+    }
+
+    #[test]
+    fn fallback_refund_rejects_untracked_and_expired_charges() {
+        let mut fallback = InMemoryFallback::default();
+        let dk_key = "rate:dk:pk-untracked";
+
+        assert!(fallback.can_consume(dk_key, 5.0, 10.0, 60.0));
+        fallback.consume(dk_key, 5.0, 10.0, 60.0);
+        // Never called record_delegate_key_charge (e.g. Redis-charged or another replica).
+        assert_eq!(
+            fallback.refund_delegate_key_charge(dk_key, "redis-req", 0, 5, 10.0),
+            0
+        );
+        let tokens = fallback.buckets.get(dk_key).expect("bucket").tokens;
+        assert!(
+            tokens < 6.0,
+            "untracked charge must not credit fallback tokens (got {tokens})"
+        );
+
+        // Expired charge (>60s old) must not refund.
+        fallback.record_delegate_key_charge(dk_key, "expired-req", 5);
+        fallback
+            .dk_charges
+            .get_mut(&(dk_key.to_string(), "expired-req".to_string()))
+            .expect("tracked charge")
+            .charged_at = std::time::Instant::now() - Duration::from_secs(61);
+        assert_eq!(
+            fallback.refund_delegate_key_charge(dk_key, "expired-req", 0, 5, 10.0),
+            0
+        );
+        assert!(
+            !fallback
+                .dk_charges
+                .contains_key(&(dk_key.to_string(), "expired-req".to_string())),
+            "expired charge must be evicted"
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_window_entries_range_restores_only_delegate_key_slice_and_is_idempotent() {
+        use std::collections::HashMap;
+        use std::sync::{Arc as StdArc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct RangeMockRedis {
+            sets: StdArc<Mutex<HashMap<String, Vec<(f64, String)>>>>,
+        }
+
+        impl RangeMockRedis {
+            fn zcard(&self, key: &str) -> usize {
+                self.sets
+                    .lock()
+                    .unwrap()
+                    .get(key)
+                    .map_or(0, std::vec::Vec::len)
+            }
+        }
+
+        impl redis::aio::ConnectionLike for RangeMockRedis {
+            fn req_packed_command<'a>(
+                &'a mut self,
+                cmd: &'a redis::Cmd,
+            ) -> redis::RedisFuture<'a, redis::Value> {
+                let sets = self.sets.clone();
+                let args: Vec<String> = cmd
+                    .args_iter()
+                    .map(|a| match a {
+                        redis::Arg::Simple(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                        redis::Arg::Cursor => "0".to_string(),
+                    })
+                    .collect();
+                Box::pin(async move {
+                    match args.first().map(String::as_str) {
+                        Some("EVAL" | "EVALSHA") => {
+                            let key = &args[3];
+                            let window_start: f64 = args[4].parse().unwrap();
+                            let now: f64 = args[5].parse().unwrap();
+                            let limit: usize = args[6].parse().unwrap();
+                            let weight: usize = args[7].parse().unwrap();
+                            let member_base = &args[9];
+
+                            let mut guard = sets.lock().unwrap();
+                            let entries = guard.entry(key.clone()).or_default();
+                            entries.retain(|(score, _)| *score > window_start);
+                            if entries.len() + weight > limit {
+                                return Ok(redis::Value::Int(0));
+                            }
+                            for i in 0..weight {
+                                entries.push((now, format!("{member_base}:{i}")));
+                            }
+                            Ok(redis::Value::Int(1))
+                        }
+                        Some("ZREM") => {
+                            let key = &args[1];
+                            let members_to_remove = &args[2..];
+                            let mut guard = sets.lock().unwrap();
+                            let mut removed = 0i64;
+                            if let Some(entries) = guard.get_mut(key) {
+                                let before = entries.len();
+                                entries
+                                    .retain(|(_, m)| !members_to_remove.iter().any(|rm| rm == m));
+                                removed = (before - entries.len()) as i64;
+                            }
+                            Ok(redis::Value::Int(removed))
+                        }
+                        other => panic!("unexpected Redis command: {other:?}"),
+                    }
+                })
+            }
+
+            fn req_packed_commands<'a>(
+                &'a mut self,
+                _cmd: &'a redis::Pipeline,
+                _offset: usize,
+                _count: usize,
+            ) -> redis::RedisFuture<'a, Vec<redis::Value>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+
+            fn get_db(&self) -> i64 {
+                0
+            }
+        }
+
+        let mut redis = RangeMockRedis::default();
+        let config = RateLimitConfig {
+            max_requests_per_delegate_key: 10,
+            max_requests_per_minute: 60,
+            max_requests_per_hour: 500,
+            ..RateLimitConfig::default()
+        };
+        let dk_key = "rate:dk:pk-refund-mock";
+        let burst_key = "rate:0xowner-refund-mock";
+        let hourly_key = "rate:hr:0xowner-refund-mock";
+        let now = 1_700_000_000_000.0;
+
+        assert_eq!(
+            check_write_rate_limit_windows_with_id(
+                &mut redis, dk_key, burst_key, hourly_key, now, &config, 5, "req-1",
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            check_write_rate_limit_windows_with_id(
+                &mut redis,
+                dk_key,
+                burst_key,
+                hourly_key,
+                now + 5.0,
+                &config,
+                5,
+                "req-2",
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            check_write_rate_limit_windows_with_id(
+                &mut redis,
+                dk_key,
+                burst_key,
+                hourly_key,
+                now + 10.0,
+                &config,
+                5,
+                "req-3-denied",
+            )
+            .await
+            .unwrap(),
+            Some(WriteRateLimitDenial::DelegateKey)
+        );
+
+        // Refund a disjoint sub-slice [2..5) of req-2 (3 units) -> only dk_key shrinks.
+        assert_eq!(
+            rollback_window_entries_range(&mut redis, dk_key, "req-2", 2, 3)
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(redis.zcard(dk_key), 7);
+        assert_eq!(redis.zcard(burst_key), 10);
+        assert_eq!(redis.zcard(hourly_key), 10);
+
+        // Duplicate rollback of the same slice is a strict no-op.
+        assert_eq!(
+            rollback_window_entries_range(&mut redis, dk_key, "req-2", 2, 3)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(redis.zcard(dk_key), 7);
+
+        // Refund remaining [0..2) -> 2 units removed; next weight-5 request passes.
+        assert_eq!(
+            rollback_window_entries_range(&mut redis, dk_key, "req-2", 0, 2)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(redis.zcard(dk_key), 5);
+        assert_eq!(
+            check_write_rate_limit_windows_with_id(
+                &mut redis,
+                dk_key,
+                burst_key,
+                hourly_key,
+                now + 20.0,
+                &config,
+                5,
+                "req-3-retry",
+            )
+            .await
+            .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_REDIS_URL pointing to a real Redis instance"]
+    async fn delegate_key_refund_restores_only_delegate_key_window_and_is_idempotent_redis() {
+        let redis_url = std::env::var("TEST_REDIS_URL")
+            .expect("TEST_REDIS_URL must be set when running Redis integration tests");
+        let client = redis::Client::open(redis_url).expect("valid TEST_REDIS_URL");
+        let mut conn = client
+            .get_multiplexed_async_connection()
+            .await
+            .expect("connect to test Redis");
+
+        let run = Uuid::new_v4();
+        let dk_key = format!("test:refund:dk:{run}");
+        let burst_key = format!("test:refund:burst:{run}");
+        let hourly_key = format!("test:refund:hr:{run}");
+        let now = chrono::Utc::now().timestamp_millis() as f64;
+        let config = RateLimitConfig {
+            max_requests_per_delegate_key: 10,
+            max_requests_per_minute: 60,
+            max_requests_per_hour: 500,
+            ..RateLimitConfig::default()
+        };
+
+        // Two weight-5 requests fill the 10/min delegate-key budget.
+        assert_eq!(
+            check_write_rate_limit_windows_with_id(
+                &mut conn,
+                &dk_key,
+                &burst_key,
+                &hourly_key,
+                now,
+                &config,
+                5,
+                "req-a",
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            check_write_rate_limit_windows_with_id(
+                &mut conn,
+                &dk_key,
+                &burst_key,
+                &hourly_key,
+                now + 10.0,
+                &config,
+                5,
+                "req-b",
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            check_write_rate_limit_windows_with_id(
+                &mut conn,
+                &dk_key,
+                &burst_key,
+                &hourly_key,
+                now + 20.0,
+                &config,
+                5,
+                "req-c-denied",
+            )
+            .await
+            .unwrap(),
+            Some(WriteRateLimitDenial::DelegateKey)
+        );
+
+        // Refund req-b's delegate-key slice [0..5) -> removes 5 from dk_key ONLY.
+        let removed = rollback_window_entries_range(&mut conn, &dk_key, "req-b", 0, 5)
+            .await
+            .unwrap();
+        assert_eq!(removed, 5);
+
+        let dk_count: i64 = redis::cmd("ZCARD")
+            .arg(&dk_key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let burst_count: i64 = redis::cmd("ZCARD")
+            .arg(&burst_key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let hr_count: i64 = redis::cmd("ZCARD")
+            .arg(&hourly_key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(dk_count, 5, "delegate-key bucket must drop from 10 to 5");
+        assert_eq!(burst_count, 10, "account-burst bucket must stay untouched");
+        assert_eq!(hr_count, 10, "account-hourly bucket must stay untouched");
+
+        // Second refund of req-b is a strict no-op.
+        assert_eq!(
+            rollback_window_entries_range(&mut conn, &dk_key, "req-b", 0, 5)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // Next weight-5 request now succeeds using the restored delegate-key budget.
+        assert_eq!(
+            check_write_rate_limit_windows_with_id(
+                &mut conn,
+                &dk_key,
+                &burst_key,
+                &hourly_key,
+                now + 30.0,
+                &config,
+                5,
+                "req-c-retry",
+            )
+            .await
+            .unwrap(),
+            None
+        );
+
+        // Disjoint bulk slice rollback removes only the targeted member slice.
+        let bulk_key = format!("test:refund:bulk:{run}");
+        assert_eq!(
+            check_and_record_window_with_id(
+                &mut conn,
+                &bulk_key,
+                now - 60_000.0,
+                now,
+                30,
+                10,
+                120,
+                "bulk-req",
+            )
+            .await
+            .unwrap(),
+            WindowCheckResult::Allowed
+        );
+        assert_eq!(
+            rollback_window_entries_range(&mut conn, &bulk_key, "bulk-req", 4, 3)
+                .await
+                .unwrap(),
+            3
+        );
+        let bulk_remaining: i64 = redis::cmd("ZCARD")
+            .arg(&bulk_key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(bulk_remaining, 7);
+
+        // Expired entries pruned by a later window check are no-ops on refund.
+        assert_eq!(
+            check_and_record_window_with_id(
+                &mut conn,
+                &bulk_key,
+                now + 61_000.0 - 60_000.0,
+                now + 61_000.0,
+                30,
+                1,
+                120,
+                "fresh-req",
+            )
+            .await
+            .unwrap(),
+            WindowCheckResult::Allowed
+        );
+        assert_eq!(
+            rollback_window_entries_range(&mut conn, &bulk_key, "bulk-req", 0, 4)
+                .await
+                .unwrap(),
+            0,
+            "expired bulk members must not refund into the new window"
+        );
+
+        let _: i64 = redis::cmd("DEL")
+            .arg(&[&dk_key, &burst_key, &hourly_key, &bulk_key])
             .query_async(&mut conn)
             .await
             .unwrap();

@@ -178,15 +178,28 @@ pub async fn seal_encrypt(
     );
 
     if !resp.status().is_success() {
+        let status = resp.status();
         crate::observability::record_sidecar_failure("seal_encrypt", "http_error");
         let body = resp.text().await.unwrap_or_default();
-        if let Ok(err) = serde_json::from_str::<SidecarError>(&body) {
-            return Err(AppError::Internal(format!(
-                "seal encrypt failed: {}",
-                err.error
-            )));
+        #[derive(serde::Deserialize)]
+        struct SealEncryptErrorBody {
+            error: String,
+            #[serde(default)]
+            code: Option<String>,
         }
-        return Err(AppError::Internal(format!("seal encrypt failed: {}", body)));
+        let (detail, code) = match serde_json::from_str::<SealEncryptErrorBody>(&body) {
+            Ok(err) => (err.error, err.code),
+            Err(_) => (body, None),
+        };
+        let is_transient_upstream = status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || status == reqwest::StatusCode::REQUEST_TIMEOUT
+            || matches!(status.as_u16(), 502 | 503 | 504)
+            || code.as_deref() == Some("SHARED_SERVICE_UNAVAILABLE");
+        let msg = format!("seal encrypt failed: {}", detail);
+        if is_transient_upstream {
+            return Err(AppError::UpstreamUnavailable(msg));
+        }
+        return Err(AppError::Internal(msg));
     }
 
     let result: SealEncryptResponse = resp
@@ -657,5 +670,79 @@ mod tests {
             Some("SHARED_SERVICE_UNAVAILABLE"),
             "unexpected error string"
         ));
+    }
+
+    async fn spawn_mock_seal_encrypt_server(status: u16, body: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock seal server");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn seal_encrypt_maps_transient_http_errors_to_upstream_unavailable() {
+        let client = reqwest::Client::new();
+        for (status, body) in [
+            (
+                503,
+                r#"{"error":"rpc unavailable","code":"SHARED_SERVICE_UNAVAILABLE"}"#,
+            ),
+            (502, r#"{"error":"bad gateway"}"#),
+            (504, r#"{"error":"gateway timeout"}"#),
+            (429, r#"{"error":"rate limited"}"#),
+        ] {
+            let url = spawn_mock_seal_encrypt_server(status, body).await;
+            let err = super::seal_encrypt(
+                &client, &url, None, b"hello", "0xowner", "0xacct", "0xpkg", None,
+            )
+            .await
+            .expect_err("transient error expected");
+            assert!(
+                matches!(err, crate::types::AppError::UpstreamUnavailable(_)),
+                "expected UpstreamUnavailable for HTTP {status}, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn seal_encrypt_keeps_deterministic_account_rejections_internal() {
+        let client = reqwest::Client::new();
+        for (status, body) in [
+            (
+                500,
+                r#"{"error":"MemWalAccount 0xacct is admin quarantined"}"#,
+            ),
+            (500, r#"{"error":"MemWalAccount 0xacct is not active"}"#),
+            (
+                409,
+                r#"{"error":"committee mismatch","code":"SEAL_COMMITTEE_MISMATCH"}"#,
+            ),
+            (400, r#"{"error":"Missing required fields"}"#),
+        ] {
+            let url = spawn_mock_seal_encrypt_server(status, body).await;
+            let err = super::seal_encrypt(
+                &client, &url, None, b"hello", "0xowner", "0xacct", "0xpkg", None,
+            )
+            .await
+            .expect_err("deterministic rejection expected");
+            assert!(
+                matches!(err, crate::types::AppError::Internal(_)),
+                "expected Internal (non-refundable) for HTTP {status} {body}, got {err:?}"
+            );
+        }
     }
 }
