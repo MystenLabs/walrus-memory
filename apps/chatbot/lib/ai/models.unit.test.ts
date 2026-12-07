@@ -22,6 +22,7 @@ import {
 // catch the structural cause: an id drifting away from the curated set.
 const RETIRED_IDS = [
   "google/gemini-2.0-flash-001",
+  "google/gemini-2.5-flash",
   "anthropic/claude-3.5-haiku",
   "anthropic/claude-3.5-sonnet",
 ];
