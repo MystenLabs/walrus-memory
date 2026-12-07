@@ -12,12 +12,35 @@ import {
   isConfirmedNotFoundError,
   isDefaultRetryableError,
   isRetryableHttpStatus,
+  sleepWithSignal,
   withBackoffRetry,
 } from './retry.js';
 import type { BalanceReader } from './writers.js';
 
 const WALRUS_CLIENT_MAX_AGE_MS = 60_000;
 const SIDECAR_QUERY_CHUNK_SIZE = 100;
+const RPC_READ_TIMEOUT_MS = 30_000;
+const RPC_EXEC_TIMEOUT_MS = 60_000;
+const RECONCILE_NOT_FOUND_CONFIRM_ATTEMPTS = 3;
+const RECONCILE_NOT_FOUND_CONFIRM_DELAY_MS = 500;
+
+async function withRpcTimeout<T>(label: string, promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(`${label} timed out after ${timeoutMs}ms`);
+          err.name = 'TimeoutError';
+          reject(err);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 const WALRUS_METADATA_BCS = bcs.struct('Metadata', {
   metadata: bcs.map(bcs.string(), bcs.string()),
@@ -77,7 +100,10 @@ export interface ChainClient extends BalanceReader {
     options?: { retryNotFound?: boolean },
   ): Promise<Record<string, string>>;
   getWriterBalances(addresses: string[]): Promise<Record<string, { suiMist: string; walFrost: string }>>;
-  getTransactionOrNull(digest: string): Promise<any | null>;
+  getTransactionOrNull(
+    digest: string,
+    options?: { signal?: AbortSignal; confirmNotFoundAttempts?: number; confirmNotFoundDelayMs?: number },
+  ): Promise<any | null>;
   executeTransaction(bytes: Uint8Array, signature: string): Promise<any>;
   waitForTransaction(digest: string): Promise<any>;
   checkSidecarReadiness(sidecarBaseUrl: string, writerAddresses: string[]): Promise<SidecarReadiness>;
@@ -86,6 +112,7 @@ export interface ChainClient extends BalanceReader {
     sidecarAuthToken?: string;
     owner: string;
     blobIds: string[];
+    signal?: AbortSignal;
   }): Promise<SidecarLeaseResponse>;
 }
 
@@ -115,10 +142,7 @@ export function addressBalanceExpiration(
 }
 
 export function extractAddressOwner(object: any): string | null {
-  const raw =
-    object?.owner?.AddressOwner ??
-    object?.owner?.address ??
-    (object?.owner?.$kind === 'AddressOwner' ? object.owner.AddressOwner : null);
+  const raw = object?.owner?.AddressOwner ?? object?.owner?.address ?? null;
   return typeof raw === 'string' && raw.length > 0 ? normalizeSuiAddress(raw) : null;
 }
 
@@ -363,6 +387,7 @@ export class LiveChainClient implements ChainClient {
         const res = await this.sui.core.getObject({
           objectId,
           include: { json: true, previousTransaction: true },
+          signal: AbortSignal.timeout(RPC_READ_TIMEOUT_MS),
         });
         if (!res.object) {
           throw Object.assign(new Error(`Object ${objectId} not found`), { code: 'NOT_FOUND' });
@@ -388,6 +413,7 @@ export class LiveChainClient implements ChainClient {
           const dynField = await (this.sui as any).getDynamicField({
             parentId: objectId,
             name: METADATA_FIELD_NAME_GRPC,
+            signal: AbortSignal.timeout(RPC_READ_TIMEOUT_MS),
           });
           const valueBcs = dynField?.dynamicField?.value?.bcs;
           if (!valueBcs) return {};
@@ -411,41 +437,66 @@ export class LiveChainClient implements ChainClient {
   }
 
   /**
-   * Look up a transaction with backoff retries on transient RPC errors.
-   * Returns null ONLY on confirmed NOT_FOUND; any other lookup error throws
+   * Look up a transaction with backoff retries on transient RPC errors, and
+   * confirm NOT_FOUND across multiple attempts to absorb load-balanced fullnode
+   * replica lag before reporting null. Any non-NOT_FOUND lookup error throws
    * SystemicRunError so reconciliation never mistakes an outage for an unsubmitted tx.
    */
-  async getTransactionOrNull(digest: string): Promise<any | null> {
-    try {
-      return await withBackoffRetry(`sui.getTransaction(${digest})`, () =>
-        this.sui.core.getTransaction({
-          digest,
-          include: { effects: true, transaction: true, objectTypes: true, events: true },
-        }),
-      );
-    } catch (error) {
-      if (isConfirmedNotFoundError(error)) {
-        return null;
+  async getTransactionOrNull(
+    digest: string,
+    options: { signal?: AbortSignal; confirmNotFoundAttempts?: number; confirmNotFoundDelayMs?: number } = {},
+  ): Promise<any | null> {
+    const confirmAttempts = Math.max(1, options.confirmNotFoundAttempts ?? RECONCILE_NOT_FOUND_CONFIRM_ATTEMPTS);
+    const confirmDelayMs = options.confirmNotFoundDelayMs ?? RECONCILE_NOT_FOUND_CONFIRM_DELAY_MS;
+    for (let confirm = 1; confirm <= confirmAttempts; confirm++) {
+      try {
+        return await withBackoffRetry(
+          `sui.getTransaction(${digest})`,
+          () =>
+            this.sui.core.getTransaction({
+              digest,
+              include: { effects: true, transaction: true, objectTypes: true, events: true },
+              signal: options.signal
+                ? AbortSignal.any([AbortSignal.timeout(RPC_READ_TIMEOUT_MS), options.signal])
+                : AbortSignal.timeout(RPC_READ_TIMEOUT_MS),
+            }),
+          { signal: options.signal },
+        );
+      } catch (error) {
+        if (options.signal?.aborted) throw error;
+        if (isConfirmedNotFoundError(error)) {
+          if (confirm < confirmAttempts) {
+            await sleepWithSignal(confirmDelayMs * confirm, options.signal);
+            continue;
+          }
+          return null;
+        }
+        throw new SystemicRunError(
+          `Unable to verify transaction ${digest} on chain: ${cleanError(error)}`,
+          { cause: error },
+        );
       }
-      throw new SystemicRunError(
-        `Unable to verify transaction ${digest} on chain: ${cleanError(error)}`,
-        { cause: error },
-      );
     }
+    return null;
   }
 
   async executeTransaction(bytes: Uint8Array, signature: string): Promise<any> {
-    return this.sui.core.executeTransaction({
-      transaction: bytes,
-      signatures: [signature],
-      include: { effects: true, transaction: true, objectTypes: true, events: true },
-    });
+    return withRpcTimeout(
+      'sui.executeTransaction',
+      this.sui.core.executeTransaction({
+        transaction: bytes,
+        signatures: [signature],
+        include: { effects: true, transaction: true, objectTypes: true, events: true },
+      }),
+      RPC_EXEC_TIMEOUT_MS,
+    );
   }
 
   async waitForTransaction(digest: string): Promise<any> {
     return this.sui.core.waitForTransaction({
       digest,
       include: { effects: true, transaction: true, objectTypes: true, events: true },
+      timeout: RPC_EXEC_TIMEOUT_MS,
     });
   }
 
@@ -482,6 +533,7 @@ export class LiveChainClient implements ChainClient {
     sidecarAuthToken?: string;
     owner: string;
     blobIds: string[];
+    signal?: AbortSignal;
   }): Promise<SidecarLeaseResponse> {
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (params.sidecarAuthToken) {
@@ -493,29 +545,36 @@ export class LiveChainClient implements ChainClient {
 
     for (let i = 0; i < params.blobIds.length; i += SIDECAR_QUERY_CHUNK_SIZE) {
       const chunk = params.blobIds.slice(i, i + SIDECAR_QUERY_CHUNK_SIZE);
-      const body = await withBackoffRetry(`sidecar.query-blobs(${params.owner})`, async () => {
-        const response = await this.fetchImpl(`${params.sidecarBaseUrl}/walrus/query-blobs`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            owner: params.owner,
-            blobIds: chunk,
-            includeStorageLease: true,
-            limit: chunk.length,
-          }),
-          signal: AbortSignal.timeout(120_000),
-        });
-        if (isRetryableHttpStatus(response.status)) {
-          throw new Error(`Sidecar /walrus/query-blobs returned HTTP ${response.status}`);
-        }
-        if (response.status !== 200) {
-          throw new Error(`Sidecar /walrus/query-blobs failed with HTTP ${response.status}`);
-        }
-        return (await response.json()) as {
-          blobs?: Array<{ blobId: string; objectId: string; storageEndEpoch: number }>;
-          currentEpoch?: number;
-        };
-      });
+      const body = await withBackoffRetry(
+        `sidecar.query-blobs(${params.owner})`,
+        async () => {
+          const reqSignal = params.signal
+            ? AbortSignal.any([AbortSignal.timeout(120_000), params.signal])
+            : AbortSignal.timeout(120_000);
+          const response = await this.fetchImpl(`${params.sidecarBaseUrl}/walrus/query-blobs`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              owner: params.owner,
+              blobIds: chunk,
+              includeStorageLease: true,
+              limit: chunk.length,
+            }),
+            signal: reqSignal,
+          });
+          if (isRetryableHttpStatus(response.status)) {
+            throw new Error(`Sidecar /walrus/query-blobs returned HTTP ${response.status}`);
+          }
+          if (response.status !== 200) {
+            throw new Error(`Sidecar /walrus/query-blobs failed with HTTP ${response.status}`);
+          }
+          return (await response.json()) as {
+            blobs?: Array<{ blobId: string; objectId: string; storageEndEpoch: number }>;
+            currentEpoch?: number;
+          };
+        },
+        { signal: params.signal },
+      );
       if (typeof body.currentEpoch === 'number') {
         currentEpoch = currentEpoch === null ? body.currentEpoch : Math.max(currentEpoch, body.currentEpoch);
       }

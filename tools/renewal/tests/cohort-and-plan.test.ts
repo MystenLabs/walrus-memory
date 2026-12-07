@@ -4,128 +4,14 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { Ed25519Keypair } from '@mysten/sui/keypairs/ed25519';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
-import type { ChainClient } from '../src/chain.js';
 import { buildLivePlan, loadOptOutOwners, prepareLiveCohort } from '../src/cohort.js';
-import type { RenewalDb, VectorCandidateRow } from '../src/db.js';
+import type { VectorCandidateRow } from '../src/db.js';
 import { ownerBlobKey } from '../src/db.js';
-import { resolveNetworkConfig } from '../src/network.js';
 import { TransientExhaustedError, fetchBlobWithRetry } from '../src/retry.js';
 import { RenewalStore } from '../src/store.js';
 import { writersFingerprint } from '../src/writers.js';
-
-function makeWriter(alias: string) {
-  const kp = Ed25519Keypair.generate();
-  const flagged = Buffer.concat([Buffer.from([0]), kp.getPublicKey().toRawBytes()]).toString('base64');
-  return {
-    fundingAlias: alias,
-    fundingPublicKey: flagged,
-    fundingAddress: normalizeSuiAddress(kp.toSuiAddress()),
-  };
-}
-
-function makeStubDb(rows: VectorCandidateRow[], deleteTracking: Set<string> = new Set()): RenewalDb {
-  return {
-    async serverVersion() {
-      return 'PostgreSQL 17.0 stub';
-    },
-    async fetchDeleteTrackedKeys(pairs) {
-      const out = new Set<string>();
-      for (const p of pairs) {
-        const k = ownerBlobKey(p.owner, p.blobId);
-        if (deleteTracking.has(k)) out.add(k);
-      }
-      return out;
-    },
-    async fetchCandidateBatch({ afterId, limit, maxEndEpoch }) {
-      return rows
-        .filter((r) => afterId === null || r.id > afterId)
-        .filter((r) => maxEndEpoch === null || r.end_epoch === null || r.end_epoch <= maxEndEpoch)
-        .slice(0, limit);
-    },
-    async updateRenewedEntries() {
-      return { updatedIds: [], missingIds: [], mismatchedIds: [] };
-    },
-    async fetchEntriesByIds() {
-      return [];
-    },
-    async fetchTombstoneIds() {
-      return new Set();
-    },
-    async close() {},
-  };
-}
-
-function makeStubChain(params: {
-  network?: 'mainnet' | 'testnet';
-  currentEpoch: number;
-  leases: Map<string, { objectId: string; storageEndEpoch: number }>;
-}): ChainClient {
-  const net = resolveNetworkConfig(params.network ?? 'testnet');
-  return {
-    network: net,
-    sui: {} as any,
-    getWalrusClient() {
-      return {} as any;
-    },
-    invalidateWalrusClient() {},
-    async getChainIdentifier() {
-      return net.chainId;
-    },
-    async getCurrentSuiEpoch() {
-      return 100n;
-    },
-    async getEpochSchedule() {
-      return { epoch: params.currentEpoch, durationMs: 86_400_000, observedAt: new Date() };
-    },
-    async getSystemState() {
-      return { epoch: params.currentEpoch, numShards: 1000 };
-    },
-    async estimateStorageCost(sizeBytes, epochs) {
-      const storageCost = BigInt(sizeBytes) * BigInt(epochs) * 100n;
-      const writeCost = 500_000n;
-      return { storageCost, writeCost, totalCost: storageCost + writeCost };
-    },
-    async getAddressBalance() {
-      return 10_000_000_000n;
-    },
-    async getWriterBalances() {
-      return {};
-    },
-    async getObject() {
-      return {};
-    },
-    async fetchBlobMetadata() {
-      return { memwal_namespace: 'default' };
-    },
-    async getTransactionOrNull() {
-      return null;
-    },
-    async executeTransaction() {
-      return null;
-    },
-    async waitForTransaction() {
-      return null;
-    },
-    async checkSidecarReadiness() {
-      return {
-        suiNetwork: net.network,
-        serverKeyAddresses: [],
-        chainIdentifier: net.chainId,
-        walrusPackageId: net.walrusPackageId,
-      };
-    },
-    async querySidecarLeases({ blobIds }) {
-      const map = new Map();
-      for (const bid of blobIds) {
-        const lease = params.leases.get(bid);
-        if (lease) map.set(bid, { blobId: bid, ...lease });
-      }
-      return { leasesByBlobId: map, currentEpoch: params.currentEpoch };
-    },
-  };
-}
+import { makeStubChain, makeStubDb, makeWriter } from './helpers.js';
 
 describe('opt-out loader, read-only SQLite, and aggregator retry behavior', () => {
   it('loads opt-out addresses from both newline text and JSON files', async () => {
@@ -147,7 +33,7 @@ describe('opt-out loader, read-only SQLite, and aggregator retry behavior', () =
     }
   });
 
-  it('does not create SQLite files when opened read-only for plan/status/verify', async () => {
+  it('does not create SQLite files when opened read-only and cleanly reads existing WAL SQLite DBs', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-ro-'));
     const subDir = path.join(dir, 'fresh-state');
     try {
@@ -156,6 +42,29 @@ describe('opt-out loader, read-only SQLite, and aggregator retry behavior', () =
       assert.equal(existsSync(subDir), false, 'read-only store must not create state directory');
       assert.equal(existsSync(roStore.dbPath), false, 'read-only store must not create renewal.sqlite');
       roStore.close();
+
+      // Create an existing WAL-mode SQLite DB, then open it read-only (while closed and while open).
+      const rwStore = new RenewalStore(subDir, { readOnly: false });
+      const writers = [makeWriter('w1'), makeWriter('w2')];
+      rwStore.createOrResumeRun({
+        runId: 'wal-ro-test',
+        network: 'mainnet',
+        renewalEpochs: 15,
+        maxEndEpoch: 60,
+        targetCount: 10,
+        writersFingerprint: writersFingerprint(writers),
+        writers,
+      });
+
+      const roConcurrent = new RenewalStore(subDir, { readOnly: true });
+      assert.equal(roConcurrent.getRun('wal-ro-test')?.runId, 'wal-ro-test');
+      assert.throws(() => roConcurrent.markRunStatus('wal-ro-test', 'complete'), /read-only/);
+      roConcurrent.close();
+      rwStore.close();
+
+      const roAfterClose = new RenewalStore(subDir, { readOnly: true });
+      assert.equal(roAfterClose.getLatestRun('mainnet')?.runId, 'wal-ro-test');
+      roAfterClose.close();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -270,18 +179,12 @@ describe('live plan and resume-safe cohort preparation', () => {
     const writers = [makeWriter('w1'), makeWriter('w2'), makeWriter('w3')];
 
     const rows: VectorCandidateRow[] = [
-      // Two vector_entries sharing (ownerA, blob-1) -> deduplicated to 1 unique blob
       { id: 'm1', owner: ownerA, namespace: 'ns', blob_id: 'blob-1', end_epoch: 52, blob_size_bytes: 2000 },
       { id: 'm2', owner: ownerA, namespace: 'ns', blob_id: 'blob-1', end_epoch: 52, blob_size_bytes: 2000 },
-      // Second eligible unique blob (DB end_epoch lags behind chainEnd=53 -> trusted from chain)
       { id: 'm3', owner: ownerA, namespace: 'ns', blob_id: 'blob-2', end_epoch: 51, blob_size_bytes: 6000 },
-      // Opted-out owner
       { id: 'm4', owner: ownerOptOut, namespace: 'ns', blob_id: 'blob-opt', end_epoch: 52, blob_size_bytes: 1000 },
-      // Actively deleting in delete_blobs_tracking
       { id: 'm5', owner: ownerA, namespace: 'ns', blob_id: 'blob-del', end_epoch: 52, blob_size_bytes: 1000 },
-      // Expired on chain
       { id: 'm6', owner: ownerA, namespace: 'ns', blob_id: 'blob-exp', end_epoch: 49, blob_size_bytes: 1000 },
-      // At max horizon (chainEnd = 103, current = 50 -> requestedEpochs = 54 > 53)
       { id: 'm7', owner: ownerA, namespace: 'ns', blob_id: 'blob-max', end_epoch: 103, blob_size_bytes: 1000 },
     ];
 
@@ -321,7 +224,7 @@ describe('live plan and resume-safe cohort preparation', () => {
     assert.equal(plan.skipsByReason.at_max_horizon, 1);
   });
 
-  it('resumes prepare without resetting seeded count, skips already-skipped 404s on resume, and stops on 503', async () => {
+  it('resumes prepare without resetting seeded count, skips already-skipped 404s and trailing siblings on resume, and stops on 503', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-prep-'));
     const store = new RenewalStore(dir);
     try {
@@ -352,7 +255,7 @@ describe('live plan and resume-safe cohort preparation', () => {
         ]),
       });
 
-      // Pass 1: b1 succeeds, b2 gets persistent 503 -> throws TransientExhaustedError (not permanent skip!).
+      // Pass 1: b1 succeeds, b2 gets persistent 503 -> throws TransientExhaustedError.
       await assert.rejects(
         () =>
           prepareLiveCohort({
@@ -382,7 +285,11 @@ describe('live plan and resume-safe cohort preparation', () => {
       assert.equal(store.countRunMemories('run-1'), 1);
       assert.equal(store.listSkips('run-1').length, 0, '503 must not create permanent skip');
 
-      // Pass 2: b2 recovers, b3 returns 404 -> b2 seeded, b3 skipped.
+      // Add a trailing sibling row for b1 (already tracked in memories!) and verify resume does not re-fetch b1.
+      rows.push({ id: 'v1-sibling', owner: ownerA, namespace: 'ns', blob_id: 'b1', end_epoch: 52, blob_size_bytes: 4 });
+
+      // Pass 2: b2 recovers, b3 returns 404 -> b2 seeded, b3 skipped, v1-sibling ignored cleanly.
+      let b1FetchesPass2 = 0;
       let b3Fetches = 0;
       const resumed = await prepareLiveCohort({
         db,
@@ -401,6 +308,7 @@ describe('live plan and resume-safe cohort preparation', () => {
           baseDelayMs: 1,
           sleep: async () => {},
           fetchImpl: async (url) => {
+            if (String(url).endsWith('/b1')) b1FetchesPass2 += 1;
             if (String(url).endsWith('/b3')) {
               b3Fetches += 1;
               return new Response('missing', { status: 404 });
@@ -411,10 +319,30 @@ describe('live plan and resume-safe cohort preparation', () => {
       });
       assert.equal(resumed.totalSeeded, 2);
       assert.equal(resumed.newlySeeded, 1);
+      assert.equal(b1FetchesPass2, 0, 'trailing sibling for already-seeded (owner, blob_id) must not re-fetch');
       assert.equal(b3Fetches, 1);
       assert.equal(store.listSkips('run-1').map((s) => s.reason).join(','), 'unavailable');
 
-      // Pass 3 (another resume): b3 is already in skips, so it is NOT re-fetched!
+      // Mark b2 skipped and verify seedMemory refuses to mutate skipped rows.
+      store.markMemorySkipped('run-1', ownerA, 'b2', 'expired', 'gone', ['v2']);
+      const mutatedSkipped = store.seedMemory({
+        runId: 'run-1',
+        seq: 99,
+        owner: ownerA,
+        blobId: 'b2',
+        vectorEntryIds: ['v2-extra'],
+        namespace: 'ns',
+        sourceObjectId: '0xo2',
+        sourceEndEpoch: 52,
+        ciphertextSha256: 'deadbeef',
+        ciphertextBytes: 4,
+        sourceMetadata: {},
+        writerAddress: writers[0].fundingAddress,
+      });
+      assert.equal(mutatedSkipped, false);
+      assert.deepEqual(store.getMemory('run-1', ownerA, 'b2')?.vectorEntryIds, ['v2']);
+
+      // Pass 3 (another resume): b3 is already in skips, so it is NOT re-fetched.
       await prepareLiveCohort({
         db,
         chain,

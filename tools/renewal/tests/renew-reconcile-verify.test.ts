@@ -1,118 +1,30 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { Ed25519Keypair } from '@mysten/sui/keypairs/ed25519';
 import { Transaction, coinWithBalance } from '@mysten/sui/transactions';
 import { normalizeStructTag, normalizeSuiAddress } from '@mysten/sui/utils';
 import { blobIdFromInt, blobIdToInt } from '@mysten/walrus';
 import type { ChainClient } from '../src/chain.js';
+import { LiveChainClient } from '../src/chain.js';
 import { parseCliArgs } from '../src/cli.js';
 import type { RenewalDb, VectorVerificationRow } from '../src/db.js';
-import type { MetadataWorkerPool } from '../src/metadata.js';
 import { SUI_COIN_TYPE, resolveNetworkConfig } from '../src/network.js';
 import { migrateCohort, reconcilePending } from '../src/renew.js';
 import { SystemicRunError } from '../src/retry.js';
 import { RenewalStore } from '../src/store.js';
 import { verifyRun } from '../src/verify.js';
 import { AddressBalanceLedger, writersFingerprint } from '../src/writers.js';
-
-function makeSigner(alias: string) {
-  const kp = Ed25519Keypair.generate();
-  const flagged = Buffer.concat([Buffer.from([0]), kp.getPublicKey().toRawBytes()]).toString('base64');
-  const address = normalizeSuiAddress(kp.toSuiAddress());
-  return {
-    spec: { fundingAlias: alias, fundingPublicKey: flagged, fundingAddress: address },
-    signer: kp,
-  };
-}
-
-/**
- * Real offline Sui client plugin (no Transaction.prototype.build monkey-patch!).
- * Resolves CoinWithBalance intents into real FundsWithdrawal inputs, resolves
- * UnresolvedObject inputs into ImmOrOwnedObject refs, and fills gasPrice/gasBudget
- * so enforceAddressBalanceCoinIntents + ValidDuring expiration execute for real.
- */
-function makeOfflineResolveSuiClient(balancesBySenderCoin: Map<string, bigint>) {
-  return {
-    core: {
-      getReferenceGasPrice: async () => ({ referenceGasPrice: '1000' }),
-      listCoins: async () => ({ objects: [], hasNextPage: false, cursor: null }),
-      getObjects: async () => ({ objects: [] }),
-      getBalance: async ({ owner, coinType }: { owner: string; coinType: string }) => {
-        const key = `${normalizeSuiAddress(owner)}|${normalizeStructTag(coinType)}`;
-        const val = balancesBySenderCoin.get(key) ?? 100_000_000_000n;
-        return {
-          balance: {
-            coinType,
-            balance: val.toString(),
-            coinBalance: '0',
-            addressBalance: val.toString(),
-          },
-        };
-      },
-      resolveTransactionPlugin: () => {
-        return async (txData: any, options: any, next: () => Promise<void>) => {
-          // Resolve UnresolvedObject inputs into deterministic object refs.
-          for (const input of txData.inputs) {
-            if (input.$kind === 'UnresolvedObject') {
-              const id = normalizeSuiAddress(input.UnresolvedObject.objectId);
-              delete input.UnresolvedObject;
-              input.$kind = 'Object';
-              input.Object = {
-                $kind: 'ImmOrOwnedObject',
-                ImmOrOwnedObject: {
-                  objectId: id,
-                  version: '1',
-                  digest: '11111111111111111111111111111111',
-                },
-              };
-            }
-          }
-
-          // Resolve CoinWithBalance intents into FundsWithdrawal inputs + coin::redeem_funds MoveCall.
-          for (let i = 0; i < txData.commands.length; i++) {
-            const cmd = txData.commands[i];
-            if (cmd.$kind === '$Intent' && cmd.$Intent.name === 'CoinWithBalance') {
-              const rawType = String(cmd.$Intent.data.type);
-              const coinType = rawType === 'gas' ? SUI_COIN_TYPE : normalizeStructTag(rawType);
-              const balance = String(cmd.$Intent.data.balance);
-              const inputIdx = txData.inputs.length;
-              txData.inputs.push({
-                $kind: 'FundsWithdrawal',
-                FundsWithdrawal: {
-                  reservation: { $kind: 'MaxAmountU64', MaxAmountU64: balance },
-                  typeArg: { $kind: 'Balance', Balance: coinType },
-                  withdrawFrom: { $kind: 'Sender', Sender: true },
-                },
-              });
-              txData.commands[i] = {
-                $kind: 'MoveCall',
-                MoveCall: {
-                  package: normalizeSuiAddress('0x2'),
-                  module: 'coin',
-                  function: 'redeem_funds',
-                  typeArguments: [coinType],
-                  arguments: [{ $kind: 'Input', Input: inputIdx }],
-                },
-              };
-            }
-          }
-
-          if (!options.onlyTransactionKind) {
-            txData.gasData.owner ??= txData.sender;
-            txData.gasData.price ??= '1000';
-            txData.gasData.budget ??= '20000000';
-            txData.gasData.payment ??= [];
-          }
-          await next();
-        };
-      },
-    },
-  };
-}
+import {
+  makeOfflineResolveSuiClient,
+  makeSigner,
+  makeStubChain,
+  makeStubDb,
+  makeStubMetadataPool,
+} from './helpers.js';
 
 function decodeTxMeta(bytes: Uint8Array): { kind: string; blobId: string; size?: number; epochs?: number; blobObjectId?: string; sender: string } {
   const data = Transaction.from(bytes).getData();
@@ -240,10 +152,10 @@ describe('reconcilePending recovery and outage safety', () => {
         chain,
       );
       const deps = {
-        db: {} as RenewalDb,
+        db: makeStubDb(),
         chain,
         store,
-        metadataPool: {} as MetadataWorkerPool,
+        metadataPool: makeStubMetadataPool(),
         signers: new Map([
           [w1.spec.fundingAddress, w1.signer],
           [w2.spec.fundingAddress, w2.signer],
@@ -271,10 +183,75 @@ describe('reconcilePending recovery and outage safety', () => {
       const onChain = store.listOnChainJournal('rec-1');
       assert.equal(onChain.length, 1);
       assert.equal(onChain[0].payload.netGasMist, '1500000');
+
+      // Unexpected non-null getTransactionOrNull payload MUST throw SystemicRunError, never mark expired_unsubmitted!
+      store.appendJournal({
+        runId: 'rec-1',
+        owner,
+        blobId: 'blob-weird',
+        phase: 'renew.register',
+        state: 'prepared',
+        digest: expiredDigest,
+        payload: {
+          digest: expiredDigest,
+          sender: w1.spec.fundingAddress,
+          bytes: Buffer.from(txBytes).toString('base64'),
+        },
+      });
+      const weirdChain: ChainClient = {
+        ...chain,
+        async getTransactionOrNull() {
+          return { unexpectedField: true };
+        },
+      };
+      await assert.rejects(
+        () => reconcilePending({ ...deps, chain: weirdChain }),
+        SystemicRunError,
+      );
+      assert.equal(
+        store.listPendingPrepared('rec-1').length,
+        1,
+        'unexpected non-null response must not mark prepared tx expired_unsubmitted',
+      );
     } finally {
       store.close();
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it('LiveChainClient.getTransactionOrNull retries replica-lag NOT_FOUND before returning null', async () => {
+    const net = resolveNetworkConfig('mainnet');
+    const live = new LiveChainClient(net);
+    let calls = 0;
+    (live.sui as any).core = {
+      getTransaction: async () => {
+        calls += 1;
+        if (calls < 2) {
+          throw Object.assign(new Error('Transaction not found'), { code: 'NOT_FOUND' });
+        }
+        return { Transaction: { status: { success: true } } };
+      },
+    };
+    const found = await live.getTransactionOrNull('DigestLag111', {
+      confirmNotFoundAttempts: 3,
+      confirmNotFoundDelayMs: 1,
+    });
+    assert.equal(calls, 2);
+    assert.equal(found?.Transaction?.status?.success, true);
+
+    calls = 0;
+    (live.sui as any).core = {
+      getTransaction: async () => {
+        calls += 1;
+        throw Object.assign(new Error('Transaction not found'), { code: 'NOT_FOUND' });
+      },
+    };
+    const missing = await live.getTransactionOrNull('DigestMissing222', {
+      confirmNotFoundAttempts: 3,
+      confirmNotFoundDelayMs: 1,
+    });
+    assert.equal(calls, 3);
+    assert.equal(missing, null);
   });
 });
 
@@ -511,6 +488,7 @@ describe('migrateCohort and verifyRun (real Transaction.build, no monkey-patch)'
             digest,
             status: { success: true },
             effects: {
+              bcs: new Uint8Array([1, 2, 3, 4]),
               status: { success: true },
               gasUsed: { computationCost: '2000000', storageCost: '3000000', storageRebate: '1000000' },
               changedObjects: createdId
@@ -537,17 +515,7 @@ describe('migrateCohort and verifyRun (real Transaction.build, no monkey-patch)'
         },
       };
 
-      const stubPool = {
-        async compute({ bytes, expectedBlobId }: { bytes: Uint8Array; expectedBlobId: string }) {
-          return {
-            blobId: expectedBlobId,
-            rootHash: new Uint8Array(32).fill(7),
-            unencodedLength: String(bytes.length),
-            encodingType: 'RS2',
-          };
-        },
-        async close() {},
-      } as unknown as MetadataWorkerPool;
+      const stubPool = makeStubMetadataPool(7);
 
       const ledger = new AddressBalanceLedger(
         new Set([w1.spec.fundingAddress, w2.spec.fundingAddress]),
@@ -629,12 +597,36 @@ describe('migrateCohort and verifyRun (real Transaction.build, no monkey-patch)'
       assert.equal(report.costAudit.totalSuiMist, '25500000');
       assert.equal(report.costAudit.totalWalFrost, '4500000');
 
+      // Verify effects.bcs Uint8Array was stripped before persisting finalized journal rows.
+      const finalizedEntries = store.listOnChainJournal(runId);
+      assert.ok(finalizedEntries.length > 0);
+      for (const j of finalizedEntries) {
+        assert.equal((j.payload.effects as any)?.bcs, undefined, 'effects.bcs must not be persisted to SQLite');
+      }
+
       // Negative verifyRun #1: cross-network mismatch MUST throw before touching report.json!
       const testnetChain: ChainClient = { ...stubChain, network: resolveNetworkConfig('testnet') };
       await assert.rejects(
         () => verifyRun({ db: stubDb, chain: testnetChain, store, runId, runDir }),
         /belongs to network mainnet/,
       );
+
+      // Negative verifyRun #1b: aborted signal MUST throw before querying DB or overwriting report.json!
+      const abortedVerify = new AbortController();
+      abortedVerify.abort(new Error('stopped'));
+      let dbQueriedAfterAbort = false;
+      const guardedDb: RenewalDb = {
+        ...stubDb,
+        async fetchEntriesByIds() {
+          dbQueriedAfterAbort = true;
+          return [];
+        },
+      };
+      await assert.rejects(
+        () => verifyRun({ db: guardedDb, chain: stubChain, store, runId, runDir, signal: abortedVerify.signal }),
+        SystemicRunError,
+      );
+      assert.equal(dbQueriedAfterAbort, false, 'aborted verifyRun must not query Postgres');
 
       // Negative verifyRun #2: unexplained missing DB row (no tombstone!) MUST fail dbAudit!
       dbState.delete('v0');
@@ -745,15 +737,10 @@ describe('migrateCohort and verifyRun (real Transaction.build, no monkey-patch)'
         async querySidecarLeases() { return { leasesByBlobId: new Map(), currentEpoch: 50 }; },
       };
 
-      const stubPool = {
-        async compute({ bytes: b, expectedBlobId }: { bytes: Uint8Array; expectedBlobId: string }) {
-          return { blobId: expectedBlobId, rootHash: new Uint8Array(32).fill(9), unencodedLength: String(b.length), encodingType: 'RS2' };
-        },
-        async close() {},
-      } as unknown as MetadataWorkerPool;
+      const stubPool = makeStubMetadataPool(9);
 
       const summary = await migrateCohort({
-        db: {} as RenewalDb,
+        db: makeStubDb(),
         chain,
         store,
         metadataPool: stubPool,
@@ -775,6 +762,543 @@ describe('migrateCohort and verifyRun (real Transaction.build, no monkey-patch)'
       assert.ok(summary.stoppedBySystemicError, 'ambiguous register must stop the run for reconciliation');
       assert.equal(store.getMemory(runId, owner, blob0)?.stage, 'failed_after_payment');
       assert.equal(store.listPendingPrepared(runId).length, 1);
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('invalidates WalrusClient and rebuilds once on pre-submission SimulationError during tx.build()', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-sim-retry-'));
+    const store = new RenewalStore(dir);
+    try {
+      const w1 = makeSigner('w1');
+      const w2 = makeSigner('w2');
+      const net = resolveNetworkConfig('mainnet');
+      const runId = 'sim-1';
+      const runDir = path.join(dir, 'runs', runId);
+      await mkdir(path.join(runDir, 'ciphertext'), { recursive: true });
+      store.createOrResumeRun({
+        runId,
+        network: 'mainnet',
+        renewalEpochs: 15,
+        maxEndEpoch: null,
+        targetCount: 1,
+        writersFingerprint: writersFingerprint([w1.spec, w2.spec]),
+        writers: [w1.spec, w2.spec],
+      });
+
+      const owner = normalizeSuiAddress('0xbeef');
+      const blob0 = blobIdFromInt(3001n);
+      const srcObj = normalizeSuiAddress('0x300');
+      const newObj = normalizeSuiAddress('0x301');
+      const bytes = new Uint8Array([7, 8, 9, 10]);
+      await writeFile(path.join(runDir, 'ciphertext', '0.bin'), bytes);
+      store.seedMemory({
+        runId,
+        seq: 0,
+        owner,
+        blobId: blob0,
+        vectorEntryIds: ['v0'],
+        namespace: 'default',
+        sourceObjectId: srcObj,
+        sourceEndEpoch: 52,
+        ciphertextSha256: createHash('sha256').update(bytes).digest('hex'),
+        ciphertextBytes: bytes.length,
+        sourceMetadata: { memwal_owner: owner },
+        writerAddress: w1.spec.fundingAddress,
+      });
+
+      let invalidations = 0;
+      let walrusGeneration = 0;
+      let buildCalls = 0;
+      const executedTxMap = new Map<string, any>();
+      const objects = new Map<string, any>([
+        [
+          srcObj,
+          {
+            objectId: srcObj,
+            objectType: `${net.walrusPackageId}::blob::Blob`,
+            owner: { AddressOwner: owner },
+            json: {
+              blob_id: blobIdToInt(blob0).toString(),
+              size: String(bytes.length),
+              deletable: true,
+              certified_epoch: 40,
+              storage: { end_epoch: 52 },
+            },
+          },
+        ],
+      ]);
+
+      const fakeSui = makeOfflineResolveSuiClient(new Map(), {
+        onBuild: (_txData, buildOpts) => {
+          if (!buildOpts.onlyTransactionKind) {
+            buildCalls += 1;
+            if (buildCalls === 1) {
+              // Simulate stale-price MoveAbort during tx.build() simulation!
+              throw Object.assign(new Error('MoveAbort in 0x2::coin::destroy_zero'), {
+                name: 'SimulationError',
+              });
+            }
+          }
+        },
+      });
+
+      const makeWalrus = (gen: number) => ({
+        generation: gen,
+        sendUploadRelayTip: () => () => {},
+        registerBlob: () => (t: Transaction) =>
+          t.moveCall({
+            target: '0x2::mock_walrus::register',
+            arguments: [t.pure.string(JSON.stringify({ kind: 'register', blobId: blob0, gen }))],
+          }),
+        writeBlobToUploadRelay: async () => ({
+          blobId: blob0,
+          certificate: { signers: [0], serializedMessage: new Uint8Array([1]), signature: new Uint8Array([2]) },
+        }),
+        certifyBlobTransaction: () => {
+          const tx = new Transaction();
+          tx.moveCall({
+            target: '0x2::mock_walrus::certify',
+            arguments: [tx.pure.string(JSON.stringify({ kind: 'certify', blobId: blob0, blobObjectId: newObj }))],
+          });
+          return tx;
+        },
+      });
+      let activeWalrus = makeWalrus(walrusGeneration);
+
+      const chain = makeStubChain({
+        network: 'mainnet',
+        currentEpoch: 50,
+        overrides: {
+          sui: fakeSui as any,
+          getWalrusClient() {
+            return activeWalrus as any;
+          },
+          invalidateWalrusClient() {
+            invalidations += 1;
+            walrusGeneration += 1;
+            activeWalrus = makeWalrus(walrusGeneration);
+          },
+          async getObject(id) {
+            const obj = objects.get(id);
+            if (!obj) throw Object.assign(new Error('not found'), { code: 'NOT_FOUND' });
+            return obj;
+          },
+          async fetchBlobMetadata() {
+            return { memwal_owner: owner };
+          },
+          async executeTransaction(txBytes) {
+            const digest = await Transaction.from(txBytes).getDigest();
+            const meta = decodeTxMeta(txBytes);
+            if (meta.kind === 'register') {
+              assert.equal((meta as any).gen, 1, 'retry after SimulationError must use refreshed WalrusClient');
+              objects.set(newObj, {
+                objectId: newObj,
+                objectType: `${net.walrusPackageId}::blob::Blob`,
+                owner: { AddressOwner: w1.spec.fundingAddress },
+                json: {
+                  blob_id: blobIdToInt(blob0).toString(),
+                  size: String(bytes.length),
+                  deletable: true,
+                  certified_epoch: null,
+                  storage: { end_epoch: 65 },
+                },
+              });
+            } else {
+              const obj = objects.get(newObj);
+              obj.json.certified_epoch = 50;
+              obj.owner = { AddressOwner: owner };
+            }
+            const wrapped = {
+              Transaction: {
+                digest,
+                status: { success: true },
+                effects: {
+                  status: { success: true },
+                  gasUsed: { computationCost: '1000', storageCost: '0', storageRebate: '0' },
+                  changedObjects:
+                    meta.kind === 'register'
+                      ? [{ objectId: newObj, idOperation: 'Created', outputState: 'ObjectWrite' }]
+                      : [],
+                },
+                objectTypes:
+                  meta.kind === 'register'
+                    ? { [newObj]: normalizeStructTag(`${net.walrusPackageId}::blob::Blob`) }
+                    : {},
+                events: [],
+              },
+            };
+            executedTxMap.set(digest, wrapped);
+            return wrapped;
+          },
+          async waitForTransaction(digest) {
+            return executedTxMap.get(digest);
+          },
+        },
+      });
+
+      const summary = await migrateCohort({
+        db: makeStubDb([], new Set(), {
+          async updateRenewedEntries({ vectorEntryIds }) {
+            return { updatedIds: vectorEntryIds, missingIds: [], mismatchedIds: [] };
+          },
+        }),
+        chain,
+        store,
+        metadataPool: makeStubMetadataPool(3),
+        signers: new Map([
+          [w1.spec.fundingAddress, w1.signer],
+          [w2.spec.fundingAddress, w2.signer],
+        ]),
+        ledger: new AddressBalanceLedger(new Set([w1.spec.fundingAddress, w2.spec.fundingAddress]), chain),
+        runId,
+        runDir,
+        renewalEpochs: 15,
+        workers: 1,
+        chainConcurrency: 1,
+        execute: true,
+        retryOptions: {
+          maxAttempts: 1,
+          fetchImpl: async () => new Response(new Uint8Array(bytes), { status: 200 }),
+        },
+      });
+
+      assert.equal(invalidations, 1, 'SimulationError during tx.build must invalidate WalrusClient');
+      assert.equal(summary.migrated, 1, 'rebuilt transaction with fresh WalrusClient must succeed');
+      assert.equal(summary.stoppedBySystemicError, null);
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('validates invariants before adopting an already-certified Blob and resumes without duplicating certified checkpoint', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-adopt-'));
+    const store = new RenewalStore(dir);
+    try {
+      const w1 = makeSigner('w1');
+      const w2 = makeSigner('w2');
+      const net = resolveNetworkConfig('mainnet');
+      const runId = 'adopt-1';
+      const runDir = path.join(dir, 'runs', runId);
+      await mkdir(path.join(runDir, 'ciphertext'), { recursive: true });
+      store.createOrResumeRun({
+        runId,
+        network: 'mainnet',
+        renewalEpochs: 15,
+        maxEndEpoch: null,
+        targetCount: 1,
+        writersFingerprint: writersFingerprint([w1.spec, w2.spec]),
+        writers: [w1.spec, w2.spec],
+      });
+
+      const owner = normalizeSuiAddress('0xbeef');
+      const blob0 = blobIdFromInt(4001n);
+      const srcObj = normalizeSuiAddress('0x400');
+      const newObj = normalizeSuiAddress('0x401');
+      const bytes = new Uint8Array([1, 2, 3, 4]);
+      const sha = createHash('sha256').update(bytes).digest('hex');
+      await writeFile(path.join(runDir, 'ciphertext', '0.bin'), bytes);
+      store.seedMemory({
+        runId,
+        seq: 0,
+        owner,
+        blobId: blob0,
+        vectorEntryIds: ['v0'],
+        namespace: 'default',
+        sourceObjectId: srcObj,
+        sourceEndEpoch: 52,
+        ciphertextSha256: sha,
+        ciphertextBytes: bytes.length,
+        sourceMetadata: { memwal_owner: owner },
+        writerAddress: w1.spec.fundingAddress,
+      });
+
+      // Seed existing lease plan, encoded, finalized register (no certify receipt yet).
+      store.appendJournal({
+        runId,
+        owner,
+        blobId: blob0,
+        phase: 'renew.lease_plan',
+        state: 'planned',
+        payload: {
+          inputObjectId: srcObj,
+          inputEndEpoch: 52,
+          currentEpoch: 50,
+          numShards: 1000,
+          requestedEpochs: 15,
+          targetEndEpoch: 65,
+        },
+      });
+      store.appendJournal({
+        runId,
+        owner,
+        blobId: blob0,
+        phase: 'renew.flow',
+        state: 'encoded',
+        payload: {
+          blobId: blob0,
+          rootHash: Buffer.alloc(32, 1).toString('base64'),
+          nonce: Buffer.alloc(32, 2).toString('base64'),
+          numShards: 1000,
+          unencodedSize: bytes.length,
+          ciphertextSha256: sha,
+          metadata: { memwal_owner: owner },
+        },
+      });
+      store.appendJournal({
+        runId,
+        owner,
+        blobId: blob0,
+        phase: 'renew.register',
+        state: 'finalized',
+        digest: 'RegDigest401',
+        payload: {
+          digest: 'RegDigest401',
+          sender: w1.spec.fundingAddress,
+          walFrost: '100',
+          suiTipMist: '50',
+          netGasMist: '200',
+          effects: {
+            status: { success: true },
+            changedObjects: [{ objectId: newObj, idOperation: 'Created', outputState: 'ObjectWrite' }],
+          },
+          objectTypes: { [newObj]: normalizeStructTag(`${net.walrusPackageId}::blob::Blob`) },
+        },
+      });
+
+      let badMetadata = true;
+      let failDbCommitOnce = true;
+
+      const chain = makeStubChain({
+        network: 'mainnet',
+        currentEpoch: 50,
+        overrides: {
+          async getObject() {
+            return {
+              objectId: newObj,
+              objectType: `${net.walrusPackageId}::blob::Blob`,
+              owner: { AddressOwner: owner },
+              previousTransaction: 'AdoptedCertDigest401',
+              json: {
+                blob_id: blobIdToInt(blob0).toString(),
+                size: String(bytes.length),
+                deletable: true,
+                certified_epoch: 50,
+                storage: { end_epoch: 65 },
+              },
+            };
+          },
+          async fetchBlobMetadata() {
+            return badMetadata ? { memwal_owner: '0xwrong' } : { memwal_owner: owner };
+          },
+        },
+      });
+
+      const db = makeStubDb([], new Set(), {
+        async updateRenewedEntries({ vectorEntryIds }) {
+          if (failDbCommitOnce) {
+            failDbCommitOnce = false;
+            throw new Error('transient post-adoption db failure');
+          }
+          return { updatedIds: vectorEntryIds, missingIds: [], mismatchedIds: [] };
+        },
+      });
+
+      const engineDeps = {
+        db,
+        chain,
+        store,
+        metadataPool: makeStubMetadataPool(),
+        signers: new Map([
+          [w1.spec.fundingAddress, w1.signer],
+          [w2.spec.fundingAddress, w2.signer],
+        ]),
+        ledger: new AddressBalanceLedger(new Set([w1.spec.fundingAddress, w2.spec.fundingAddress]), chain),
+        runId,
+        runDir,
+        renewalEpochs: 15,
+        workers: 1,
+        chainConcurrency: 1,
+        execute: true,
+        retryOptions: {
+          maxAttempts: 1,
+          fetchImpl: async () => new Response(new Uint8Array(bytes), { status: 200 }),
+        },
+      };
+
+      // Pass 1: metadata mismatch MUST fail BEFORE journaling 'certified'!
+      const p1 = await migrateCohort(engineDeps);
+      assert.equal(p1.failedAfterPayment, 1);
+      assert.equal(
+        store.getJournalEntries(runId, owner, blob0, 'renew.flow', 'certified').length,
+        0,
+        'failed invariant check must not journal certified checkpoint',
+      );
+
+      // Pass 2: metadata valid -> adopts & journals 1 certified checkpoint, then db_commit fails once.
+      badMetadata = false;
+      const p2 = await migrateCohort(engineDeps);
+      assert.equal(p2.failedAfterPayment, 1);
+      assert.equal(
+        store.getJournalEntries(runId, owner, blob0, 'renew.flow', 'certified').length,
+        1,
+      );
+
+      // Pass 3 (resume): already has 'certified' checkpoint (no certReceipt) -> MUST NOT duplicate 'certified' and MUST finish cleanly!
+      const p3 = await migrateCohort(engineDeps);
+      assert.equal(p3.migrated, 1);
+      assert.equal(p3.failedAfterPayment, 0);
+      assert.equal(
+        store.getJournalEntries(runId, owner, blob0, 'renew.flow', 'certified').length,
+        1,
+        'resume after adoption must not duplicate certified checkpoint',
+      );
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('prevents already-dequeued unpaid workers from broadcasting after abort/lock-loss and skips db_commit on advisory lock loss', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-abort-guard-'));
+    const store = new RenewalStore(dir);
+    try {
+      const w1 = makeSigner('w1');
+      const w2 = makeSigner('w2');
+      const net = resolveNetworkConfig('mainnet');
+      const runId = 'abort-1';
+      const runDir = path.join(dir, 'runs', runId);
+      await mkdir(path.join(runDir, 'ciphertext'), { recursive: true });
+      store.createOrResumeRun({
+        runId,
+        network: 'mainnet',
+        renewalEpochs: 15,
+        maxEndEpoch: null,
+        targetCount: 2,
+        writersFingerprint: writersFingerprint([w1.spec, w2.spec]),
+        writers: [w1.spec, w2.spec],
+      });
+
+      const owner = normalizeSuiAddress('0xbeef');
+      const blobs = [
+        { seq: 0, blobId: blobIdFromInt(5001n), srcObj: normalizeSuiAddress('0x501'), vec: 'v0', writer: w1.spec.fundingAddress },
+        { seq: 1, blobId: blobIdFromInt(5002n), srcObj: normalizeSuiAddress('0x502'), vec: 'v1', writer: w2.spec.fundingAddress },
+      ];
+      const bytes = new Uint8Array([1, 2, 3, 4]);
+      const sha = createHash('sha256').update(bytes).digest('hex');
+      const objs = new Map<string, any>();
+
+      for (const b of blobs) {
+        await writeFile(path.join(runDir, 'ciphertext', `${b.seq}.bin`), bytes);
+        store.seedMemory({
+          runId,
+          seq: b.seq,
+          owner,
+          blobId: b.blobId,
+          vectorEntryIds: [b.vec],
+          namespace: 'default',
+          sourceObjectId: b.srcObj,
+          sourceEndEpoch: 52,
+          ciphertextSha256: sha,
+          ciphertextBytes: bytes.length,
+          sourceMetadata: { memwal_owner: owner },
+          writerAddress: b.writer,
+        });
+        objs.set(b.srcObj, {
+          objectId: b.srcObj,
+          objectType: `${net.walrusPackageId}::blob::Blob`,
+          owner: { AddressOwner: owner },
+          json: {
+            blob_id: blobIdToInt(b.blobId).toString(),
+            size: String(bytes.length),
+            deletable: true,
+            certified_epoch: 40,
+            storage: { end_epoch: 52 },
+          },
+        });
+      }
+
+      const ac = new AbortController();
+      let lockLost = false;
+      let executeCount = 0;
+      let dbCommitCount = 0;
+
+      // Both workers dequeue simultaneously; worker 1 blocks on getObject until abort fires!
+      let bothDequeuedCount = 0;
+      let releaseHold!: () => void;
+      const holdPromise = new Promise<void>((r) => {
+        releaseHold = r;
+      });
+
+      const fakeSui = makeOfflineResolveSuiClient(new Map());
+      const fakeWalrus: any = {
+        sendUploadRelayTip: () => () => {},
+        registerBlob: () => (t: Transaction) =>
+          t.moveCall({ target: '0x2::mock_walrus::register', arguments: [t.pure.string('{}')] }),
+      };
+
+      const chain = makeStubChain({
+        network: 'mainnet',
+        currentEpoch: 50,
+        overrides: {
+          sui: fakeSui as any,
+          getWalrusClient: () => fakeWalrus,
+          async getObject(id) {
+            bothDequeuedCount += 1;
+            if (bothDequeuedCount === 2) {
+              // Simulate advisory lock loss while BOTH unpaid workers are already inside migrateOne!
+              lockLost = true;
+              ac.abort(new Error('Postgres advisory lock lost'));
+              releaseHold();
+            } else {
+              await holdPromise;
+            }
+            return objs.get(id);
+          },
+          async fetchBlobMetadata() {
+            return { memwal_owner: owner };
+          },
+          async executeTransaction() {
+            executeCount += 1;
+            throw new Error('Unpaid workers must never broadcast after abort/lock-loss');
+          },
+        },
+      });
+
+      const summary = await migrateCohort({
+        db: makeStubDb([], new Set(), {
+          async updateRenewedEntries() {
+            dbCommitCount += 1;
+            return { updatedIds: [], missingIds: [], mismatchedIds: [] };
+          },
+        }),
+        chain,
+        store,
+        metadataPool: makeStubMetadataPool(),
+        signers: new Map([
+          [w1.spec.fundingAddress, w1.signer],
+          [w2.spec.fundingAddress, w2.signer],
+        ]),
+        ledger: new AddressBalanceLedger(new Set([w1.spec.fundingAddress, w2.spec.fundingAddress]), chain),
+        runId,
+        runDir,
+        renewalEpochs: 15,
+        workers: 2,
+        chainConcurrency: 2,
+        maxPerMinute: 1,
+        execute: true,
+        signal: ac.signal,
+        isAdvisoryLockLost: () => lockLost,
+      });
+
+      assert.equal(executeCount, 0, 'no unpaid worker may submit a transaction after abort/lock-loss');
+      assert.equal(dbCommitCount, 0);
+      assert.equal(summary.skipped, 0, 'aborted unpaid workers must remain seeded, never skipped');
+      assert.equal(store.listPendingPrepared(runId).length, 0);
+      assert.equal(existsSync(path.join(runDir, 'report.json')), false);
     } finally {
       store.close();
       await rm(dir, { recursive: true, force: true });

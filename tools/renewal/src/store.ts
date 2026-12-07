@@ -469,6 +469,15 @@ export class RenewalStore {
     return Boolean(inSkips?.ok);
   }
 
+  hasMemoryInRun(runId: string, owner: string, blobId: string): boolean {
+    if (!this.db) return false;
+    const normOwner = normalizeSuiAddress(owner);
+    const row = this.db
+      .prepare(`SELECT 1 AS ok FROM memories WHERE run_id = ? AND owner = ? AND blob_id = ?`)
+      .get(runId, normOwner, blobId) as { ok?: number } | undefined;
+    return Boolean(row?.ok);
+  }
+
   seedMemory(input: {
     runId: string;
     seq: number;
@@ -494,8 +503,8 @@ export class RenewalStore {
         .get(input.runId, normOwner, input.blobId) as { stage?: string } | undefined;
 
       if (existing) {
-        // Never mutate an already-migrated row's vector entries (db_commit already ran).
-        if (existing.stage === 'migrated') {
+        // Never mutate an already-migrated or skipped row's vector entries on resume.
+        if (existing.stage === 'migrated' || existing.stage === 'skipped') {
           db.exec('COMMIT');
           return false;
         }

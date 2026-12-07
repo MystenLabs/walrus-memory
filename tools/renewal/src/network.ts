@@ -57,7 +57,7 @@ const OTHER_NETWORK_HOST_PATTERNS: Readonly<Record<NetworkName, RegExp>> = {
   testnet: /(^|[.-])(mainnet|devnet|localnet)([.-]|$)|walrus-mainnet/i,
 };
 
-const FORBIDDEN_SERVICE_HOST_PATTERN = /(^|\.)(enoki\.mystenlabs\.com|openai\.com|openrouter\.ai)$|enoki|openai|openrouter/i;
+const FORBIDDEN_SERVICE_HOST_PATTERN = /enoki|openai|openrouter/i;
 
 function stripTrailingSlash(url: string): string {
   return url.replace(/\/+$/, '');
@@ -97,9 +97,16 @@ export function resolveNetworkConfig(
     throw new Error(`WAL coin type conflicts with --network ${network}`);
   }
 
-  const walrusPackageId = overrides.walrusPackageId
-    ? normalizeSuiAddress(overrides.walrusPackageId)
-    : base.walrusPackageId;
+  let walrusPackageId = base.walrusPackageId;
+  if (overrides.walrusPackageId) {
+    const trimmedPkg = overrides.walrusPackageId.trim();
+    if (!/^0x[0-9a-fA-F]{1,64}$/.test(trimmedPkg)) {
+      throw new Error(
+        `Invalid walrusPackageId ${JSON.stringify(overrides.walrusPackageId)}; expected 0x-prefixed hex address`,
+      );
+    }
+    walrusPackageId = normalizeSuiAddress(trimmedPkg);
+  }
   if (walrusPackageId === normalizeSuiAddress(opposite.walrusPackageId)) {
     throw new Error(`walrusPackageId conflicts with --network ${network}`);
   }

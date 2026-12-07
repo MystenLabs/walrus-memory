@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -59,7 +60,6 @@ describe('MetadataWorkerPool (real WASM and lifecycle)', () => {
         pool1.compute({ bytes: new Uint8Array([4, 5, 6]), numShards: 1000, expectedBlobId: 'any' }),
         /MetadataWorkerPool closed/,
       );
-      const { existsSync } = await import('node:fs');
       const deadline = Date.now() + 5_000;
       while (!existsSync(startedFlag) && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 10));
@@ -89,6 +89,140 @@ describe('MetadataWorkerPool (real WASM and lifecycle)', () => {
       );
       await Promise.all([c1Check, c2Check]);
       await pool2.close();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps queued and new compute() tasks alive during active worker respawn and continues pumping after postMessage throws', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-respawn-'));
+    try {
+      const bootMarker = path.join(dir, 'boot-count.txt');
+      const respawnWorkerPath = path.join(dir, 'respawn-worker.mjs');
+      await writeFile(
+        respawnWorkerPath,
+        `import { existsSync, writeFileSync } from 'node:fs';
+         import { parentPort } from 'node:worker_threads';
+         const marker = ${JSON.stringify(bootMarker)};
+         const isFirstBoot = !existsSync(marker);
+         if (isFirstBoot) {
+           writeFileSync(marker, '1');
+           parentPort.postMessage({ type: 'ready' });
+         } else {
+           // Simulate a noticeable respawn window before the replacement becomes ready.
+           setTimeout(() => parentPort.postMessage({ type: 'ready' }), 80);
+         }
+         parentPort.on('message', (msg) => {
+           if (isFirstBoot) {
+             process.exit(3);
+           }
+           parentPort.postMessage({
+             type: 'result',
+             id: msg.id,
+             result: {
+               blobId: 'ok-' + msg.bytes[0],
+               rootHash: new Uint8Array(32).fill(5),
+               unencodedLength: String(msg.bytes.length),
+               encodingType: 'RS2',
+             },
+           });
+         });`,
+      );
+
+      const pool = new MetadataWorkerPool(1, {
+        workerUrl: pathToFileURL(respawnWorkerPath),
+        maxRestarts: 2,
+      });
+      try {
+        // Task 1 crashes the initial worker; Task 2 is already queued; Task 3 arrives during respawn window.
+        const t1 = assert.rejects(
+          pool.compute({ bytes: new Uint8Array([1]), numShards: 1000, expectedBlobId: 'ok-1' }),
+          /exited/,
+        );
+        const t2 = pool.compute({ bytes: new Uint8Array([2]), numShards: 1000, expectedBlobId: 'ok-2' });
+        await t1;
+        // At this exact moment slots.length === 0 while replacement worker is still booting!
+        const t3 = pool.compute({ bytes: new Uint8Array([3]), numShards: 1000, expectedBlobId: 'ok-3' });
+        const [r2, r3] = await Promise.all([t2, t3]);
+        assert.equal(r2.blobId, 'ok-2');
+        assert.equal(r3.blobId, 'ok-3');
+
+        // Force postMessage() to throw on the first queued task; the second queued task must still dispatch!
+        const slot = (pool as any).slots[0];
+        const origPostMessage = slot.worker.postMessage.bind(slot.worker);
+        let failFirst = true;
+        slot.worker.postMessage = (payload: any) => {
+          if (failFirst) {
+            failFirst = false;
+            throw new Error('Synthetic postMessage failure');
+          }
+          return origPostMessage(payload);
+        };
+        const pBad = assert.rejects(
+          pool.compute({ bytes: new Uint8Array([9]), numShards: 1000, expectedBlobId: 'ok-9' }),
+          /Synthetic postMessage failure/,
+        );
+        const pGood = pool.compute({ bytes: new Uint8Array([4]), numShards: 1000, expectedBlobId: 'ok-4' });
+        const [, r4] = await Promise.all([pBad, pGood]);
+        assert.equal(r4.blobId, 'ok-4');
+      } finally {
+        await pool.close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('cleans up partially spawned workers if ensureInitialized fails', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-partial-init-'));
+    try {
+      const counterPath = path.join(dir, 'count.txt');
+      const flakyInitWorker = path.join(dir, 'flaky-init.mjs');
+      await writeFile(
+        flakyInitWorker,
+        `import { appendFileSync, readFileSync } from 'node:fs';
+         import { parentPort } from 'node:worker_threads';
+         const p = ${JSON.stringify(counterPath)};
+         appendFileSync(p, 'x');
+         const n = readFileSync(p, 'utf8').length;
+         if (n === 2) {
+           process.exit(9);
+         }
+         parentPort.postMessage({ type: 'ready' });
+         parentPort.on('message', (msg) => {
+           parentPort.postMessage({
+             type: 'result',
+             id: msg.id,
+             result: {
+               blobId: 'ok',
+               rootHash: new Uint8Array(32).fill(1),
+               unencodedLength: String(msg.bytes.length),
+               encodingType: 'RS2',
+             },
+           });
+         });`,
+      );
+
+      const pool = new MetadataWorkerPool(2, {
+        workerUrl: pathToFileURL(flakyInitWorker),
+        maxRestarts: 2,
+      });
+      try {
+        // First attempt: worker #2 exits before ready -> worker #1 must be cleaned up (slots=0, allWorkers=0).
+        await assert.rejects(
+          () => pool.compute({ bytes: new Uint8Array([1]), numShards: 1000, expectedBlobId: 'ok' }),
+          /exited/,
+        );
+        assert.equal((pool as any).slots.length, 0);
+        assert.equal((pool as any).allWorkers.size, 0);
+
+        // Retry initializes cleanly with exactly `threads` (2) workers!
+        const res = await pool.compute({ bytes: new Uint8Array([1]), numShards: 1000, expectedBlobId: 'ok' });
+        assert.equal(res.blobId, 'ok');
+        assert.equal((pool as any).slots.length, 2);
+      } finally {
+        await pool.close();
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

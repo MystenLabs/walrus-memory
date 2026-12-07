@@ -27,6 +27,7 @@ import {
   fetchBlobWithRetry,
   isConfirmedNotFoundError,
   isDefaultRetryableError,
+  sleepWithSignal,
   withBackoffRetry,
   type RetryOptions,
 } from './retry.js';
@@ -55,6 +56,7 @@ export interface RenewEngineDeps {
   execute: boolean;
   retryOptions?: RetryOptions;
   signal?: AbortSignal;
+  isAdvisoryLockLost?: () => boolean;
   onMetric?: (event: string, data: Record<string, unknown>) => void;
 }
 
@@ -127,11 +129,53 @@ function transactionOf(result: any): { kind: 'ok'; tx: any } | { kind: 'failed';
   if (result?.Transaction?.effects?.status?.success === true) {
     return { kind: 'ok', tx: result.Transaction };
   }
-  throw new Error(`Unexpected transaction response shape: ${JSON.stringify(result).slice(0, 300)}`);
+  throw new SystemicRunError(
+    `Unexpected transaction response shape: ${JSON.stringify(result).slice(0, 300)}`,
+  );
+}
+
+function sanitizeEffects(effects: any): Record<string, unknown> | undefined {
+  if (!effects || typeof effects !== 'object') return undefined;
+  const { bcs: _bcs, ...rest } = effects as Record<string, unknown>;
+  return rest;
+}
+
+function recordFailedOnChain(
+  deps: RenewEngineDeps,
+  params: {
+    owner: string;
+    blobId: string;
+    phase: string;
+    digest: string;
+    sender: unknown;
+    gasUsed: any;
+    status: unknown;
+    reconciled?: boolean;
+  },
+): void {
+  deps.store.appendJournal({
+    runId: deps.runId,
+    owner: params.owner,
+    blobId: params.blobId,
+    phase: params.phase,
+    state: 'failed_on_chain',
+    digest: params.digest,
+    payload: {
+      digest: params.digest,
+      sender: params.sender,
+      netGasMist: netGasMist(params.gasUsed).toString(),
+      status: params.status,
+      ...(params.reconciled ? { reconciledAt: new Date().toISOString() } : {}),
+    },
+  });
 }
 
 function shouldInvalidateWalrusOnError(error: unknown): boolean {
-  const msg = cleanError(error);
+  const execErr =
+    error && typeof error === 'object' && 'executionError' in error
+      ? JSON.stringify((error as { executionError?: unknown }).executionError ?? '')
+      : '';
+  const msg = `${cleanError(error)} ${execErr}`;
   return /destroy_zero|balance::split|epoch|committee|storage price/i.test(msg);
 }
 
@@ -144,6 +188,11 @@ async function isPreparedExpired(data: any, chain: ChainClient): Promise<boolean
     if (valid.chain && valid.chain !== chain.network.chainId) {
       throw new SystemicRunError(
         `Saved prepared tx chain ${valid.chain} does not match ${chain.network.network} (${chain.network.chainId})`,
+      );
+    }
+    if (valid.maxEpoch === null || valid.maxEpoch === undefined) {
+      throw new SystemicRunError(
+        'Saved ValidDuring expiration is missing maxEpoch; refusing blind replay',
       );
     }
     if (currentEpoch > BigInt(valid.maxEpoch)) return true;
@@ -161,31 +210,58 @@ async function isPreparedExpired(data: any, chain: ChainClient): Promise<boolean
 export function isSystemicError(error: unknown): boolean {
   if (error instanceof SystemicRunError || error instanceof TransientExhaustedError) return true;
   if (isDefaultRetryableError(error)) return true;
+  if (
+    error &&
+    typeof error === 'object' &&
+    'severity' in error &&
+    'code' in error &&
+    typeof (error as { code?: unknown }).code === 'string'
+  ) {
+    return true;
+  }
   const msg = cleanError(error);
   return /Insufficient settled|Insufficient .* address balance|keytool|ECONNREFUSED|ECONNRESET|ETIMEDOUT|CONNECTION_CLOSED|CONNECT_TIMEOUT|too many clients|database|postgres|Shard parameters changed|Chain identifier mismatch|Forbidden service|advisory lock/i.test(
     msg,
   );
 }
 
+class RunAbortedError extends SystemicRunError {
+  readonly isRunAborted = true as const;
+  constructor(message = 'Renewal run stopped or aborted') {
+    super(message);
+    this.name = 'RunAbortedError';
+  }
+}
+
 class Semaphore {
   private available: number;
-  private readonly waiters: Array<() => void> = [];
+  private readonly waiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
 
   constructor(limit: number) {
     this.available = limit;
   }
 
-  async run<T>(fn: () => Promise<T>): Promise<T> {
+  cancelWaiters(error: Error): void {
+    for (const waiter of this.waiters.splice(0)) {
+      waiter.reject(error);
+    }
+  }
+
+  async run<T>(fn: () => Promise<T>, isCancelled?: () => boolean): Promise<T> {
+    if (isCancelled?.()) throw new RunAbortedError();
     if (this.available > 0) {
       this.available -= 1;
     } else {
-      await new Promise<void>((resolve) => this.waiters.push(resolve));
+      await new Promise<void>((resolve, reject) => {
+        this.waiters.push({ resolve, reject });
+      });
     }
     try {
+      if (isCancelled?.()) throw new RunAbortedError();
       return await fn();
     } finally {
       const next = this.waiters.shift();
-      if (next) next();
+      if (next) next.resolve();
       else this.available += 1;
     }
   }
@@ -200,12 +276,17 @@ class RateLimiter {
     this.minIntervalMs = Math.ceil(60_000 / Math.max(1, maxPerMinute));
   }
 
-  async acquire(): Promise<void> {
+  async acquire(isCancelled?: () => boolean, signal?: AbortSignal): Promise<void> {
+    if (isCancelled?.()) throw new RunAbortedError();
     const gate = this.queue.then(async () => {
+      if (isCancelled?.()) throw new RunAbortedError();
       const now = Date.now();
       const wait = Math.max(0, this.nextSlotMs - now);
       this.nextSlotMs = Math.max(now, this.nextSlotMs) + this.minIntervalMs;
-      if (wait > 0) await new Promise<void>((resolve) => setTimeout(resolve, wait));
+      if (wait > 0) {
+        await sleepWithSignal(wait, signal);
+      }
+      if (isCancelled?.()) throw new RunAbortedError();
     });
     this.queue = gate.catch(() => {});
     await gate;
@@ -239,43 +320,38 @@ export async function reconcilePending(deps: RenewEngineDeps): Promise<Reconcile
     assert.ok(digest, `Prepared journal entry #${entry.id} is missing digest`);
 
     // Throws SystemicRunError on transient/non-NOT_FOUND RPC errors; returns null ONLY on confirmed NOT_FOUND.
-    const result = await deps.chain.getTransactionOrNull(digest);
+    const result = await deps.chain.getTransactionOrNull(digest, { signal: deps.signal });
 
-    if (result?.FailedTransaction) {
-      const gas = netGasMist(result.FailedTransaction.effects?.gasUsed);
-      deps.store.appendJournal({
-        runId: deps.runId,
-        owner: entry.owner,
-        blobId: entry.blobId,
-        phase: entry.phase,
-        state: 'failed_on_chain',
-        digest,
-        payload: {
+    if (result !== null) {
+      const parsed = transactionOf(result);
+      if (parsed.kind === 'failed') {
+        recordFailedOnChain(deps, {
+          owner: entry.owner,
+          blobId: entry.blobId,
+          phase: entry.phase,
           digest,
           sender: entry.payload.sender,
-          netGasMist: gas.toString(),
-          status: result.FailedTransaction.status,
-          reconciledAt: new Date().toISOString(),
-        },
-      });
-      deps.store.recordMemoryError(
-        deps.runId,
-        entry.owner,
-        entry.blobId,
-        `Reconciled failed on-chain tx ${digest}`,
-      );
-      summary.failedOnChain += 1;
-      deps.onMetric?.('reconcile_failed_on_chain', {
-        owner: entry.owner,
-        blobId: entry.blobId,
-        phase: entry.phase,
-        digest,
-      });
-      continue;
-    }
+          gasUsed: parsed.gasUsed,
+          status: parsed.status,
+          reconciled: true,
+        });
+        deps.store.recordMemoryError(
+          deps.runId,
+          entry.owner,
+          entry.blobId,
+          `Reconciled failed on-chain tx ${digest}`,
+        );
+        summary.failedOnChain += 1;
+        deps.onMetric?.('reconcile_failed_on_chain', {
+          owner: entry.owner,
+          blobId: entry.blobId,
+          phase: entry.phase,
+          digest,
+        });
+        continue;
+      }
 
-    if (result?.Transaction?.status?.success === true) {
-      recordFinalizedFromChain(deps, entry, digest, result.Transaction);
+      recordFinalizedFromChain(deps, entry, digest, parsed.tx);
       summary.finalized += 1;
       continue;
     }
@@ -338,20 +414,15 @@ export async function reconcilePending(deps: RenewEngineDeps): Promise<Reconcile
       const execResult = await deps.chain.executeTransaction(bytes, signed.signature);
       const parsedExec = transactionOf(execResult);
       if (parsedExec.kind === 'failed') {
-        deps.store.appendJournal({
-          runId: deps.runId,
+        recordFailedOnChain(deps, {
           owner: entry.owner,
           blobId: entry.blobId,
           phase: entry.phase,
-          state: 'failed_on_chain',
           digest,
-          payload: {
-            digest,
-            sender,
-            netGasMist: netGasMist(parsedExec.gasUsed).toString(),
-            status: parsedExec.status,
-            reconciledAt: new Date().toISOString(),
-          },
+          sender,
+          gasUsed: parsedExec.gasUsed,
+          status: parsedExec.status,
+          reconciled: true,
         });
         summary.failedOnChain += 1;
         continue;
@@ -359,20 +430,15 @@ export async function reconcilePending(deps: RenewEngineDeps): Promise<Reconcile
       const waited = await deps.chain.waitForTransaction(digest);
       const parsedFinal = transactionOf(waited);
       if (parsedFinal.kind === 'failed') {
-        deps.store.appendJournal({
-          runId: deps.runId,
+        recordFailedOnChain(deps, {
           owner: entry.owner,
           blobId: entry.blobId,
           phase: entry.phase,
-          state: 'failed_on_chain',
           digest,
-          payload: {
-            digest,
-            sender,
-            netGasMist: netGasMist(parsedFinal.gasUsed).toString(),
-            status: parsedFinal.status,
-            reconciledAt: new Date().toISOString(),
-          },
+          sender,
+          gasUsed: parsedFinal.gasUsed,
+          status: parsedFinal.status,
+          reconciled: true,
         });
         summary.failedOnChain += 1;
         continue;
@@ -413,7 +479,7 @@ function recordFinalizedFromChain(
       suiTipMist: entry.payload.suiTipMist ?? '0',
       gasUsed: finalTx.effects?.gasUsed,
       netGasMist: netGasMist(finalTx.effects?.gasUsed).toString(),
-      effects: finalTx.effects,
+      effects: sanitizeEffects(finalTx.effects),
       objectTypes: finalTx.objectTypes,
       events: finalTx.events,
       reconciledAt: new Date().toISOString(),
@@ -444,6 +510,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
 
   const chainSem = new Semaphore(deps.chainConcurrency);
   const rateLimiter = deps.maxPerMinute ? new RateLimiter(deps.maxPerMinute) : null;
+  const runAbort = new AbortController();
 
   let cursor = 0;
   let stopped = false;
@@ -451,6 +518,34 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
   let migratedNow = 0;
   let skippedNow = 0;
   let failedAfterPaymentNow = 0;
+
+  const onExternalAbort = () => {
+    if (!runAbort.signal.aborted) {
+      runAbort.abort(deps.signal?.reason);
+    }
+    chainSem.cancelWaiters(new RunAbortedError('Renewal run aborted by signal'));
+  };
+  if (deps.signal?.aborted) {
+    onExternalAbort();
+  } else {
+    deps.signal?.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  const triggerStop = (error: unknown) => {
+    stopped = true;
+    systemicError ??= error;
+    if (!runAbort.signal.aborted) {
+      runAbort.abort(error);
+    }
+    chainSem.cancelWaiters(new RunAbortedError('Renewal run stopped after systemic error'));
+  };
+
+  const shouldStop = (): boolean =>
+    stopped || runAbort.signal.aborted || Boolean(deps.signal?.aborted) || Boolean(deps.isAdvisoryLockLost?.());
+
+  const assertActive = (): void => {
+    if (shouldStop()) throw new RunAbortedError();
+  };
 
   const getFinalized = (row: MemoryRecord, phase: string): JournalRecord | undefined => {
     const entries = deps.store.getJournalEntries(deps.runId, row.owner, row.blobId, phase, 'finalized');
@@ -478,10 +573,14 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
   const submitTx = async (
     row: MemoryRecord,
     phase: 'renew.register' | 'renew.certify_transfer',
-    tx: Transaction,
+    buildTx: () => Transaction,
   ): Promise<{ digest: string; transaction: any; netGas: bigint; walFrost: bigint; suiTipMist: bigint }> => {
+    assertActive();
     return chainSem.run(async () => {
-      if (rateLimiter) await rateLimiter.acquire();
+      assertActive();
+      if (rateLimiter) await rateLimiter.acquire(shouldStop, runAbort.signal);
+      assertActive();
+
       const pending = deps.store.listPendingPrepared(deps.runId, {
         owner: row.owner,
         blobId: row.blobId,
@@ -498,39 +597,67 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
         throw new SystemicRunError(`No writer signer configured for ${row.writerAddress}`);
       }
       const sender = normalizeSuiAddress(signer.toSuiAddress());
-      tx.setSenderIfNotSet(sender);
-      enforceAddressBalanceCoinIntents(tx);
-      tx.setGasPayment([]);
 
-      // Bind deterministic one-epoch ValidDuring expiration required by Sui for
-      // address-balance gas (`gasPayment = []`) and `FundsWithdrawal` inputs.
-      const priorAttempts = deps.store.getJournalEntries(deps.runId, row.owner, row.blobId, phase, 'prepared');
-      const rebuildTag =
-        priorAttempts.length > 0 ? `${phase}:retry:${priorAttempts.length}:${priorAttempts.at(-1)?.digest ?? ''}` : '';
-      const [suiEpoch, transactionKind] = await Promise.all([
-        deps.chain.getCurrentSuiEpoch(),
-        tx.build({ client: deps.chain.sui, onlyTransactionKind: true }),
-      ]);
-      tx.setExpiration(
-        addressBalanceExpiration(suiEpoch, transactionKind, deps.chain.network.chainId, rebuildTag),
-      );
+      // Build + simulate inside try/catch so stale WalrusClient price/epoch SimulationErrors
+      // invalidate the cached client and rebuild/retry once before any payment is submitted.
+      let bytes!: Uint8Array;
+      let digest!: string;
+      let data!: ReturnType<Transaction['getData']>;
+      for (let buildAttempt = 0; buildAttempt < 2; buildAttempt++) {
+        assertActive();
+        try {
+          const tx = buildTx();
+          tx.setSenderIfNotSet(sender);
+          enforceAddressBalanceCoinIntents(tx);
+          tx.setGasPayment([]);
 
-      const bytes = await tx.build({ client: deps.chain.sui });
-      const built = Transaction.from(bytes);
-      const digest = await built.getDigest();
-      const data = built.getData();
-      assert.deepEqual(data.gasData.payment ?? [], [], 'Writer must use address-balance gas');
-      assert.equal(
-        data.expiration?.$kind,
-        'ValidDuring',
-        'Address-balance transaction must carry a ValidDuring expiration',
-      );
+          // Bind deterministic one-epoch ValidDuring expiration required by Sui for
+          // address-balance gas (`gasPayment = []`) and `FundsWithdrawal` inputs.
+          const priorAttempts = deps.store.getJournalEntries(deps.runId, row.owner, row.blobId, phase, 'prepared');
+          const rebuildTag =
+            priorAttempts.length > 0 || buildAttempt > 0
+              ? `${phase}:retry:${priorAttempts.length}:${buildAttempt}:${priorAttempts.at(-1)?.digest ?? ''}`
+              : '';
+          const [suiEpoch, transactionKind] = await Promise.all([
+            deps.chain.getCurrentSuiEpoch(),
+            tx.build({ client: deps.chain.sui, onlyTransactionKind: true }),
+          ]);
+          tx.setExpiration(
+            addressBalanceExpiration(suiEpoch, transactionKind, deps.chain.network.chainId, rebuildTag),
+          );
+
+          bytes = await tx.build({ client: deps.chain.sui });
+          const built = Transaction.from(bytes);
+          digest = await built.getDigest();
+          data = built.getData();
+          assert.deepEqual(data.gasData.payment ?? [], [], 'Writer must use address-balance gas');
+          assert.equal(
+            data.expiration?.$kind,
+            'ValidDuring',
+            'Address-balance transaction must carry a ValidDuring expiration',
+          );
+          break;
+        } catch (error) {
+          if (error instanceof RunAbortedError) throw error;
+          if (shouldInvalidateWalrusOnError(error)) {
+            deps.chain.invalidateWalrusClient();
+            if (buildAttempt === 0 && !shouldStop()) {
+              continue;
+            }
+          }
+          throw error;
+        }
+      }
+
+      assertActive();
       const walFrost = extractWalWithdrawalFrost(data, deps.chain.network.walCoinType);
       const suiTipMist = extractCoinWithdrawal(data, SUI_COIN_TYPE);
 
       const release = await deps.ledger.reserveForTransaction(data);
       let submittedToChain = false;
+      let preparedRecorded = false;
       try {
+        assertActive();
         deps.store.appendJournal({
           runId: deps.runId,
           owner: row.owner,
@@ -547,8 +674,10 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
             expiration: data.expiration,
           },
         });
+        preparedRecorded = true;
 
         const signed = await signer.signTransaction(bytes);
+        assertActive();
         submittedToChain = true;
         const execResult = await deps.chain.executeTransaction(bytes, signed.signature);
         const parsedExec = transactionOf(execResult);
@@ -556,19 +685,14 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
           if (shouldInvalidateWalrusOnError(JSON.stringify(parsedExec.status))) {
             deps.chain.invalidateWalrusClient();
           }
-          deps.store.appendJournal({
-            runId: deps.runId,
+          recordFailedOnChain(deps, {
             owner: row.owner,
             blobId: row.blobId,
             phase,
-            state: 'failed_on_chain',
             digest,
-            payload: {
-              digest,
-              sender,
-              netGasMist: netGasMist(parsedExec.gasUsed).toString(),
-              status: parsedExec.status,
-            },
+            sender,
+            gasUsed: parsedExec.gasUsed,
+            status: parsedExec.status,
           });
           throw new Error(`On-chain ${phase} failed (${digest}): ${JSON.stringify(parsedExec.status)}`);
         }
@@ -579,19 +703,14 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
           if (shouldInvalidateWalrusOnError(JSON.stringify(parsedFinal.status))) {
             deps.chain.invalidateWalrusClient();
           }
-          deps.store.appendJournal({
-            runId: deps.runId,
+          recordFailedOnChain(deps, {
             owner: row.owner,
             blobId: row.blobId,
             phase,
-            state: 'failed_on_chain',
             digest,
-            payload: {
-              digest,
-              sender,
-              netGasMist: netGasMist(parsedFinal.gasUsed).toString(),
-              status: parsedFinal.status,
-            },
+            sender,
+            gasUsed: parsedFinal.gasUsed,
+            status: parsedFinal.status,
           });
           throw new Error(`Finalized ${phase} failed (${digest}): ${JSON.stringify(parsedFinal.status)}`);
         }
@@ -611,7 +730,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
             suiTipMist: suiTipMist.toString(),
             gasUsed: parsedFinal.tx.effects?.gasUsed,
             netGasMist: gas.toString(),
-            effects: parsedFinal.tx.effects,
+            effects: sanitizeEffects(parsedFinal.tx.effects),
             objectTypes: parsedFinal.tx.objectTypes,
             events: parsedFinal.tx.events,
           },
@@ -621,7 +740,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
         if (shouldInvalidateWalrusOnError(error)) {
           deps.chain.invalidateWalrusClient();
         }
-        if (!submittedToChain) {
+        if (preparedRecorded && !submittedToChain) {
           deps.store.appendJournal({
             runId: deps.runId,
             owner: row.owner,
@@ -636,12 +755,13 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
       } finally {
         release();
       }
-    });
+    }, shouldStop);
   };
 
   const migrateOne = async (row: MemoryRecord): Promise<void> => {
     const existingReg = getFinalized(row, 'renew.register');
     const existingCert = getFinalized(row, 'renew.certify_transfer');
+    if (!existingReg) assertActive();
 
     // Load ciphertext from local run scratch; re-fetch if missing or truncated/corrupted on disk.
     const cipherFile = path.join(deps.runDir, 'ciphertext', `${row.seq}.bin`);
@@ -657,7 +777,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
     if (!bytes) {
       const fetched = await fetchBlobWithRetry(
         `${deps.chain.network.walrusAggregatorUrl}/v1/blobs/${row.blobId}`,
-        deps.retryOptions,
+        { ...deps.retryOptions, signal: runAbort.signal },
       );
       if (fetched.status === 'not_found') {
         if (!existingReg) {
@@ -850,27 +970,29 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
           `Shard parameters changed (${encoded.numShards} -> ${sysState!.numShards}); preserving checkpoint and stopping`,
         );
       }
-      const walrus = deps.chain.getWalrusClient();
-      const tx = new Transaction();
-      tx.add(
-        walrus.sendUploadRelayTip({
-          size: bytes.length,
-          blobDigest: new Uint8Array(Buffer.from(row.ciphertextSha256, 'hex')),
-          nonce,
-        }),
-      );
-      const blob = tx.add(
-        walrus.registerBlob({
-          size: bytes.length,
-          epochs: plan.requestedEpochs,
-          blobId: encoded.blobId,
-          rootHash,
-          deletable: true,
-          attributes: metadata,
-        }),
-      );
-      tx.transferObjects([blob], normalizeSuiAddress(row.writerAddress));
-      const res = await submitTx(row, 'renew.register', tx);
+      const res = await submitTx(row, 'renew.register', () => {
+        const walrus = deps.chain.getWalrusClient();
+        const tx = new Transaction();
+        tx.add(
+          walrus.sendUploadRelayTip({
+            size: bytes!.length,
+            blobDigest: new Uint8Array(Buffer.from(row.ciphertextSha256, 'hex')),
+            nonce,
+          }),
+        );
+        const blob = tx.add(
+          walrus.registerBlob({
+            size: bytes!.length,
+            epochs: plan!.requestedEpochs,
+            blobId: encoded!.blobId,
+            rootHash,
+            deletable: true,
+            attributes: metadata,
+          }),
+        );
+        tx.transferObjects([blob], normalizeSuiAddress(row.writerAddress));
+        return tx;
+      });
       const createdId = extractCreatedBlobObjectId(res.transaction, deps.chain.network.walrusPackageId);
       assert.notEqual(createdId, row.sourceObjectId, 'Renewal must create a new Blob object');
       registered = {
@@ -916,7 +1038,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
           payload: certified,
         });
       }
-    } else {
+    } else if (!certified) {
       // Before uploading/re-certifying, check if a prior certify+transfer already succeeded on chain.
       const preCertObj = await deps.chain.getObject(registered.blobObjectId, { retryNotFound: true });
       const preCertOwner = extractAddressOwner(preCertObj);
@@ -926,6 +1048,30 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
         preCertObj.json?.certified_epoch !== undefined;
 
       if (isAlreadyTransferredAndCertified) {
+        // Validate every Blob invariant BEFORE journaling the adopted 'certified' checkpoint.
+        const [adoptSchedule, adoptMeta] = await Promise.all([
+          deps.chain.getEpochSchedule(),
+          deps.chain.fetchBlobMetadata(registered.blobObjectId, {
+            retryNotFound: Object.keys(metadata).length > 0,
+          }),
+        ]);
+        const adoptedEndEpoch = assertValidBlobObject(
+          preCertObj,
+          {
+            objectId: registered.blobObjectId,
+            owner: row.owner,
+            size: bytes.length,
+            blobId: row.blobId,
+            walrusPackageId: deps.chain.network.walrusPackageId,
+          },
+          adoptSchedule.epoch,
+        );
+        assert.ok(
+          adoptedEndEpoch > plan.inputEndEpoch && adoptedEndEpoch >= plan.targetEndEpoch,
+          'Adopted Blob lease does not meet immutable lease plan',
+        );
+        assert.deepEqual(adoptMeta, metadata, 'Adopted Blob metadata mismatch');
+
         const adoptedDigest = String(preCertObj.previousTransaction ?? 'adopted-on-chain');
         certified = {
           blobId: encoded.blobId,
@@ -977,6 +1123,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
                 encodingType: 'RS2',
               }),
             {
+              signal: runAbort.signal,
               shouldRetry: (error) =>
                 isDefaultRetryableError(error) ||
                 /not found|indexing|transaction.*unknown|tip/i.test(cleanError(error)),
@@ -1001,14 +1148,16 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
           });
         }
 
-        const tx = deps.chain.getWalrusClient().certifyBlobTransaction({
-          blobId: encoded.blobId,
-          blobObjectId: registered.blobObjectId,
-          certificate: uploaded.certificate,
-          deletable: true,
+        const res = await submitTx(row, 'renew.certify_transfer', () => {
+          const tx = deps.chain.getWalrusClient().certifyBlobTransaction({
+            blobId: encoded!.blobId,
+            blobObjectId: registered!.blobObjectId,
+            certificate: uploaded!.certificate,
+            deletable: true,
+          });
+          tx.transferObjects([tx.object(registered!.blobObjectId)], normalizeSuiAddress(row.owner));
+          return tx;
         });
-        tx.transferObjects([tx.object(registered.blobObjectId)], normalizeSuiAddress(row.owner));
-        const res = await submitTx(row, 'renew.certify_transfer', tx);
         certified = {
           blobId: encoded.blobId,
           blobObjectId: registered.blobObjectId,
@@ -1034,10 +1183,10 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
         retryNotFound: Object.keys(metadata).length > 0,
       }),
       deps.chain.getEpochSchedule(),
-      fetchBlobWithRetry(
-        `${deps.chain.network.walrusAggregatorUrl}/v1/blobs/${row.blobId}`,
-        deps.retryOptions,
-      ),
+      fetchBlobWithRetry(`${deps.chain.network.walrusAggregatorUrl}/v1/blobs/${row.blobId}`, {
+        ...deps.retryOptions,
+        signal: deps.signal,
+      }),
     ]);
     const newEndEpoch = assertValidBlobObject(
       newObject,
@@ -1062,6 +1211,11 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
 
     // 6. Safe live Postgres commit (monotonically updates all sibling rows for (owner, blob_id),
     // preserves metadata_synced_at, tolerates concurrent importance updates and deletes).
+    if (deps.isAdvisoryLockLost?.()) {
+      throw new SystemicRunError(
+        'Postgres advisory lock lost before db_commit; preserving paid checkpoints for resume',
+      );
+    }
     const expiresAt = computeExpiryDate(newEndEpoch, schedule);
     const dbResult = await deps.db.updateRenewedEntries({
       vectorEntryIds: row.vectorEntryIds,
@@ -1122,95 +1276,92 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
     });
   };
 
-  await Promise.all(
-    Array.from({ length: Math.min(deps.workers, Math.max(1, workQueue.length)) }, async () => {
-      while (!stopped && !deps.signal?.aborted && cursor < workQueue.length) {
-        const row = workQueue[cursor++];
-        try {
-          await migrateOne(row);
-          migratedNow += 1;
-        } catch (error) {
-          const msg = cleanError(error);
-          const paidOrAmbiguous = hasRegisterPaidOrAmbiguous(row);
-          const hasOpenPrepared =
-            deps.store.listPendingPrepared(deps.runId, {
-              owner: row.owner,
-              blobId: row.blobId,
-              phase: 'renew.register',
-            }).length > 0 ||
-            deps.store.listPendingPrepared(deps.runId, {
-              owner: row.owner,
-              blobId: row.blobId,
-              phase: 'renew.certify_transfer',
-            }).length > 0;
+  try {
+    await Promise.all(
+      Array.from({ length: Math.min(deps.workers, Math.max(1, workQueue.length)) }, async () => {
+        while (!shouldStop() && cursor < workQueue.length) {
+          const row = workQueue[cursor++];
+          try {
+            await migrateOne(row);
+            migratedNow += 1;
+          } catch (error) {
+            const msg = cleanError(error);
+            const paidOrAmbiguous = hasRegisterPaidOrAmbiguous(row);
 
-          if (error instanceof PerMemorySkipError && !paidOrAmbiguous) {
-            deps.store.markMemorySkipped(
-              deps.runId,
-              row.owner,
-              row.blobId,
-              error.reason,
-              msg,
-              row.vectorEntryIds,
-              error.detail,
-            );
-            skippedNow += 1;
-            deps.onMetric?.('memory_skipped', {
-              owner: row.owner,
-              blobId: row.blobId,
-              reason: error.reason,
-              error: msg,
-            });
-            continue;
-          }
-
-          if (hasOpenPrepared || isSystemicError(error)) {
-            stopped = true;
-            systemicError ??= error;
-            if (paidOrAmbiguous) {
-              deps.store.markMemoryFailedAfterPayment(deps.runId, row.owner, row.blobId, msg);
-              failedAfterPaymentNow += 1;
-            } else {
-              deps.store.recordMemoryError(deps.runId, row.owner, row.blobId, msg);
+            if (error instanceof RunAbortedError || (shouldStop() && !paidOrAmbiguous)) {
+              if (paidOrAmbiguous) {
+                deps.store.markMemoryFailedAfterPayment(deps.runId, row.owner, row.blobId, msg);
+                failedAfterPaymentNow += 1;
+              }
+              break;
             }
-            deps.onMetric?.('systemic_stop', {
+
+            const hasOpenPrepared =
+              deps.store.listPendingPrepared(deps.runId, {
+                owner: row.owner,
+                blobId: row.blobId,
+                phase: 'renew.register',
+              }).length > 0 ||
+              deps.store.listPendingPrepared(deps.runId, {
+                owner: row.owner,
+                blobId: row.blobId,
+                phase: 'renew.certify_transfer',
+              }).length > 0;
+
+            if (error instanceof PerMemorySkipError && !paidOrAmbiguous) {
+              deps.store.markMemorySkipped(
+                deps.runId,
+                row.owner,
+                row.blobId,
+                error.reason,
+                msg,
+                row.vectorEntryIds,
+                error.detail,
+              );
+              skippedNow += 1;
+              deps.onMetric?.('memory_skipped', {
+                owner: row.owner,
+                blobId: row.blobId,
+                reason: error.reason,
+                error: msg,
+              });
+              continue;
+            }
+
+            if (hasOpenPrepared || isSystemicError(error) || !paidOrAmbiguous) {
+              triggerStop(error);
+              if (paidOrAmbiguous) {
+                deps.store.markMemoryFailedAfterPayment(deps.runId, row.owner, row.blobId, msg);
+                failedAfterPaymentNow += 1;
+              } else {
+                deps.store.recordMemoryError(deps.runId, row.owner, row.blobId, msg);
+              }
+              deps.onMetric?.('systemic_stop', {
+                owner: row.owner,
+                blobId: row.blobId,
+                paidOrAmbiguous,
+                hasOpenPrepared,
+                error: msg,
+              });
+              break;
+            }
+
+            // Post-payment non-systemic failure: preserve paid checkpoint as failed_after_payment
+            // so resume finishes it without double-spending while healthy memories continue.
+            deps.store.markMemoryFailedAfterPayment(deps.runId, row.owner, row.blobId, msg);
+            failedAfterPaymentNow += 1;
+            deps.onMetric?.('memory_failed_after_payment', {
               owner: row.owner,
               blobId: row.blobId,
-              paidOrAmbiguous,
-              hasOpenPrepared,
               error: msg,
             });
-            break;
           }
-
-          if (!paidOrAmbiguous) {
-            // Unexpected pre-payment failure (not an explicit PerMemorySkipError):
-            // stop cleanly instead of permanently skipping a healthy memory.
-            stopped = true;
-            systemicError ??= error;
-            deps.store.recordMemoryError(deps.runId, row.owner, row.blobId, msg);
-            deps.onMetric?.('systemic_stop', {
-              owner: row.owner,
-              blobId: row.blobId,
-              paidOrAmbiguous: false,
-              error: msg,
-            });
-            break;
-          }
-
-          // Post-payment non-systemic failure: preserve paid checkpoint as failed_after_payment
-          // so resume finishes it without double-spending while healthy memories continue.
-          deps.store.markMemoryFailedAfterPayment(deps.runId, row.owner, row.blobId, msg);
-          failedAfterPaymentNow += 1;
-          deps.onMetric?.('memory_failed_after_payment', {
-            owner: row.owner,
-            blobId: row.blobId,
-            error: msg,
-          });
         }
-      }
-    }),
-  );
+      }),
+    );
+  } finally {
+    deps.signal?.removeEventListener('abort', onExternalAbort);
+  }
 
   return {
     total: memories.length,

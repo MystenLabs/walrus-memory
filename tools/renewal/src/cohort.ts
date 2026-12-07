@@ -177,8 +177,13 @@ export async function scanEligibleCohort(params: {
       const normOwner = normalizeOwnerKey(row.owner);
       const obKey = ownerBlobKey(normOwner, row.blob_id);
 
-      // Skip vector_entry_ids already seeded OR already skipped in this run.
-      if (params.store && params.runId && params.store.hasVectorEntryInRun(params.runId, row.id)) {
+      // Skip vector_entry_ids already seeded/skipped OR (owner, blob_id) already tracked in this run.
+      if (
+        params.store &&
+        params.runId &&
+        (params.store.hasVectorEntryInRun(params.runId, row.id) ||
+          params.store.hasMemoryInRun(params.runId, normOwner, row.blob_id))
+      ) {
         continue;
       }
 
@@ -248,6 +253,7 @@ export async function scanEligibleCohort(params: {
         sidecarAuthToken: params.sidecarAuthToken,
         owner,
         blobIds: [...blobIds],
+        signal: params.signal,
       });
       if (response.currentEpoch !== null) {
         currentEpoch = Math.max(currentEpoch, response.currentEpoch);
@@ -523,10 +529,10 @@ export async function prepareLiveCohort(params: {
   for (const candidate of scan.eligible) {
     if (params.signal?.aborted) break;
 
-    const fetched = await fetchBlobWithRetry(
-      `${aggregator}/v1/blobs/${candidate.blobId}`,
-      params.retryOptions,
-    );
+    const fetched = await fetchBlobWithRetry(`${aggregator}/v1/blobs/${candidate.blobId}`, {
+      ...params.retryOptions,
+      signal: params.signal ?? params.retryOptions?.signal,
+    });
     if (fetched.status === 'not_found') {
       for (const vid of candidate.vectorEntryIds) {
         params.store.recordSkip({

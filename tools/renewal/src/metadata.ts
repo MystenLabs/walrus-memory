@@ -34,6 +34,7 @@ export interface MetadataWorkerPoolOptions {
 export class MetadataWorkerPool {
   private readonly slots: WorkerSlot[] = [];
   private readonly allWorkers = new Set<Worker>();
+  private readonly suppressedWorkers = new WeakSet<Worker>();
   private readonly queue: PendingTask[] = [];
   private readonly workerUrl: URL;
   private readonly maxRestarts: number;
@@ -64,6 +65,14 @@ export class MetadataWorkerPool {
       await this.initPromise;
     } catch (error) {
       this.initPromise = undefined;
+      // Terminate any partially spawned workers without respawning so a retry cannot exceed `this.threads`.
+      const partial = [...this.allWorkers];
+      this.slots.splice(0);
+      this.allWorkers.clear();
+      for (const worker of partial) {
+        this.suppressedWorkers.add(worker);
+      }
+      await Promise.allSettled(partial.map((w) => w.terminate()));
       throw error;
     }
   }
@@ -71,7 +80,13 @@ export class MetadataWorkerPool {
   private spawnWorker(): Promise<void> {
     if (this.closed) return Promise.reject(new Error('MetadataWorkerPool is closed'));
     return new Promise<void>((resolve, reject) => {
-      const worker = new Worker(this.workerUrl);
+      let worker: Worker;
+      try {
+        worker = new Worker(this.workerUrl);
+      } catch (error) {
+        reject(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
       this.allWorkers.add(worker);
       const slot: WorkerSlot = { worker, busy: false };
       let ready = false;
@@ -80,7 +95,7 @@ export class MetadataWorkerPool {
       worker.on('message', (msg: any) => {
         if (msg?.type === 'ready') {
           ready = true;
-          if (this.closed) {
+          if (this.closed || this.suppressedWorkers.has(worker)) {
             void worker.terminate();
             this.allWorkers.delete(worker);
             reject(new Error('MetadataWorkerPool closed during worker initialization'));
@@ -122,14 +137,14 @@ export class MetadataWorkerPool {
         if (task) task.reject(error);
         if (!ready) reject(error);
 
-        if (this.closed) return;
+        if (this.closed || this.suppressedWorkers.has(worker)) return;
 
-        // Bounded respawn when pool is still active; if restart budget is exhausted
-        // and no live workers remain, fail all queued tasks so callers never hang.
+        // Bounded respawn when pool is still active; only fail queued tasks when
+        // neither live nor booting replacement workers remain.
         if (ready && this.restartsUsed < this.maxRestarts) {
           this.restartsUsed += 1;
           void this.spawnWorker().catch((respawnErr) => {
-            if (this.slots.length === 0) {
+            if (this.slots.length === 0 && this.allWorkers.size === 0) {
               this.rejectAllQueued(
                 respawnErr instanceof Error ? respawnErr : new Error(String(respawnErr)),
               );
@@ -138,7 +153,7 @@ export class MetadataWorkerPool {
           return;
         }
 
-        if (this.slots.length === 0) {
+        if (this.slots.length === 0 && this.allWorkers.size === 0) {
           this.rejectAllQueued(error);
         }
       };
@@ -163,17 +178,18 @@ export class MetadataWorkerPool {
   private pump(): void {
     if (this.closed) return;
     for (const slot of this.slots) {
-      if (slot.busy) continue;
-      const next = this.queue.shift();
-      if (!next) return;
-      slot.busy = true;
-      slot.current = next;
-      try {
-        slot.worker.postMessage({ id: next.id, bytes: next.bytes, numShards: next.numShards });
-      } catch (error) {
-        slot.busy = false;
-        slot.current = undefined;
-        next.reject(error instanceof Error ? error : new Error(String(error)));
+      while (!slot.busy && !this.closed) {
+        const next = this.queue.shift();
+        if (!next) return;
+        slot.busy = true;
+        slot.current = next;
+        try {
+          slot.worker.postMessage({ id: next.id, bytes: next.bytes, numShards: next.numShards });
+        } catch (error) {
+          slot.busy = false;
+          slot.current = undefined;
+          next.reject(error instanceof Error ? error : new Error(String(error)));
+        }
       }
     }
   }
@@ -185,7 +201,7 @@ export class MetadataWorkerPool {
   }): Promise<EncodedMetadata> {
     await this.ensureInitialized();
     if (this.closed) throw new Error('MetadataWorkerPool is closed');
-    if (this.slots.length === 0) {
+    if (this.slots.length === 0 && this.allWorkers.size === 0) {
       throw new Error('MetadataWorkerPool has no live workers');
     }
     const result = await new Promise<EncodedMetadata>((resolve, reject) => {

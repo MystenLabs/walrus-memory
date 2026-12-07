@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { Ed25519Keypair } from '@mysten/sui/keypairs/ed25519';
+import { Transaction, coinWithBalance } from '@mysten/sui/transactions';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
 import { assertSidecarProvenance, reduceSidecarLeases } from '../src/chain.js';
-import { DELETE_TRACKING_SKIP_STATES } from '../src/db.js';
+import { DELETE_TRACKING_SKIP_STATES, PostgresAdvisoryLock } from '../src/db.js';
 import {
   NETWORK_DEFAULTS,
   SUI_COIN_TYPE,
@@ -12,22 +12,20 @@ import {
   isForbiddenFetchUrl,
   resolveNetworkConfig,
 } from '../src/network.js';
+import { isSystemicError } from '../src/renew.js';
 import {
   TransientExhaustedError,
   isConfirmedNotFoundError,
+  isDefaultRetryableError,
   withBackoffRetry,
 } from '../src/retry.js';
-import { AddressBalanceLedger, validateWriters, writersFingerprint } from '../src/writers.js';
-
-function makeWriter(alias: string) {
-  const kp = Ed25519Keypair.generate();
-  const flagged = Buffer.concat([Buffer.from([0]), kp.getPublicKey().toRawBytes()]).toString('base64');
-  return {
-    fundingAlias: alias,
-    fundingPublicKey: flagged,
-    fundingAddress: normalizeSuiAddress(kp.toSuiAddress()),
-  };
-}
+import {
+  AddressBalanceLedger,
+  enforceAddressBalanceCoinIntents,
+  validateWriters,
+  writersFingerprint,
+} from '../src/writers.js';
+import { makeOfflineResolveSuiClient, makeWriter } from './helpers.js';
 
 describe('network config and safety guards', () => {
   it('resolves distinct mainnet and testnet defaults with matching chain IDs', () => {
@@ -43,7 +41,7 @@ describe('network config and safety guards', () => {
     assert.throws(() => assertChainIdentity(mainnet.chainId, testnet), /Chain identifier mismatch/);
   });
 
-  it('rejects cross-network endpoint URLs, WAL coin types, and walrusPackageId overrides', () => {
+  it('rejects cross-network endpoint URLs, WAL coin types, and invalid/opposite walrusPackageId overrides', () => {
     assert.throws(
       () => resolveNetworkConfig('mainnet', { suiGrpcUrl: 'https://fullnode.testnet.sui.io:443' }),
       /conflicts with --network mainnet/,
@@ -60,6 +58,10 @@ describe('network config and safety guards', () => {
       /walrusPackageId conflicts with --network mainnet/,
     );
     assert.throws(
+      () => resolveNetworkConfig('mainnet', { walrusPackageId: 'not-a-hex-package-id' }),
+      /Invalid walrusPackageId/,
+    );
+    assert.throws(
       () => resolveNetworkConfig('testnet', { relayUrl: 'https://upload-relay.mainnet.walrus.space' }),
       /conflicts with --network testnet/,
     );
@@ -71,7 +73,6 @@ describe('network config and safety guards', () => {
       isForbiddenFetchUrl(`${sidecarOrigin}/walrus/query-blobs`, 'mainnet', sidecarOrigin),
       false,
     );
-    // Neutral hostname with "testnet" only in path/query must not false-positive.
     assert.equal(
       isForbiddenFetchUrl('https://aggregator.example.com/v1/blobs/testnet-id', 'mainnet', sidecarOrigin),
       false,
@@ -131,8 +132,38 @@ describe('network config and safety guards', () => {
   });
 });
 
-describe('retry and NOT_FOUND classification', () => {
-  it('throws TransientExhaustedError when withBackoffRetry exhausts retryable errors', async () => {
+describe('retry, gRPC code, and NOT_FOUND classification', () => {
+  it('retries @protobuf-ts string gRPC codes and HTTP status texts, and aborts immediately on signal', async () => {
+    for (const code of [
+      'UNAVAILABLE',
+      'DEADLINE_EXCEEDED',
+      'RESOURCE_EXHAUSTED',
+      'INTERNAL',
+      'ABORTED',
+      'DATA_LOSS',
+      'CANCELLED',
+      'UNKNOWN',
+    ]) {
+      assert.equal(
+        isDefaultRetryableError(Object.assign(new Error('Too Many Requests'), { code })),
+        true,
+        `Expected gRPC code ${code} to be retryable`,
+      );
+    }
+    for (const text of [
+      'Too Many Requests',
+      'Bad Gateway',
+      'Service Unavailable',
+      'Gateway Timeout',
+      'Internal Server Error',
+    ]) {
+      assert.equal(
+        isDefaultRetryableError(new Error(text)),
+        true,
+        `Expected HTTP status text "${text}" to be retryable`,
+      );
+    }
+
     let attempts = 0;
     await assert.rejects(
       () =>
@@ -140,13 +171,31 @@ describe('retry and NOT_FOUND classification', () => {
           'test.rpc',
           async () => {
             attempts += 1;
-            throw new Error('503 Service Unavailable (CongestedObjects)');
+            throw Object.assign(new Error('Too Many Requests'), { code: 'RESOURCE_EXHAUSTED' });
           },
           { maxAttempts: 3, baseDelayMs: 1, sleep: async () => {} },
         ),
       TransientExhaustedError,
     );
     assert.equal(attempts, 3);
+
+    // Operator AbortSignal must NOT retry or wait out backoff sleep.
+    const ac = new AbortController();
+    let abortAttempts = 0;
+    await assert.rejects(
+      () =>
+        withBackoffRetry(
+          'test.aborted',
+          async () => {
+            abortAttempts += 1;
+            ac.abort(new Error('operator cancelled'));
+            throw Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
+          },
+          { maxAttempts: 4, baseDelayMs: 5_000, signal: ac.signal },
+        ),
+      /aborted/,
+    );
+    assert.equal(abortAttempts, 1);
 
     // Non-retryable error rethrows immediately on attempt 1.
     let nonRetryAttempts = 0;
@@ -165,15 +214,56 @@ describe('retry and NOT_FOUND classification', () => {
     assert.equal(nonRetryAttempts, 1);
   });
 
-  it('distinguishes confirmed NOT_FOUND from transient RPC errors', () => {
+  it('distinguishes confirmed NOT_FOUND from TransientExhaustedError and non-NOT_FOUND RpcErrors', () => {
     assert.equal(isConfirmedNotFoundError(Object.assign(new Error('missing'), { code: 5 })), true);
+    assert.equal(isConfirmedNotFoundError(Object.assign(new Error('missing'), { code: 'NOT_FOUND' })), true);
+    assert.equal(isConfirmedNotFoundError(Object.assign(new Error('missing'), { code: 'notExists' })), true);
+    assert.equal(
+      isConfirmedNotFoundError(Object.assign(new Error('missing'), { code: 'dynamicFieldNotFound' })),
+      true,
+    );
     assert.equal(isConfirmedNotFoundError(new Error('Transaction 0xabc not found')), true);
+
+    // Must NEVER classify TransientExhaustedError or non-NOT_FOUND RpcError as confirmed NOT_FOUND.
+    assert.equal(
+      isConfirmedNotFoundError(new TransientExhaustedError('object not found after 4 attempts')),
+      false,
+    );
+    assert.equal(
+      isConfirmedNotFoundError(
+        Object.assign(new Error('upstream object not found'), { code: 'RESOURCE_EXHAUSTED' }),
+      ),
+      false,
+    );
+    assert.equal(
+      isConfirmedNotFoundError(
+        Object.assign(new Error('does not exist'), { code: 'INTERNAL' }),
+      ),
+      false,
+    );
+    assert.equal(
+      isConfirmedNotFoundError(
+        Object.assign(new Error('not found'), { status: 503 }),
+      ),
+      false,
+    );
     assert.equal(isConfirmedNotFoundError(new Error('503 UNAVAILABLE')), false);
     assert.equal(isConfirmedNotFoundError(new Error('DEADLINE_EXCEEDED: object not found')), false);
+
+    // PostgresError objects (severity + SQLSTATE code) classify as systemic.
+    assert.equal(
+      isSystemicError(
+        Object.assign(new Error('terminating connection due to administrator command'), {
+          severity: 'FATAL',
+          code: '57P01',
+        }),
+      ),
+      true,
+    );
   });
 });
 
-describe('multi-writer validation, provenance, and balance reservations', () => {
+describe('multi-writer validation, address-balance guards, provenance, and advisory locks', () => {
   it('rejects duplicate writer aliases, duplicate addresses, and single-writer live runs', () => {
     const w1 = makeWriter('writer-1');
     const w2 = makeWriter('writer-2');
@@ -190,6 +280,81 @@ describe('multi-writer validation, provenance, and balance reservations', () => 
     const valid = validateWriters([w1, w2]);
     assert.equal(valid.length, 2);
     assert.equal(writersFingerprint([w1, w2]), writersFingerprint([w2, w1]));
+  });
+
+  it('enforceAddressBalanceCoinIntents rejects GasCoin resolution, owned coin fallback, and low balance', async () => {
+    const sender = makeWriter('w1').fundingAddress;
+
+    // 1. Transient SUI drop between pre-check and real @mysten/sui resolveCoinBalance -> GasCoin fallback MUST be rejected.
+    let gasRaceCalls = 0;
+    const txGasCoin = new Transaction();
+    txGasCoin.setSender(sender);
+    txGasCoin.setGasPayment([]);
+    txGasCoin.add(coinWithBalance({ type: SUI_COIN_TYPE, balance: 1_000n }));
+    enforceAddressBalanceCoinIntents(txGasCoin);
+    await assert.rejects(
+      () =>
+        txGasCoin.build({
+          client: makeOfflineResolveSuiClient(new Map(), {
+            getBalanceOverride: async () => {
+              gasRaceCalls += 1;
+              return gasRaceCalls === 1 ? 10_000n : 0n;
+            },
+          }) as any,
+        }),
+      /GasCoin/,
+    );
+
+    // 2. Transient drop on WAL coin -> real @mysten/sui resolveCoinBalance owned coin fallback MUST be rejected.
+    let ownedRaceCalls = 0;
+    const txOwnedCoin = new Transaction();
+    txOwnedCoin.setSender(sender);
+    txOwnedCoin.setGasPayment([]);
+    txOwnedCoin.add(
+      coinWithBalance({
+        type: NETWORK_DEFAULTS.mainnet.walCoinType,
+        balance: 1_000n,
+      }),
+    );
+    enforceAddressBalanceCoinIntents(txOwnedCoin);
+    await assert.rejects(
+      () =>
+        txOwnedCoin.build({
+          client: makeOfflineResolveSuiClient(new Map(), {
+            getBalanceOverride: async () => {
+              ownedRaceCalls += 1;
+              return ownedRaceCalls === 1
+                ? { addressBalance: 10_000n, coinBalance: 5_000n }
+                : { addressBalance: 0n, coinBalance: 5_000n };
+            },
+            listCoinsOverride: async () => [
+              {
+                objectId: normalizeSuiAddress('0xdeadbeef'),
+                version: '1',
+                digest: '11111111111111111111111111111111',
+                balance: '5000',
+              },
+            ],
+          }) as any,
+        }),
+      /owned coin objects/,
+    );
+
+    // 3. Insufficient address balance must be rejected before resolution.
+    const txLow = new Transaction();
+    txLow.setSender(sender);
+    txLow.setGasPayment([]);
+    txLow.add(coinWithBalance({ type: SUI_COIN_TYPE, balance: 500_000n }));
+    enforceAddressBalanceCoinIntents(txLow);
+    await assert.rejects(
+      () =>
+        txLow.build({
+          client: makeOfflineResolveSuiClient(
+            new Map([[`${sender}|${SUI_COIN_TYPE}`, 100n]]),
+          ) as any,
+        }),
+      /Insufficient .* address balance/,
+    );
   });
 
   it('keys balance reservations by (sender, coinType) so writers do not block each other', async () => {
@@ -235,7 +400,6 @@ describe('multi-writer validation, provenance, and balance reservations', () => 
     const w1 = makeWriter('w1');
     const w2 = makeWriter('w2');
 
-    // Fail closed when uploadExecutionIdentity is absent.
     assert.throws(
       () =>
         assertSidecarProvenance(
@@ -285,5 +449,106 @@ describe('multi-writer validation, provenance, and balance reservations', () => 
     ]);
     assert.equal(reduced.get('blob-dup')?.objectId, '0xnew');
     assert.equal(reduced.get('blob-dup')?.storageEndEpoch, 65);
+  });
+
+  it('PostgresAdvisoryLock handles onclose without touching dead socket, skips unlock when unacquired, and times out blackholed heartbeats', async () => {
+    // Case 1: Unexpected socket close -> release() MUST NOT query or release dead reserved handle.
+    let onCloseCallback: (() => void) | undefined;
+    let queriesAfterClose = 0;
+    let closed = false;
+    let endedCount = 0;
+    let sawObjsubidCheck = false;
+
+    const fakeFactory1: any = (_url: string, opts: any) => {
+      onCloseCallback = opts.onclose;
+      const reserved: any = (strings: TemplateStringsArray) => {
+        const sqlText = strings.join(' ');
+        if (closed) {
+          queriesAfterClose += 1;
+          throw new TypeError("Cannot read properties of null (reading 'write')");
+        }
+        if (sqlText.includes('pg_try_advisory_lock')) return Promise.resolve([{ acquired: true }]);
+        if (sqlText.includes('pg_locks')) {
+          if (sqlText.includes('objsubid = 1')) sawObjsubidCheck = true;
+          return Promise.resolve([{ held: true }]);
+        }
+        return Promise.resolve([]);
+      };
+      reserved.release = () => {
+        if (closed) queriesAfterClose += 1;
+      };
+      return {
+        reserve: async () => reserved,
+        end: async () => {
+          endedCount += 1;
+        },
+      };
+    };
+
+    const lossReasons1: string[] = [];
+    const lock1 = new PostgresAdvisoryLock(
+      'postgresql://localhost:5432/test',
+      (r) => lossReasons1.push(r),
+      { heartbeatMs: 15, heartbeatTimeoutMs: 50, sqlFactory: fakeFactory1 },
+    );
+    await lock1.acquire();
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(sawObjsubidCheck, true, 'heartbeat query must filter objsubid = 1');
+
+    closed = true;
+    onCloseCallback?.();
+    assert.equal(lock1.isLost, true);
+    assert.equal(lossReasons1.length, 1);
+    await lock1.release();
+    assert.equal(queriesAfterClose, 0, 'release() must never query/release a lost reserved handle');
+    assert.equal(endedCount, 1);
+
+    // Case 2: pg_try_advisory_lock returns false -> release() MUST NOT call pg_advisory_unlock.
+    let sawUnlockWhenUnacquired = false;
+    const fakeFactory2: any = () => {
+      const reserved: any = (strings: TemplateStringsArray) => {
+        const sqlText = strings.join(' ');
+        if (sqlText.includes('pg_try_advisory_lock')) return Promise.resolve([{ acquired: false }]);
+        if (sqlText.includes('pg_advisory_unlock')) sawUnlockWhenUnacquired = true;
+        return Promise.resolve([]);
+      };
+      reserved.release = () => {};
+      return { reserve: async () => reserved, end: async () => {} };
+    };
+    const lock2 = new PostgresAdvisoryLock('postgresql://localhost:5432/test', undefined, {
+      sqlFactory: fakeFactory2,
+    });
+    await assert.rejects(() => lock2.acquire(), /Another renewal run holds/);
+    assert.equal(sawUnlockWhenUnacquired, false, 'must not call pg_advisory_unlock when lock was not acquired');
+
+    // Case 3: Blackholed heartbeat query -> times out promptly, triggers onLoss, and release() does not hang.
+    const lossReasons3: string[] = [];
+    let endCount3 = 0;
+    const fakeFactory3: any = () => {
+      const reserved: any = (strings: TemplateStringsArray) => {
+        const sqlText = strings.join(' ');
+        if (sqlText.includes('pg_try_advisory_lock')) return Promise.resolve([{ acquired: true }]);
+        // Blackholed socket: never resolves!
+        return new Promise(() => {});
+      };
+      reserved.release = () => {};
+      return {
+        reserve: async () => reserved,
+        end: async () => {
+          endCount3 += 1;
+        },
+      };
+    };
+    const lock3 = new PostgresAdvisoryLock(
+      'postgresql://localhost:5432/test',
+      (r) => lossReasons3.push(r),
+      { heartbeatMs: 10, heartbeatTimeoutMs: 30, unlockTimeoutMs: 30, sqlFactory: fakeFactory3 },
+    );
+    await lock3.acquire();
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(lock3.isLost, true);
+    assert.match(lossReasons3[0] ?? '', /timed out/);
+    await lock3.release();
+    assert.ok(endCount3 >= 1);
   });
 });

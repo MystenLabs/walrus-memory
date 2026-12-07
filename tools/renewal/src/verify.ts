@@ -6,7 +6,7 @@ import type { ChainClient } from './chain.js';
 import { assertValidBlobObject } from './chain.js';
 import type { RenewalDb } from './db.js';
 import { normalizeOwnerKey } from './db.js';
-import { cleanError, isConfirmedNotFoundError } from './retry.js';
+import { SystemicRunError, cleanError, isConfirmedNotFoundError } from './retry.js';
 import type { MemoryRecord, RenewalStore } from './store.js';
 import { jsonStable } from './store.js';
 
@@ -99,6 +99,9 @@ export async function verifyRun(params: {
     throw new Error(
       `Run ${params.runId} belongs to network ${run.network}, cannot verify against --network ${params.chain.network.network}`,
     );
+  }
+  if (params.signal?.aborted) {
+    throw new SystemicRunError('Verification aborted by signal');
   }
 
   const memories = params.store.listMemories(params.runId);
@@ -426,6 +429,10 @@ export async function verifyRun(params: {
       skipReason: m.skipReason,
     })),
   };
+
+  if (params.signal?.aborted) {
+    throw new SystemicRunError('Verification aborted by signal before writing report');
+  }
 
   await mkdir(params.runDir, { recursive: true, mode: 0o700 });
   await writeFile(path.join(params.runDir, 'report.json'), jsonStable(report) + '\n', { mode: 0o600 });

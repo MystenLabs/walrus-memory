@@ -233,6 +233,17 @@ export function enforceAddressBalanceCoinIntents(transaction: Transaction): void
 
     await next();
 
+    if (hasCoinWithBalanceIntents) {
+      let usesGasCoin = false;
+      transactionData.mapArguments((argument) => {
+        if (argument.$kind === 'GasCoin') usesGasCoin = true;
+        return argument;
+      });
+      if (usesGasCoin) {
+        throw new Error('Address-balance transaction resolved a coin intent from GasCoin');
+      }
+    }
+
     const newlyResolvedOwned = transactionData.inputs
       .map((input) => input.Object?.ImmOrOwnedObject?.objectId)
       .filter(
