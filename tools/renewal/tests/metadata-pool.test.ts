@@ -42,11 +42,13 @@ describe('MetadataWorkerPool (real WASM and lifecycle)', () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-worker-'));
     try {
       const slowWorkerPath = path.join(dir, 'slow-worker.mjs');
+      const startedFlag = path.join(dir, 'in-flight.flag');
       await writeFile(
         slowWorkerPath,
-        `import { parentPort } from 'node:worker_threads';
+        `import { writeFileSync } from 'node:fs';
+         import { parentPort } from 'node:worker_threads';
          parentPort.postMessage({ type: 'ready' });
-         parentPort.on('message', () => { /* intentionally hang until terminated */ });`,
+         parentPort.on('message', () => { writeFileSync(${JSON.stringify(startedFlag)}, '1'); });`,
       );
       const pool1 = new MetadataWorkerPool(1, { workerUrl: pathToFileURL(slowWorkerPath) });
       const inFlightCheck = assert.rejects(
@@ -57,7 +59,12 @@ describe('MetadataWorkerPool (real WASM and lifecycle)', () => {
         pool1.compute({ bytes: new Uint8Array([4, 5, 6]), numShards: 1000, expectedBlobId: 'any' }),
         /MetadataWorkerPool closed/,
       );
-      await new Promise((r) => setTimeout(r, 50));
+      const { existsSync } = await import('node:fs');
+      const deadline = Date.now() + 5_000;
+      while (!existsSync(startedFlag) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(existsSync(startedFlag), true, 'slow worker should have received the in-flight task');
       await pool1.close();
       await Promise.all([inFlightCheck, queuedCheck]);
 

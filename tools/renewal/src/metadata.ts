@@ -145,7 +145,11 @@ export class MetadataWorkerPool {
 
       worker.on('error', onFailure);
       worker.on('exit', (code) => {
-        onFailure(new Error(`Metadata worker exited (${code})`));
+        onFailure(
+          this.closed
+            ? new Error('MetadataWorkerPool closed')
+            : new Error(`Metadata worker exited (${code})`),
+        );
       });
     });
   }
