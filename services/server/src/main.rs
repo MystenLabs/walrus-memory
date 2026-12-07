@@ -1150,7 +1150,7 @@ mod mcp_rate_limit_tests {
             .with_state(Arc::clone(&state));
         let read_api_app = Router::new()
             .route(
-                "/v1/owners/0x1/memories",
+                "/v1/owners/{owner}/memories",
                 axum::routing::get(|| async { StatusCode::OK }),
             )
             .layer(axum::middleware::from_fn_with_state(
