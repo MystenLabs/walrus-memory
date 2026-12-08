@@ -133,9 +133,19 @@ type RawBlobObj = {
     timestampMs?: string | null;
 };
 
+type BlobCreationInfo = {
+    digest: string;
+    createdAt: string | null;
+};
+
+export type BlobCreationProvenance = {
+    sender: string;
+    createdAt: string | null;
+};
+
 type BlobHistoryClient = {
     getTransaction(digest: string): Promise<any>;
-    getCreationTransaction(objectId: string): Promise<string | null>;
+    getCreationTransaction(objectId: string): Promise<string | BlobCreationInfo | null>;
 };
 
 function finalizedTransaction(response: any): any | null {
@@ -145,33 +155,74 @@ function finalizedTransaction(response: any): any | null {
     return response?.effects && response?.transaction ? response : null;
 }
 
+export function parseIsoTimestampOrNull(value: unknown): string | null {
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const parsedMs = Date.parse(trimmed);
+    if (!Number.isFinite(parsedMs)) return null;
+    return new Date(parsedMs).toISOString();
+}
+
+function normalizeCreationInfo(raw: string | BlobCreationInfo | null): BlobCreationInfo | null {
+    if (typeof raw === "string") {
+        return raw.length > 0 ? { digest: raw, createdAt: null } : null;
+    }
+    if (raw && typeof raw.digest === "string" && raw.digest.length > 0) {
+        return {
+            digest: raw.digest,
+            createdAt: parseIsoTimestampOrNull(raw.createdAt),
+        };
+    }
+    return null;
+}
+
 /**
  * Resolve the immutable UID-creation transaction through archival GraphQL and
- * return its sender. The current object's `previousTransaction` is insufficient:
- * metadata attachment, lease renewal and ownership transfer all mutate a Blob.
+ * return its verified sender plus checkpoint execution timestamp (`effects.timestamp`).
+ * The current object's `previousTransaction` is insufficient: metadata attachment,
+ * lease renewal and ownership transfer all mutate a Blob.
  */
-export async function findBlobCreationSender(
+export async function findBlobCreationProvenance(
     blob: Pick<RawBlobObj, "objectId" | "previousTransaction">,
     client: BlobHistoryClient
-): Promise<string | null> {
-    const digest = await client.getCreationTransaction(blob.objectId);
-    if (!digest) return null;
-    const transaction = finalizedTransaction(await client.getTransaction(digest));
+): Promise<BlobCreationProvenance | null> {
+    const info = normalizeCreationInfo(await client.getCreationTransaction(blob.objectId));
+    if (!info) return null;
+    const transaction = finalizedTransaction(await client.getTransaction(info.digest));
     if (!transaction?.status?.success) return null;
     const created = transaction.effects?.changedObjects?.find(
         (object: any) =>
             normalizedSuiAddressOrNull(object?.objectId) === normalizedSuiAddressOrNull(blob.objectId) &&
             object?.idOperation === "Created"
     );
-    return created ? normalizedSuiAddressOrNull(transaction.transaction?.sender) : null;
+    if (!created) return null;
+    const sender = normalizedSuiAddressOrNull(transaction.transaction?.sender);
+    if (!sender) return null;
+    return { sender, createdAt: info.createdAt };
 }
 
-const CREATION_TRANSACTION_QUERY = `
+export async function findBlobCreationSender(
+    blob: Pick<RawBlobObj, "objectId" | "previousTransaction">,
+    client: BlobHistoryClient
+): Promise<string | null> {
+    return (await findBlobCreationProvenance(blob, client))?.sender ?? null;
+}
+
+export const CREATION_TRANSACTION_QUERY = `
 query BlobCreationTransaction($objectId: SuiAddress!) {
   object(address: $objectId) {
-    previousTransaction { digest }
+    previousTransaction {
+      digest
+      effects { timestamp }
+    }
     objectVersionsBefore(first: 1) {
-      nodes { previousTransaction { digest } }
+      nodes {
+        previousTransaction {
+          digest
+          effects { timestamp }
+        }
+      }
     }
   }
 }`;
@@ -206,35 +257,56 @@ const blobHistoryClient: BlobHistoryClient = {
         // earliest retained version. A never-mutated object has no prior nodes,
         // so its current version is itself the creation version.
         const creationVersion = object.objectVersionsBefore?.nodes?.[0] ?? object;
-        return typeof creationVersion?.previousTransaction?.digest === "string"
-            ? creationVersion.previousTransaction.digest
-            : null;
+        const digest = creationVersion?.previousTransaction?.digest;
+        if (typeof digest !== "string" || digest.length === 0) return null;
+        return {
+            digest,
+            createdAt: parseIsoTimestampOrNull(creationVersion?.previousTransaction?.effects?.timestamp),
+        };
     },
 };
 
-// Creation provenance is immutable for an object ID. Bound the process cache
-// so repeated restores avoid walking the same version history while memory use
-// remains predictable. Null/error results are not cached because they may be
-// caused by transient archive-node lag.
+// Creation provenance (sender + mint timestamp) is immutable for an object ID.
+// Bound the process cache so repeated restores avoid walking the same version
+// history while memory use remains predictable. Null/error results are not
+// cached because they may be caused by transient archive-node lag, and entries
+// are inserted only after `findBlobCreationProvenance` verifies `Created` + `sender`.
 const BLOB_PROVENANCE_CACHE_MAX = 10_000;
-const blobCreationSenderCache = new Map<string, string>();
+const blobProvenanceCache = new Map<string, BlobCreationProvenance>();
 
-async function cachedBlobCreationSender(blob: Pick<RawBlobObj, "objectId" | "previousTransaction">) {
-    const cached = blobCreationSenderCache.get(blob.objectId);
+export function clearBlobProvenanceCache(): void {
+    blobProvenanceCache.clear();
+}
+
+export function cacheBlobProvenance(objectId: string, entry: BlobCreationProvenance): void {
+    const existing = blobProvenanceCache.get(objectId);
+    const merged: BlobCreationProvenance = {
+        sender: entry.sender,
+        createdAt: entry.createdAt ?? existing?.createdAt ?? null,
+    };
+    blobProvenanceCache.delete(objectId);
+    blobProvenanceCache.set(objectId, merged);
+    if (blobProvenanceCache.size > BLOB_PROVENANCE_CACHE_MAX) {
+        blobProvenanceCache.delete(blobProvenanceCache.keys().next().value!);
+    }
+}
+
+export async function cachedBlobCreationProvenance(
+    blob: Pick<RawBlobObj, "objectId" | "previousTransaction">,
+    client: BlobHistoryClient = blobHistoryClient
+): Promise<BlobCreationProvenance | null> {
+    const cached = blobProvenanceCache.get(blob.objectId);
     if (cached) {
         // Refresh insertion order for simple LRU eviction.
-        blobCreationSenderCache.delete(blob.objectId);
-        blobCreationSenderCache.set(blob.objectId, cached);
+        blobProvenanceCache.delete(blob.objectId);
+        blobProvenanceCache.set(blob.objectId, cached);
         return cached;
     }
-    const sender = await findBlobCreationSender(blob, blobHistoryClient);
-    if (sender) {
-        blobCreationSenderCache.set(blob.objectId, sender);
-        if (blobCreationSenderCache.size > BLOB_PROVENANCE_CACHE_MAX) {
-            blobCreationSenderCache.delete(blobCreationSenderCache.keys().next().value!);
-        }
+    const provenance = await findBlobCreationProvenance(blob, client);
+    if (provenance) {
+        cacheBlobProvenance(blob.objectId, provenance);
     }
-    return sender;
+    return provenance;
 }
 
 export async function trustedBlobCandidate(
@@ -258,18 +330,26 @@ export async function filterTrustedBlobCandidates<
     candidates: T[],
     recipient: string,
     requestId: string,
-    creationSender: (blob: T) => Promise<string | null> = cachedBlobCreationSender
-): Promise<T[]> {
+    creationProvenance: (blob: T) => Promise<string | BlobCreationProvenance | null> = cachedBlobCreationProvenance,
+    trustedUploaders: ReadonlySet<string> = SERVER_SUI_ADDRESS_SET
+): Promise<Array<T & { createdAt?: string | null }>> {
     const provenance = await mapConcurrent(candidates, 2, async (blob) => {
         try {
-            const result = !ownerMatchesRecipient(blob.owner, recipient)
-                ? { trusted: false as const, reason: "owner" as const, uploader: null }
-                : await creationSender(blob).then((uploader) =>
-                      uploader && SERVER_SUI_ADDRESS_SET.has(uploader)
-                          ? { trusted: true as const, reason: "trusted" as const, uploader }
-                          : { trusted: false as const, reason: "provenance" as const, uploader }
-                  );
-            return { blob, result };
+            if (!ownerMatchesRecipient(blob.owner, recipient)) {
+                return {
+                    blob,
+                    createdAt: null as string | null,
+                    result: { trusted: false as const, reason: "owner" as const, uploader: null as string | null },
+                };
+            }
+            const raw = await creationProvenance(blob);
+            const uploader = typeof raw === "string" ? raw : (raw?.sender ?? null);
+            const createdAt = typeof raw === "string" ? null : (raw?.createdAt ?? null);
+            const result =
+                uploader && trustedUploaders.has(uploader)
+                    ? { trusted: true as const, reason: "trusted" as const, uploader }
+                    : { trusted: false as const, reason: "provenance" as const, uploader };
+            return { blob, createdAt, result };
         } catch (error: unknown) {
             // Abort this query on the first exhausted archival lookup rather
             // than silently omitting a legitimate Blob or waiting for every
@@ -292,7 +372,9 @@ export async function filterTrustedBlobCandidates<
             })),
         });
     }
-    return provenance.filter(({ result }) => result.trusted).map(({ blob }) => blob);
+    return provenance
+        .filter(({ result }) => result.trusted)
+        .map(({ blob, createdAt }) => (createdAt !== null ? { ...blob, createdAt } : blob));
 }
 
 /**
@@ -791,6 +873,7 @@ export function registerWalrusQueryRoute(app: Express): void {
                 namespace: string;
                 packageId: string;
                 agentId: string;
+                createdAt?: string;
             }[] = [];
 
             for (const meta of trustedMetas) {
@@ -803,6 +886,7 @@ export function registerWalrusQueryRoute(app: Express): void {
                             namespace: meta.blobNamespace,
                             packageId: meta.blobPackageId,
                             agentId: meta.blobAgentId,
+                            ...(meta.createdAt ? { createdAt: meta.createdAt } : {}),
                         });
                     }
                 }

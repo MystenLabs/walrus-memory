@@ -5354,12 +5354,28 @@ the checkpoint it replied about",
         sqlx::raw_sql(
             "SELECT pg_advisory_lock(72819041);
              CREATE TABLE IF NOT EXISTS memory_tombstones (
-                 memory_id  TEXT PRIMARY KEY,
-                 owner      TEXT NOT NULL,
-                 namespace  TEXT NOT NULL,
-                 blob_id    TEXT NOT NULL,
-                 deleted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                 memory_id   TEXT PRIMARY KEY,
+                 owner       TEXT NOT NULL,
+                 namespace   TEXT NOT NULL,
+                 blob_id     TEXT NOT NULL,
+                 deleted_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                 deleted_xid xid8 NOT NULL DEFAULT pg_current_xact_id()
              );
+             DO $$
+             BEGIN
+                 IF NOT EXISTS (
+                     SELECT 1
+                     FROM pg_attribute
+                     WHERE attrelid = 'memory_tombstones'::regclass
+                       AND attname = 'deleted_xid'
+                       AND NOT attisdropped
+                 ) THEN
+                     ALTER TABLE memory_tombstones
+                         ADD COLUMN IF NOT EXISTS deleted_xid xid8 NOT NULL DEFAULT '3'::xid8;
+                     ALTER TABLE memory_tombstones
+                         ALTER COLUMN deleted_xid SET DEFAULT pg_current_xact_id();
+                 END IF;
+             END $$;
              SELECT pg_advisory_unlock(72819041);",
         )
         .execute(&pool)

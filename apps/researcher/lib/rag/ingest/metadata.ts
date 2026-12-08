@@ -2,9 +2,10 @@ import "server-only";
 
 import { generateObject } from "ai";
 import { z } from "zod";
+import { DEFAULT_CHAT_MODEL } from "@/lib/ai/models";
 import { getLanguageModel } from "@/lib/ai/providers";
 
-export const SUMMARY_MODEL = "google/gemini-2.5-flash";
+export const SUMMARY_MODEL = DEFAULT_CHAT_MODEL;
 
 export const summarySchema = z.object({
   title: z.string().describe("Document title or generated title"),

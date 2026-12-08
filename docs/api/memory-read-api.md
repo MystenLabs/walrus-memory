@@ -161,7 +161,15 @@ longer trip, or contend with, the 30/min per-delegate-key budget that
 exists to bound the write path's spend-risk (Walrus upload, LLM calls,
 gas).
 
-There is a single sliding-window layer, keyed by delegate key under its
+Signed requests also pass through an outermost pre-authentication per-IP
+admission layer (`rate:signed:preauth:ip:min:{ip}` and
+`rate:signed:preauth:ip:hr:{ip}`, returning `429` with layer
+`signed_preauth_ip_burst` or `signed_preauth_ip_sustained`) before signature
+verification, while verified Console owner bearer tokens carrying
+`memories.read` bypass that per-IP admission layer and proceed directly to
+account verification and the post-authentication limiter below.
+
+After authentication, there is a single sliding-window layer, keyed by delegate key under its
 own Redis prefix (`rate:read:dk:{public_key}`, distinct from the write
 path's `rate:dk:{public_key}`), no separate per-account burst/sustained
 tiers on top. Default limit is **200 weighted-requests/min per delegate
@@ -216,10 +224,18 @@ Hard deletes write a row to `memory_tombstones` and remove the live
 `vector_entries` row in one statement. Incremental `/namespaces` computes the
 watermark as GREATEST(live MAX(updated_at), tombstone MAX(deleted_at)), so a
 namespace whose last memory was deleted still resurfaces with a smaller
-`memory_count`. Incremental `/memories` never puts tombstones in `memories[]`.
+`memory_count`. Both paginated endpoints also pair each cursor with the
+database MVCC snapshot captured on that read: if an overlapping write or delete
+transaction commits after a poll with a timestamp behind the cursor watermark,
+`/namespaces` resurfaces that namespace automatically on the next poll without
+moving the cursor backwards, and `/memories` returns `must_resync: true`
+(with `has_more: false` and `next_cursor: null`, including mid-walk on a
+continuation page if a late commit landed behind the previous page's watermark)
+so the client restarts from a fresh walk instead of permanently skipping the row.
+Incremental `/memories` never puts tombstones in `memories[]`.
 They arrive in the additive `deleted` array (`memory_id`, `namespace_id`,
 `deleted_at`). Old Console clients ignore that key. Tombstones are kept for
-30 days; a cursor older than that returns `must_resync: true`.
+30 days; a cursor older than that also returns `must_resync: true`.
 `snapshot_version` stays 2.
 
 Response:
@@ -301,21 +317,25 @@ final page of a traversal and a result that fits entirely in one page. It
 is the watermark of the last row in that page, and it is what you pass as
 `updated_after` on your next poll.
 
-An empty page returns `next_cursor: null` in exactly one case: the very
-first page of a fresh walk (no `updated_after` on the request) that
-matches nothing at all, there is no prior cursor and no row to build a
-watermark from. Every other empty page, a continuation page reached with
-an incoming cursor, which can happen when every remaining row raced past
-the walk's snapshot boundary between pages, still returns a non-null
-`next_cursor`: the same position as the incoming cursor, but with a fresh
-snapshot boundary. Use that new cursor rather than the one you already
-held; the one you held is now stale, it's exactly what the reset exists
-to replace.
+An empty page returns `next_cursor: null` in two cases: the very first page
+of a fresh walk (no `updated_after` on the request) that matches nothing at
+all (no prior cursor and no row to build a watermark from), or a `/memories`
+response with `must_resync: true` (requiring a fresh walk from scratch). Every
+other empty page — a continuation page reached with an incoming cursor, which
+can happen when every remaining row raced past the walk's snapshot boundary
+between pages — still returns a non-null `next_cursor`: the same position as
+the incoming cursor, but with a fresh snapshot boundary. Use that new cursor
+rather than the one you already held; the one you held is now stale, it's
+exactly what the reset exists to replace.
 
 So `next_cursor: null` does **not** mean "end of data", use the separate
-`has_more` boolean for that instead. Keep paginating (pass back the latest
-`next_cursor`) while `has_more` is `true`; stop once you see `has_more:
-false`.
+`has_more` boolean for that instead. On `/memories`, check `must_resync` on
+every page first: a continuation page that detects an out-of-order commit
+behind the previous page's watermark returns `must_resync: true`,
+`has_more: false`, and `next_cursor: null`, which means the walk must restart
+from scratch (no `updated_after`) rather than treating `has_more: false` as a
+completed sync. Otherwise keep paginating (pass back the latest `next_cursor`)
+while `has_more` is `true`, and stop once you see `has_more: false`.
 
 **Do not infer end-of-data from page length.** `limit` is silently clamped
 to each endpoint's max (500), a request for `limit=1000` that happens to
