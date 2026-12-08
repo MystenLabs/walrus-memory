@@ -711,7 +711,9 @@ pub async fn finalize_batch_deleted(
          )
          INSERT INTO memory_tombstones (memory_id, owner, namespace, blob_id)
          SELECT id, owner, namespace, blob_id FROM removed
-         ON CONFLICT (memory_id) DO UPDATE SET deleted_at = NOW()",
+         ON CONFLICT (memory_id) DO UPDATE SET
+             deleted_at = NOW(),
+             deleted_xid = pg_current_xact_id()",
     )
     .bind(batch_id)
     .execute(&mut *tx)

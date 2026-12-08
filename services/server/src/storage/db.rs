@@ -169,6 +169,11 @@ const MIGRATIONS_AFTER_INDEX_RECOVERY: &[Migration] = &[
     migration!("027_owner_rate_limits.sql"),
     migration!("028_marketing_consent.sql"),
     migration!("029_marketing_consent_verification.sql"),
+    // xid8 commit-visibility tracking for incremental read-API sync.
+    migration!("030_memory_sync_xid.sql"),
+    // CONCURRENTLY, own files -- see 031/032 headers.
+    migration!("031_vector_entries_updated_xid_index.sql"),
+    migration!("032_memory_tombstones_deleted_xid_index.sql"),
 ];
 
 /// Every migration the pipeline applies, in the order it applies them.
@@ -593,6 +598,9 @@ mod tests {
             migration_sql("018_memory_expiry_synced_at_index.sql"),
             migration_sql("019_memory_read_api_updated_at_set_not_null.sql"),
             migration_sql("020_read_api_followups.sql"),
+            migration_sql("030_memory_sync_xid.sql"),
+            migration_sql("031_vector_entries_updated_xid_index.sql"),
+            migration_sql("032_memory_tombstones_deleted_xid_index.sql"),
         ] {
             execute_idempotent_migration(&pool, migration).await;
         }
@@ -2592,6 +2600,9 @@ const CONCURRENTLY_BUILT_INDEXES: &[(&str, &str)] = &[
     ("remember_jobs_recent_outcomes_idx", "022"),
     // Admin activity memory-delete counts over a deleted_at window.
     ("idx_memory_tombstones_deleted_at", "024"),
+    // Incremental-sync late-commit checks over owner + xid8 ranges.
+    ("idx_vector_entries_owner_updated_xid", "031"),
+    ("idx_memory_tombstones_owner_deleted_xid", "032"),
 ];
 
 /// Session advisory lock for recover + `CREATE INDEX CONCURRENTLY`.
@@ -3346,7 +3357,8 @@ impl VectorDb {
                 package_id = EXCLUDED.package_id,
                 end_epoch = EXCLUDED.end_epoch,
                 created_at = COALESCE($11, vector_entries.created_at),
-                updated_at = NOW()",
+                updated_at = NOW(),
+                updated_xid = pg_current_xact_id()",
         )
         .bind(row.id)
         .bind(row.owner)
@@ -3439,7 +3451,8 @@ impl VectorDb {
                 blob_size_bytes = EXCLUDED.blob_size_bytes,
                 plaintext = EXCLUDED.plaintext,
                 importance = EXCLUDED.importance,
-                updated_at = NOW()",
+                updated_at = NOW(),
+                updated_xid = pg_current_xact_id()",
         )
         .bind(id)
         .bind(owner)
@@ -3768,7 +3781,9 @@ impl VectorDb {
              )
              INSERT INTO memory_tombstones (memory_id, owner, namespace, blob_id)
              SELECT id, owner, namespace, blob_id FROM removed
-             ON CONFLICT (memory_id) DO UPDATE SET deleted_at = NOW()",
+             ON CONFLICT (memory_id) DO UPDATE SET
+                 deleted_at = NOW(),
+                 deleted_xid = pg_current_xact_id()",
         )
         .bind(owner)
         .bind(namespace)
@@ -3812,7 +3827,8 @@ impl VectorDb {
                     owner = EXCLUDED.owner,
                     namespace = EXCLUDED.namespace,
                     blob_id = EXCLUDED.blob_id,
-                    deleted_at = NOW()
+                    deleted_at = NOW(),
+                    deleted_xid = pg_current_xact_id()
              )
              DELETE FROM storage_reservations
              WHERE owner = $1
@@ -3886,7 +3902,9 @@ impl VectorDb {
         let started = std::time::Instant::now();
         let result = sqlx::query(
             "UPDATE vector_entries
-             SET importance = $4, updated_at = NOW()
+             SET importance = $4,
+                 updated_at = NOW(),
+                 updated_xid = pg_current_xact_id()
              WHERE id = $1 AND owner = $2 AND namespace = $3",
         )
         .bind(id)
@@ -3923,7 +3941,9 @@ impl VectorDb {
              )
              INSERT INTO memory_tombstones (memory_id, owner, namespace, blob_id)
              SELECT id, owner, namespace, blob_id FROM removed
-             ON CONFLICT (memory_id) DO UPDATE SET deleted_at = NOW()",
+             ON CONFLICT (memory_id) DO UPDATE SET
+                 deleted_at = NOW(),
+                 deleted_xid = pg_current_xact_id()",
         )
         .bind(blob_id)
         .bind(owner)
@@ -4247,6 +4267,11 @@ impl VectorDb {
                      WHEN end_epoch IS DISTINCT FROM $1 OR expires_at IS NULL
                      THEN NOW()
                      ELSE updated_at
+                 END,
+                 updated_xid = CASE
+                     WHEN end_epoch IS DISTINCT FROM $1 OR expires_at IS NULL
+                     THEN pg_current_xact_id()
+                     ELSE updated_xid
                  END
              WHERE id = $3",
         )
