@@ -4079,10 +4079,13 @@ impl VectorDb {
     /// `running`/`uploaded` whose worker stopped updating them, and `pending`
     /// rows whose preparation never finished.
     ///
-    /// `prepare_claimed_at IS NOT NULL` is load-bearing — only the single
-    /// `remember` path claims a preparation slot, so without it the sweep also
-    /// matches healthy `/api/remember/bulk` and `/api/analyze` rows, which
-    /// never set `preparation_encrypted_b64` at all.
+    /// `prepare_claimed_at IS NOT NULL` is load-bearing — `/api/remember` and
+    /// `/api/remember/bulk` both claim a preparation slot and persist
+    /// `preparation_encrypted_b64` once prepared, while `/api/analyze` rows
+    /// never claim a preparation slot or set `preparation_encrypted_b64`.
+    /// Requiring `prepare_claimed_at IS NOT NULL AND preparation_encrypted_b64 IS NULL`
+    /// therefore sweeps only orphaned preparations and never matches healthy
+    /// queued bulk or analyze rows.
     ///
     /// Clearing `prepare_claim_token` fences a slow preparation: its own
     /// UPDATE is keyed on that token, so it can no longer reach
@@ -6314,26 +6317,34 @@ mod stale_sweep_tests {
         assert_eq!(status_of(&db, &id).await, "failed");
     }
 
-    /// `/api/remember/bulk` inserts its rows directly and never claims a
-    /// preparation slot, so `preparation_encrypted_b64` is ALWAYS NULL for a
-    /// bulk job — healthy or not. Keying the sweep on that column alone would
-    /// fail every bulk write that waits out the TTL behind a normal upload
-    /// backlog, destroying paid work that was about to run.
+    /// `/api/remember/bulk` claims each pending item and persists
+    /// `preparation_encrypted_b64` before enqueueing `BulkRememberJob`. A
+    /// healthy prepared bulk row waiting out the 10m TTL behind an upload
+    /// backlog must survive the sweep, while an orphaned bulk row whose
+    /// preparation crashed before persisting ciphertext must still be swept.
     #[tokio::test]
     async fn a_queued_bulk_job_is_never_swept() {
         let db = test_db().await;
         let owner = unique_owner("bulk");
-        // Exactly what remember_bulk writes: pending, no claim, no preparation.
-        let id = seed_job(&db, &owner, "pending", false, None, 900).await;
+        // Real claimed + prepared bulk row waiting behind an upload backlog.
+        let queued_id = seed_job(&db, &owner, "pending", true, Some("bulk-claim-1"), 900).await;
+        // Orphaned bulk row whose preparation crashed before persisting ciphertext.
+        let orphaned_id =
+            seed_job(&db, &owner, "pending", false, Some("bulk-orphaned-1"), 900).await;
 
         db.fail_stale_remember_jobs(Duration::from_secs(600))
             .await
             .expect("sweep");
 
         assert_eq!(
-            status_of(&db, &id).await,
+            status_of(&db, &queued_id).await,
             "pending",
-            "a bulk job waiting on the upload queue must survive the sweep",
+            "a claimed+prepared bulk job waiting on the upload queue must survive the sweep",
+        );
+        assert_eq!(
+            status_of(&db, &orphaned_id).await,
+            "failed",
+            "an orphaned claimed bulk job with NULL preparation_encrypted_b64 must still be swept",
         );
     }
 

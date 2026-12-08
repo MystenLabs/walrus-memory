@@ -293,6 +293,8 @@ async fn mark_remember_job_failed(
         "UPDATE remember_jobs
          SET status = 'failed',
              error_msg = $1,
+             prepare_claim_token = NULL,
+             prepare_claimed_at = NULL,
              updated_at = NOW()
          WHERE id = $2
            AND status NOT IN ('done', 'uploaded', 'failed')
@@ -337,6 +339,8 @@ async fn mark_remember_jobs_failed_with_pool(
         "UPDATE remember_jobs AS rj
          SET status = 'failed',
              error_msg = $1,
+             prepare_claim_token = NULL,
+             prepare_claimed_at = NULL,
              updated_at = NOW()
          FROM UNNEST($2::TEXT[], $3::TEXT[]) AS claimed(id, token)
          WHERE rj.id = claimed.id
@@ -355,6 +359,53 @@ async fn mark_remember_jobs_failed_with_pool(
     .fetch_all(pool)
     .await
     .unwrap_or_default()
+}
+
+/// Persist the exact non-deterministic preparation payload before wallet/bulk
+/// handoff, fenced on `prepare_claim_token`. Setting `preparation_encrypted_b64`
+/// also distinguishes completed preparations waiting in a queue from orphaned
+/// preparations swept by `fail_stale_remember_jobs`.
+#[allow(clippy::too_many_arguments)]
+async fn persist_remember_preparation_with_pool(
+    pool: &sqlx::PgPool,
+    job_id: &str,
+    prepare_claim_token: Option<&str>,
+    encrypted_b64: &str,
+    vector: &[f32],
+    importance: f32,
+    account_id: &str,
+    agent_public_key: &str,
+) -> Result<bool, AppError> {
+    let persisted = sqlx::query(
+        "UPDATE remember_jobs
+         SET preparation_encrypted_b64 = $1,
+             preparation_vector = $2,
+             preparation_importance = $3,
+             preparation_account_id = $4,
+             preparation_public_key = $5,
+             updated_at = NOW()
+         WHERE id = $6
+           AND status IN ('pending', 'running')
+           AND ($7::TEXT IS NULL OR prepare_claim_token = $7)
+           AND COALESCE(error_msg, '') <> $8
+           AND NOT EXISTS (
+               SELECT 1 FROM memory_tombstones WHERE memory_id = remember_jobs.id::text
+           )",
+    )
+    .bind(encrypted_b64)
+    .bind(serde_json::to_value(vector).map_err(|e| {
+        AppError::Internal(format!("Failed to serialize preparation vector: {}", e))
+    })?)
+    .bind(importance)
+    .bind(account_id)
+    .bind(agent_public_key)
+    .bind(job_id)
+    .bind(prepare_claim_token)
+    .bind(crate::storage::db::FORGOTTEN_IN_FLIGHT_JOB_ERROR)
+    .execute(pool)
+    .await
+    .map_err(|e| AppError::Internal(format!("Failed to persist preparation: {}", e)))?;
+    Ok(persisted.rows_affected() == 1)
 }
 
 // ============================================================
@@ -438,36 +489,18 @@ fn spawn_prepare_remember_job(
                 // Persist the exact non-deterministic preparation payload before
                 // wallet handoff. Post-mint recovery must use these bytes/vector;
                 // re-encrypting plaintext would no longer match the paid blob.
-                let persisted = sqlx::query(
-                    "UPDATE remember_jobs
-                     SET preparation_encrypted_b64 = $1,
-                         preparation_vector = $2,
-                         preparation_importance = $3,
-                         preparation_account_id = $4,
-                         preparation_public_key = $5,
-                         updated_at = NOW()
-                     WHERE id = $6
-                       AND status IN ('pending', 'running')
-                       AND ($7::TEXT IS NULL OR prepare_claim_token = $7)
-                       AND COALESCE(error_msg, '') <> $8
-                       AND NOT EXISTS (
-                           SELECT 1 FROM memory_tombstones WHERE memory_id = remember_jobs.id::text
-                       )",
+                if !persist_remember_preparation_with_pool(
+                    state.db.pool(),
+                    &job_id,
+                    prepare_claim_token.as_deref(),
+                    &encrypted_b64,
+                    &vector,
+                    importance,
+                    &account_id,
+                    &agent_public_key,
                 )
-                .bind(&encrypted_b64)
-                .bind(serde_json::to_value(&vector).map_err(|e| {
-                    AppError::Internal(format!("Failed to serialize preparation vector: {}", e))
-                })?)
-                .bind(importance)
-                .bind(&account_id)
-                .bind(&agent_public_key)
-                .bind(&job_id)
-                .bind(prepare_claim_token.as_deref())
-                .bind(crate::storage::db::FORGOTTEN_IN_FLIGHT_JOB_ERROR)
-                .execute(state.db.pool())
-                .await
-                .map_err(|e| AppError::Internal(format!("Failed to persist preparation: {}", e)))?;
-                if persisted.rows_affected() != 1 {
+                .await?
+                {
                     tracing::warn!(
                         "remember preparation lost fenced claim: job_id={}",
                         job_id
@@ -667,6 +700,26 @@ fn spawn_prepare_bulk_remember_job(
                         .ok_or_else(|| AppError::Internal("No Sui keys configured".into()))?;
                     let encrypted_b64 =
                         base64::engine::general_purpose::STANDARD.encode(&encrypted);
+                    let importance = crate::services::extractor::IMPORTANCE_STANDARD;
+                    if !persist_remember_preparation_with_pool(
+                        state.db.pool(),
+                        &job_id,
+                        prepare_claim_token.as_deref(),
+                        &encrypted_b64,
+                        &vector,
+                        importance,
+                        &account_id,
+                        &agent_public_key,
+                    )
+                    .await?
+                    {
+                        tracing::warn!(
+                            "remember_bulk preparation lost fenced claim: job_id={}",
+                            job_id
+                        );
+                        rate_limit::release_storage_quota_one(&state, &job_id).await;
+                        continue;
+                    }
                     bulk_items.push(BulkRememberItem {
                         job_id,
                         encrypted_b64,
@@ -674,7 +727,7 @@ fn spawn_prepare_bulk_remember_job(
                         // bulk /remember mirrors single /remember —
                         // no extractor in this path, so we use the neutral
                         // standard bucket.
-                        importance: crate::services::extractor::IMPORTANCE_STANDARD,
+                        importance,
                         namespace,
                         wallet_index,
                         prepare_claim_token,
@@ -682,23 +735,35 @@ fn spawn_prepare_bulk_remember_job(
                     });
                 }
 
+                if bulk_items.is_empty() {
+                    tracing::info!(
+                        "remember_bulk prepared: all {} items lost fenced claims; skipping enqueue",
+                        job_ids.len()
+                    );
+                    return Ok(());
+                }
+
+                let enqueued_items = bulk_items.len();
                 let mut storage = state.bulk_job_storage.clone();
                 storage
-                    .push(crate::jobs::BulkRememberJob {
-                        owner: owner.clone(),
-                        account_id: account_id.clone(),
-                        package_id: state.config.package_id.clone(),
-                        agent_public_key: Some(agent_public_key.clone()),
-                        items: bulk_items,
-                        epochs: state.config.walrus_storage_epochs,
-                    })
+                    .push_request(crate::jobs::bulk_remember_job_request(
+                        crate::jobs::BulkRememberJob {
+                            owner: owner.clone(),
+                            account_id: account_id.clone(),
+                            package_id: state.config.package_id.clone(),
+                            agent_public_key: Some(agent_public_key.clone()),
+                            items: bulk_items,
+                            epochs: state.config.walrus_storage_epochs,
+                        },
+                    ))
                     .await
                     .map_err(|e| {
                         AppError::Internal(format!("Failed to enqueue bulk remember job: {}", e))
                     })?;
 
                 tracing::info!(
-                    "remember_bulk prepared: {} items owner={} total_encrypted_bytes={}",
+                    "remember_bulk prepared: {}/{} items owner={} total_encrypted_bytes={}",
+                    enqueued_items,
                     job_ids.len(),
                     owner,
                     total_encrypted_bytes
@@ -4734,6 +4799,84 @@ mod tests {
         let second =
             super::mark_remember_jobs_failed_with_pool(&pool, &claimed_items, "upstream 503").await;
         assert!(second.is_empty());
+
+        let valid_claim: (Option<String>, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+            "SELECT prepare_claim_token, prepare_claimed_at FROM remember_jobs WHERE id = $1",
+        )
+        .bind(&valid_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            valid_claim.0.is_none() && valid_claim.1.is_none(),
+            "failing a remember job must clear prepare_claim_token and prepare_claimed_at"
+        );
+
+        let _ = sqlx::query("DELETE FROM remember_jobs WHERE owner = $1")
+            .bind(&owner)
+            .execute(&pool)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn persist_remember_preparation_populates_ciphertext_and_respects_claim_fence() {
+        let pool = dedupe_test_pool().await;
+        let owner = format!("0xbulk-prep-{}", uuid::Uuid::new_v4());
+        let valid_id = format!("job-prep-ok-{}", uuid::Uuid::new_v4());
+        let stale_id = format!("job-prep-stale-{}", uuid::Uuid::new_v4());
+
+        for (jid, tok) in [(&valid_id, "tok-ok"), (&stale_id, "tok-live")] {
+            sqlx::query(
+                "INSERT INTO remember_jobs (id, owner, namespace, status, prepare_claim_token, prepare_claimed_at)
+                 VALUES ($1, $2, 'ns', 'pending', $3, NOW())",
+            )
+            .bind(jid)
+            .bind(&owner)
+            .bind(tok)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let persisted = super::persist_remember_preparation_with_pool(
+            &pool,
+            &valid_id,
+            Some("tok-ok"),
+            "ZW5jcnlwdGVk",
+            &[0.1, 0.2],
+            0.5,
+            "0xacct",
+            "0xpubkey",
+        )
+        .await
+        .unwrap();
+        assert!(persisted);
+
+        let stored: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT preparation_encrypted_b64, preparation_account_id, preparation_public_key
+             FROM remember_jobs WHERE id = $1",
+        )
+        .bind(&valid_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored.0.as_deref(), Some("ZW5jcnlwdGVk"));
+        assert_eq!(stored.1.as_deref(), Some("0xacct"));
+        assert_eq!(stored.2.as_deref(), Some("0xpubkey"));
+
+        let stale = super::persist_remember_preparation_with_pool(
+            &pool,
+            &stale_id,
+            Some("tok-wrong"),
+            "ZW5jcnlwdGVk",
+            &[0.1, 0.2],
+            0.5,
+            "0xacct",
+            "0xpubkey",
+        )
+        .await
+        .unwrap();
+        assert!(!stale, "stale prepare_claim_token must be fenced out");
 
         let _ = sqlx::query("DELETE FROM remember_jobs WHERE owner = $1")
             .bind(&owner)

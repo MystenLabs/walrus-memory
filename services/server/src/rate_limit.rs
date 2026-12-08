@@ -187,6 +187,10 @@ fn endpoint_weight(path: &str) -> i64 {
     endpoint_weight_normalized(&normalized)
 }
 
+fn is_refundable_write_request(method: &axum::http::Method, normalized_path: &str) -> bool {
+    *method == axum::http::Method::POST && is_refundable_write_path_normalized(normalized_path)
+}
+
 #[cfg(test)]
 fn is_refundable_write_path(path: &str) -> bool {
     let normalized = normalize_rate_limit_path(path);
@@ -433,6 +437,10 @@ impl DelegateKeyRateLimitCharge {
     /// Return a disjoint sub-slice covering `[offset, offset + weight)` within
     /// this charge, or `None` if out of bounds or empty.
     pub fn slice(&self, offset: i64, weight: i64) -> Option<Self> {
+        debug_assert!(
+            self.extra_charge.is_none(),
+            "slice() must not be called on a chained DelegateKeyRateLimitCharge"
+        );
         if offset < 0 || weight <= 0 || self.member_offset < 0 || self.weight <= 0 {
             return None;
         }
@@ -546,13 +554,15 @@ async fn refund_single_delegate_key_rate_limit(
         }
     }
 
-    let mut fallback = state.fallback_rate_limit.lock().await;
-    let refunded = fallback.refund_delegate_key_charge(
-        &dk_key,
-        &charge.request_id,
-        charge.member_offset,
-        charge.weight,
-    );
+    let refunded = {
+        let mut fallback = state.fallback_rate_limit.lock().await;
+        fallback.refund_delegate_key_charge(
+            &dk_key,
+            &charge.request_id,
+            charge.member_offset,
+            charge.weight,
+        )
+    };
     if refunded > 0 {
         tracing::info!(
             "rate limit [delegate-key]: refunded {} fallback unit(s) for key={}... request_id={}",
@@ -1199,7 +1209,7 @@ pub async fn rate_limit_middleware(
     // Normalize path once for both cost weight lookup and refundable-write gating.
     let normalized_path = normalize_rate_limit_path(request.uri().path());
     let weight = endpoint_weight_normalized(&normalized_path);
-    let refundable_write = is_refundable_write_path_normalized(&normalized_path);
+    let refundable_write = is_refundable_write_request(request.method(), &normalized_path);
 
     // --- Key definitions for all three rate-limit buckets ---
     let dk_key = format!("rate:dk:{}", auth.public_key);
@@ -1834,9 +1844,10 @@ pub fn analyze_total_weight(fact_count: usize) -> i64 {
 /// Charge an explicit extra weight against all rate-limit buckets for an
 /// authenticated user. Called by `/api/analyze` after fact-count is known.
 ///
-/// If `weight` is zero, this is a no-op. Returns `Ok(())` on success or
-/// when Redis is unavailable (we prefer not to block the request for a
-/// bookkeeping failure after the expensive work is already done).
+/// If `weight` is zero or rate limiting is bypassed, this is a no-op returning
+/// `Ok(None)`. Otherwise returns `Ok(Some(charge))` describing the recorded
+/// Redis or in-memory fallback delegate-key charge (we prefer not to block the
+/// request when Redis is unavailable after the expensive work is already done).
 pub async fn charge_explicit_weight(
     state: &AppState,
     auth: &AuthInfo,
@@ -5158,6 +5169,15 @@ mod tests {
             assert!(
                 is_refundable_write_path(path),
                 "expected refundable write path: {path}"
+            );
+            let normalized = normalize_rate_limit_path(path);
+            assert!(
+                is_refundable_write_request(&axum::http::Method::POST, &normalized),
+                "expected POST refundable write: {path}"
+            );
+            assert!(
+                !is_refundable_write_request(&axum::http::Method::GET, &normalized),
+                "GET on write path must NOT occupy fallback refund tracking: {path}"
             );
         }
         for path in [
