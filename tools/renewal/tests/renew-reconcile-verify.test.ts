@@ -19,27 +19,13 @@ import { RenewalStore } from '../src/store.js';
 import { verifyRun } from '../src/verify.js';
 import { AddressBalanceLedger, writersFingerprint } from '../src/writers.js';
 import {
+  decodeMockTxMeta as decodeTxMeta,
   makeOfflineResolveSuiClient,
   makeSigner,
   makeStubChain,
   makeStubDb,
   makeStubMetadataPool,
 } from './helpers.js';
-
-function decodeTxMeta(bytes: Uint8Array): { kind: string; blobId: string; size?: number; epochs?: number; blobObjectId?: string; sender: string } {
-  const data = Transaction.from(bytes).getData();
-  const mockCmd = data.commands.find(
-    (c: any) => c.$kind === 'MoveCall' && c.MoveCall?.module === 'mock_walrus',
-  ) as any;
-  assert.ok(mockCmd, 'Expected mock_walrus MoveCall in transaction');
-  const pureInputIdx = mockCmd.MoveCall.arguments[0].Input;
-  const pureInput = data.inputs[pureInputIdx] as any;
-  const rawBytes = Buffer.from(pureInput.Pure.bytes, 'base64');
-  let lenBytes = 0;
-  while (lenBytes < rawBytes.length && (rawBytes[lenBytes] & 0x80) !== 0) lenBytes++;
-  const meta = JSON.parse(rawBytes.subarray(lenBytes + 1).toString('utf8'));
-  return { ...meta, sender: normalizeSuiAddress(String(data.sender)) };
-}
 
 describe('CLI argument validation and defaults', () => {
   it('sets metadataThreads >= 1 by default and validates flags strictly', () => {

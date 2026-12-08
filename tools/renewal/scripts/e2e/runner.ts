@@ -1,10 +1,17 @@
 import { spawn } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import postgres from 'postgres';
-import { RENEWAL_ADVISORY_LOCK_KEY } from '../db.js';
-import { RenewalStore } from '../store.js';
+import { RENEWAL_ADVISORY_LOCK_KEY } from '../../src/db.js';
+import { RenewalStore } from '../../src/store.js';
+import { buildSanitizedChildEnv } from './secrets.js';
+
+export {
+  assertNoSecretOrPlaintextLeak,
+  buildSanitizedChildEnv,
+  extractDatabasePasswordTokens,
+  scrubSecrets,
+} from './secrets.js';
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CLI_ENTRY = path.join(PACKAGE_ROOT, 'src', 'cli.ts');
@@ -24,17 +31,29 @@ export interface SpawnRenewalOptions {
   stopAfterMigrated?: number;
   stopSignal?: NodeJS.Signals;
   onEvent?: (event: Record<string, unknown>) => void;
+  signal?: AbortSignal;
+  graceMs?: number;
+  killMs?: number;
+  /** Internal test hook: override spawned command/args instead of default renewal CLI. */
+  commandOverride?: { command: string; args: string[]; cwd?: string };
 }
 
 /**
- * Spawn `src/cli.ts` as a real Node subprocess, parsing NDJSON stdout lines live
- * and optionally sending `SIGINT`/`SIGTERM` once `stopAfterMigrated` items finish.
+ * Spawn `src/cli.ts` as a real Node subprocess, parsing NDJSON stdout lines live,
+ * stripping E2E client secrets from the environment, and cleanly tearing down the
+ * child on `AbortSignal` (`SIGINT` -> `SIGTERM` -> `SIGKILL`).
  */
 export async function spawnRenewalCli(opts: SpawnRenewalOptions): Promise<CliRunResult> {
+  if (opts.signal?.aborted) {
+    throw new Error('Renewal CLI spawn aborted before start');
+  }
+
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['--import', TSX_LOADER, CLI_ENTRY, ...opts.args], {
-      cwd: PACKAGE_ROOT,
-      env: { ...process.env, ...(opts.env ?? {}) },
+    const cmd = opts.commandOverride?.command ?? process.execPath;
+    const cmdArgs = opts.commandOverride?.args ?? ['--import', TSX_LOADER, CLI_ENTRY, ...opts.args];
+    const child = spawn(cmd, cmdArgs, {
+      cwd: opts.commandOverride?.cwd ?? PACKAGE_ROOT,
+      env: buildSanitizedChildEnv(opts.env),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
@@ -44,6 +63,45 @@ export async function spawnRenewalCli(opts: SpawnRenewalOptions): Promise<CliRun
     const events: Array<Record<string, unknown>> = [];
     let migratedCount = 0;
     let signalSent = false;
+    let settled = false;
+    let termTimer: ReturnType<typeof setTimeout> | null = null;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanupTimersAndListeners = () => {
+      if (termTimer) clearTimeout(termTimer);
+      if (killTimer) clearTimeout(killTimer);
+      termTimer = null;
+      killTimer = null;
+      if (opts.signal) opts.signal.removeEventListener('abort', onAbort);
+    };
+
+    const requestShutdown = (sig: NodeJS.Signals) => {
+      if (settled || child.exitCode !== null || child.signalCode !== null) return;
+      child.kill(sig);
+      if (!termTimer) {
+        termTimer = setTimeout(() => {
+          if (!settled && child.exitCode === null && child.signalCode === null) {
+            child.kill('SIGTERM');
+          }
+          killTimer = setTimeout(() => {
+            if (!settled && child.exitCode === null && child.signalCode === null) {
+              child.kill('SIGKILL');
+            }
+          }, opts.killMs ?? 5_000);
+          killTimer.unref?.();
+        }, opts.graceMs ?? 10_000);
+        termTimer.unref?.();
+      }
+    };
+
+    const onAbort = () => {
+      signalSent = true;
+      requestShutdown('SIGINT');
+    };
+
+    if (opts.signal) {
+      opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     const handleLine = (line: string) => {
       const trimmed = line.trim();
@@ -60,7 +118,7 @@ export async function spawnRenewalCli(opts: SpawnRenewalOptions): Promise<CliRun
             migratedCount >= opts.stopAfterMigrated
           ) {
             signalSent = true;
-            child.kill(opts.stopSignal ?? 'SIGINT');
+            requestShutdown(opts.stopSignal ?? 'SIGINT');
           }
         }
       } catch {
@@ -82,18 +140,39 @@ export async function spawnRenewalCli(opts: SpawnRenewalOptions): Promise<CliRun
     child.stderr.on('data', (chunk: Buffer) => {
       stderr += chunk.toString('utf8');
     });
-    child.on('error', reject);
+    child.on('error', (err) => {
+      settled = true;
+      cleanupTimersAndListeners();
+      reject(err);
+    });
     child.on('close', (exitCode, signal) => {
+      settled = true;
+      cleanupTimersAndListeners();
       if (lineBuf.trim()) handleLine(lineBuf);
       resolve({ exitCode, signal, stdout, stderr, events });
     });
   });
 }
 
-export async function isRenewalAdvisoryLockHeld(databaseUrl: string): Promise<boolean> {
-  const sql = postgres(databaseUrl, { max: 1, idle_timeout: 5 });
-  try {
-    const rows = await sql`
+export interface VectorChecksumRow {
+  blobId: string;
+  namespace: string;
+  endEpoch: number | null;
+  expiresAt: string | null;
+  importance: number | null;
+  embeddingMd5: string;
+}
+
+/** Single shared Postgres connection pool for an entire live E2E run. */
+export class E2eDb {
+  private readonly sql: ReturnType<typeof postgres>;
+
+  constructor(databaseUrl: string) {
+    this.sql = postgres(databaseUrl, { max: 2, idle_timeout: 10 });
+  }
+
+  async isRenewalAdvisoryLockHeld(): Promise<boolean> {
+    const rows = await this.sql`
       SELECT EXISTS (
         SELECT 1 FROM pg_locks
         WHERE locktype = 'advisory'
@@ -103,65 +182,33 @@ export async function isRenewalAdvisoryLockHeld(databaseUrl: string): Promise<bo
       ) AS held
     `;
     return Boolean(rows[0]?.held);
-  } finally {
-    await sql.end({ timeout: 5 });
   }
-}
 
-export async function updateVectorImportance(
-  databaseUrl: string,
-  ids: string[],
-  importance: number,
-): Promise<number> {
-  const sql = postgres(databaseUrl, { max: 1, idle_timeout: 5 });
-  try {
-    const rows = await sql`
+  async updateVectorImportance(ids: string[], importance: number): Promise<number> {
+    const rows = await this.sql`
       UPDATE vector_entries
       SET importance = ${importance}, updated_at = NOW()
       WHERE id = ANY(${ids})
       RETURNING id
     `;
     return rows.length;
-  } finally {
-    await sql.end({ timeout: 5 });
   }
-}
 
-export async function resetExpirySyncedAt(databaseUrl: string, ids: string[]): Promise<number> {
-  const sql = postgres(databaseUrl, { max: 1, idle_timeout: 5 });
-  try {
-    const rows = await sql`
+  async resetExpirySyncedAt(ids: string[]): Promise<number> {
+    const rows = await this.sql`
       UPDATE vector_entries
       SET expiry_synced_at = NULL
       WHERE id = ANY(${ids})
       RETURNING id
     `;
     return rows.length;
-  } finally {
-    await sql.end({ timeout: 5 });
   }
-}
 
-export async function fetchVectorChecksums(
-  databaseUrl: string,
-  owner: string,
-  namespaces: string[],
-): Promise<
-  Map<
-    string,
-    {
-      blobId: string;
-      namespace: string;
-      endEpoch: number | null;
-      expiresAt: string | null;
-      importance: number | null;
-      embeddingMd5: string;
-    }
-  >
-> {
-  const sql = postgres(databaseUrl, { max: 1, idle_timeout: 5 });
-  try {
-    const rows = await sql`
+  async fetchVectorChecksums(
+    owner: string,
+    namespaces: string[],
+  ): Promise<Map<string, VectorChecksumRow>> {
+    const rows = await this.sql`
       SELECT id,
              blob_id,
              namespace,
@@ -173,17 +220,7 @@ export async function fetchVectorChecksums(
       WHERE owner = ${owner}
         AND namespace = ANY(${namespaces})
     `;
-    const map = new Map<
-      string,
-      {
-        blobId: string;
-        namespace: string;
-        endEpoch: number | null;
-        expiresAt: string | null;
-        importance: number | null;
-        embeddingMd5: string;
-      }
-    >();
+    const map = new Map<string, VectorChecksumRow>();
     for (const r of rows) {
       map.set(String(r.id), {
         blobId: String(r.blob_id),
@@ -195,8 +232,10 @@ export async function fetchVectorChecksums(
       });
     }
     return map;
-  } finally {
-    await sql.end({ timeout: 5 });
+  }
+
+  async close(): Promise<void> {
+    await this.sql.end({ timeout: 5 });
   }
 }
 
@@ -238,30 +277,5 @@ export function assertExactlyOnceRenewalJournal(
     };
   } finally {
     store.close();
-  }
-}
-
-/**
- * Scan logs and output files to prove zero private keys, bearer tokens, or
- * user plaintext sentinels leaked into artifacts or console logs.
- */
-export async function assertNoSecretOrPlaintextLeak(
-  sources: Array<{ label: string; content?: string; filePath?: string }>,
-  forbiddenTokens: string[],
-): Promise<void> {
-  const checks = forbiddenTokens.filter((t) => t && t.length >= 8);
-  const secretRegexes = [/suiprivkey1[a-z0-9]+/i, /Bearer\s+[A-Za-z0-9._-]{20,}/];
-  for (const src of sources) {
-    const body = src.content ?? (src.filePath ? await readFile(src.filePath, 'utf8') : '');
-    for (const rx of secretRegexes) {
-      if (rx.test(body)) {
-        throw new Error(`Secret pattern ${rx} leaked in ${src.label}`);
-      }
-    }
-    for (const token of checks) {
-      if (body.includes(token)) {
-        throw new Error(`Sensitive/plaintext token leaked in ${src.label}`);
-      }
-    }
   }
 }

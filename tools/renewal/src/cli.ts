@@ -162,6 +162,14 @@ export function parseCliArgs(argv: string[]): CliOptions {
       ? parsePositiveInt(values['max-per-minute'], 60, '--max-per-minute', 10_000)
       : undefined;
 
+  let ownersFile: string | undefined;
+  if (values['owners-file'] !== undefined) {
+    ownersFile = values['owners-file'].trim();
+    if (!ownersFile) {
+      throw new Error('--owners-file must be a non-empty file path');
+    }
+  }
+
   return {
     command,
     network,
@@ -189,7 +197,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
     fundingAliases: values['funding-alias'] ?? [],
     fundingPublicKeys: values['funding-public-key'] ?? [],
     owners: values.owner ?? [],
-    ownersFile: values['owners-file']?.trim() || undefined,
+    ownersFile,
     optOutFile: values['opt-out-file']?.trim() || undefined,
     suiGrpcUrl: values['sui-grpc-url']?.trim() || undefined,
     walrusPackageId: values['walrus-package-id']?.trim() || undefined,

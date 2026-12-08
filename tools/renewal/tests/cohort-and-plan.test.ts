@@ -3,9 +3,11 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
-import { buildLivePlan, loadOptOutOwners, prepareLiveCohort } from '../src/cohort.js';
+import { parseCliArgs } from '../src/cli.js';
+import { buildLivePlan, loadOptOutOwners, loadTargetOwners, prepareLiveCohort } from '../src/cohort.js';
 import type { VectorCandidateRow } from '../src/db.js';
 import { ownerBlobKey } from '../src/db.js';
 import { TransientExhaustedError, fetchBlobWithRetry } from '../src/retry.js';
@@ -28,6 +30,199 @@ describe('opt-out loader, read-only SQLite, and aggregator retry behavior', () =
       const jsonSet = await loadOptOutOwners(jsonPath);
       assert.equal(jsonSet.has(normalizeSuiAddress('0x3')), true);
       assert.equal(jsonSet.has(normalizeSuiAddress('0x4')), true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('loads target owners from --owner and --owners-file and fails closed when --owners-file is empty', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-owners-'));
+    try {
+      const txtPath = path.join(dir, 'owners.txt');
+      await writeFile(txtPath, '# pilot cohort\n0xAAAA\n0xbbbb # inline comment\n');
+      const parsed = parseCliArgs([
+        'plan',
+        '--network',
+        'testnet',
+        '--owner',
+        '0xbbbb',
+        '--owner',
+        '0xcccc',
+        '--owners-file',
+        txtPath,
+      ]);
+      assert.deepEqual(await loadTargetOwners(parsed.owners, parsed.ownersFile), [
+        normalizeSuiAddress('0xaaaa'),
+        normalizeSuiAddress('0xbbbb'),
+        normalizeSuiAddress('0xcccc'),
+      ]);
+
+      const jsonPath = path.join(dir, 'owners.json');
+      await writeFile(jsonPath, JSON.stringify([{ owner: '0x2' }, '0x1']));
+      assert.deepEqual(await loadTargetOwners([], jsonPath), [
+        normalizeSuiAddress('0x1'),
+        normalizeSuiAddress('0x2'),
+      ]);
+
+      // Unscoped when neither --owner nor --owners-file is provided.
+      assert.deepEqual(await loadTargetOwners([], undefined), []);
+
+      // Fail closed on empty, comments-only, or empty-JSON --owners-file.
+      const emptyPath = path.join(dir, 'empty.txt');
+      await writeFile(emptyPath, '   \n\t\n');
+      await assert.rejects(() => loadTargetOwners([], emptyPath), /contains no valid Sui addresses/);
+
+      const commentsOnlyPath = path.join(dir, 'comments.txt');
+      await writeFile(commentsOnlyPath, '# only comments\n# still no addresses\n');
+      await assert.rejects(() => loadTargetOwners([], commentsOnlyPath), /contains no valid Sui addresses/);
+
+      const emptyJsonPath = path.join(dir, 'empty.json');
+      await writeFile(emptyJsonPath, '[]');
+      await assert.rejects(() => loadTargetOwners([], emptyJsonPath), /contains no valid Sui addresses/);
+      await assert.rejects(
+        () => loadTargetOwners([normalizeSuiAddress('0xaaaa')], emptyJsonPath),
+        /contains no valid Sui addresses/,
+      );
+
+      // Fail closed on empty --owners-file CLI value or invalid --owner.
+      assert.throws(
+        () => parseCliArgs(['plan', '--network', 'testnet', '--owners-file', '   ']),
+        /--owners-file must be a non-empty/,
+      );
+      await assert.rejects(() => loadTargetOwners([], '   '), /must be non-empty/);
+      await assert.rejects(() => loadTargetOwners(['not-an-address']), /Invalid Sui address/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('upgrades pre-existing SQLite runs table lacking target_owners_json and enforces owner filter on resume', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-legacy-db-'));
+    try {
+      const ownerA = normalizeSuiAddress('0xaaaa');
+      const ownerB = normalizeSuiAddress('0xbbbb');
+      const writers = [makeWriter('w1'), makeWriter('w2')];
+      const fp = writersFingerprint(writers);
+
+      // Seed a legacy SQLite DB whose `runs` table predates `target_owners_json`.
+      const legacyDb = new DatabaseSync(path.join(dir, 'renewal.sqlite'));
+      legacyDb.exec(`
+        CREATE TABLE runs (
+          run_id TEXT PRIMARY KEY,
+          network TEXT NOT NULL,
+          renewal_epochs INTEGER NOT NULL,
+          max_end_epoch INTEGER NULL,
+          target_count INTEGER NOT NULL,
+          writers_fingerprint TEXT NOT NULL,
+          writers_json TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'running',
+          created_at TEXT NOT NULL,
+          completed_at TEXT NULL,
+          last_error TEXT NULL
+        );
+      `);
+      legacyDb
+        .prepare(
+          `INSERT INTO runs (run_id, network, renewal_epochs, max_end_epoch, target_count, writers_fingerprint, writers_json, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)`,
+        )
+        .run('legacy-run', 'testnet', 5, 55, 10, fp, JSON.stringify(writers), '2026-12-01T00:00:00Z');
+      legacyDb.close();
+
+      // Read-only open must read legacy row cleanly without modifying schema.
+      const roStore = new RenewalStore(dir, { readOnly: true });
+      try {
+        const legacy = roStore.getRun('legacy-run');
+        assert.equal(legacy?.runId, 'legacy-run');
+        assert.deepEqual(legacy?.targetOwners, []);
+      } finally {
+        roStore.close();
+      }
+
+      // Writable open adds target_owners_json, resumes unscoped legacy run, and guards scoped runs.
+      const rwStore = new RenewalStore(dir, { readOnly: false });
+      try {
+        const resumed = rwStore.createOrResumeRun({
+          runId: 'legacy-run',
+          network: 'testnet',
+          renewalEpochs: 5,
+          maxEndEpoch: 55,
+          targetCount: 10,
+          targetOwners: [],
+          writersFingerprint: fp,
+          writers,
+        });
+        assert.equal(resumed.resumed, true);
+        assert.deepEqual(resumed.run.targetOwners, []);
+
+        assert.throws(
+          () =>
+            rwStore.createOrResumeRun({
+              runId: 'legacy-run',
+              network: 'testnet',
+              renewalEpochs: 5,
+              maxEndEpoch: 55,
+              targetCount: 10,
+              targetOwners: [ownerA],
+              writersFingerprint: fp,
+              writers,
+            }),
+          /targetOwners/,
+        );
+
+        rwStore.createOrResumeRun({
+          runId: 'scoped-run',
+          network: 'testnet',
+          renewalEpochs: 5,
+          maxEndEpoch: 55,
+          targetCount: 10,
+          targetOwners: [ownerA],
+          writersFingerprint: fp,
+          writers,
+        });
+        assert.throws(
+          () =>
+            rwStore.createOrResumeRun({
+              runId: 'scoped-run',
+              network: 'testnet',
+              renewalEpochs: 5,
+              maxEndEpoch: 55,
+              targetCount: 10,
+              targetOwners: [],
+              writersFingerprint: fp,
+              writers,
+            }),
+          /targetOwners/,
+        );
+        assert.throws(
+          () =>
+            rwStore.createOrResumeRun({
+              runId: 'scoped-run',
+              network: 'testnet',
+              renewalEpochs: 5,
+              maxEndEpoch: 55,
+              targetCount: 10,
+              targetOwners: [ownerA, ownerB],
+              writersFingerprint: fp,
+              writers,
+            }),
+          /targetOwners/,
+        );
+        const resumedScoped = rwStore.createOrResumeRun({
+          runId: 'scoped-run',
+          network: 'testnet',
+          renewalEpochs: 5,
+          maxEndEpoch: 55,
+          targetCount: 10,
+          targetOwners: ['0xAAAA'],
+          writersFingerprint: fp,
+          writers,
+        });
+        assert.equal(resumedScoped.resumed, true);
+        assert.deepEqual(resumedScoped.run.targetOwners, [ownerA]);
+      } finally {
+        rwStore.close();
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -215,6 +410,7 @@ describe('live plan and resume-safe cohort preparation', () => {
 
     assert.equal(plan.eligibleUniqueBlobs, 2);
     assert.equal(plan.eligibleVectorEntries, 3);
+    assert.equal(plan.targetOwnersCount, 0);
     assert.equal(plan.avgCiphertextBytes, 4000);
     assert.equal(plan.writerCount, 3);
     assert.ok(BigInt(plan.estimatedWalFrost) > 0n, 'live plan must compute non-zero WAL cost');
@@ -222,6 +418,24 @@ describe('live plan and resume-safe cohort preparation', () => {
     assert.equal(plan.skipsByReason.delete_blobs_tracking, 1);
     assert.equal(plan.skipsByReason.expired, 1);
     assert.equal(plan.skipsByReason.at_max_horizon, 1);
+
+    // Owner-scoped plan isolates cohort to listed owners and still respects opt-out exclusions.
+    const ownerScopedPlan = await buildLivePlan({
+      db,
+      chain,
+      sidecarBaseUrl: 'https://sidecar.example.com',
+      limit: 10,
+      renewalEpochs: 15,
+      maxEndEpoch: null,
+      targetOwners: [ownerA],
+      optOutOwners: new Set([ownerOptOut]),
+      writers,
+      workers: 8,
+      chainConcurrency: 4,
+    });
+    assert.equal(ownerScopedPlan.targetOwnersCount, 1);
+    assert.equal(ownerScopedPlan.eligibleUniqueBlobs, 2);
+    assert.equal(ownerScopedPlan.skipsByReason.opted_out, undefined);
   });
 
   it('resumes prepare without resetting seeded count, skips already-skipped 404s and trailing siblings on resume, and stops on 503', async () => {

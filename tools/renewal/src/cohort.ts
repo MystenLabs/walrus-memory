@@ -128,7 +128,20 @@ export async function loadTargetOwners(
   cliOwners: string[] = [],
   ownersFile?: string,
 ): Promise<string[]> {
-  const out = ownersFile ? await parseOwnerAddressFile(ownersFile, 'owners file') : new Set<string>();
+  const out = new Set<string>();
+  if (ownersFile !== undefined) {
+    const trimmedPath = ownersFile.trim();
+    if (!trimmedPath) {
+      throw new Error('Owners file path must be non-empty; refusing to fall back to unscoped renewal');
+    }
+    const fromFile = await parseOwnerAddressFile(trimmedPath, 'owners file');
+    if (fromFile.size === 0) {
+      throw new Error(
+        `Owners file ${trimmedPath} contains no valid Sui addresses; refusing to fall back to unscoped renewal`,
+      );
+    }
+    for (const addr of fromFile) out.add(addr);
+  }
   cliOwners.forEach((raw, idx) => {
     const trimmed = raw.trim();
     if (!/^0x[0-9a-fA-F]{1,64}$/.test(trimmed)) {
@@ -136,6 +149,11 @@ export async function loadTargetOwners(
     }
     out.add(normalizeSuiAddress(trimmed));
   });
+  if ((ownersFile !== undefined || cliOwners.length > 0) && out.size === 0) {
+    throw new Error(
+      'Target owner filter resolved to zero valid Sui addresses; refusing to fall back to unscoped renewal',
+    );
+  }
   return [...out].sort();
 }
 

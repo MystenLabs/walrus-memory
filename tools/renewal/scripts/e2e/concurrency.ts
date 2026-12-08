@@ -4,22 +4,24 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
+import { rememberViaMcpAndWait } from './mcp.js';
 import {
   e2eNamespaces,
   seedNamespace,
   sharedRenewalStateDir,
   type E2eLiveContext,
 } from './phases.js';
-import {
-  assertNoSecretOrPlaintextLeak,
-  fetchVectorChecksums,
-  spawnRenewalCli,
-  updateVectorImportance,
-} from './runner.js';
+import { assertNoSecretOrPlaintextLeak, spawnRenewalCli } from './runner.js';
 
 const exec = promisify(execFile);
 
-export async function runWalm988Phase(
+/** Attach a no-op rejection observer so an early throw in the main loop never emits UnhandledPromiseRejection. */
+function observeBackground<T>(promise: Promise<T>): Promise<T> {
+  promise.catch(() => {});
+  return promise;
+}
+
+export async function runConcurrencyPhase(
   ctx: E2eLiveContext,
   forbiddenTokens: string[],
 ): Promise<Record<string, unknown>> {
@@ -27,8 +29,8 @@ export async function runWalm988Phase(
   const normOwner = normalizeSuiAddress(ctx.owner);
   const runStateDir = sharedRenewalStateDir(ctx.stateDir);
 
-  // Seed WALM-988 namespaces right before concurrency run (idempotent if already present).
-  const existing = await fetchVectorChecksums(ctx.databaseUrl, normOwner, [ns.live, ns.forget, ns.restore, ns.short]);
+  // Seed concurrency namespaces right before the run (idempotent if already present).
+  const existing = await ctx.db.fetchVectorChecksums(normOwner, [ns.live, ns.forget, ns.restore, ns.short]);
   const countIn = (name: string) => [...existing.values()].filter((r) => r.namespace === name).length;
   const seeded = {
     live: countIn(ns.live) >= 15 ? countIn(ns.live) : await seedNamespace(ctx, ns.live, 15, 'live'),
@@ -40,56 +42,87 @@ export async function runWalm988Phase(
   const baseline = await ctx.client.listAllMemories(normOwner);
   assert.ok(baseline.cursor, 'Expected non-null baseline Read API cursor');
 
-  const liveRows = await fetchVectorChecksums(ctx.databaseUrl, normOwner, [ns.live]);
+  const liveRows = await ctx.db.fetchVectorChecksums(normOwner, [ns.live]);
   const importanceTargetIds = [...liveRows.keys()].slice(0, 2);
   assert.ok(importanceTargetIds.length > 0, `No rows found in ${ns.live} for importance update check`);
 
   const mcp = await ctx.client.mcpSession();
+  const phaseAbort = new AbortController();
+  const forwardAbort = () => phaseAbort.abort(ctx.signal.reason ?? new Error('Run aborted'));
+  if (ctx.signal.aborted) {
+    forwardAbort();
+  } else {
+    ctx.signal.addEventListener('abort', forwardAbort, { once: true });
+  }
+
   let recallSamples = 0;
   let mcpRecallSamples = 0;
   let forgotDuringRun = false;
   let updatedImportanceDuringRun = false;
+  let renewalDone = false;
+  const backgroundTasks: Array<Promise<unknown>> = [];
   const concurrentOps: Array<Promise<unknown>> = [];
 
   try {
-    // Sharing `renewal-state` skips already-renewed WALM-984 `ns.bulk` blobs via `already_renewed`
-    // and renews all 28 WALM-988 memories inside the rate-capped concurrency window.
-    const renewalPromise = spawnRenewalCli({
-      args: [
-        'run', '--network', ctx.network, '--owner', normOwner,
-        '--count', '50', '--renewal-epochs', String(ctx.renewalEpochs),
-        '--writers-file', ctx.writersFile, '--state-dir', runStateDir,
-        '--workers', '4', '--chain-concurrency', '2',
-        '--max-per-minute', String(ctx.walm988MaxPerMinute),
-        '--allow-production', '--new-run', '--execute',
-      ],
-      onEvent: (ev) => {
-        if (ev.event === 'prepare_complete' && !forgotDuringRun) {
-          forgotDuringRun = true;
-          concurrentOps.push(ctx.client.forget(ns.forget));
-        }
-        if (ev.event === 'migrated' && !updatedImportanceDuringRun) {
-          updatedImportanceDuringRun = true;
-          concurrentOps.push(updateVectorImportance(ctx.databaseUrl, importanceTargetIds, 0.92));
-        }
-      },
-    });
-
-    let renewalDone = false;
-    const settled = renewalPromise.finally(() => { renewalDone = true; });
-    const concurrentWrite = ctx.client.rememberAndWait(
-      ns.live,
-      `e2e-sentinel-${ctx.runTag}-concurrent-write: switched editor to Helix`,
+    // Sharing `renewal-state` skips already-renewed `ns.bulk` blobs via `already_renewed`
+    // and renews all 28 concurrency-test memories inside the rate-capped window.
+    const renewalPromise = observeBackground(
+      spawnRenewalCli({
+        args: [
+          'run', '--network', ctx.network, '--owner', normOwner,
+          '--count', '50', '--renewal-epochs', String(ctx.renewalEpochs),
+          '--writers-file', ctx.writersFile, '--state-dir', runStateDir,
+          '--workers', '4', '--chain-concurrency', '2',
+          '--max-per-minute', String(ctx.concurrencyMaxPerMinute),
+          '--allow-production', '--new-run', '--execute',
+        ],
+        signal: phaseAbort.signal,
+        onEvent: (ev) => {
+          if (ev.event === 'prepare_complete' && !forgotDuringRun) {
+            forgotDuringRun = true;
+            const op = observeBackground(ctx.client.forget(ns.forget));
+            concurrentOps.push(op);
+            backgroundTasks.push(op);
+          }
+          if (ev.event === 'migrated' && !updatedImportanceDuringRun) {
+            updatedImportanceDuringRun = true;
+            const op = observeBackground(ctx.db.updateVectorImportance(importanceTargetIds, 0.92));
+            concurrentOps.push(op);
+            backgroundTasks.push(op);
+          }
+        },
+      }),
     );
-    const mcpWrite = mcp.callTool('memwal_remember', {
-      namespace: ns.live,
-      text: `e2e-sentinel-${ctx.runTag}-mcp-write: prefers dark mode terminal`,
-    });
+    const settledRenewal = observeBackground(
+      renewalPromise.finally(() => {
+        renewalDone = true;
+      }),
+    );
+    backgroundTasks.push(settledRenewal);
+
+    const concurrentWrite = observeBackground(
+      ctx.client.rememberAndWait(
+        ns.live,
+        `e2e-sentinel-${ctx.runTag}-concurrent-write: switched editor to Helix`,
+      ),
+    );
+    backgroundTasks.push(concurrentWrite);
+
+    const mcpWrite = observeBackground(
+      rememberViaMcpAndWait(mcp, {
+        namespace: ns.live,
+        text: `e2e-sentinel-${ctx.runTag}-mcp-write: prefers dark mode terminal`,
+      }),
+    );
+    backgroundTasks.push(mcpWrite);
 
     while (!renewalDone) {
+      if (phaseAbort.signal.aborted) {
+        throw new Error('Concurrency phase aborted');
+      }
       const sdkRecall = await ctx.client.recall(ns.live, `e2e-sentinel-${ctx.runTag}-live`, { limit: 15 });
       assert.ok(sdkRecall.results.length > 0, 'SDK recall returned 0 results during renewal');
-      assert.equal(sdkRecall.dropped_count ?? sdkRecall.dropped ?? 0, 0, 'SDK recall dropped hits during renewal');
+      assert.equal(sdkRecall.dropped_count ?? 0, 0, 'SDK recall dropped hits during renewal');
       recallSamples += 1;
 
       const mcpRecall = await mcp.callTool('memwal_recall', {
@@ -102,19 +135,15 @@ export async function runWalm988Phase(
       await new Promise((r) => setTimeout(r, 3_000));
     }
 
-    const [renewRes, wroteSdk, wroteMcp] = await Promise.all([settled, concurrentWrite, mcpWrite]);
+    const [renewRes, wroteSdk, wroteMcp] = await Promise.all([settledRenewal, concurrentWrite, mcpWrite]);
     await Promise.all(concurrentOps);
-    assert.equal(renewRes.exitCode, 0, `WALM-988 renewal failed: ${renewRes.stderr}`);
+    assert.equal(renewRes.exitCode, 0, `Concurrency renewal failed: ${renewRes.stderr}`);
     assert.equal(forgotDuringRun, true, 'Concurrent forget did not trigger during renewal');
     assert.equal(updatedImportanceDuringRun, true, 'Concurrent importance update did not trigger during renewal');
-    assert.equal(wroteMcp.isError, false, `MCP remember failed: ${wroteMcp.text}`);
-    const mcpJobId = /job_id=([0-9a-f-]+)/.exec(wroteMcp.text)?.[1];
-    assert.ok(mcpJobId, `MCP remember missing job_id: ${wroteMcp.text}`);
-    const mcpStatus = await mcp.callTool('memwal_remember_status', { job_id: mcpJobId, waitMs: 45_000 });
-    assert.equal(mcpStatus.isError, false, `MCP remember_status error: ${mcpStatus.text}`);
+    assert.ok(wroteMcp.blobId, 'MCP remember did not confirm blob_id');
 
     // Verify concurrent importance update survived renewal commit.
-    const postLiveRows = await fetchVectorChecksums(ctx.databaseUrl, normOwner, [ns.live]);
+    const postLiveRows = await ctx.db.fetchVectorChecksums(normOwner, [ns.live]);
     for (const id of importanceTargetIds) {
       assert.equal(postLiveRows.get(id)?.importance, 0.92, `importance update lost on ${id}`);
     }
@@ -144,10 +173,11 @@ export async function runWalm988Phase(
     const completeEv = renewRes.events.find((e) => e.event === 'run_complete');
     const runId = String(completeEv?.runId ?? '');
     const reportPath = path.join(runStateDir, 'runs', runId, 'report.json');
+    const skipsPath = path.join(runStateDir, 'runs', runId, 'skips.json');
     const report = JSON.parse(await readFile(reportPath, 'utf8')) as Record<string, any>;
     let deletedOldObjectId: string | null = null;
     if (ctx.deleteOldBlobCli && Array.isArray(report.records)) {
-      const shortRows = await fetchVectorChecksums(ctx.databaseUrl, normOwner, [ns.short]);
+      const shortRows = await ctx.db.fetchVectorChecksums(normOwner, [ns.short]);
       const shortBlobIds = new Set([...shortRows.values()].map((r) => r.blobId));
       const sample = report.records.find((r: any) => shortBlobIds.has(r.blobId) && r.oldObjectId);
       if (sample?.oldObjectId) {
@@ -159,7 +189,12 @@ export async function runWalm988Phase(
     }
 
     await assertNoSecretOrPlaintextLeak(
-      [{ label: 'walm988.stdout', content: renewRes.stdout }, { label: 'walm988.report', filePath: reportPath }],
+      [
+        { label: 'concurrency.stdout', content: renewRes.stdout },
+        { label: 'concurrency.stderr', content: renewRes.stderr },
+        { label: 'concurrency.report', filePath: reportPath },
+        { label: 'concurrency.skips', filePath: skipsPath },
+      ],
       forbiddenTokens,
     );
     return {
@@ -168,6 +203,7 @@ export async function runWalm988Phase(
       recallSamples,
       mcpRecallSamples,
       concurrentSdkBlobId: wroteSdk.blobId,
+      concurrentMcpBlobId: wroteMcp.blobId,
       importancePreservedIds: importanceTargetIds,
       incrementalUpdatedCount: incSigned.memories.length,
       incrementalDeletedCount: incSigned.deleted.length,
@@ -176,6 +212,11 @@ export async function runWalm988Phase(
       deletedOldObjectId,
     };
   } finally {
+    ctx.signal.removeEventListener('abort', forwardAbort);
+    if (!renewalDone && !phaseAbort.signal.aborted) {
+      phaseAbort.abort(new Error('Concurrency phase teardown'));
+    }
+    await Promise.allSettled(backgroundTasks);
     await mcp.close();
   }
 }

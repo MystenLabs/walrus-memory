@@ -105,7 +105,7 @@ Sanitized outputs (`report.json` and `skips.json`) are written under `<state-dir
 
 ## Live E2E Orchestrator (dev/testnet)
 
-Runs the full `WALM-984` (100-memory stop/resume) and `WALM-988` (concurrent SDK, MCP, Console Read API, restore, and post-expiry survival) flow against a live dev relayer:
+Runs the full stop/resume (100-memory intentional `SIGINT` interrupt and resume) and live concurrency (SDK recall/remember/forget/restore, Streamable HTTP MCP, Console incremental Read API, and post-expiry survival) flow against a non-production dev/testnet relayer. Every phase checks up front that the relayer (`GET /config`), sidecar (`GET /ready`), and `DATABASE_URL` target testnet/non-production before mutating anything:
 
 ```sh
 export DATABASE_URL='postgresql://user:pass@ep-direct-host.aws.neon.tech/memwal?sslmode=require'
@@ -122,7 +122,7 @@ npm --prefix tools/renewal run e2e:live -- \
   --out ./e2e-evidence.json
 ```
 
-Use `--phase expiry-verify --run-tag <tag>` ~25 hours later (after 1 Walrus testnet epoch) to verify survival and expiry-sweep stability after pre-renewal `Blob` objects naturally expire.
+Individual phases: `preflight`, `seed`, `stop-resume`, `concurrency`, `expiry-verify`, `cleanup`. Use `--phase expiry-verify --run-tag <tag>` ~25 hours later (after 1 Walrus testnet epoch) to verify survival and expiry-sweep stability after pre-renewal `Blob` objects naturally expire.
 
 ## Offline checks
 

@@ -4,20 +4,30 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
-import { E2eMemWalClient } from '../src/e2e/client.js';
+import { cleanError } from '../src/retry.js';
+import { jsonStable } from '../src/store.js';
+import { E2eMemWalClient } from './e2e/client.js';
+import { runConcurrencyPhase } from './e2e/concurrency.js';
+import { assertSafeTestnetTarget } from './e2e/guards.js';
 import {
+  e2eNamespaces,
   runCleanupPhase,
   runExpiryVerifyPhase,
   runPreflightPhase,
   runSeedPhase,
-  runWalm984Phase,
+  runStopResumePhase,
   type E2eLiveContext,
-} from '../src/e2e/phases.js';
-import { runWalm988Phase } from '../src/e2e/walm988.js';
-import { cleanError } from '../src/retry.js';
-import { jsonStable } from '../src/store.js';
+} from './e2e/phases.js';
+import {
+  assertNoSecretOrPlaintextLeak,
+  E2eDb,
+  extractDatabasePasswordTokens,
+  scrubSecrets,
+} from './e2e/runner.js';
 
-type Phase = 'all' | 'preflight' | 'seed' | 'walm-984' | 'walm-988' | 'expiry-verify' | 'cleanup';
+type Phase = 'all' | 'preflight' | 'seed' | 'stop-resume' | 'concurrency' | 'expiry-verify' | 'cleanup';
+
+const activeForbiddenTokens: string[] = [];
 
 function parsePosInt(raw: string | undefined, fallback: number, label: string): number {
   if (!raw) return fallback;
@@ -30,18 +40,18 @@ function printUsage(): void {
   console.log(`Usage: npm --prefix tools/renewal run e2e:live -- [options]
 
 Options:
-  --phase <all|preflight|seed|walm-984|walm-988|expiry-verify|cleanup>  (default: all)
-  --owner <0x...>              Dedicated E2E test account owner address (required)
-  --writers-file <path>        Public writers JSON with >=2 testnet writers (required)
-  --opt-out-owner <0x...>      Optional second owner for --opt-out-file skip check
-  --run-tag <tag>              Namespace tag (reuse across seed -> expiry-verify)
-  --state-dir <dir>            Scratch SQLite/report directory (default: /tmp/memwal-renewal-e2e)
-  --bulk-count <N>             WALM-984 memory count (default: 100)
-  --stop-after <N>             WALM-984 SIGINT trigger count (default: 35)
-  --renewal-epochs <N>         Target testnet epochs (default: 6)
-  --walm-988-max-per-minute <N> Rate cap during WALM-988 to widen concurrency window (default: 30)
-  --delete-old-blob            Run walrus delete --object-id on 1 renewed short-lease blob
-  --out <path>                 Write sanitized JSON evidence artifact
+  --phase <all|preflight|seed|stop-resume|concurrency|expiry-verify|cleanup>  (default: all)
+  --owner <0x...>                  Dedicated E2E test account owner address (required)
+  --writers-file <path>            Public writers JSON with >=2 testnet writers (required)
+  --opt-out-owner <0x...>          Optional second owner for --opt-out-file skip check
+  --run-tag <tag>                  Namespace tag (reuse across seed -> expiry-verify)
+  --state-dir <dir>                Scratch SQLite/report directory (default: /tmp/memwal-renewal-e2e)
+  --bulk-count <N>                 Stop/resume bulk memory count (default: 100)
+  --stop-after <N>                 Intentional SIGINT trigger count (default: 35)
+  --renewal-epochs <N>             Target testnet epochs (default: 6)
+  --concurrency-max-per-minute <N> Rate cap during concurrency phase (default: 30)
+  --delete-old-blob                Run walrus delete --object-id on 1 renewed short-lease blob
+  --out <path>                     Write sanitized JSON evidence artifact
 
 Required env (never written to disk or artifacts):
   DATABASE_URL, SIDECAR_URL, MEMWAL_PRIVATE_KEY, MEMWAL_ACCOUNT_ID
@@ -64,7 +74,7 @@ async function main(): Promise<void> {
       'bulk-count': { type: 'string' },
       'stop-after': { type: 'string' },
       'renewal-epochs': { type: 'string' },
-      'walm-988-max-per-minute': { type: 'string' },
+      'concurrency-max-per-minute': { type: 'string' },
       'delete-old-blob': { type: 'boolean', default: false },
       out: { type: 'string' },
       help: { type: 'boolean', short: 'h', default: false },
@@ -77,7 +87,15 @@ async function main(): Promise<void> {
   }
 
   const phase = values.phase as Phase;
-  const validPhases: Phase[] = ['all', 'preflight', 'seed', 'walm-984', 'walm-988', 'expiry-verify', 'cleanup'];
+  const validPhases: Phase[] = [
+    'all',
+    'preflight',
+    'seed',
+    'stop-resume',
+    'concurrency',
+    'expiry-verify',
+    'cleanup',
+  ];
   if (!validPhases.includes(phase)) {
     throw new Error(`Invalid --phase ${JSON.stringify(phase)}`);
   }
@@ -95,8 +113,13 @@ async function main(): Promise<void> {
   if (!accountId) throw new Error('MEMWAL_ACCOUNT_ID env var is required');
 
   const runTag = values['run-tag']?.trim() || randomUUID().replaceAll('-', '').slice(0, 8);
-  const stateDir = path.resolve(values['state-dir']!, runTag);
-  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  activeForbiddenTokens.push(
+    delegatePrivateKey,
+    ...extractDatabasePasswordTokens(databaseUrl),
+    process.env.SIDECAR_AUTH_TOKEN ?? '',
+    process.env.MEMWAL_OWNER_BEARER_TOKEN ?? '',
+    `e2e-sentinel-${runTag}`,
+  );
 
   const client = new E2eMemWalClient({
     serverUrl,
@@ -104,59 +127,97 @@ async function main(): Promise<void> {
     accountId,
     ownerBearerToken: process.env.MEMWAL_OWNER_BEARER_TOKEN,
   });
+  activeForbiddenTokens.push(client.seedHex);
 
-  const ctx: E2eLiveContext = {
-    runTag,
-    network: 'testnet',
-    owner: normalizeSuiAddress(values.owner.trim()),
-    optOutOwner: values['opt-out-owner'] ? normalizeSuiAddress(values['opt-out-owner'].trim()) : undefined,
-    writersFile: path.resolve(values['writers-file']),
-    stateDir,
-    databaseUrl,
-    sidecarUrl,
-    sidecarAuthToken: process.env.SIDECAR_AUTH_TOKEN?.trim() || undefined,
-    client,
-    bulkCount: parsePosInt(values['bulk-count'], 100, '--bulk-count'),
-    stopAfter: parsePosInt(values['stop-after'], 35, '--stop-after'),
-    renewalEpochs: parsePosInt(values['renewal-epochs'], 6, '--renewal-epochs'),
-    walm988MaxPerMinute: parsePosInt(values['walm-988-max-per-minute'], 30, '--walm-988-max-per-minute'),
-    deleteOldBlobCli: Boolean(values['delete-old-blob']),
-  };
+  const db = new E2eDb(databaseUrl);
+  const runAbort = new AbortController();
+  const onSignal = (sig: NodeJS.Signals) => runAbort.abort(new Error(`Received ${sig}`));
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
 
-  const forbiddenTokens = [
-    delegatePrivateKey,
-    client.seedHex,
-    process.env.SIDECAR_AUTH_TOKEN ?? '',
-    process.env.MEMWAL_OWNER_BEARER_TOKEN ?? '',
-    `e2e-sentinel-${runTag}`,
-  ];
+  try {
+    const owner = normalizeSuiAddress(values.owner.trim());
+    const writersFile = path.resolve(values['writers-file']);
 
-  const evidence: Record<string, unknown> = {
-    runTag,
-    network: ctx.network,
-    serverUrl,
-    owner: ctx.owner,
-    startedAt: new Date().toISOString(),
-    phases: {} as Record<string, unknown>,
-  };
-  const phases = evidence.phases as Record<string, unknown>;
+    // Guard every phase up front against mainnet/production relayer, sidecar, or DB targets.
+    const guard = await assertSafeTestnetTarget({
+      serverUrl,
+      sidecarUrl,
+      databaseUrl,
+      writersFile,
+      owner,
+      statsNamespace: e2eNamespaces(runTag).live,
+      client,
+    });
 
-  if (phase === 'all' || phase === 'preflight') phases.preflight = await runPreflightPhase(ctx);
-  if (phase === 'all' || phase === 'seed') phases.seed = await runSeedPhase(ctx);
-  if (phase === 'all' || phase === 'walm-984') phases.walm984 = await runWalm984Phase(ctx, forbiddenTokens);
-  if (phase === 'all' || phase === 'walm-988') phases.walm988 = await runWalm988Phase(ctx, forbiddenTokens);
-  if (phase === 'expiry-verify') phases.expiryVerify = await runExpiryVerifyPhase(ctx);
-  if (phase === 'cleanup') phases.cleanup = await runCleanupPhase(ctx);
+    const stateDir = path.resolve(values['state-dir']!, runTag);
+    await mkdir(stateDir, { recursive: true, mode: 0o700 });
 
-  evidence.completedAt = new Date().toISOString();
-  const rendered = jsonStable(evidence) + '\n';
-  if (values.out) {
-    await writeFile(path.resolve(values.out), rendered, { mode: 0o600 });
+    const ctx: E2eLiveContext = {
+      runTag,
+      network: 'testnet',
+      owner,
+      optOutOwner: values['opt-out-owner'] ? normalizeSuiAddress(values['opt-out-owner'].trim()) : undefined,
+      writersFile,
+      stateDir,
+      databaseUrl,
+      sidecarUrl,
+      sidecarAuthToken: process.env.SIDECAR_AUTH_TOKEN?.trim() || undefined,
+      client,
+      db,
+      bulkCount: parsePosInt(values['bulk-count'], 100, '--bulk-count'),
+      stopAfter: parsePosInt(values['stop-after'], 35, '--stop-after'),
+      renewalEpochs: parsePosInt(values['renewal-epochs'], 6, '--renewal-epochs'),
+      concurrencyMaxPerMinute: parsePosInt(
+        values['concurrency-max-per-minute'],
+        30,
+        '--concurrency-max-per-minute',
+      ),
+      deleteOldBlobCli: Boolean(values['delete-old-blob']),
+      signal: runAbort.signal,
+    };
+
+    const evidence: Record<string, unknown> = {
+      runTag,
+      network: ctx.network,
+      serverUrl,
+      owner: ctx.owner,
+      startedAt: new Date().toISOString(),
+      phases: {} as Record<string, unknown>,
+    };
+    const phases = evidence.phases as Record<string, unknown>;
+
+    if (phase === 'all' || phase === 'preflight') phases.preflight = await runPreflightPhase(ctx, guard);
+    if (phase === 'all' || phase === 'seed') phases.seed = await runSeedPhase(ctx);
+    if (phase === 'all' || phase === 'stop-resume') {
+      phases.stopResume = await runStopResumePhase(ctx, activeForbiddenTokens);
+    }
+    if (phase === 'all' || phase === 'concurrency') {
+      phases.concurrency = await runConcurrencyPhase(ctx, activeForbiddenTokens);
+    }
+    if (phase === 'expiry-verify') phases.expiryVerify = await runExpiryVerifyPhase(ctx);
+    if (phase === 'cleanup') phases.cleanup = await runCleanupPhase(ctx);
+
+    evidence.completedAt = new Date().toISOString();
+    const rendered = jsonStable(evidence) + '\n';
+    await assertNoSecretOrPlaintextLeak(
+      [{ label: 'evidence.json', content: rendered }],
+      activeForbiddenTokens,
+    );
+    if (values.out) {
+      await writeFile(path.resolve(values.out), rendered, { mode: 0o600 });
+    }
+    console.log(rendered);
+  } finally {
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+    client.destroy();
+    await db.close();
   }
-  console.log(rendered);
 }
 
 main().catch((error) => {
-  console.error(jsonStable({ at: new Date().toISOString(), event: 'e2e_fatal', error: cleanError(error) }));
+  const scrubbed = scrubSecrets(cleanError(error), activeForbiddenTokens);
+  console.error(jsonStable({ at: new Date().toISOString(), event: 'e2e_fatal', error: scrubbed }));
   process.exit(1);
 });
