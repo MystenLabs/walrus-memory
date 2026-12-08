@@ -72,7 +72,7 @@ A self-hosted Walrus Memory backend has:
 | **Rust relayer** | `services/server` | Axum HTTP server for auth, routing, embedding, and vector search |
 | **TypeScript sidecar** | `services/server/scripts` | Seal encrypt and decrypt, Walrus upload, blob query (uses `@mysten/seal` and `@mysten/walrus`) |
 | **PostgreSQL + pgvector** | External | Vector storage, auth cache, indexer state |
-| **Indexer** (recommended) | `services/indexer` | Polls Sui events, syncs account data into PostgreSQL |
+| **Indexer** (recommended) | `services/indexer` | Reads Sui checkpoints, syncs account data into PostgreSQL |
 
 The Rust relayer starts the TypeScript sidecar as a child process on boot. They communicate over HTTP (`localhost:9000` by default). If the sidecar fails to start within 15 seconds, the relayer exits.
 
@@ -221,7 +221,7 @@ The relayer requires PostgreSQL with the `pgvector` extension. The relayer runs 
 - `vector_entries`: 1536-dimensional embeddings with HNSW index for cosine similarity search.
 - `delegate_key_cache`: Auth optimization (delegate key to account mapping).
 - `accounts`: The indexer populates this table (account to owner mapping).
-- `indexer_state`: Indexer cursor tracking.
+- `watermarks`: The indexer's position (created by the indexer's framework).
 
 See [Database Sync](/indexer/database-sync) for the full schema.
 
@@ -229,7 +229,7 @@ See [Database Sync](/indexer/database-sync) for the full schema.
 
 - The server starts the sidecar automatically on boot. If sidecar startup fails, the relayer exits.
 - DB migrations run automatically on boot (`pgvector` must already be installed as a PostgreSQL extension).
-- Connection pool: 10 max connections (relayer), 3 max connections (indexer).
+- Connection pool: 10 max connections (relayer), 10 max connections (indexer, set by the image's `INDEXER_DB_POOL_SIZE`; without `--db-connection-pool-size` the indexer framework opens up to 100).
 - `/health` is the basic service check, `/metrics` exposes Prometheus metrics, and API routes live under `/api/*`.
 - The indexer records which owner has an account. Delegate-key authentication does not scan `AccountRegistry`; a cold key needs `x-account-id` or `MEMWAL_ACCOUNT_ID`.
 - Without `OPENAI_API_KEY`, the server uses deterministic mock embeddings (hash-based), useful for local testing but not production.

@@ -168,6 +168,12 @@ const MIGRATIONS_AFTER_INDEX_RECOVERY: &[Migration] = &[
     migration!("026_drop_owner_idempotency_key_index.sql"),
     migration!("027_owner_rate_limits.sql"),
     migration!("028_marketing_consent.sql"),
+    migration!("029_marketing_consent_verification.sql"),
+    // xid8 commit-visibility tracking for incremental read-API sync.
+    migration!("030_memory_sync_xid.sql"),
+    // CONCURRENTLY, own files -- see 031/032 headers.
+    migration!("031_vector_entries_updated_xid_index.sql"),
+    migration!("032_memory_tombstones_deleted_xid_index.sql"),
 ];
 
 /// Every migration the pipeline applies, in the order it applies them.
@@ -264,6 +270,10 @@ pub struct VectorInsert<'a> {
     pub agent_id: Option<&'a str>,
     pub package_id: Option<&'a str>,
     pub end_epoch: Option<i32>,
+    /// Optional original creation timestamp (e.g. on-chain creation tx
+    /// `effects.timestamp` during restore). `None` defaults to `NOW()` on insert
+    /// and preserves the existing `created_at` on conflict.
+    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 pub struct VectorDb {
@@ -588,6 +598,9 @@ mod tests {
             migration_sql("018_memory_expiry_synced_at_index.sql"),
             migration_sql("019_memory_read_api_updated_at_set_not_null.sql"),
             migration_sql("020_read_api_followups.sql"),
+            migration_sql("030_memory_sync_xid.sql"),
+            migration_sql("031_vector_entries_updated_xid_index.sql"),
+            migration_sql("032_memory_tombstones_deleted_xid_index.sql"),
         ] {
             execute_idempotent_migration(&pool, migration).await;
         }
@@ -1582,6 +1595,88 @@ mod tests {
             .await;
     }
 
+    #[tokio::test]
+    async fn set_memory_expiry_never_regresses_lower_end_epoch() {
+        let Some(db) = test_db().await else {
+            eprintln!("skipping DB integration test: DATABASE_URL is not configured");
+            return;
+        };
+        let id = format!("test-expiry-monotonic-{}", uuid::Uuid::new_v4());
+        let owner = "0x000000000000000000000000000000000000000000000000000000000000e2e1";
+        let blob_id = format!("blob-expiry-monotonic-{}", uuid::Uuid::new_v4());
+
+        db.insert_vector(
+            &id,
+            owner,
+            "test-ns",
+            &blob_id,
+            &[0.1_f32; 1536],
+            42,
+            0.5,
+            None,
+            None,
+            Some(500),
+        )
+        .await
+        .unwrap();
+
+        let renewed_expires_at = chrono::Utc::now() + chrono::Duration::days(30);
+        db.set_memory_expiry(&id, 520, renewed_expires_at)
+            .await
+            .unwrap();
+
+        let (epoch_before, exp_before, updated_before, xid_before): (
+            Option<i32>,
+            Option<chrono::DateTime<chrono::Utc>>,
+            chrono::DateTime<chrono::Utc>,
+            String,
+        ) = sqlx::query_as(
+            "SELECT end_epoch, expires_at, updated_at, updated_xid::text FROM vector_entries WHERE id = $1",
+        )
+        .bind(&id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(epoch_before, Some(520));
+        assert!(exp_before.is_some());
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // A stale/lower lease (e.g. from an older pre-renewal Blob object) must
+        // never overwrite end_epoch, expires_at, updated_at, or updated_xid.
+        let stale_expires_at = chrono::Utc::now() - chrono::Duration::days(1);
+        db.set_memory_expiry(&id, 490, stale_expires_at)
+            .await
+            .unwrap();
+
+        let (epoch_after, exp_after, updated_after, xid_after): (
+            Option<i32>,
+            Option<chrono::DateTime<chrono::Utc>>,
+            chrono::DateTime<chrono::Utc>,
+            String,
+        ) = sqlx::query_as(
+            "SELECT end_epoch, expires_at, updated_at, updated_xid::text FROM vector_entries WHERE id = $1",
+        )
+        .bind(&id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(epoch_after, Some(520));
+        assert_eq!(exp_after, exp_before);
+        assert_eq!(updated_after, updated_before);
+        assert_eq!(xid_after, xid_before);
+
+        let _ = sqlx::query("DELETE FROM vector_entries WHERE id = $1")
+            .bind(&id)
+            .execute(db.pool())
+            .await;
+        let _ = sqlx::query("DELETE FROM delete_blobs_tracking WHERE owner = $1 AND blob_id = $2")
+            .bind(owner)
+            .bind(&blob_id)
+            .execute(db.pool())
+            .await;
+    }
+
     // ── find_account_by_owner (backs GET /api/accounts/{owner}/exists) ──
     //
     // `accounts` is populated by the v2-indexer from onchain
@@ -1705,6 +1800,7 @@ mod tests {
             agent_id: None,
             package_id: None,
             end_epoch: None,
+            created_at: None,
         }
     }
 
@@ -1885,6 +1981,124 @@ mod tests {
             ),
             Ok(Err(error)) => panic!("restore batch failed unexpectedly: {error:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn restore_batch_preserves_distinct_on_chain_created_at_for_recent_ordering() {
+        let Some(db) = test_db().await else {
+            eprintln!("skipping DB integration test: DATABASE_URL is not configured");
+            return;
+        };
+        let suffix = uuid::Uuid::new_v4();
+        let owner = format!("0xrestore-ts-{suffix}");
+        let namespace = format!("ns-{suffix}");
+
+        // Two memories with distinct original write times: the older fact is closer
+        // to the query vector so a timestamp tie would rank it first.
+        let older_ts: chrono::DateTime<chrono::Utc> =
+            "2026-09-30T07:23:16.416599Z".parse().unwrap();
+        let newer_ts: chrono::DateTime<chrono::Utc> =
+            "2026-09-30T07:24:07.559558Z".parse().unwrap();
+
+        let mut query_vec = vec![0.0_f32; 1536];
+        query_vec[0] = 1.0;
+
+        let mut older_vec = vec![0.0_f32; 1536];
+        older_vec[0] = 0.99;
+        older_vec[1] = 0.14;
+
+        let mut newer_vec = vec![0.0_f32; 1536];
+        newer_vec[0] = 0.80;
+        newer_vec[1] = 0.60;
+
+        // 1. Original writes before forget.
+        let orig_old_id = format!("orig-old-{suffix}");
+        let orig_new_id = format!("orig-new-{suffix}");
+        let old_blob = format!("blob-old-{suffix}");
+        let new_blob = format!("blob-new-{suffix}");
+        let initial_batch = vec![
+            VectorInsert {
+                created_at: Some(older_ts),
+                ..restore_row(&orig_old_id, &owner, &namespace, &old_blob, &older_vec)
+            },
+            VectorInsert {
+                created_at: Some(newer_ts),
+                ..restore_row(&orig_new_id, &owner, &namespace, &new_blob, &newer_vec)
+            },
+        ];
+        db.insert_vectors_atomic(&initial_batch)
+            .await
+            .expect("initial insert must succeed");
+
+        // 2. Forget removes the indexed rows.
+        delete_rows_for_owner(&db, &owner).await;
+        assert_eq!(rows_for_owner(&db, &owner, &namespace).await, 0);
+
+        // 3. Restore re-inserts both memories in a SINGLE atomic transaction with
+        //    their on-chain creation timestamps, plus a third blob without a timestamp
+        //    to verify fallback to NOW().
+        let restored_old_id = format!("restored-old-{suffix}");
+        let restored_new_id = format!("restored-new-{suffix}");
+        let restored_fallback_id = format!("restored-fallback-{suffix}");
+        let fallback_blob = format!("blob-fallback-{suffix}");
+        let restored_batch = vec![
+            VectorInsert {
+                created_at: Some(older_ts),
+                ..restore_row(&restored_old_id, &owner, &namespace, &old_blob, &older_vec)
+            },
+            VectorInsert {
+                created_at: Some(newer_ts),
+                ..restore_row(&restored_new_id, &owner, &namespace, &new_blob, &newer_vec)
+            },
+            restore_row(
+                &restored_fallback_id,
+                &owner,
+                &namespace,
+                &fallback_blob,
+                &older_vec,
+            ),
+        ];
+        db.insert_vectors_atomic(&restored_batch)
+            .await
+            .expect("restore batch must succeed");
+
+        // 4. Conflict update with created_at = None preserves the restored timestamp.
+        let conflict_update = vec![restore_row(
+            &restored_old_id,
+            &owner,
+            &namespace,
+            &old_blob,
+            &older_vec,
+        )];
+        db.insert_vectors_atomic(&conflict_update)
+            .await
+            .expect("conflict update with created_at=None must succeed");
+
+        let mut hits = db
+            .search_similar(&query_vec, &owner, &namespace, 10)
+            .await
+            .expect("search_similar after restore must succeed");
+        delete_rows_for_owner(&db, &owner).await;
+
+        let by_blob: std::collections::HashMap<&str, chrono::DateTime<chrono::Utc>> = hits
+            .iter()
+            .map(|h| (h.blob_id.as_str(), h.created_at))
+            .collect();
+        assert_eq!(by_blob.get(old_blob.as_str()), Some(&older_ts));
+        assert_eq!(by_blob.get(new_blob.as_str()), Some(&newer_ts));
+        let fallback_ts = by_blob[fallback_blob.as_str()];
+        assert!(
+            fallback_ts > newer_ts,
+            "missing on-chain timestamp must fall back to NOW()"
+        );
+
+        // Recent-first ordering (created_at DESC) puts the newer correction ahead of
+        // the superseded older fact even though the older fact has higher cosine similarity.
+        hits.retain(|h| h.blob_id == old_blob || h.blob_id == new_blob);
+        hits.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].blob_id, new_blob);
+        assert_eq!(hits[1].blob_id, old_blob);
     }
 
     async fn remember_jobs_test_db() -> Option<VectorDb> {
@@ -2468,6 +2682,9 @@ const CONCURRENTLY_BUILT_INDEXES: &[(&str, &str)] = &[
     ("remember_jobs_recent_outcomes_idx", "022"),
     // Admin activity memory-delete counts over a deleted_at window.
     ("idx_memory_tombstones_deleted_at", "024"),
+    // Incremental-sync late-commit checks over owner + xid8 ranges.
+    ("idx_vector_entries_owner_updated_xid", "031"),
+    ("idx_memory_tombstones_owner_deleted_xid", "032"),
 ];
 
 /// Session advisory lock for recover + `CREATE INDEX CONCURRENTLY`.
@@ -2801,9 +3018,12 @@ async fn release_orphaned_concurrent_index_lock(
                 a.state,
                 left(a.query, 120),
                 a.state_change,
-                ((a.application_name = 'pgbouncer' AND a.state = 'idle')
-                 OR (a.state IN ('idle', 'idle in transaction')
-                     AND a.state_change <= NOW() - ($3::bigint * INTERVAL '1 millisecond')))
+                COALESCE(
+                    (a.application_name = 'pgbouncer' AND a.state = 'idle')
+                    OR (a.state IN ('idle', 'idle in transaction')
+                        AND a.state_change <= NOW() - ($3::bigint * INTERVAL '1 millisecond')),
+                    false
+                )
          FROM pg_locks l
          JOIN pg_stat_activity a ON a.pid = l.pid AND a.datid = l.database
          WHERE l.locktype = 'advisory'
@@ -3136,6 +3356,7 @@ impl VectorDb {
                 agent_id,
                 package_id,
                 end_epoch,
+                created_at: None,
             },
         )
         .await?;
@@ -3202,8 +3423,8 @@ impl VectorDb {
                 AppError::Internal(format!("Failed to acquire namespace insert lock: {}", e))
             })?;
         let result = sqlx::query(
-            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes, importance, agent_id, package_id, end_epoch)
-             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes, importance, agent_id, package_id, end_epoch, created_at)
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, NOW())
              WHERE NOT EXISTS (
                  SELECT 1 FROM memory_tombstones WHERE memory_id = $1
              )
@@ -3217,7 +3438,9 @@ impl VectorDb {
                 agent_id = EXCLUDED.agent_id,
                 package_id = EXCLUDED.package_id,
                 end_epoch = EXCLUDED.end_epoch,
-                updated_at = NOW()",
+                created_at = COALESCE($11, vector_entries.created_at),
+                updated_at = NOW(),
+                updated_xid = pg_current_xact_id()",
         )
         .bind(row.id)
         .bind(row.owner)
@@ -3229,6 +3452,7 @@ impl VectorDb {
         .bind(row.agent_id)
         .bind(row.package_id)
         .bind(row.end_epoch)
+        .bind(row.created_at)
         .execute(&mut **tx)
         .await;
         // A Postgres storage-exhaustion failure is a write outage, not a user
@@ -3309,7 +3533,8 @@ impl VectorDb {
                 blob_size_bytes = EXCLUDED.blob_size_bytes,
                 plaintext = EXCLUDED.plaintext,
                 importance = EXCLUDED.importance,
-                updated_at = NOW()",
+                updated_at = NOW(),
+                updated_xid = pg_current_xact_id()",
         )
         .bind(id)
         .bind(owner)
@@ -3638,7 +3863,9 @@ impl VectorDb {
              )
              INSERT INTO memory_tombstones (memory_id, owner, namespace, blob_id)
              SELECT id, owner, namespace, blob_id FROM removed
-             ON CONFLICT (memory_id) DO UPDATE SET deleted_at = NOW()",
+             ON CONFLICT (memory_id) DO UPDATE SET
+                 deleted_at = NOW(),
+                 deleted_xid = pg_current_xact_id()",
         )
         .bind(owner)
         .bind(namespace)
@@ -3682,7 +3909,8 @@ impl VectorDb {
                     owner = EXCLUDED.owner,
                     namespace = EXCLUDED.namespace,
                     blob_id = EXCLUDED.blob_id,
-                    deleted_at = NOW()
+                    deleted_at = NOW(),
+                    deleted_xid = pg_current_xact_id()
              )
              DELETE FROM storage_reservations
              WHERE owner = $1
@@ -3756,7 +3984,9 @@ impl VectorDb {
         let started = std::time::Instant::now();
         let result = sqlx::query(
             "UPDATE vector_entries
-             SET importance = $4, updated_at = NOW()
+             SET importance = $4,
+                 updated_at = NOW(),
+                 updated_xid = pg_current_xact_id()
              WHERE id = $1 AND owner = $2 AND namespace = $3",
         )
         .bind(id)
@@ -3793,7 +4023,9 @@ impl VectorDb {
              )
              INSERT INTO memory_tombstones (memory_id, owner, namespace, blob_id)
              SELECT id, owner, namespace, blob_id FROM removed
-             ON CONFLICT (memory_id) DO UPDATE SET deleted_at = NOW()",
+             ON CONFLICT (memory_id) DO UPDATE SET
+                 deleted_at = NOW(),
+                 deleted_xid = pg_current_xact_id()",
         )
         .bind(blob_id)
         .bind(owner)
@@ -3929,10 +4161,13 @@ impl VectorDb {
     /// `running`/`uploaded` whose worker stopped updating them, and `pending`
     /// rows whose preparation never finished.
     ///
-    /// `prepare_claimed_at IS NOT NULL` is load-bearing — only the single
-    /// `remember` path claims a preparation slot, so without it the sweep also
-    /// matches healthy `/api/remember/bulk` and `/api/analyze` rows, which
-    /// never set `preparation_encrypted_b64` at all.
+    /// `prepare_claimed_at IS NOT NULL` is load-bearing — `/api/remember` and
+    /// `/api/remember/bulk` both claim a preparation slot and persist
+    /// `preparation_encrypted_b64` once prepared, while `/api/analyze` rows
+    /// never claim a preparation slot or set `preparation_encrypted_b64`.
+    /// Requiring `prepare_claimed_at IS NOT NULL AND preparation_encrypted_b64 IS NULL`
+    /// therefore sweeps only orphaned preparations and never matches healthy
+    /// queued bulk or analyze rows.
     ///
     /// Clearing `prepare_claim_token` fences a slow preparation: its own
     /// UPDATE is keyed on that token, so it can no longer reach
@@ -4069,40 +4304,14 @@ impl VectorDb {
         Ok(())
     }
 
-    /// Write back a resolved end_epoch/expires_at for one row.
+    /// Write back a resolved end_epoch/expires_at for one row monotonically.
     ///
-    /// `updated_at` advances when `end_epoch` changes, and also whenever
-    /// `expires_at` is still NULL. The second half matters because
-    /// `insert_vector` writes `end_epoch` but not `expires_at`, so on the
-    /// mainline write path the sweep's first call finds `end_epoch` already
-    /// equal and would otherwise populate `expires_at` invisibly, leaving a
-    /// client that synced the row pre-sweep on `null` forever. This was
-    /// originally
-    /// unconditional-never: the sweep that calls this re-verifies every
-    /// row on a ~24h cadence even after it already has a value, and an
-    /// unconditional `updated_at = NOW()` on every one of those routine
-    /// re-checks would make effectively every memory reappear in Console's
-    /// `updated_after` incremental sync roughly once a day regardless of
-    /// whether anything actually changed. But that guard was too broad: it
-    /// also suppressed the *one* write that must be cursor-visible — the
-    /// first time a row's expiry resolves from `NULL` to a real value. A
-    /// client that already synced that row before the sweep ran would then
-    /// never see the populated `end_epoch`/`expires_at` on any later poll,
-    /// silently breaking expiry tracking for exactly the rows synced
-    /// before their expiry was known. Conditioning on an actual value
-    /// change satisfies both: the first real write bumps `updated_at`
-    /// (visible to sync); unchanged re-verifications don't (no spam).
-    ///
-    /// The change-check deliberately compares `end_epoch` only, not
-    /// `expires_at`. `expires_at` is derived from `end_epoch` plus
-    /// wall-clock `now` at sweep time (see `expires_at_from_epoch`), so it
-    /// recomputes to a slightly different instant on every routine
-    /// re-verification even when `end_epoch` hasn't moved at all — an
-    /// `expires_at IS DISTINCT FROM $2` condition would be true on
-    /// essentially every sweep tick and defeat the anti-spam guard this
-    /// comment describes. `expires_at` is still refreshed on every write
-    /// (it's deliberately approximate; keeping it current is harmless),
-    /// it just doesn't drive whether `updated_at` bumps.
+    /// `end_epoch` only advances (`GREATEST`), so an expiring or stale lease
+    /// from a pre-renewal `Blob` object never overwrites a renewed lease.
+    /// `expires_at` refreshes when `end_epoch` is NULL or advances/matches the
+    /// stored epoch. `updated_at` and `updated_xid` bump only when `end_epoch`
+    /// increases or `expires_at` populates from NULL at the matching epoch,
+    /// avoiding daily incremental-sync churn on unchanged re-verifications.
     pub async fn set_memory_expiry(
         &self,
         id: &str,
@@ -4111,12 +4320,25 @@ impl VectorDb {
     ) -> Result<(), AppError> {
         sqlx::query(
             "UPDATE vector_entries
-             SET end_epoch = $1,
-                 expires_at = $2,
+             SET end_epoch = GREATEST(COALESCE(end_epoch, $1), $1),
+                 expires_at = CASE
+                     WHEN end_epoch IS NULL OR end_epoch <= $1
+                     THEN $2
+                     ELSE expires_at
+                 END,
                  updated_at = CASE
-                     WHEN end_epoch IS DISTINCT FROM $1 OR expires_at IS NULL
+                     WHEN end_epoch IS NULL
+                       OR end_epoch < $1
+                       OR (end_epoch = $1 AND expires_at IS NULL)
                      THEN NOW()
                      ELSE updated_at
+                 END,
+                 updated_xid = CASE
+                     WHEN end_epoch IS NULL
+                       OR end_epoch < $1
+                       OR (end_epoch = $1 AND expires_at IS NULL)
+                     THEN pg_current_xact_id()
+                     ELSE updated_xid
                  END
              WHERE id = $3",
         )
@@ -6159,26 +6381,34 @@ mod stale_sweep_tests {
         assert_eq!(status_of(&db, &id).await, "failed");
     }
 
-    /// `/api/remember/bulk` inserts its rows directly and never claims a
-    /// preparation slot, so `preparation_encrypted_b64` is ALWAYS NULL for a
-    /// bulk job — healthy or not. Keying the sweep on that column alone would
-    /// fail every bulk write that waits out the TTL behind a normal upload
-    /// backlog, destroying paid work that was about to run.
+    /// `/api/remember/bulk` claims each pending item and persists
+    /// `preparation_encrypted_b64` before enqueueing `BulkRememberJob`. A
+    /// healthy prepared bulk row waiting out the 10m TTL behind an upload
+    /// backlog must survive the sweep, while an orphaned bulk row whose
+    /// preparation crashed before persisting ciphertext must still be swept.
     #[tokio::test]
     async fn a_queued_bulk_job_is_never_swept() {
         let db = test_db().await;
         let owner = unique_owner("bulk");
-        // Exactly what remember_bulk writes: pending, no claim, no preparation.
-        let id = seed_job(&db, &owner, "pending", false, None, 900).await;
+        // Real claimed + prepared bulk row waiting behind an upload backlog.
+        let queued_id = seed_job(&db, &owner, "pending", true, Some("bulk-claim-1"), 900).await;
+        // Orphaned bulk row whose preparation crashed before persisting ciphertext.
+        let orphaned_id =
+            seed_job(&db, &owner, "pending", false, Some("bulk-orphaned-1"), 900).await;
 
         db.fail_stale_remember_jobs(Duration::from_secs(600))
             .await
             .expect("sweep");
 
         assert_eq!(
-            status_of(&db, &id).await,
+            status_of(&db, &queued_id).await,
             "pending",
-            "a bulk job waiting on the upload queue must survive the sweep",
+            "a claimed+prepared bulk job waiting on the upload queue must survive the sweep",
+        );
+        assert_eq!(
+            status_of(&db, &orphaned_id).await,
+            "failed",
+            "an orphaned claimed bulk job with NULL preparation_encrypted_b64 must still be swept",
         );
     }
 

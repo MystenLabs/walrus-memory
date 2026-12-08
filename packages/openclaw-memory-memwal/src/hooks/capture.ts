@@ -80,7 +80,9 @@ function extractNonOptedOutMessages(messages: any[], maxCount: number): Extracte
     if (!msg || typeof msg !== "object") continue;
     if (msg.role === "user") {
       const text = rawMessageText(msg);
-      optOutActive = hasCaptureOptOut(text) || looksLikeSecret(text);
+      if (text.length > 0) {
+        optOutActive = hasCaptureOptOut(text) || looksLikeSecret(text);
+      }
     }
     if (i >= windowStart && !optOutActive) {
       allowed.push(msg);

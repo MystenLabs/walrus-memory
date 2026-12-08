@@ -2,11 +2,12 @@ import "server-only";
 
 import { generateObject } from "ai";
 import { z } from "zod";
+import { DEFAULT_CHAT_MODEL } from "@/lib/ai/models";
 import { getLanguageModel } from "@/lib/ai/providers";
 
 export type Chunk = { section: string; content: string; chunkIndex: number };
 
-const CHUNK_MODEL = "google/gemini-2.5-flash";
+const CHUNK_MODEL = DEFAULT_CHAT_MODEL;
 const TOKENS_PER_CHAR = 0.25; // ~4 chars per token for English
 const SMALL_DOC_THRESHOLD = 2000; // tokens
 const WINDOW_SIZE = 50_000; // tokens per LLM window

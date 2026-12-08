@@ -483,6 +483,16 @@ impl<'a> std::borrow::Borrow<dyn DelegateAccountKey + 'a> for (String, Vec<u8>) 
     }
 }
 
+/// Maximum concurrent cold on-chain verification RPC calls (`verify_delegate_key_onchain`
+/// and `verify_account_active_onchain`).
+///
+/// Warm cache hits (`DELEGATE_VERIFY_CACHE_TTL`) and negative reject-cache hits
+/// (`DELEGATE_REJECT_CACHE_TTL`) resolve before touching this semaphore, so
+/// legitimate repeat callers retain full throughput even if distinct unregistered
+/// `(account, key)` probes saturate all cold RPC verification slots.
+pub const MAX_INFLIGHT_DELEGATE_RPC_VERIFICATIONS: usize = 32;
+pub const DELEGATE_VERIFY_SEMAPHORE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub struct DelegateVerifyCacheState {
     pub entries:
         tokio::sync::RwLock<std::collections::HashMap<(String, Vec<u8>), TimedVerifiedOwner>>,
@@ -495,14 +505,29 @@ pub struct DelegateVerifyCacheState {
     /// already gone. An insert refuses when the generation moved under it, so
     /// the revoke wins and the next caller reads the chain again.
     pub evictions: std::sync::atomic::AtomicU64,
+    /// Bounds concurrent cold on-chain verification RPC calls.
+    pub rpc_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+    pub semaphore_wait: std::time::Duration,
 }
 
 pub type DelegateVerifyCache = std::sync::Arc<DelegateVerifyCacheState>;
 
 pub fn new_delegate_verify_cache() -> DelegateVerifyCache {
+    new_delegate_verify_cache_with_concurrency_and_wait(
+        MAX_INFLIGHT_DELEGATE_RPC_VERIFICATIONS,
+        DELEGATE_VERIFY_SEMAPHORE_WAIT,
+    )
+}
+
+pub fn new_delegate_verify_cache_with_concurrency_and_wait(
+    max_inflight: usize,
+    semaphore_wait: std::time::Duration,
+) -> DelegateVerifyCache {
     std::sync::Arc::new(DelegateVerifyCacheState {
         entries: tokio::sync::RwLock::new(std::collections::HashMap::new()),
         evictions: std::sync::atomic::AtomicU64::new(0),
+        rpc_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(max_inflight.max(1))),
+        semaphore_wait,
     })
 }
 
@@ -641,22 +666,14 @@ async fn verify_delegate_key_cached_inner(
     // nothing. The owned key is built only where the map is actually written.
     let probe: &dyn DelegateAccountKey = &(account_object_id, public_key_bytes);
 
-    let get_object_attempts = {
+    {
         let entries = cache.entries.read().await;
-        match entries.get(probe) {
-            Some(cached) if cached.is_fresh() => return Ok(cached.owner.clone()),
-            // The one-attempt shortcut exists to fall into the stale grace.
-            // Refresh does not serve that grace, so it retries in full.
-            Some(cached) if !for_refresh && cached.is_servable_while_unavailable() => 1,
-            _ => GET_OBJECT_ATTEMPTS,
+        if let Some(cached) = entries.get(probe) {
+            if cached.is_fresh() {
+                return Ok(cached.owner.clone());
+            }
         }
-    };
-
-    // Read before the chain call, compared after it. See `evictions`.
-    let generation_before = cache.evictions.load(std::sync::atomic::Ordering::Acquire);
-    // Stamped from BEFORE the read, not after: a slow `GetObject` would
-    // otherwise extend the stated revocation bound by its own duration.
-    let verify_started = std::time::Instant::now();
+    }
 
     // A pair we refused moments ago is refused again without a chain read.
     // Checked after the positive lookup so a key that has since been
@@ -677,6 +694,56 @@ async fn verify_delegate_key_cached_inner(
             "delegate key not registered on account {account_object_id} (cached)"
         )));
     }
+
+    let _permit =
+        match tokio::time::timeout(cache.semaphore_wait, cache.rpc_semaphore.acquire()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) | Err(_) => {
+                // Return before attempting the RPC so local semaphore saturation never
+                // falls through into the 600s stale-grace path below.
+                crate::observability::record_app_error("auth_rpc_concurrency_limit");
+                return Err(OnchainVerifyError::ConcurrencyLimitReached(
+                    "delegate verification RPC concurrency limit reached".to_string(),
+                ));
+            }
+        };
+
+    // Re-check both caches after waiting on the semaphore so duplicate misses
+    // coalesce on an entry populated while queued, and snapshot generation /
+    // timestamp *after* permit acquisition so probe evictions during queue wait
+    // do not discard a fresh verification or shrink its positive TTL.
+    // `_permit` stays held across the in-memory cache update below so the next
+    // waiter wakes up only after the entry is visible in `cache.entries` /
+    // `reject_cache`.
+    let get_object_attempts = {
+        let entries = cache.entries.read().await;
+        match entries.get(probe) {
+            Some(cached) if cached.is_fresh() => return Ok(cached.owner.clone()),
+            // The one-attempt shortcut exists to fall into the stale grace.
+            // Refresh does not serve that grace, so it retries in full.
+            Some(cached) if !for_refresh && cached.is_servable_while_unavailable() => 1,
+            _ => GET_OBJECT_ATTEMPTS,
+        }
+    };
+
+    if !for_refresh
+        && reject_cache
+            .read()
+            .await
+            .get(probe)
+            .copied()
+            .is_some_and(reject_entry_is_fresh)
+    {
+        return Err(OnchainVerifyError::KeyNotFound(format!(
+            "delegate key not registered on account {account_object_id} (cached)"
+        )));
+    }
+
+    // Read before the chain call, compared after it. See `evictions`.
+    let generation_before = cache.evictions.load(std::sync::atomic::Ordering::Acquire);
+    // Stamped from BEFORE the read, not after: a slow `GetObject` would
+    // otherwise extend the stated revocation bound by its own duration.
+    let verify_started = std::time::Instant::now();
 
     match verify_delegate_key_onchain(
         http_client,
@@ -890,19 +957,14 @@ async fn verify_account_active_cached_inner(
 ) -> Result<String, OnchainVerifyError> {
     let probe: &dyn DelegateAccountKey = &(account_object_id, OWNER_ACCOUNT_ACTIVE_PROBE_KEY);
 
-    let get_object_attempts = if for_issuance {
-        GET_OBJECT_ATTEMPTS
-    } else {
+    if !for_issuance {
         let entries = cache.entries.read().await;
-        match entries.get(probe) {
-            Some(cached) if cached.is_fresh() => return Ok(cached.owner.clone()),
-            Some(cached) if cached.is_servable_while_unavailable() => 1,
-            _ => GET_OBJECT_ATTEMPTS,
+        if let Some(cached) = entries.get(probe) {
+            if cached.is_fresh() {
+                return Ok(cached.owner.clone());
+            }
         }
-    };
-
-    let generation_before = cache.evictions.load(std::sync::atomic::Ordering::Acquire);
-    let verify_started = std::time::Instant::now();
+    }
 
     if !for_issuance
         && reject_cache
@@ -916,6 +978,46 @@ async fn verify_account_active_cached_inner(
             "Account {account_object_id} has been deactivated (cached)"
         )));
     }
+
+    let _permit =
+        match tokio::time::timeout(cache.semaphore_wait, cache.rpc_semaphore.acquire()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) | Err(_) => {
+                // Return before attempting the RPC so local semaphore saturation never
+                // falls through into the 600s stale-grace path below.
+                crate::observability::record_app_error("auth_rpc_concurrency_limit");
+                return Err(OnchainVerifyError::ConcurrencyLimitReached(
+                    "account active verification RPC concurrency limit reached".to_string(),
+                ));
+            }
+        };
+
+    let get_object_attempts = if for_issuance {
+        GET_OBJECT_ATTEMPTS
+    } else {
+        let entries = cache.entries.read().await;
+        match entries.get(probe) {
+            Some(cached) if cached.is_fresh() => return Ok(cached.owner.clone()),
+            Some(cached) if cached.is_servable_while_unavailable() => 1,
+            _ => GET_OBJECT_ATTEMPTS,
+        }
+    };
+
+    if !for_issuance
+        && reject_cache
+            .read()
+            .await
+            .get(probe)
+            .copied()
+            .is_some_and(reject_entry_is_fresh)
+    {
+        return Err(OnchainVerifyError::AccountDeactivated(format!(
+            "Account {account_object_id} has been deactivated (cached)"
+        )));
+    }
+
+    let generation_before = cache.evictions.load(std::sync::atomic::Ordering::Acquire);
+    let verify_started = std::time::Instant::now();
 
     match verify_account_active_onchain(
         http_client,
@@ -2084,6 +2186,11 @@ pub enum OnchainVerifyError {
     /// Still "unavailable", not a definitive miss, so a caller must not
     /// treat it as a revoke.
     ScanCapExceeded(String),
+    /// Local RPC semaphore saturation on cold on-chain lookups.
+    /// Counts as unavailable (retryable 503, does not evict cache rows or
+    /// revoke OAuth grants), while returning before the RPC call so semaphore
+    /// saturation never serves stale revocation grace entries.
+    ConcurrencyLimitReached(String),
 }
 
 impl std::fmt::Display for OnchainVerifyError {
@@ -2100,6 +2207,9 @@ impl std::fmt::Display for OnchainVerifyError {
             }
             OnchainVerifyError::ScanCapExceeded(msg) => {
                 write!(f, "Registry scan cap exceeded: {}", msg)
+            }
+            OnchainVerifyError::ConcurrencyLimitReached(msg) => {
+                write!(f, "Verification RPC concurrency limit reached: {}", msg)
             }
         }
     }
@@ -2118,7 +2228,7 @@ impl OnchainVerifyError {
     /// (WALM-429).
     pub fn is_unavailable(&self) -> bool {
         match self {
-            Self::RpcError(_) | Self::ScanCapExceeded(_) => true,
+            Self::RpcError(_) | Self::ScanCapExceeded(_) | Self::ConcurrencyLimitReached(_) => true,
             Self::NotFound(_)
             | Self::KeyNotFound(_)
             | Self::AccountDeactivated(_)
@@ -2146,7 +2256,10 @@ impl OnchainVerifyError {
                     || msg == "sui_getObject notExists"
                     || msg == "sui_getObject deleted"
             }
-            Self::RpcError(_) | Self::ScanCapExceeded(_) | Self::WrongObjectType(_) => false,
+            Self::RpcError(_)
+            | Self::ScanCapExceeded(_)
+            | Self::WrongObjectType(_)
+            | Self::ConcurrencyLimitReached(_) => false,
         }
     }
 }
@@ -4025,6 +4138,265 @@ mod tests {
     // it needs real network access — but this is exactly how the equivalent
     // gRPC shape bugs were caught on the TS side during this same migration
     // (guessing from docs got the shape wrong twice; live testing didn't).
+
+    #[tokio::test]
+    async fn verify_delegate_key_cached_bounds_inflight_rpc_and_rejects_expired_keys_on_timeout() {
+        let cache = new_delegate_verify_cache_with_concurrency_and_wait(
+            2,
+            std::time::Duration::from_millis(20),
+        );
+        let reject_cache = new_delegate_reject_cache();
+        let client = reqwest::Client::new();
+
+        let fresh_account = "0xaccount-fresh";
+        let fresh_pk = sample_pk();
+        let fresh_owner =
+            seed_verify_cache(&cache, fresh_account, &fresh_pk, std::time::Duration::ZERO).await;
+
+        let expired_account = "0xaccount-expired";
+        let expired_pk = vec![9u8; 32];
+        let _expired_owner = seed_verify_cache(
+            &cache,
+            expired_account,
+            &expired_pk,
+            DELEGATE_VERIFY_CACHE_TTL + std::time::Duration::from_secs(30),
+        )
+        .await;
+
+        let permit_a = cache.rpc_semaphore.try_acquire().unwrap();
+        let permit_b = cache.rpc_semaphore.try_acquire().unwrap();
+
+        // 1. Cold probe times out with ConcurrencyLimitReached (unavailable, non-revoking).
+        let cold_err = verify_delegate_key_cached(
+            &cache,
+            &reject_cache,
+            &client,
+            unreachable_rpc_url(),
+            None,
+            "0xunregistered-probe",
+            &[42u8; 32],
+            "0xpkg",
+        )
+        .await
+        .expect_err("saturated cold RPC slots must timeout and reject unregistered probe");
+        assert!(matches!(
+            &cold_err,
+            OnchainVerifyError::ConcurrencyLimitReached(msg)
+                if msg.contains("delegate verification RPC concurrency limit reached")
+        ));
+        assert!(cold_err.is_unavailable());
+        assert!(!cold_err.revokes_oauth_refresh());
+        assert_eq!(
+            verify_cache_miss_action(&cold_err),
+            VerifyCacheMissAction::Keep
+        );
+
+        // 2. Fresh cached caller resolves immediately without touching the semaphore.
+        let resolved_fresh = verify_delegate_key_cached(
+            &cache,
+            &reject_cache,
+            &client,
+            unreachable_rpc_url(),
+            None,
+            fresh_account,
+            &fresh_pk,
+            "0xpkg",
+        )
+        .await
+        .expect("fresh cached caller must succeed while RPC semaphore is saturated");
+        assert_eq!(resolved_fresh, fresh_owner);
+
+        // 3. Expired cached key must NOT serve stale grace on semaphore timeout and must NOT evict.
+        let expired_err = verify_delegate_key_cached(
+            &cache,
+            &reject_cache,
+            &client,
+            unreachable_rpc_url(),
+            None,
+            expired_account,
+            &expired_pk,
+            "0xpkg",
+        )
+        .await
+        .expect_err("expired key must not serve stale grace on concurrency limit timeout");
+        assert!(matches!(
+            &expired_err,
+            OnchainVerifyError::ConcurrencyLimitReached(_)
+        ));
+        assert!(
+            cache
+                .entries
+                .read()
+                .await
+                .contains_key(&(expired_account, &expired_pk[..]) as &dyn DelegateAccountKey),
+            "concurrency limit error must not evict cached entry"
+        );
+
+        drop(permit_a);
+        drop(permit_b);
+    }
+
+    #[tokio::test]
+    async fn verify_delegate_key_cached_post_permit_recheck_coalesces_and_survives_queue_evictions()
+    {
+        let pkg = "0x0000000000000000000000000000000000000000000000000000000000000abc";
+        let owner = "0x0000000000000000000000000000000000000000000000000000000000000def";
+        let account_id = "0x0000000000000000000000000000000000000000000000000000000000000777";
+        let pk = vec![7u8; 32];
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let rpc_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rpc_url = spawn_mock_account_rpc(
+            pkg,
+            owner,
+            std::sync::Arc::clone(&active),
+            std::sync::Arc::clone(&rpc_calls),
+        )
+        .await;
+
+        let cache = new_delegate_verify_cache_with_concurrency_and_wait(
+            1,
+            std::time::Duration::from_millis(500),
+        );
+        let reject_cache = new_delegate_reject_cache();
+        let client = reqwest::Client::new();
+
+        // Case A: While a legitimate caller waits on the semaphore, a probe rejection bumps
+        // `cache.evictions`. Because `generation_before` is captured *after* permit acquisition,
+        // the caller's fresh verification still populates `cache.entries`.
+        let permit = cache.rpc_semaphore.clone().try_acquire_owned().unwrap();
+        let cache_bg = std::sync::Arc::clone(&cache);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            cache_bg
+                .evictions
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            drop(permit);
+        });
+
+        let resolved = verify_delegate_key_cached(
+            &cache,
+            &reject_cache,
+            &client,
+            &rpc_url,
+            None,
+            account_id,
+            &pk,
+            pkg,
+        )
+        .await
+        .expect("queued caller must verify once permit is released");
+        assert_eq!(resolved, owner);
+        assert_eq!(rpc_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            cache
+                .entries
+                .read()
+                .await
+                .contains_key(&(account_id, &pk[..]) as &dyn DelegateAccountKey),
+            "eviction during semaphore wait must not block caching fresh post-permit verification"
+        );
+
+        // Case B: Two concurrent cold calls for the same key with max_inflight=1:
+        // because `_permit` stays held across the cache write, the second caller
+        // wakes up after the first populates `cache.entries` and coalesces with
+        // zero extra RPC calls.
+        let account_coalesce = "0x0000000000000000000000000000000000000000000000000000000000000888";
+        let (r1, r2) = tokio::join!(
+            verify_delegate_key_cached(
+                &cache,
+                &reject_cache,
+                &client,
+                &rpc_url,
+                None,
+                account_coalesce,
+                &pk,
+                pkg,
+            ),
+            verify_delegate_key_cached(
+                &cache,
+                &reject_cache,
+                &client,
+                &rpc_url,
+                None,
+                account_coalesce,
+                &pk,
+                pkg,
+            ),
+        );
+        assert_eq!(r1.expect("first concurrent caller must succeed"), owner);
+        assert_eq!(r2.expect("second concurrent caller must coalesce"), owner);
+        assert_eq!(
+            rpc_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "two concurrent cold misses for the same key must issue only one RPC"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_account_active_bounds_inflight_rpc_and_skips_stale_grace_on_timeout() {
+        let cache = new_delegate_verify_cache_with_concurrency_and_wait(
+            1,
+            std::time::Duration::from_millis(20),
+        );
+        let reject_cache = new_delegate_reject_cache();
+        let client = reqwest::Client::new();
+        let expired_account = "0xaccount-active-expired";
+
+        // Seed an expired account-active entry (within stale grace, past 30s fresh TTL).
+        seed_verify_cache(
+            &cache,
+            expired_account,
+            OWNER_ACCOUNT_ACTIVE_PROBE_KEY,
+            DELEGATE_VERIFY_CACHE_TTL + std::time::Duration::from_secs(30),
+        )
+        .await;
+
+        let permit = cache.rpc_semaphore.try_acquire().unwrap();
+
+        let cached_err = verify_account_active_cached(
+            &cache,
+            &reject_cache,
+            &client,
+            unreachable_rpc_url(),
+            None,
+            expired_account,
+            "0xpkg",
+        )
+        .await
+        .expect_err("saturated semaphore must not serve stale grace for account-active check");
+        assert!(matches!(
+            cached_err,
+            OnchainVerifyError::ConcurrencyLimitReached(_)
+        ));
+        assert!(
+            cache
+                .entries
+                .read()
+                .await
+                .contains_key(
+                    &(expired_account, OWNER_ACCOUNT_ACTIVE_PROBE_KEY) as &dyn DelegateAccountKey
+                ),
+            "semaphore saturation must not evict account-active cache entry"
+        );
+
+        let issuance_err = verify_account_active_for_issuance(
+            &cache,
+            &reject_cache,
+            &client,
+            unreachable_rpc_url(),
+            None,
+            expired_account,
+            "0xpkg",
+        )
+        .await
+        .expect_err("saturated semaphore must reject owner-token issuance check");
+        assert!(matches!(
+            issuance_err,
+            OnchainVerifyError::ConcurrencyLimitReached(_)
+        ));
+
+        drop(permit);
+    }
 
     #[tokio::test]
     #[ignore]

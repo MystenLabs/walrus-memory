@@ -9,13 +9,18 @@ import {
     blobIdFromRaw,
     blobIdMatchesRequested,
     blobObjectMatchesRegistration,
+    cacheBlobProvenance,
+    cachedBlobCreationProvenance,
     chainBlobIdFromRaw,
+    clearBlobProvenanceCache,
+    CREATION_TRANSACTION_QUERY,
     filterTrustedBlobCandidates,
     findBlobCreationSender,
     isSourceCapped,
     isWalrusBlobObjectType,
     isVerifiedNonexistentSource,
     ownerMatchesRecipient,
+    parseIsoTimestampOrNull,
     readBlobObject,
     strictWalrusEpoch,
     trustedBlobCandidate,
@@ -1419,5 +1424,129 @@ test("lease and verify reads use the shared Walrus client max age", () => {
     assert.ok(calls.length >= 2);
     for (const arg of calls) {
         assert.equal(arg, "");
+    }
+});
+
+test("CREATION_TRANSACTION_QUERY selects effects.timestamp without invalid Transaction.timestamp", () => {
+    assert.match(CREATION_TRANSACTION_QUERY, /effects\s*\{\s*timestamp\s*\}/);
+    const strippedEffects = CREATION_TRANSACTION_QUERY.replace(/effects\s*\{\s*timestamp\s*\}/g, "");
+    assert.doesNotMatch(
+        strippedEffects,
+        /\btimestamp\b/,
+        "GraphQL Transaction type has no top-level timestamp field; only effects.timestamp is valid"
+    );
+});
+
+test("parseIsoTimestampOrNull normalizes valid ISO timestamps and rejects invalid inputs", () => {
+    assert.equal(
+        parseIsoTimestampOrNull("2026-09-30T07:23:16.416Z"),
+        "2026-09-30T07:23:16.416Z"
+    );
+    assert.equal(parseIsoTimestampOrNull("  2026-09-30T07:23:16+00:00  "), "2026-09-30T07:23:16.000Z");
+    for (const invalid of ["", "   ", "not-a-date", null, undefined, 12345]) {
+        assert.equal(parseIsoTimestampOrNull(invalid), null);
+    }
+});
+
+test("findBlobCreationProvenance returns verified sender and effects.timestamp without caching unverified blobs", async () => {
+    clearBlobProvenanceCache();
+    try {
+        const objectId = `0x${"a".repeat(64)}`;
+        const trusted = `0x${"b".repeat(64)}`;
+        const createdAt = "2026-09-30T07:23:16.416Z";
+        let lookups = 0;
+
+        // Unverified (tx did not create objectId) must return null and MUST NOT populate cache.
+        const uncreatedClient = {
+            async getCreationTransaction() {
+                lookups += 1;
+                return { digest: "tx-other", createdAt };
+            },
+            async getTransaction() {
+                return {
+                    status: { success: true },
+                    transaction: { sender: trusted },
+                    effects: { changedObjects: [{ objectId, idOperation: "Mutated" }] },
+                };
+            },
+        };
+        assert.equal(
+            await cachedBlobCreationProvenance({ objectId, previousTransaction: "tx-other" }, uncreatedClient),
+            null
+        );
+        assert.equal(lookups, 1);
+
+        // Verified creation succeeds and populates cache so a second call hits cache with zero extra RPCs.
+        const verifiedClient = {
+            async getCreationTransaction() {
+                lookups += 1;
+                return { digest: "tx-create", createdAt };
+            },
+            async getTransaction(digest: string) {
+                assert.equal(digest, "tx-create");
+                return {
+                    status: { success: true },
+                    transaction: { sender: trusted },
+                    effects: { changedObjects: [{ objectId, idOperation: "Created" }] },
+                };
+            },
+        };
+        const first = await cachedBlobCreationProvenance({ objectId, previousTransaction: "tx-later" }, verifiedClient);
+        assert.deepEqual(first, { sender: trusted, createdAt });
+        assert.equal(lookups, 2);
+
+        const second = await cachedBlobCreationProvenance({ objectId, previousTransaction: "tx-later" }, verifiedClient);
+        assert.deepEqual(second, { sender: trusted, createdAt });
+        assert.equal(lookups, 2, "second lookup must hit blobProvenanceCache");
+
+        // cacheBlobProvenance must preserve an existing non-null createdAt if updated with createdAt: null.
+        cacheBlobProvenance(objectId, { sender: trusted, createdAt: null });
+        const afterNullUpdate = await cachedBlobCreationProvenance(
+            { objectId, previousTransaction: "tx-later" },
+            verifiedClient
+        );
+        assert.deepEqual(afterNullUpdate, { sender: trusted, createdAt });
+    } finally {
+        clearBlobProvenanceCache();
+    }
+});
+
+test("filterTrustedBlobCandidates carries createdAt directly on returned blobs even if cache evicts mid-batch", async () => {
+    clearBlobProvenanceCache();
+    try {
+        const owner = `0x${"2".repeat(64)}`;
+        const trusted = `0x${"3".repeat(64)}`;
+        const obj1 = `0x${"4".repeat(64)}`;
+        const obj2 = `0x${"5".repeat(64)}`;
+        const ts1 = "2026-09-30T07:23:16.416Z";
+        const ts2 = "2026-09-30T07:24:07.559Z";
+
+        const candidates = [
+            { objectId: obj1, owner: { AddressOwner: owner }, previousTransaction: "tx1" },
+            { objectId: obj2, owner: { AddressOwner: owner }, previousTransaction: "tx2" },
+        ];
+
+        const filtered = await filterTrustedBlobCandidates(
+            candidates,
+            owner,
+            "req-ts",
+            async (blob) => {
+                // Simulate cache eviction mid-batch; returned objects must still carry createdAt.
+                clearBlobProvenanceCache();
+                return {
+                    sender: trusted,
+                    createdAt: blob.objectId === obj1 ? ts1 : ts2,
+                };
+            },
+            new Set([trusted])
+        );
+
+        assert.equal(filtered.length, 2);
+        assert.equal(filtered[0].objectId, obj1);
+        assert.equal(filtered[0].createdAt, ts1);
+        assert.equal(filtered[1].objectId, obj2);
+        assert.equal(filtered[1].createdAt, ts2);
+    } finally {
+        clearBlobProvenanceCache();
     }
 });

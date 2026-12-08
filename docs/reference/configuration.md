@@ -111,7 +111,7 @@ Walrus and network fields:
 ## Rules That Matter
 
 - `namespace` defaults to `"default"` when omitted.
-- A blown `recall()` deadline throws `MemWalRequestTimeout` (`status` 504). On `MemWal`, preflight deadlines also throw `MemWalRequestTimeout` with `phase` `"preflight GET /..."`; only `MemWalManual`'s compatibility preflight throws `TimeoutError`. `isTimeoutError()` matches both.
+- A blown `recall()` deadline throws `MemWalRequestTimeout` (`status` 504). On `MemWal`, preflight fetches and SEAL `SessionKey.create` also throw `MemWalRequestTimeout` with `phase` `"preflight GET /..."` or `"preflight SessionKey.create"`. On `MemWalManual`, SEAL `SessionKey.create` throws `MemWalRequestTimeout` (`phase` `"preflight SessionKey.create"`) while compatibility preflight fetches throw `TimeoutError`. `isTimeoutError()` matches both.
 - `MemWal` is the default relayer-handled path.
 - `MemWalManual` is the manual client path, but it still uses the relayer for registration, search, and restore.
 - `withMemWal` builds on top of `MemWal`, so it uses the same relayer-backed config shape.

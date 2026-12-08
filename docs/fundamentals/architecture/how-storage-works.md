@@ -124,7 +124,7 @@ If the local database is lost or incomplete, the restore flow rebuilds it from W
 
 1. The relayer queries onchain Walrus blob objects that the user owns, filtered by namespace metadata.
 2. It compares against the local database to find which blobs it already indexed.
-3. It downloads, decrypts, re-embeds, and re-indexes only the missing blobs.
+3. It downloads, decrypts, re-embeds, and re-indexes only the missing blobs, preserving each memory's `created_at` from the onchain Sui creation transaction timestamp (`effects.timestamp`) of its Walrus `Blob` object (falling back to the restore timestamp if the archival timestamp is unavailable).
 4. The restore supports a configurable `limit` (default: 10) to control how many blobs it processes per call.
 
 Restore is incremental and idempotent, so you can call it multiple times safely.

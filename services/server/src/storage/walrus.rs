@@ -133,6 +133,36 @@ impl From<UploadBlobError> for AppError {
     }
 }
 
+/// Lenient deserializer for optional RFC3339 timestamps returned by the sidecar.
+/// Missing, null, empty, or malformed values fall back to `None` rather than
+/// failing the entire `/walrus/query-blobs` response.
+fn deserialize_optional_timestamp<'de, D>(
+    deserializer: D,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = serde::Deserialize::deserialize(deserializer)?;
+    let Some(text) = raw else {
+        return Ok(None);
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match chrono::DateTime::parse_from_rfc3339(trimmed) {
+        Ok(dt) => Ok(Some(dt.with_timezone(&chrono::Utc))),
+        Err(err) => {
+            tracing::warn!(
+                raw_timestamp = %trimmed,
+                error = %err,
+                "ignoring malformed on-chain blob createdAt timestamp from sidecar"
+            );
+            Ok(None)
+        }
+    }
+}
+
 /// A blob discovered from on-chain query
 #[derive(Debug, serde::Deserialize)]
 #[allow(dead_code)]
@@ -151,6 +181,13 @@ pub struct OnChainBlob {
     /// Delegate/agent public key from on-chain metadata (memwal_agent_id)
     #[serde(rename = "agentId", default)]
     pub agent_id: Option<String>,
+    /// On-chain creation transaction checkpoint timestamp (`effects.timestamp`)
+    #[serde(
+        rename = "createdAt",
+        default,
+        deserialize_with = "deserialize_optional_timestamp"
+    )]
+    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Response from sidecar query-blobs endpoint
@@ -483,6 +520,7 @@ async fn upload_blob_inner(
     );
 
     if !resp.status().is_success() {
+        let status = resp.status();
         crate::observability::record_sidecar_failure("walrus_upload", "http_error");
         let body = resp.text().await.unwrap_or_default();
         if let Ok(err) = serde_json::from_str::<WalrusUploadErrorResponse>(&body) {
@@ -497,18 +535,21 @@ async fn upload_blob_inner(
                 }
             }
             return Err(UploadBlobError::App(AppError::Internal(format!(
-                "walrus upload failed: {}",
+                "walrus upload failed ({}): {}",
+                status.as_u16(),
                 err.error
             ))));
         }
         if let Ok(err) = serde_json::from_str::<SidecarError>(&body) {
             return Err(UploadBlobError::App(AppError::Internal(format!(
-                "walrus upload failed: {}",
+                "walrus upload failed ({}): {}",
+                status.as_u16(),
                 err.error
             ))));
         }
         return Err(UploadBlobError::App(AppError::Internal(format!(
-            "walrus upload failed: {}",
+            "walrus upload failed ({}): {}",
+            status.as_u16(),
             body
         ))));
     }
@@ -929,16 +970,19 @@ pub async fn set_metadata_batch(
         started.elapsed(),
     );
     if !resp.status().is_success() {
+        let status = resp.status();
         crate::observability::record_sidecar_failure("walrus_set_metadata_batch", "http_error");
         let body = resp.text().await.unwrap_or_default();
         if let Ok(err) = serde_json::from_str::<SidecarError>(&body) {
             return Err(AppError::Internal(format!(
-                "walrus set-metadata-batch failed: {}",
+                "walrus set-metadata-batch failed ({}): {}",
+                status.as_u16(),
                 err.error
             )));
         }
         return Err(AppError::Internal(format!(
-            "walrus set-metadata-batch failed: {}",
+            "walrus set-metadata-batch failed ({}): {}",
+            status.as_u16(),
             body
         )));
     }
@@ -2127,5 +2171,126 @@ mod tests {
             out.is_err(),
             "5xx must be Err (fail closed), never Ok(None)"
         );
+    }
+
+    #[tokio::test]
+    async fn upload_blob_and_set_metadata_batch_preserve_http_status_in_error_message() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+
+        let app = Router::new()
+            .route(
+                "/walrus/upload",
+                post(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": "Invalid encrypted data for v1-new persistence fence" })),
+                    )
+                }),
+            )
+            .route(
+                "/walrus/set-metadata-batch",
+                post(|| async {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::json!({ "error": "upstream rpc unavailable" })),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        let upload_err = match super::upload_blob(
+            &client,
+            &url,
+            None,
+            b"bad-cipher",
+            1,
+            "0xowner",
+            0,
+            "ns",
+            "0xpkg",
+            None,
+            None,
+            super::SealPersistence::V1New {
+                account_id: "0xacct",
+                registry_id: "0xreg",
+                policy_package_id: "0xpolicy",
+            },
+        )
+        .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("expected 400 error"),
+        };
+        let upload_msg = upload_err.to_string();
+        assert!(
+            upload_msg.contains("walrus upload failed (400):"),
+            "expected preserved 400 status, got: {upload_msg}"
+        );
+        let upload_classified = crate::jobs::WalletJobError::classify_sidecar_error(&upload_msg);
+        assert!(upload_classified.is_permanent());
+        assert!(!upload_classified.is_refundable_infra_failure());
+
+        let meta_err = super::set_metadata_batch(
+            &client,
+            &url,
+            None,
+            0,
+            "0xowner",
+            "0xpkg",
+            None,
+            vec![],
+            super::SealPersistence::V1New {
+                account_id: "0xacct",
+                registry_id: "0xreg",
+                policy_package_id: "0xpolicy",
+            },
+        )
+        .await
+        .expect_err("expected 503 error");
+        let meta_msg = meta_err.to_string();
+        assert!(
+            meta_msg.contains("walrus set-metadata-batch failed (503):"),
+            "expected preserved 503 status, got: {meta_msg}"
+        );
+        let meta_classified = crate::jobs::WalletJobError::classify_sidecar_error(&meta_msg);
+        assert!(meta_classified.is_refundable_infra_failure());
+
+        server.abort();
+    }
+
+    #[test]
+    fn on_chain_blob_created_at_deserializes_leniently() {
+        let valid: super::OnChainBlob = serde_json::from_value(serde_json::json!({
+            "blobId": "b1",
+            "objectId": "0x1",
+            "namespace": "default",
+            "createdAt": "2026-09-30T07:23:16.416Z"
+        }))
+        .unwrap();
+        assert_eq!(
+            valid.created_at,
+            Some(
+                "2026-09-30T07:23:16.416Z"
+                    .parse::<chrono::DateTime<chrono::Utc>>()
+                    .unwrap()
+            )
+        );
+
+        for case in [
+            serde_json::json!({"blobId": "b2", "objectId": "0x2", "namespace": "default"}),
+            serde_json::json!({"blobId": "b3", "objectId": "0x3", "namespace": "default", "createdAt": null}),
+            serde_json::json!({"blobId": "b4", "objectId": "0x4", "namespace": "default", "createdAt": ""}),
+            serde_json::json!({"blobId": "b5", "objectId": "0x5", "namespace": "default", "createdAt": "not-a-timestamp"}),
+        ] {
+            let parsed: super::OnChainBlob = serde_json::from_value(case).unwrap();
+            assert!(
+                parsed.created_at.is_none(),
+                "missing/null/empty/invalid createdAt must deserialize to None, got {:?}",
+                parsed.created_at
+            );
+        }
     }
 }

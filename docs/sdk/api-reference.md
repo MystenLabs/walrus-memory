@@ -134,9 +134,11 @@ Search for memories matching a natural language query, scoped to `owner + namesp
 - `scoringWeights` blends recency and importance into the ranking (see [Ordering](#ordering) below)
 - `onDropped` controls how `recall()` handles an all-dropped response where matched blobs failed download or decryption: `"ignore"` (default) returns the degraded `RecallResult` with `results: []`, `degraded: true`, and `dropped_count`; `"throw"` throws `MemWalRecallAllDroppedError` (`code = "RECALL_ALL_DROPPED"`).
 - `timeoutMs` overrides the client's `recallTimeoutMs` for this call. `0` disables the deadline. On expiry
-  recall throws `MemWalRequestTimeout` (status 504). On `MemWal`, preflight deadlines also throw
-  `MemWalRequestTimeout` with `phase` `"preflight GET /..."`; only `MemWalManual`'s compatibility
-  preflight throws `TimeoutError`. `isTimeoutError(err)` matches both.
+  recall throws `MemWalRequestTimeout` (status 504). On `MemWal`, preflight fetches and SEAL
+  `SessionKey.create` also throw `MemWalRequestTimeout` with `phase` `"preflight GET /..."` or
+  `"preflight SessionKey.create"`. On `MemWalManual`, SEAL `SessionKey.create` throws
+  `MemWalRequestTimeout` (`phase` `"preflight SessionKey.create"`) while compatibility preflight
+  fetches throw `TimeoutError`. `isTimeoutError(err)` matches both.
 
 **Returns:**
 

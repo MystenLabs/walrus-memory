@@ -44,10 +44,12 @@ export interface MemWalConfig {
      */
     recallTimeoutMs?: number;
     /**
-     * Deadline for each unauthenticated preflight fetch — `GET /version`,
-     * `GET /health`, `GET /config` — in milliseconds (default: 5000).
+     * Deadline for each unauthenticated preflight fetch (`GET /version`,
+     * `GET /health`, `GET /config`) and for SEAL `SessionKey.create`
+     * construction in milliseconds (default: 5000).
      *
-     * Applied per round-trip, not to the preflight phase as a whole.
+     * Applied per round-trip (and per SEAL session build), not to the
+     * preflight phase as a whole.
      */
     preflightTimeoutMs?: number;
 }
@@ -270,10 +272,12 @@ export interface RecallOptions {
      *
      * On expiry recall throws `MemWalRequestTimeout` (`status` 504, `phase`
      * `"POST /api/recall"`). On `MemWal`, preflight round-trips
-     * (`GET /version`, `GET /health`, `GET /config`) also throw
-     * `MemWalRequestTimeout` with `phase` `"preflight GET /..."`. Only
-     * `MemWalManual`'s compatibility preflight throws `TimeoutError`.
-     * `isTimeoutError(err)` matches both.
+     * (`GET /version`, `GET /health`, `GET /config`) and SEAL
+     * `SessionKey.create` also throw `MemWalRequestTimeout` with `phase`
+     * `"preflight GET /..."` or `"preflight SessionKey.create"`. On
+     * `MemWalManual`, SEAL `SessionKey.create` throws `MemWalRequestTimeout`
+     * (`phase` `"preflight SessionKey.create"`) while compatibility preflight
+     * fetches throw `TimeoutError`. `isTimeoutError(err)` matches both.
      */
     timeoutMs?: number;
     /**
@@ -748,8 +752,8 @@ export interface MemWalManualConfig {
     namespace?: string;
     /**
      * Deadline for the unauthenticated compatibility preflight (`GET /version`,
-     * falling back to `GET /health`), in milliseconds (default: 5000).
-     * Applied per round-trip.
+     * falling back to `GET /health`) and SEAL `SessionKey.create` construction,
+     * in milliseconds (default: 5000). Applied per round-trip / session build.
      */
     preflightTimeoutMs?: number;
 }

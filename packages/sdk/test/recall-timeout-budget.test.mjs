@@ -659,6 +659,45 @@ test("a hard preferred-gRPC failure is preserved when GraphQL later times out (#
     assert.equal(clients[1]?.constructor?.name, "SuiGraphQLClient");
 });
 
+test("testnet config with suiRpcUrl retains JSON-RPC as final fallback after GraphQL (#1367)", async () => {
+    const clients = [];
+    globalThis.fetch = async (url) => {
+        const path = new URL(url).pathname;
+        if (path === "/version") return Response.json(VERSION_BODY);
+        if (path === "/config") {
+            return Response.json({
+                packageId: "0x123",
+                network: "testnet",
+                suiRpcUrl: "https://custom-testnet-rpc.example",
+                suiTransport: "jsonrpc",
+            });
+        }
+        if (path === "/api/recall") return Response.json({ results: [{ id: "mem1" }], total: 1 });
+        throw new Error(path);
+    };
+
+    SessionKey.create = async ({ suiClient }) => {
+        clients.push(suiClient);
+        if (clients.length === 1) {
+            throw new Error("graphql unreachable");
+        }
+        return fakeSealSession();
+    };
+
+    const c = MemWal.create({
+        key: new Uint8Array(32).fill(1),
+        accountId: "0x1",
+        serverUrl: "https://relayer.example",
+        preflightTimeoutMs: 80,
+    });
+
+    const result = await c.recall({ query: "testnet-jsonrpc-fallback" });
+    assert.equal(result.total, 1);
+    assert.equal(clients.length, 2);
+    assert.equal(clients[0]?.constructor?.name, "SuiGraphQLClient");
+    assert.equal(clients[1]?.constructor?.name, "SuiJsonRpcClient");
+});
+
 test("RecallOptions and MemWalConfig declare the timeout knobs", () => {
     // A .mjs test cannot catch a missing type; assert on the emitted .d.ts,
     // which is what a TypeScript consumer actually resolves.

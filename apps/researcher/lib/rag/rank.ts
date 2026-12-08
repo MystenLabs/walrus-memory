@@ -2,10 +2,11 @@ import "server-only";
 
 import { generateObject } from "ai";
 import { z } from "zod";
+import { DEFAULT_CHAT_MODEL } from "@/lib/ai/models";
 import { getLanguageModel } from "@/lib/ai/providers";
 import type { SearchResult } from "./retrieve/fusion";
 
-const RERANK_MODEL = "google/gemini-2.5-flash";
+const RERANK_MODEL = DEFAULT_CHAT_MODEL;
 
 const rerankSchema = z.object({
   scores: z.array(
