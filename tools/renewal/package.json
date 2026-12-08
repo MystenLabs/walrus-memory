@@ -8,6 +8,7 @@
   },
   "scripts": {
     "renewal": "tsx src/cli.ts",
+    "e2e:live": "tsx scripts/e2e-live.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test --import tsx 'tests/*.test.ts'"
   },
