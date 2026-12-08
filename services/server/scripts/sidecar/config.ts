@@ -8,6 +8,7 @@
 
 import { decodeSuiPrivateKey } from "@mysten/sui/cryptography";
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
+import { normalizeSuiAddress } from "@mysten/sui/utils";
 import { getSealCommitteeIdentity, getSealServerConfigsFromEnv, getSealThresholdFromEnv } from "../seal-config.js";
 import { parseSuiNetwork } from "./sui-transport-policy.js";
 
@@ -107,9 +108,41 @@ if (new Set(SERVER_SUI_ADDRESSES).size !== SERVER_SUI_ADDRESSES.length) {
     throw new Error("SERVER_SUI_PRIVATE_KEYS contains duplicate wallet addresses");
 }
 
-// Creation provenance is trusted only when the Blob was written by one of the
-// wallets already configured through SERVER_SUI_PRIVATE_KEYS.
-export const SERVER_SUI_ADDRESS_SET: ReadonlySet<string> = new Set(SERVER_SUI_ADDRESSES);
+export function parseTrustedBlobUploaderAddresses(raw: string | undefined): string[] {
+    if (!raw) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    const entries = raw.split(",").map((s) => s.trim()).filter((s) => s.length > 0);
+    for (let index = 0; index < entries.length; index++) {
+        const entry = entries[index];
+        if (!/^0[xX][0-9a-fA-F]{1,64}$/.test(entry)) {
+            throw new Error(
+                `invalid TRUSTED_BLOB_UPLOADER_ADDRESSES[${index}]: expected 0x-prefixed hex Sui address`
+            );
+        }
+        const normalized = normalizeSuiAddress(entry.toLowerCase());
+        if (!seen.has(normalized)) {
+            seen.add(normalized);
+            out.push(normalized);
+        }
+    }
+    return out;
+}
+
+// Optional comma-separated public Sui addresses (e.g. renewal operator writers)
+// trusted for Blob creation provenance without placing their private keys in
+// SERVER_SUI_PRIVATE_KEYS.
+export const EXTRA_TRUSTED_BLOB_UPLOADER_ADDRESSES: readonly string[] =
+    parseTrustedBlobUploaderAddresses(process.env.TRUSTED_BLOB_UPLOADER_ADDRESSES);
+
+// Creation provenance is trusted when the Blob was written by a configured
+// relayer uploader wallet or an address in TRUSTED_BLOB_UPLOADER_ADDRESSES.
+export const SERVER_SUI_ADDRESS_SET: ReadonlySet<string> = new Set([
+    ...SERVER_SUI_ADDRESSES,
+    ...EXTRA_TRUSTED_BLOB_UPLOADER_ADDRESSES,
+]);
+
+export const TRUSTED_BLOB_UPLOADER_ADDRESSES: readonly string[] = [...SERVER_SUI_ADDRESS_SET];
 
 // ============================================================
 // Walrus
