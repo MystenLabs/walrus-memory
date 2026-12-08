@@ -194,7 +194,8 @@ pub async fn seal_encrypt(
         let is_transient_upstream = status == reqwest::StatusCode::TOO_MANY_REQUESTS
             || status == reqwest::StatusCode::REQUEST_TIMEOUT
             || matches!(status.as_u16(), 502 | 503 | 504)
-            || code.as_deref() == Some("SHARED_SERVICE_UNAVAILABLE");
+            || code.as_deref() == Some("SHARED_SERVICE_UNAVAILABLE")
+            || (status.is_server_error() && detail.to_ascii_lowercase().contains("fetch failed"));
         let msg = format!("seal encrypt failed: {}", detail);
         if is_transient_upstream {
             return Err(AppError::UpstreamUnavailable(msg));
@@ -704,6 +705,10 @@ mod tests {
             (502, r#"{"error":"bad gateway"}"#),
             (504, r#"{"error":"gateway timeout"}"#),
             (429, r#"{"error":"rate limited"}"#),
+            (
+                500,
+                r#"{"error":"seal/encrypt failed during account_read: fetch failed (traceId=t1, timeoutMs=15000)"}"#,
+            ),
         ] {
             let url = spawn_mock_seal_encrypt_server(status, body).await;
             let err = super::seal_encrypt(

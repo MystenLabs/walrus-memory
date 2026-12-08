@@ -83,12 +83,19 @@ pub(super) fn is_refundable_preparation_error(err: &AppError) -> bool {
         | AppError::Conflict(_)
         | AppError::RecallTimeout { .. } => false,
         AppError::Internal(msg) => {
-            // Only explicit relayer infrastructure/DB/queue errors qualify.
+            // Only explicit relayer infrastructure/DB/queue/provider errors qualify.
             // Never match bare "seal encrypt failed": deterministic account
             // rejections (quarantined/inactive/mismatched MemWalAccount) stay
             // AppError::Internal, while transient SEAL outages return
             // AppError::UpstreamUnavailable.
             msg.starts_with("No Sui keys configured")
+                || msg.starts_with("OPENAI_API_KEY required for ")
+                || msg.starts_with("Embedding API error (")
+                || msg.starts_with("Summarization API error (")
+                || msg.starts_with("LLM API error (")
+                || msg.starts_with("Failed to serialize preparation vector:")
+                || msg.starts_with("Invalid persisted preparation vector:")
+                || msg.starts_with("Paid remember job has no original durable preparation payload")
                 || msg.starts_with("Failed to persist preparation:")
                 || msg.starts_with("Failed to enqueue WalletJob:")
                 || msg.starts_with("Failed to enqueue bulk remember job:")
@@ -110,6 +117,8 @@ pub(super) fn is_refundable_preparation_error(err: &AppError) -> bool {
                 || msg.starts_with("Failed to update vector importance:")
                 || msg.starts_with("Failed to release analyze idempotency key:")
                 || msg.starts_with("Failed to claim remember preparation:")
+                || msg.starts_with("Failed to claim new remember preparation")
+                || msg.starts_with("Failed to claim new bulk remember preparation")
                 || msg.starts_with("Failed to claim paid recovery:")
                 || msg.starts_with("Failed to load paid preparation:")
                 || msg.starts_with("Failed to look up idempotency key:")
@@ -124,9 +133,9 @@ pub(super) fn is_refundable_preparation_error(err: &AppError) -> bool {
 /// Fail-closed refundability classifier for synchronous `POST /api/remember/manual`
 /// errors. Unlike async `WalletJob` (which only receives server-encrypted
 /// ciphertext for a verified active account), `remember_manual` accepts
-/// client-supplied ciphertext directly — so unrecognized sidecar errors (such
-/// as invalid persistence-fence ciphertext or post-upload metadata/transfer
-/// rejection) must NOT refund.
+/// client-supplied ciphertext directly — so deterministic sidecar 400
+/// persistence-fence errors, Enoki 4xx `MoveAbort`/dry-run rejections, post-upload
+/// metadata/transfer failures, and unrecognized strings must NOT refund.
 fn is_refundable_remember_manual_error(err: &AppError) -> bool {
     if is_refundable_preparation_error(err) {
         return true;
@@ -140,21 +149,14 @@ fn is_refundable_remember_manual_error(err: &AppError) -> bool {
             if is_btree_tuple_too_large {
                 return false;
             }
-            crate::jobs::WalletJobError::is_infrastructure_funding_error(msg)
-                || crate::jobs::WalletJobError::is_shared_upload_service_error(msg)
-                || crate::jobs::WalletJobError::is_register_transaction_shape_error(msg)
-                || lower.contains("wallet_mapping_mismatch")
-                || lower.contains("enoki api error")
-                || lower.contains("sponsored transaction has expired")
-                || lower.contains("sponsor failed")
-                || lower.contains("already locked by a different transaction")
-                || lower.contains("reserved for another transaction")
-                || lower.contains("equivocated")
-                || lower.contains("equivocation")
-                || msg.starts_with("Failed to begin insert tx:")
+            if msg.starts_with("Failed to begin insert tx:")
                 || msg.starts_with("Failed to commit insert tx:")
                 || msg.starts_with("Failed to acquire namespace insert lock:")
                 || msg.starts_with("Failed to insert vector:")
+            {
+                return true;
+            }
+            crate::jobs::WalletJobError::classify_sidecar_error(msg).is_refundable_infra_failure()
         }
         _ => false,
     }
@@ -1948,9 +1950,11 @@ pub async fn remember_bulk(
     }
 }
 
-/// Release preparation leases acquired during a `remember_bulk` call that
+/// Expire preparation leases acquired during a `remember_bulk` call that
 /// aborted before spawning its background task, so an immediate idempotent
-/// retry can claim those pending rows without waiting out `PREPARE_CLAIM_TTL_SECS`.
+/// retry can claim those pending rows without waiting out `PREPARE_CLAIM_TTL_SECS`,
+/// while keeping `prepare_claimed_at IS NOT NULL` so unretried rows remain
+/// visible to `fail_stale_remember_jobs`.
 async fn release_aborted_preparation_claims(pool: &sqlx::PgPool, claims: &[(String, String)]) {
     if claims.is_empty() {
         return;
@@ -1959,7 +1963,7 @@ async fn release_aborted_preparation_claims(pool: &sqlx::PgPool, claims: &[(Stri
     let tokens: Vec<&str> = claims.iter().map(|(_, tok)| tok.as_str()).collect();
     if let Err(e) = sqlx::query(
         "UPDATE remember_jobs AS rj
-         SET prepare_claimed_at = NULL,
+         SET prepare_claimed_at = NOW() - make_interval(secs => $3),
              prepare_claim_token = NULL,
              updated_at = NOW()
          FROM UNNEST($1::TEXT[], $2::TEXT[]) AS claimed(id, token)
@@ -1970,6 +1974,7 @@ async fn release_aborted_preparation_claims(pool: &sqlx::PgPool, claims: &[(Stri
     )
     .bind(&job_ids)
     .bind(&tokens)
+    .bind(PREPARE_CLAIM_TTL_SECS + 1)
     .execute(pool)
     .await
     {
@@ -4517,18 +4522,61 @@ mod tests {
             );
         }
 
+        // Refundable preparation errors (added missing prefixes).
+        for err in [
+            AppError::Internal("Failed to claim new remember preparation".into()),
+            AppError::Internal("Failed to claim new bulk remember preparation".into()),
+            AppError::Internal("Failed to serialize preparation vector: json err".into()),
+            AppError::Internal("Invalid persisted preparation vector: corrupt".into()),
+            AppError::Internal(
+                "Paid remember job has no original durable preparation payload; refusing to re-encrypt"
+                    .into(),
+            ),
+            AppError::Internal("OPENAI_API_KEY required for summarization".into()),
+            AppError::Internal("OPENAI_API_KEY required for fact extraction".into()),
+            AppError::Internal("Embedding API error (404 Not Found): model retired".into()),
+            AppError::Internal("Summarization API error (404 Not Found): model retired".into()),
+            AppError::Internal("LLM API error (404 Not Found): model retired".into()),
+        ] {
+            assert!(
+                super::is_refundable_preparation_error(&err),
+                "expected refundable prep error for {err:?}"
+            );
+        }
+
         // Manual upload classifier is strictly fail-closed: only explicit infra
         // failures refund; caller-controlled ciphertext / persistence-fence
-        // errors and unrecognized strings must NOT refund.
+        // errors, Enoki 400 MoveAborts, and unrecognized strings must NOT refund.
         for err in [
             AppError::Internal(
-                "walrus upload failed: Insufficient 0x2::wal::WAL address balance: required 5, available 0"
+                "walrus upload failed (500): Insufficient 0x2::wal::WAL address balance: required 5, available 0"
                     .into(),
             ),
             AppError::Internal(
-                "walrus upload failed: timed out waiting for wallet 0 upload slot".into(),
+                "walrus upload failed (503): timed out waiting for wallet 0 upload slot".into(),
             ),
-            AppError::Internal("walrus upload failed: Enoki API error (503)".into()),
+            AppError::Internal("walrus upload failed (500): Enoki API error (503)".into()),
+            AppError::Internal("walrus upload failed (500): Enoki API error (429)".into()),
+            AppError::Internal(
+                "walrus upload failed (500): Enoki API error (400): {\"errors\":[{\"code\":\"dry_run_failed\",\"message\":\"Dry run failed: MoveAbort(MoveLocation { module: 0x2::balance, function_name: Some(\\\"split\\\") }, 2)\"}]}"
+                    .into(),
+            ),
+            AppError::Internal("walrus upload failed (503): tip-config request failed".into()),
+            AppError::Internal("walrus upload failed (502): bad gateway".into()),
+            AppError::Internal("walrus upload failed (504): gateway timeout".into()),
+            AppError::Internal("walrus upload failed (429): too many requests".into()),
+            AppError::Internal("walrus upload failed (500): fetch failed".into()),
+            AppError::Internal("walrus upload failed (500): ECONNRESET".into()),
+            AppError::Internal("walrus upload failed (500): ETIMEDOUT".into()),
+            AppError::Internal("walrus upload failed (500): gRPC UNAVAILABLE".into()),
+            AppError::Internal("walrus upload failed (500): DEADLINE_EXCEEDED".into()),
+            AppError::Internal(
+                "walrus upload failed (500): MoveAbort in 1st command, 'EWrongVersion': 1, in '0xc1b6::system::inner_mut'"
+                    .into(),
+            ),
+            AppError::Internal(
+                "walrus upload failed (500): object is locked at version 9".into(),
+            ),
             AppError::Internal("Failed to insert vector: connection closed".into()),
         ] {
             assert!(
@@ -4538,10 +4586,22 @@ mod tests {
         }
         for err in [
             AppError::Internal(
+                "walrus upload failed (400): Invalid encrypted data for v1-new persistence fence"
+                    .into(),
+            ),
+            AppError::Internal(
                 "walrus upload failed: Invalid encrypted data for v1-new persistence fence".into(),
             ),
             AppError::Internal("Blob uploaded but metadata/transfer to owner failed".into()),
             AppError::Internal("walrus upload failed: MoveAbort(account_quarantined)".into()),
+            AppError::Internal(
+                "walrus upload failed (500): Enoki API error (400): {\"errors\":[{\"code\":\"dry_run_failed\",\"message\":\"Dry run failed: MoveAbort(MoveLocation { module: account, function_name: Some(\\\"seal_encrypt_fence\\\") }, 1)\"}]}"
+                    .into(),
+            ),
+            AppError::Internal(
+                "walrus upload failed (500): Enoki API error (400): {\"errors\":[{\"code\":\"invalid_transaction\",\"message\":\"CommandArgumentError\"}]}"
+                    .into(),
+            ),
             AppError::Internal("Failed to insert vector: index row requires 9000 bytes".into()),
             AppError::Internal("some unrecognized sidecar error".into()),
             AppError::BadRequest("encrypted_data is not valid base64".into()),
@@ -4579,9 +4639,24 @@ mod tests {
             .unwrap()
             .is_none());
 
-        // Releasing the aborted claim clears the lease so an immediate retry
-        // reclaims the pending row right away.
+        // Releasing the aborted claim expires the lease so an immediate retry
+        // reclaims right away AND keeps prepare_claimed_at IS NOT NULL so
+        // unretried rows remain visible to fail_stale_remember_jobs.
         super::release_aborted_preparation_claims(&pool, &[(job_id.clone(), first_token)]).await;
+        let (claimed_at_present, claim_token): (bool, Option<String>) = sqlx::query_as(
+            "SELECT prepare_claimed_at IS NOT NULL, prepare_claim_token
+             FROM remember_jobs WHERE id = $1",
+        )
+        .bind(&job_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            claimed_at_present,
+            "aborted claim must keep prepare_claimed_at IS NOT NULL for stale sweeper"
+        );
+        assert_eq!(claim_token, None);
+
         let reclaimed = claim_remember_preparation(&pool, &job_id).await.unwrap();
         assert!(
             reclaimed.is_some(),

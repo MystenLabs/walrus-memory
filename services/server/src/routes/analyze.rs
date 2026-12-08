@@ -147,6 +147,171 @@ fn should_skip_pre_extract_embed(text_len: usize) -> bool {
 /// `(plaintext, importance, embedding, ciphertext)`.
 type PreparedFact = (String, f32, Vec<f32>, Vec<u8>);
 
+struct AnalyzeFactToEnqueue {
+    idx: usize,
+    upload_job_id: String,
+    fact_text: String,
+    importance: f32,
+    vector: Vec<f32>,
+    encrypted: Vec<u8>,
+}
+
+/// Tracks `/api/analyze` rate-limit charges across preparation, DB collapse/reuse,
+/// and `WalletJob` enqueue so:
+/// 1. Read-only collapses (`Collapse`, rewrite-race loss, `reset.rows_affected() == 0`)
+///    never withhold `base_charge` or per-fact slices if a later fact errors
+///    before returning 202.
+/// 2. `base_charge` (weight 5) is partitioned proportionally across newly-enqueued
+///    `WalletJob`s (matching `/api/remember/bulk`) and paired with each fact's
+///    1-unit `additional_charge` slice so an all-failed async batch refunds its
+///    full budget instead of burning 5 units on every failed retry.
+/// 3. Partial mid-enqueue failures refund only un-enqueued slices with zero
+///    overlap against already-enqueued `WalletJob`s.
+struct AnalyzeChargeTracker {
+    base_charge: Option<rate_limit::DelegateKeyRateLimitCharge>,
+    additional_charge: Option<rate_limit::DelegateKeyRateLimitCharge>,
+    total_facts: usize,
+    mutated_indices: std::collections::HashSet<usize>,
+    enqueued_extra_indices: std::collections::HashSet<usize>,
+    base_slices_for_enqueue: Vec<Option<rate_limit::DelegateKeyRateLimitCharge>>,
+    enqueued_count: usize,
+}
+
+impl AnalyzeChargeTracker {
+    fn new(base_charge: Option<rate_limit::DelegateKeyRateLimitCharge>) -> Self {
+        Self {
+            base_charge,
+            additional_charge: None,
+            total_facts: 0,
+            mutated_indices: std::collections::HashSet::new(),
+            enqueued_extra_indices: std::collections::HashSet::new(),
+            base_slices_for_enqueue: Vec::new(),
+            enqueued_count: 0,
+        }
+    }
+
+    fn set_additional_charge(
+        &mut self,
+        additional_charge: Option<rate_limit::DelegateKeyRateLimitCharge>,
+        total_facts: usize,
+    ) {
+        self.additional_charge = additional_charge;
+        self.total_facts = total_facts;
+    }
+
+    fn record_importance_mutation(&mut self, idx: usize) {
+        self.mutated_indices.insert(idx);
+    }
+
+    fn prepare_enqueue_slices(&mut self, enqueue_count: usize) {
+        self.base_slices_for_enqueue = match &self.base_charge {
+            Some(base) if enqueue_count > 0 => {
+                base.split_for_bulk(self.total_facts.max(enqueue_count), enqueue_count)
+            }
+            _ => vec![None; enqueue_count],
+        };
+    }
+
+    fn charge_for_enqueue(
+        &self,
+        enqueue_pos: usize,
+        fact_idx: usize,
+    ) -> Option<rate_limit::DelegateKeyRateLimitCharge> {
+        let extra_slice = self
+            .additional_charge
+            .as_ref()
+            .and_then(|c| c.slice(fact_idx as i64, 1));
+        let base_slice = self
+            .base_slices_for_enqueue
+            .get(enqueue_pos)
+            .cloned()
+            .flatten();
+        rate_limit::DelegateKeyRateLimitCharge::combine(extra_slice, base_slice)
+    }
+
+    fn mark_enqueued(&mut self, fact_idx: usize) {
+        self.enqueued_extra_indices.insert(fact_idx);
+        self.enqueued_count += 1;
+    }
+
+    fn charges_to_refund_on_error(&self) -> Vec<rate_limit::DelegateKeyRateLimitCharge> {
+        let mut out = Vec::new();
+        if self.enqueued_count == 0 && self.mutated_indices.is_empty() {
+            if let Some(ref base) = self.base_charge {
+                out.push(base.clone());
+            }
+            if let Some(ref extra) = self.additional_charge {
+                out.push(extra.clone());
+            }
+            return out;
+        }
+        if self.enqueued_count > 0 {
+            for slice in self
+                .base_slices_for_enqueue
+                .iter()
+                .skip(self.enqueued_count)
+                .flatten()
+            {
+                out.push(slice.clone());
+            }
+        }
+        if let Some(ref extra) = self.additional_charge {
+            for idx in 0..self.total_facts {
+                if !self.enqueued_extra_indices.contains(&idx)
+                    && !self.mutated_indices.contains(&idx)
+                {
+                    if let Some(slice) = extra.slice(idx as i64, 1) {
+                        out.push(slice);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+async fn fail_and_release_unqueued_analyze_jobs(
+    state: &AppState,
+    unqueued_jobs: &[AnalyzeFactToEnqueue],
+    extra_job_id: Option<&str>,
+    remaining_reservation_ids: &[String],
+    err_msg: &str,
+) {
+    let mut job_ids_to_fail: Vec<String> = unqueued_jobs
+        .iter()
+        .map(|item| item.upload_job_id.clone())
+        .collect();
+    if let Some(extra_id) = extra_job_id {
+        job_ids_to_fail.push(extra_id.to_string());
+    }
+    for jid in &job_ids_to_fail {
+        let _ = sqlx::query(
+            "UPDATE remember_jobs
+             SET status = 'failed',
+                 error_msg = $2,
+                 updated_at = NOW()
+             WHERE id = $1
+               AND status = 'pending'
+               AND blob_id IS NULL
+               AND COALESCE(error_msg, '') <> $3
+               AND NOT EXISTS (
+                   SELECT 1 FROM memory_tombstones WHERE memory_id = remember_jobs.id::text
+               )",
+        )
+        .bind(jid)
+        .bind(err_msg)
+        .bind(crate::storage::db::FORGOTTEN_IN_FLIGHT_JOB_ERROR)
+        .execute(state.db.pool())
+        .await;
+    }
+    if !job_ids_to_fail.is_empty() {
+        rate_limit::release_storage_quota(state, &job_ids_to_fail).await;
+    }
+    if !remaining_reservation_ids.is_empty() {
+        rate_limit::release_storage_quota(state, remaining_reservation_ids).await;
+    }
+}
+
 /// POST /api/analyze
 ///
 /// AI fact extraction flow:
@@ -159,9 +324,7 @@ pub async fn analyze(
     charge: Option<Extension<rate_limit::DelegateKeyRateLimitCharge>>,
     Json(body): Json<AnalyzeRequest>,
 ) -> Result<(StatusCode, Json<AnalyzeAcceptedResponse>), AppError> {
-    let mut base_charge = charge.map(|Extension(c)| c);
-    let mut additional_charge: Option<rate_limit::DelegateKeyRateLimitCharge> = None;
-    let mut next_unenqueued_idx: usize = 0;
+    let mut charge_tracker = AnalyzeChargeTracker::new(charge.map(|Extension(c)| c));
 
     let result: Result<(StatusCode, Json<AnalyzeAcceptedResponse>), AppError> = async {
         reject_if_writes_paused(state.config.writes_paused)?;
@@ -460,13 +623,14 @@ pub async fn analyze(
         ));
     }
 
-    additional_charge = rate_limit::charge_explicit_weight(
+    let additional_charge = rate_limit::charge_explicit_weight(
         &state,
         &auth,
         reserved_additional_weight,
         "/api/analyze",
     )
     .await?;
+    charge_tracker.set_additional_charge(additional_charge, facts.len());
 
     // ── Benchmark-mode bypass: synchronous ingestion ──────────────────────
     //
@@ -650,10 +814,15 @@ pub async fn analyze(
     // without that they would sit against the owner's quota until the TTL.
     let all_ids: Vec<String> = pending.iter().map(|(id, _)| id.clone()).collect();
 
-    // Step 3: For each prepared fact — insert remember_jobs row + enqueue WalletJob.
-    // Round-robin across wallet pool so facts upload in parallel.
+    // Step 3 (Phase 1): Resolve idempotency / remember_jobs rows for every
+    // prepared fact BEFORE enqueuing any WalletJob. This ensures:
+    //   - We know the exact newly-enqueued count K out of N before splitting
+    //     base_charge proportionally across newly-enqueued WalletJobs.
+    //   - Any mid-loop DB/conflict error aborts before any WalletJob runs and
+    //     cleanly releases/fails Phase-1 pending rows and refunds un-mutated budget.
     let mut job_ids: Vec<String> = Vec::with_capacity(pending.len());
     let mut accepted_facts: Vec<AnalyzeAcceptedFact> = Vec::with_capacity(pending.len());
+    let mut to_enqueue: Vec<AnalyzeFactToEnqueue> = Vec::with_capacity(pending.len());
     for (idx, (job_id, (fact_text, importance, vector, encrypted))) in
         pending.into_iter().enumerate()
     {
@@ -672,17 +841,30 @@ pub async fn analyze(
         {
             Ok(result) => result,
             Err(e) if super::remember::is_idempotency_key_unique_violation(&e) => {
-                rate_limit::release_storage_quota(&state, &all_ids[idx..]).await;
-                return Err(AppError::Conflict(
+                let err = AppError::Conflict(
                     super::remember::IDEMPOTENCY_KEY_CONFLICT_MESSAGE.into(),
-                ));
+                );
+                fail_and_release_unqueued_analyze_jobs(
+                    &state,
+                    &to_enqueue,
+                    None,
+                    &all_ids[idx..],
+                    &err.to_string(),
+                )
+                .await;
+                return Err(err);
             }
             Err(e) => {
-                rate_limit::release_storage_quota(&state, &all_ids[idx..]).await;
-                return Err(AppError::Internal(format!(
-                    "Failed to create analyze job row: {}",
-                    e
-                )));
+                let err = AppError::Internal(format!("Failed to create analyze job row: {}", e));
+                fail_and_release_unqueued_analyze_jobs(
+                    &state,
+                    &to_enqueue,
+                    None,
+                    &all_ids[idx..],
+                    &err.to_string(),
+                )
+                .await;
+                return Err(err);
             }
         };
         let mut upload_job_id = job_id.clone();
@@ -698,28 +880,42 @@ pub async fn analyze(
             .await;
             match existing {
                 Err(e) => {
-                    rate_limit::release_storage_quota(&state, &all_ids[idx + 1..]).await;
-                    return Err(AppError::Internal(format!(
-                        "Failed to look up analyze job: {}",
-                        e
-                    )));
+                    let err = AppError::Internal(format!("Failed to look up analyze job: {}", e));
+                    fail_and_release_unqueued_analyze_jobs(
+                        &state,
+                        &to_enqueue,
+                        None,
+                        &all_ids[idx + 1..],
+                        &err.to_string(),
+                    )
+                    .await;
+                    return Err(err);
                 }
                 Ok(None) => {
-                    rate_limit::release_storage_quota(&state, &all_ids[idx + 1..]).await;
-                    if super::remember::has_remember_job_for_owner_key(
+                    let err = match super::remember::has_remember_job_for_owner_key(
                         state.db.pool(),
                         owner,
                         &idem_key,
                     )
-                    .await?
+                    .await
                     {
-                        return Err(AppError::Conflict(
+                        Ok(true) => AppError::Conflict(
                             super::remember::IDEMPOTENCY_KEY_CONFLICT_MESSAGE.into(),
-                        ));
-                    }
-                    return Err(AppError::Internal(
-                        "Failed to create analyze job row: insert affected no rows".into(),
-                    ));
+                        ),
+                        Ok(false) => AppError::Internal(
+                            "Failed to create analyze job row: insert affected no rows".into(),
+                        ),
+                        Err(e) => e,
+                    };
+                    fail_and_release_unqueued_analyze_jobs(
+                        &state,
+                        &to_enqueue,
+                        None,
+                        &all_ids[idx + 1..],
+                        &err.to_string(),
+                    )
+                    .await;
+                    return Err(err);
                 }
                 Ok(Some((existing_id, status, blob_id))) => {
                     let live_importance = match sqlx::query_scalar::<_, f32>(
@@ -734,11 +930,19 @@ pub async fn analyze(
                     {
                         Ok(value) => value,
                         Err(e) => {
-                            rate_limit::release_storage_quota(&state, &all_ids[idx + 1..]).await;
-                            return Err(AppError::Internal(format!(
+                            let err = AppError::Internal(format!(
                                 "Failed to look up analyze memory: {}",
                                 e
-                            )));
+                            ));
+                            fail_and_release_unqueued_analyze_jobs(
+                                &state,
+                                &to_enqueue,
+                                None,
+                                &all_ids[idx + 1..],
+                                &err.to_string(),
+                            )
+                            .await;
+                            return Err(err);
                         }
                     };
                     let reuse = classify_analyze_job_reuse(
@@ -749,8 +953,8 @@ pub async fn analyze(
                     );
                     let rewrite = match reuse {
                         AnalyzeJobReuse::Collapse => {
-                            next_unenqueued_idx = idx + 1;
-                            base_charge = None;
+                            // Read-only collapse: do NOT withhold base_charge or
+                            // slice `idx` if a later fact fails before 202.
                             accepted_facts.push(AnalyzeAcceptedFact {
                                 text: fact_text,
                                 id: existing_id.clone(),
@@ -771,8 +975,7 @@ pub async fn analyze(
                                 .await
                             {
                                 Ok(true) => {
-                                    next_unenqueued_idx = idx + 1;
-                                    base_charge = None;
+                                    charge_tracker.record_importance_mutation(idx);
                                     accepted_facts.push(AnalyzeAcceptedFact {
                                         text: fact_text,
                                         id: existing_id.clone(),
@@ -783,8 +986,14 @@ pub async fn analyze(
                                 }
                                 Ok(false) => true,
                                 Err(e) => {
-                                    rate_limit::release_storage_quota(&state, &all_ids[idx + 1..])
-                                        .await;
+                                    fail_and_release_unqueued_analyze_jobs(
+                                        &state,
+                                        &to_enqueue,
+                                        None,
+                                        &all_ids[idx + 1..],
+                                        &e.to_string(),
+                                    )
+                                    .await;
                                     return Err(e);
                                 }
                             }
@@ -803,11 +1012,19 @@ pub async fn analyze(
                         .execute(state.db.pool())
                         .await
                         {
-                            rate_limit::release_storage_quota(&state, &all_ids[idx + 1..]).await;
-                            return Err(AppError::Internal(format!(
+                            let err = AppError::Internal(format!(
                                 "Failed to release analyze idempotency key: {}",
                                 e
-                            )));
+                            ));
+                            fail_and_release_unqueued_analyze_jobs(
+                                &state,
+                                &to_enqueue,
+                                None,
+                                &all_ids[idx + 1..],
+                                &err.to_string(),
+                            )
+                            .await;
+                            return Err(err);
                         }
                         let rewritten = match sqlx::query(
                             "INSERT INTO remember_jobs (id, owner, namespace, status, idempotency_key, request_fingerprint)
@@ -823,19 +1040,33 @@ pub async fn analyze(
                         {
                             Ok(result) => result,
                             Err(e) if super::remember::is_idempotency_key_unique_violation(&e) => {
-                                rate_limit::release_storage_quota(&state, &all_ids[idx + 1..])
-                                    .await;
-                                return Err(AppError::Conflict(
+                                let err = AppError::Conflict(
                                     super::remember::IDEMPOTENCY_KEY_CONFLICT_MESSAGE.into(),
-                                ));
+                                );
+                                fail_and_release_unqueued_analyze_jobs(
+                                    &state,
+                                    &to_enqueue,
+                                    None,
+                                    &all_ids[idx + 1..],
+                                    &err.to_string(),
+                                )
+                                .await;
+                                return Err(err);
                             }
                             Err(e) => {
-                                rate_limit::release_storage_quota(&state, &all_ids[idx + 1..])
-                                    .await;
-                                return Err(AppError::Internal(format!(
+                                let err = AppError::Internal(format!(
                                     "Failed to recreate analyze job row: {}",
                                     e
-                                )));
+                                ));
+                                fail_and_release_unqueued_analyze_jobs(
+                                    &state,
+                                    &to_enqueue,
+                                    None,
+                                    &all_ids[idx + 1..],
+                                    &err.to_string(),
+                                )
+                                .await;
+                                return Err(err);
                             }
                         };
                         if rewritten.rows_affected() == 0 {
@@ -850,8 +1081,7 @@ pub async fn analyze(
                             .await;
                             match winner {
                                 Ok(Some(winner_id)) => {
-                                    next_unenqueued_idx = idx + 1;
-                                    base_charge = None;
+                                    // Read-only collapse onto race winner.
                                     accepted_facts.push(AnalyzeAcceptedFact {
                                         text: fact_text,
                                         id: winner_id.clone(),
@@ -861,20 +1091,34 @@ pub async fn analyze(
                                     continue;
                                 }
                                 Ok(None) => {
-                                    rate_limit::release_storage_quota(&state, &all_ids[idx + 1..])
-                                        .await;
-                                    return Err(AppError::Internal(
+                                    let err = AppError::Internal(
                                         "Failed to recreate analyze job row: insert affected no rows"
                                             .into(),
-                                    ));
+                                    );
+                                    fail_and_release_unqueued_analyze_jobs(
+                                        &state,
+                                        &to_enqueue,
+                                        None,
+                                        &all_ids[idx + 1..],
+                                        &err.to_string(),
+                                    )
+                                    .await;
+                                    return Err(err);
                                 }
                                 Err(e) => {
-                                    rate_limit::release_storage_quota(&state, &all_ids[idx + 1..])
-                                        .await;
-                                    return Err(AppError::Internal(format!(
+                                    let err = AppError::Internal(format!(
                                         "Failed to look up analyze job: {}",
                                         e
-                                    )));
+                                    ));
+                                    fail_and_release_unqueued_analyze_jobs(
+                                        &state,
+                                        &to_enqueue,
+                                        None,
+                                        &all_ids[idx + 1..],
+                                        &err.to_string(),
+                                    )
+                                    .await;
+                                    return Err(err);
                                 }
                             }
                         }
@@ -888,7 +1132,14 @@ pub async fn analyze(
                         )
                         .await
                         {
-                            rate_limit::release_storage_quota(&state, &all_ids[idx + 1..]).await;
+                            fail_and_release_unqueued_analyze_jobs(
+                                &state,
+                                &to_enqueue,
+                                Some(&job_id),
+                                &all_ids[idx + 1..],
+                                &e.to_string(),
+                            )
+                            .await;
                             return Err(e);
                         }
                     } else {
@@ -900,20 +1151,26 @@ pub async fn analyze(
                         {
                             Ok(result) => result,
                             Err(e) => {
-                                rate_limit::release_storage_quota(&state, &all_ids[idx + 1..])
-                                    .await;
-                                return Err(AppError::Internal(format!(
+                                let err = AppError::Internal(format!(
                                     "Failed to reset analyze job: {}",
                                     e
-                                )));
+                                ));
+                                fail_and_release_unqueued_analyze_jobs(
+                                    &state,
+                                    &to_enqueue,
+                                    None,
+                                    &all_ids[idx + 1..],
+                                    &err.to_string(),
+                                )
+                                .await;
+                                return Err(err);
                             }
                         };
                         // A resume past encode, or a row that is no longer an
                         // unpaid failure, must not be overwritten with new
                         // ciphertext.
                         if reset.rows_affected() == 0 {
-                            next_unenqueued_idx = idx + 1;
-                            base_charge = None;
+                            // Read-only collapse onto existing row.
                             accepted_facts.push(AnalyzeAcceptedFact {
                                 text: fact_text,
                                 id: existing_id.clone(),
@@ -932,7 +1189,14 @@ pub async fn analyze(
                         )
                         .await
                         {
-                            rate_limit::release_storage_quota(&state, &all_ids[idx + 1..]).await;
+                            fail_and_release_unqueued_analyze_jobs(
+                                &state,
+                                &to_enqueue,
+                                Some(&existing_id),
+                                &all_ids[idx + 1..],
+                                &e.to_string(),
+                            )
+                            .await;
                             return Err(e);
                         }
                         upload_job_id = existing_id;
@@ -941,77 +1205,91 @@ pub async fn analyze(
             }
         }
 
-        // Pick next wallet slot (round-robin) and enqueue UploadAndTransfer
-        let Some(wallet_index) = state.key_pool.least_loaded_index() else {
-            rate_limit::release_storage_quota(&state, &all_ids[idx..]).await;
-            return Err(AppError::Internal("No Sui keys configured".into()));
-        };
-        let encrypted_b64 = base64::engine::general_purpose::STANDARD.encode(&encrypted);
-        let fact_rate_limit_charge = additional_charge
-            .as_ref()
-            .and_then(|c| c.slice(idx as i64, 1));
-
-        if let Err(e) = enqueue_wallet_job(
-            &state,
-            wallet_index,
-            WalletOperation::UploadAndTransfer {
-                encrypted_b64,
-                vector,
-                importance,
-                owner: owner.clone(),
-                namespace: namespace.clone(),
-                package_id: state.config.package_id.clone(),
-                account_id: account_id.clone(),
-                agent_public_key: Some(auth_pubkey_base.clone()),
-                remember_job_id: Some(upload_job_id.clone()),
-                prepare_claim_token: None,
-                epochs: state.config.walrus_storage_epochs,
-                rate_limit_charge: fact_rate_limit_charge,
-            },
-        )
-        .await
-        {
-            let _ = sqlx::query(
-                "UPDATE remember_jobs
-                 SET status = 'failed',
-                     error_msg = $2,
-                     updated_at = NOW()
-                 WHERE id = $1
-                   AND blob_id IS NULL
-                   AND COALESCE(error_msg, '') <> $3
-                   AND NOT EXISTS (
-                       SELECT 1 FROM memory_tombstones WHERE memory_id = remember_jobs.id::text
-                   )",
-            )
-            .bind(&upload_job_id)
-            .bind(e.to_string())
-            .bind(crate::storage::db::FORGOTTEN_IN_FLIGHT_JOB_ERROR)
-            .execute(state.db.pool())
-            .await;
-            rate_limit::release_storage_quota(&state, std::slice::from_ref(&upload_job_id)).await;
-            rate_limit::release_storage_quota(&state, &all_ids[idx + 1..]).await;
-            return Err(AppError::Internal(format!(
-                "Failed to enqueue analyze job: {}",
-                e
-            )));
-        }
-
-        // Queued: jobs.rs owns this reservation and per-fact rate-limit slice from here on.
-        next_unenqueued_idx = idx + 1;
-        base_charge = None;
-
-        tracing::info!(
-            job_id = %upload_job_id,
-            wallet_index,
-            fact_len = fact_text.len(),
-            "analyze fact enqueued"
-        );
         accepted_facts.push(AnalyzeAcceptedFact {
-            text: fact_text,
+            text: fact_text.clone(),
             id: upload_job_id.clone(),
             job_id: upload_job_id.clone(),
         });
-        job_ids.push(upload_job_id);
+        job_ids.push(upload_job_id.clone());
+        to_enqueue.push(AnalyzeFactToEnqueue {
+            idx,
+            upload_job_id,
+            fact_text,
+            importance,
+            vector,
+            encrypted,
+        });
+    }
+
+    // Step 3 (Phase 2): Partition base_charge across the K newly-enqueued facts
+    // and enqueue their WalletJobs.
+    if !to_enqueue.is_empty() {
+        if state.key_pool.least_loaded_index().is_none() {
+            let err = AppError::Internal("No Sui keys configured".into());
+            fail_and_release_unqueued_analyze_jobs(&state, &to_enqueue, None, &[], &err.to_string())
+                .await;
+            return Err(err);
+        }
+        charge_tracker.prepare_enqueue_slices(to_enqueue.len());
+
+        for (enqueue_pos, item) in to_enqueue.iter().enumerate() {
+            let Some(wallet_index) = state.key_pool.least_loaded_index() else {
+                let err = AppError::Internal("No Sui keys configured".into());
+                fail_and_release_unqueued_analyze_jobs(
+                    &state,
+                    &to_enqueue[enqueue_pos..],
+                    None,
+                    &[],
+                    &err.to_string(),
+                )
+                .await;
+                return Err(err);
+            };
+            let encrypted_b64 = base64::engine::general_purpose::STANDARD.encode(&item.encrypted);
+            let fact_rate_limit_charge = charge_tracker.charge_for_enqueue(enqueue_pos, item.idx);
+
+            if let Err(e) = enqueue_wallet_job(
+                &state,
+                wallet_index,
+                WalletOperation::UploadAndTransfer {
+                    encrypted_b64,
+                    vector: item.vector.clone(),
+                    importance: item.importance,
+                    owner: owner.clone(),
+                    namespace: namespace.clone(),
+                    package_id: state.config.package_id.clone(),
+                    account_id: account_id.clone(),
+                    agent_public_key: Some(auth_pubkey_base.clone()),
+                    remember_job_id: Some(item.upload_job_id.clone()),
+                    prepare_claim_token: None,
+                    epochs: state.config.walrus_storage_epochs,
+                    rate_limit_charge: fact_rate_limit_charge,
+                },
+            )
+            .await
+            {
+                let err = AppError::Internal(format!("Failed to enqueue analyze job: {}", e));
+                fail_and_release_unqueued_analyze_jobs(
+                    &state,
+                    &to_enqueue[enqueue_pos..],
+                    None,
+                    &[],
+                    &e.to_string(),
+                )
+                .await;
+                return Err(err);
+            }
+
+            // Queued: jobs.rs owns this reservation and paired rate-limit slice from here on.
+            charge_tracker.mark_enqueued(item.idx);
+
+            tracing::info!(
+                job_id = %item.upload_job_id,
+                wallet_index,
+                fact_len = item.fact_text.len(),
+                "analyze fact enqueued"
+            );
+        }
     }
 
     let fact_count = job_ids.len();
@@ -1037,14 +1315,8 @@ pub async fn analyze(
 
     if let Err(ref err) = result {
         if super::remember::is_refundable_preparation_error(err) {
-            if let Some(ref charge) = base_charge {
-                rate_limit::refund_delegate_key_rate_limit(&state, charge).await;
-            }
-            if let Some(ref extra) = additional_charge {
-                let remaining = extra.weight.saturating_sub(next_unenqueued_idx as i64);
-                if let Some(unqueued_slice) = extra.slice(next_unenqueued_idx as i64, remaining) {
-                    rate_limit::refund_delegate_key_rate_limit(&state, &unqueued_slice).await;
-                }
+            for to_refund in charge_tracker.charges_to_refund_on_error() {
+                rate_limit::refund_delegate_key_rate_limit(&state, &to_refund).await;
             }
         }
     }
@@ -1218,5 +1490,117 @@ mod tests {
         // Additional weight is exactly fact_count
         assert_eq!(analyze_additional_weight(0), 0);
         assert_eq!(analyze_additional_weight(20), 20);
+    }
+
+    fn make_charge(req_id: &str, weight: i64) -> crate::rate_limit::DelegateKeyRateLimitCharge {
+        crate::rate_limit::DelegateKeyRateLimitCharge {
+            request_id: req_id.into(),
+            public_key: "pk-analyze".into(),
+            owner: "0xowner".into(),
+            weight,
+            member_offset: 0,
+            charged_in_fallback: false,
+            extra_charge: None,
+        }
+    }
+
+    #[test]
+    fn analyze_charge_tracker_refunds_full_budget_after_readonly_collapse_and_midloop_error() {
+        // Fact 0 collapses read-only; Fact 1 errors before any WalletJob is enqueued.
+        // Caller receives HTTP 500 with no job_ids -> full base_charge (5) +
+        // full additional_charge (2, including slice 0) must remain refundable.
+        let mut tracker = super::AnalyzeChargeTracker::new(Some(make_charge("req-base", 5)));
+        tracker.set_additional_charge(Some(make_charge("req-extra", 2)), 2);
+
+        let refunds = tracker.charges_to_refund_on_error();
+        assert_eq!(refunds.len(), 2);
+        assert_eq!(
+            (
+                refunds[0].request_id.as_str(),
+                refunds[0].member_offset,
+                refunds[0].weight
+            ),
+            ("req-base", 0, 5)
+        );
+        assert_eq!(
+            (
+                refunds[1].request_id.as_str(),
+                refunds[1].member_offset,
+                refunds[1].weight
+            ),
+            ("req-extra", 0, 2)
+        );
+    }
+
+    #[test]
+    fn analyze_charge_tracker_withholds_mutated_fact_and_base_on_importance_update() {
+        // Fact 0 mutated importance; Fact 1 errors before enqueue -> withhold
+        // base_charge and slice 0, refund only untouched slice 1.
+        let mut tracker = super::AnalyzeChargeTracker::new(Some(make_charge("req-base", 5)));
+        tracker.set_additional_charge(Some(make_charge("req-extra", 2)), 2);
+        tracker.record_importance_mutation(0);
+
+        let refunds = tracker.charges_to_refund_on_error();
+        assert_eq!(refunds.len(), 1);
+        assert_eq!(
+            (
+                refunds[0].request_id.as_str(),
+                refunds[0].member_offset,
+                refunds[0].weight
+            ),
+            ("req-extra", 1, 1)
+        );
+    }
+
+    #[test]
+    fn analyze_charge_tracker_carries_base_charge_into_enqueued_jobs_and_splits_disjointly() {
+        // 1-fact batch: single WalletJob carries extra(1) + base(5) = 6 units total.
+        let mut single = super::AnalyzeChargeTracker::new(Some(make_charge("req-base", 5)));
+        single.set_additional_charge(Some(make_charge("req-extra", 1)), 1);
+        single.prepare_enqueue_slices(1);
+        let c0 = single.charge_for_enqueue(0, 0).expect("combined charge");
+        assert_eq!(
+            (c0.request_id.as_str(), c0.member_offset, c0.weight),
+            ("req-extra", 0, 1)
+        );
+        let base0 = c0.extra_charge.as_deref().expect("base slice attached");
+        assert_eq!(
+            (base0.request_id.as_str(), base0.member_offset, base0.weight),
+            ("req-base", 0, 5)
+        );
+
+        // 3-fact batch with fact 0 collapsed read-only, facts 1 & 2 queued:
+        // base_charge(5) scales proportionally to floor(5 * 2 / 3) = 3 -> [2, 1].
+        let mut partial = super::AnalyzeChargeTracker::new(Some(make_charge("req-base", 5)));
+        partial.set_additional_charge(Some(make_charge("req-extra", 3)), 3);
+        partial.prepare_enqueue_slices(2);
+
+        let job0 = partial.charge_for_enqueue(0, 1).expect("fact 1 charge");
+        assert_eq!(
+            (job0.request_id.as_str(), job0.member_offset, job0.weight),
+            ("req-extra", 1, 1)
+        );
+        let job0_base = job0.extra_charge.as_deref().expect("fact 1 base slice");
+        assert_eq!(
+            (
+                job0_base.request_id.as_str(),
+                job0_base.member_offset,
+                job0_base.weight
+            ),
+            ("req-base", 0, 2)
+        );
+
+        // Simulate fact 1 enqueued, then fact 2 fails enqueue -> refund un-enqueued
+        // base slice [2..3) + un-enqueued extra slices 0 and 2 (zero overlap with fact 1).
+        partial.mark_enqueued(1);
+        let refunds = partial.charges_to_refund_on_error();
+        let summary: Vec<(&str, i64, i64)> = refunds
+            .iter()
+            .map(|c| (c.request_id.as_str(), c.member_offset, c.weight))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![("req-base", 2, 1), ("req-extra", 0, 1), ("req-extra", 2, 1)]
+        );
     }
 }
