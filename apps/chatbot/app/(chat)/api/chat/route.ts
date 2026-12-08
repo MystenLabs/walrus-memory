@@ -243,8 +243,10 @@ export async function POST(request: Request) {
         if (titlePromise) {
           try {
             const title = await titlePromise;
-            dataStream.write({ type: "data-chat-title", data: title });
-            updateChatTitleById({ chatId: id, title });
+            if (title) {
+              dataStream.write({ type: "data-chat-title", data: title });
+              updateChatTitleById({ chatId: id, title });
+            }
           } catch (error) {
             // Title generation is a non-fatal side effect of the response
             // already being streamed below it (dataStream.merge above).
