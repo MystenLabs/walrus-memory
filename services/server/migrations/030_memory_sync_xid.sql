@@ -29,7 +29,7 @@ BEGIN
           AND NOT attisdropped
     ) THEN
         ALTER TABLE vector_entries
-            ADD COLUMN updated_xid xid8 NOT NULL DEFAULT '3'::xid8;
+            ADD COLUMN IF NOT EXISTS updated_xid xid8 NOT NULL DEFAULT '3'::xid8;
         ALTER TABLE vector_entries
             ALTER COLUMN updated_xid SET DEFAULT pg_current_xact_id();
     END IF;
@@ -42,7 +42,7 @@ BEGIN
           AND NOT attisdropped
     ) THEN
         ALTER TABLE memory_tombstones
-            ADD COLUMN deleted_xid xid8 NOT NULL DEFAULT '3'::xid8;
+            ADD COLUMN IF NOT EXISTS deleted_xid xid8 NOT NULL DEFAULT '3'::xid8;
         ALTER TABLE memory_tombstones
             ALTER COLUMN deleted_xid SET DEFAULT pg_current_xact_id();
     END IF;

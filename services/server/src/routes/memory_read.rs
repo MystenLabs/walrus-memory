@@ -427,6 +427,16 @@ pub(crate) async fn query_owner_namespaces(
         ) w ON l.namespace = w.namespace
     ";
 
+    // `snap` CTE parses `$3::pg_snapshot` and computes `pg_snapshot_xmin` once
+    // per query (even after prepared statements switch to a generic plan),
+    // preventing repeated per-row snapshot parsing on large owner rollups.
+    const NS_LATE_COMMIT_CTE: &str = "
+        WITH snap AS MATERIALIZED (
+            SELECT s, pg_snapshot_xmin(s) AS xmin
+            FROM (SELECT $3::pg_snapshot AS s) t
+        )
+    ";
+
     const NS_LATE_COMMIT_SQL_TAIL: &str = "
         SELECT COALESCE(l.namespace, w.namespace) AS namespace,
                COALESCE(l.memory_count, 0) AS memory_count,
@@ -434,36 +444,38 @@ pub(crate) async fn query_owner_namespaces(
                GREATEST(l.last_updated_at, w.last_mutated_at) AS last_updated_at,
                (COALESCE(l.has_late_commit, FALSE) OR COALESCE(w.has_late_commit, FALSE)) AS has_late_commit
         FROM (
-            SELECT namespace,
+            SELECT v.namespace,
                    COUNT(*)::BIGINT AS memory_count,
-                   COALESCE(SUM(blob_size_bytes), 0)::BIGINT AS storage_used,
-                   MAX(updated_at) AS last_updated_at,
+                   COALESCE(SUM(v.blob_size_bytes), 0)::BIGINT AS storage_used,
+                   MAX(v.updated_at) AS last_updated_at,
                    BOOL_OR(
                        $2
                        OR (
-                           $3::pg_snapshot IS NOT NULL
-                           AND updated_xid >= pg_snapshot_xmin($3::pg_snapshot)
-                           AND NOT pg_visible_in_snapshot(updated_xid, $3::pg_snapshot)
+                           snap.s IS NOT NULL
+                           AND v.updated_xid >= snap.xmin
+                           AND NOT pg_visible_in_snapshot(v.updated_xid, snap.s)
                        )
                    ) AS has_late_commit
-            FROM vector_entries
-            WHERE owner = $1
-            GROUP BY namespace
+            FROM vector_entries v
+            CROSS JOIN snap
+            WHERE v.owner = $1
+            GROUP BY v.namespace
         ) l
         FULL OUTER JOIN (
-            SELECT namespace,
-                   MAX(deleted_at) AS last_mutated_at,
+            SELECT t.namespace,
+                   MAX(t.deleted_at) AS last_mutated_at,
                    BOOL_OR(
                        $2
                        OR (
-                           $3::pg_snapshot IS NOT NULL
-                           AND deleted_xid >= pg_snapshot_xmin($3::pg_snapshot)
-                           AND NOT pg_visible_in_snapshot(deleted_xid, $3::pg_snapshot)
+                           snap.s IS NOT NULL
+                           AND t.deleted_xid >= snap.xmin
+                           AND NOT pg_visible_in_snapshot(t.deleted_xid, snap.s)
                        )
                    ) AS has_late_commit
-            FROM memory_tombstones
-            WHERE owner = $1
-            GROUP BY namespace
+            FROM memory_tombstones t
+            CROSS JOIN snap
+            WHERE t.owner = $1
+            GROUP BY t.namespace
         ) w ON l.namespace = w.namespace
     ";
 
@@ -526,7 +538,8 @@ pub(crate) async fn query_owner_namespaces(
             let (force_late, sql_late_snap) =
                 late_commit_params(late_commit_snapshot.as_deref(), current_xmax)?;
             let sql = format!(
-                "SELECT namespace, memory_count, storage_used, last_updated_at,
+                "{NS_LATE_COMMIT_CTE}
+                 SELECT namespace, memory_count, storage_used, last_updated_at,
                         ((last_updated_at, namespace) > ($5, $6)) AS past_walk_floor
                  FROM ({NS_LATE_COMMIT_SQL_TAIL}) s
                  WHERE last_updated_at <= $4
@@ -561,10 +574,18 @@ pub(crate) async fn query_owner_namespaces(
             walk_pg_snapshot,
             late_commit_snapshot,
         } => {
-            let (force_late, sql_late_snap) =
-                late_commit_params(late_commit_snapshot.as_deref(), current_xmax)?;
+            // Latch an XID reset detected on page 1 across every continuation
+            // page even if concurrent cluster writes advance `current_xmax`
+            // past `prev_xmax` mid-walk, while still catching a reset occurring
+            // between pages.
+            let (_, walk_xmax) = parse_pg_snapshot_bounds(&walk_pg_snapshot)?;
+            let (force_late, sql_late_snap) = late_commit_params(
+                late_commit_snapshot.as_deref(),
+                walk_xmax.min(current_xmax),
+            )?;
             let sql = format!(
-                "SELECT namespace, memory_count, storage_used, last_updated_at,
+                "{NS_LATE_COMMIT_CTE}
+                 SELECT namespace, memory_count, storage_used, last_updated_at,
                         ((last_updated_at, namespace) > ($7, $8)) AS past_walk_floor
                  FROM ({NS_LATE_COMMIT_SQL_TAIL}) s
                  WHERE (last_updated_at, namespace) > ($4, $5)
@@ -850,14 +871,22 @@ async fn has_late_commit_behind_memories_cursor(
     live_watermark: (chrono::DateTime<chrono::Utc>, &str),
     deleted_watermark: Option<(chrono::DateTime<chrono::Utc>, &str)>,
 ) -> Result<bool, AppError> {
+    // Parse `$2::pg_snapshot` and `pg_snapshot_xmin` once in a `MATERIALIZED`
+    // CTE and reference them via scalar InitPlans so generic prepared plans
+    // keep the `Index Only Scan` on `idx_vector_entries_owner_updated_xid`
+    // while never re-parsing the snapshot string per row.
     let live_gap: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
+        "WITH snap AS MATERIALIZED (
+             SELECT s, pg_snapshot_xmin(s) AS xmin
+             FROM (SELECT $2::pg_snapshot AS s) t
+         )
+         SELECT EXISTS (
              SELECT 1
-             FROM vector_entries
-             WHERE owner = $1
-               AND updated_xid >= pg_snapshot_xmin($2::pg_snapshot)
-               AND NOT pg_visible_in_snapshot(updated_xid, $2::pg_snapshot)
-               AND (updated_at, id) <= ($3, $4)
+             FROM vector_entries v
+             WHERE v.owner = $1
+               AND v.updated_xid >= (SELECT xmin FROM snap)
+               AND NOT pg_visible_in_snapshot(v.updated_xid, (SELECT s FROM snap))
+               AND (v.updated_at, v.id) <= ($3, $4)
          )",
     )
     .bind(owner)
@@ -874,13 +903,17 @@ async fn has_late_commit_behind_memories_cursor(
 
     if let Some((deleted_at, deleted_id)) = deleted_watermark {
         let tombstone_gap: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
+            "WITH snap AS MATERIALIZED (
+                 SELECT s, pg_snapshot_xmin(s) AS xmin
+                 FROM (SELECT $2::pg_snapshot AS s) t
+             )
+             SELECT EXISTS (
                  SELECT 1
-                 FROM memory_tombstones
-                 WHERE owner = $1
-                   AND deleted_xid >= pg_snapshot_xmin($2::pg_snapshot)
-                   AND NOT pg_visible_in_snapshot(deleted_xid, $2::pg_snapshot)
-                   AND (deleted_at, memory_id) <= ($3, $4)
+                 FROM memory_tombstones t
+                 WHERE t.owner = $1
+                   AND t.deleted_xid >= (SELECT xmin FROM snap)
+                   AND NOT pg_visible_in_snapshot(t.deleted_xid, (SELECT s FROM snap))
+                   AND (t.deleted_at, t.memory_id) <= ($3, $4)
              )",
         )
         .bind(owner)
@@ -4015,5 +4048,133 @@ mod tests {
         let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
             .execute(&admin)
             .await;
+    }
+
+    /// Regression test for mid-walk XID-reset latching on `/namespaces`:
+    /// after a cluster XID reset triggers `force_late = true` on Page 1
+    /// (`prev_xmax > walk_xmax`), unrelated cluster writes advancing
+    /// `current_xmax >= prev_xmax` before Page 2 must NOT flip `force_late`
+    /// back to `false` and skip the remaining restored namespaces.
+    #[tokio::test]
+    async fn query_owner_namespaces_xid_reset_stays_latched_when_xids_cross_prev_xmax_mid_walk() {
+        let isolated = IsolatedTestSchema::new().await;
+        let pool = &isolated.pool;
+        let owner = format!("0xtest-{}", uuid::Uuid::new_v4());
+
+        for (ns, offset) in [("alpha", 0), ("gamma", 10), ("beta", 20)] {
+            sqlx::query(
+                "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes, updated_at, updated_xid)
+                 VALUES ($1, $2, $3, $4, $5, 10, $6, '3'::xid8)",
+            )
+            .bind(format!("{owner}-{ns}"))
+            .bind(&owner)
+            .bind(ns)
+            .bind(format!("blob-{ns}"))
+            .bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+            .bind(ts(offset))
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
+        // Capture current cluster xmax and synthesize a pre-restore cursor
+        // whose prev_xmax sits above Page 1's snapshot (so Page 1 observes
+        // `walk_xmax < prev_xid`), with `prev_xmin = prev_xmax` so all
+        // restored rows with `'3'::xid8` would be omitted if `force_late` ever
+        // flipped off mid-walk. Retry read-only Page 1 with a larger gap if
+        // concurrent test traffic advances cluster xmax past `prev_xid` before
+        // Page 1 captures its snapshot.
+        let mut headroom: u64 = 50;
+        let (prev_xid, cont1) = loop {
+            let snap_now: String = sqlx::query_scalar("SELECT pg_current_snapshot()::text")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            let (_, base_xmax) = parse_pg_snapshot_bounds(&snap_now).unwrap();
+            let mut candidate_prev = base_xmax + headroom;
+            if (candidate_prev as u32) == 0 {
+                candidate_prev += 3;
+            }
+            let reset_cursor = encode_namespaces_cursor_ex(
+                ts(20),
+                "beta",
+                None,
+                Some(format!("{candidate_prev}:{candidate_prev}:")),
+                None,
+                None,
+            );
+            let page1 = query_owner_namespaces(pool, &owner, Some(reset_cursor), 1)
+                .await
+                .unwrap();
+            let cont1 = page1.next_cursor.expect("page 1 continuation cursor");
+            let (_, page1_walk_xmax) = parse_pg_snapshot_bounds(
+                decode_namespaces_cursor(&cont1)
+                    .unwrap()
+                    .pg_snapshot
+                    .as_deref()
+                    .unwrap(),
+            )
+            .unwrap();
+            if page1_walk_xmax < candidate_prev {
+                assert_eq!(page1.namespaces.len(), 1);
+                assert_eq!(page1.namespaces[0].name, "alpha");
+                assert!(page1.has_more);
+                break (candidate_prev, cont1);
+            }
+            headroom *= 4;
+            assert!(
+                headroom <= 65_536,
+                "could not capture Page 1 walk_xmax below prev_xid under parallel test load"
+            );
+        };
+
+        // Advance cluster XIDs strictly past prev_xid using lightweight
+        // transactions before Page 2 runs.
+        let max_bumps = (headroom * 2 + 100) as usize;
+        for _ in 0..max_bumps {
+            let cur_snap: String = sqlx::query_scalar("SELECT pg_current_snapshot()::text")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            if parse_pg_snapshot_bounds(&cur_snap).unwrap().1 > prev_xid {
+                break;
+            }
+            let _: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        }
+        let after_bump_snap: String = sqlx::query_scalar("SELECT pg_current_snapshot()::text")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let (_, bumped_xmax) = parse_pg_snapshot_bounds(&after_bump_snap).unwrap();
+        assert!(
+            bumped_xmax > prev_xid,
+            "test precondition: cluster xmax ({bumped_xmax}) must exceed prev_xid ({prev_xid}) before Page 2"
+        );
+
+        // Page 2 and Page 3 must still surface gamma and beta without skipping.
+        let mut remaining = Vec::new();
+        let mut cursor = Some(cont1);
+        for _ in 0..5 {
+            let page = query_owner_namespaces(pool, &owner, cursor, 1)
+                .await
+                .unwrap();
+            remaining.extend(page.namespaces.into_iter().map(|n| n.name));
+            cursor = page.next_cursor;
+            if !page.has_more {
+                break;
+            }
+        }
+        assert_eq!(remaining, vec!["gamma", "beta"]);
+
+        // Follow-up poll converges cleanly to empty.
+        let follow_up = query_owner_namespaces(pool, &owner, cursor, 10)
+            .await
+            .unwrap();
+        assert!(follow_up.namespaces.is_empty());
+
+        isolated.teardown().await;
     }
 }

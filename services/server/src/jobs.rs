@@ -4741,7 +4741,7 @@ the checkpoint it replied about",
                        AND NOT attisdropped
                  ) THEN
                      ALTER TABLE memory_tombstones
-                         ADD COLUMN deleted_xid xid8 NOT NULL DEFAULT '3'::xid8;
+                         ADD COLUMN IF NOT EXISTS deleted_xid xid8 NOT NULL DEFAULT '3'::xid8;
                      ALTER TABLE memory_tombstones
                          ALTER COLUMN deleted_xid SET DEFAULT pg_current_xact_id();
                  END IF;
