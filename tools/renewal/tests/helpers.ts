@@ -37,9 +37,11 @@ export function makeStubDb(
       }
       return out;
     },
-    async fetchCandidateBatch({ afterId, limit, maxEndEpoch }) {
+    async fetchCandidateBatch({ afterId, limit, maxEndEpoch, owners }) {
+      const ownerSet = owners && owners.length > 0 ? new Set(owners.map((o) => normalizeSuiAddress(o))) : null;
       return rows
         .filter((r) => afterId === null || r.id > afterId)
+        .filter((r) => !ownerSet || ownerSet.has(normalizeSuiAddress(r.owner)))
         .filter((r) => maxEndEpoch === null || r.end_epoch === null || r.end_epoch <= maxEndEpoch)
         .slice(0, limit);
     },
