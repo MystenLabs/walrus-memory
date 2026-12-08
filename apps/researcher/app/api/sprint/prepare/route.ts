@@ -2,6 +2,7 @@ import { generateObject } from "ai";
 import { z } from "zod";
 import { getSession } from "@/lib/auth/session";
 import { sessionMemoryCredentials } from "@/lib/auth/session-memory";
+import { DEFAULT_CHAT_MODEL } from "@/lib/ai/models";
 import { getLanguageModel } from "@/lib/ai/providers";
 import { getSprintsByIds, saveChat, updateChatSprintContext } from "@/lib/db/queries";
 import { recallFromMemWal } from "@/lib/sprint/memwal";
@@ -9,7 +10,7 @@ import { ChatbotError } from "@/lib/errors";
 
 export const maxDuration = 60;
 
-const QUERY_MODEL = "google/gemini-2.5-flash";
+const QUERY_MODEL = DEFAULT_CHAT_MODEL;
 
 interface PrepareRequestBody {
   chatId: string;

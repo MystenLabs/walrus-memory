@@ -2,12 +2,13 @@ import "server-only";
 
 import { generateObject } from "ai";
 import { z } from "zod";
+import { DEFAULT_CHAT_MODEL } from "@/lib/ai/models";
 import { getLanguageModel } from "@/lib/ai/providers";
 import { getMessagesByChatId } from "@/lib/db/queries";
 import { buildChunkManifest } from "./manifest";
 import type { SprintReport } from "./types";
 
-const REPORT_MODEL = "google/gemini-2.5-flash";
+const REPORT_MODEL = DEFAULT_CHAT_MODEL;
 const MAX_TRANSCRIPT_CHARS = 30_000;
 
 const citationSchema = z.object({

@@ -161,7 +161,15 @@ longer trip, or contend with, the 30/min per-delegate-key budget that
 exists to bound the write path's spend-risk (Walrus upload, LLM calls,
 gas).
 
-There is a single sliding-window layer, keyed by delegate key under its
+Signed requests also pass through an outermost pre-authentication per-IP
+admission layer (`rate:signed:preauth:ip:min:{ip}` and
+`rate:signed:preauth:ip:hr:{ip}`, returning `429` with layer
+`signed_preauth_ip_burst` or `signed_preauth_ip_sustained`) before signature
+verification, while verified Console owner bearer tokens carrying
+`memories.read` bypass that per-IP admission layer and proceed directly to
+account verification and the post-authentication limiter below.
+
+After authentication, there is a single sliding-window layer, keyed by delegate key under its
 own Redis prefix (`rate:read:dk:{public_key}`, distinct from the write
 path's `rate:dk:{public_key}`), no separate per-account burst/sustained
 tiers on top. Default limit is **200 weighted-requests/min per delegate
