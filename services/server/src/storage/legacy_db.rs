@@ -440,12 +440,198 @@ pub(crate) mod tests {
                 .fetch_all(reopened.pool())
                 .await
                 .unwrap();
-        assert_eq!(versions, vec![1, 2]);
+        assert_eq!(versions, vec![1, 2, 3]);
         drop(reopened);
         drop(legacy);
         sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
             .execute(&admin)
             .await
             .unwrap();
+    }
+
+    /// Separate-database topology (`LEGACY_DB_URL != DATABASE_URL`): an older
+    /// V1 database already has `vector_entries` and `memory_tombstones` (from
+    /// migration 020) without `migrations/030`. `LegacyDb::new` must add
+    /// `memory_tombstones.deleted_xid` so `finalize_batch_deleted` succeeds on
+    /// both fresh tombstones and `ON CONFLICT` updates.
+    #[tokio::test]
+    async fn legacy_migration_adds_deleted_xid_for_separate_legacy_db_finalize() {
+        let Ok(admin_url) = std::env::var("MIGRATIONS_TEST_DATABASE_URL") else {
+            eprintln!("skipping: MIGRATIONS_TEST_DATABASE_URL is not configured");
+            return;
+        };
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&admin_url)
+            .await
+            .expect("connect to test Postgres");
+        let name = format!("legacy_xid_{}", Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&admin)
+            .await
+            .expect("create scratch database");
+
+        let mut url = url::Url::parse(&admin_url).expect("valid test database URL");
+        url.set_path(&name);
+        let url = url.to_string();
+
+        let owner = "0x000000000000000000000000000000000000000000000000000000000000000a";
+
+        let test_result: Result<(), String> = async {
+            let setup = PgPoolOptions::new()
+                .max_connections(2)
+                .connect(&url)
+                .await
+                .map_err(|e| format!("connect scratch db: {e}"))?;
+
+            sqlx::raw_sql(
+                "CREATE TABLE vector_entries (
+                    id TEXT PRIMARY KEY,
+                    owner TEXT NOT NULL,
+                    namespace TEXT NOT NULL DEFAULT 'default',
+                    blob_id TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+                CREATE TABLE memory_tombstones (
+                    memory_id TEXT PRIMARY KEY,
+                    owner TEXT NOT NULL,
+                    namespace TEXT NOT NULL,
+                    blob_id TEXT NOT NULL,
+                    deleted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );",
+            )
+            .execute(&setup)
+            .await
+            .map_err(|e| format!("create pre-030 schema: {e}"))?;
+
+            sqlx::query(
+                "INSERT INTO vector_entries (id, owner, namespace, blob_id) VALUES
+                    ('m-fresh', $1, 'ns-a', 'blob-fresh'),
+                    ('m-conflict', $1, 'ns-b', 'blob-conflict')",
+            )
+            .bind(owner)
+            .execute(&setup)
+            .await
+            .map_err(|e| format!("seed vector_entries: {e}"))?;
+
+            // Pre-existing tombstone written before migration 003 so the
+            // ON CONFLICT (memory_id) DO UPDATE path is exercised too.
+            sqlx::query(
+                "INSERT INTO memory_tombstones (memory_id, owner, namespace, blob_id)
+                 VALUES ('m-conflict', $1, 'ns-b', 'blob-conflict')",
+            )
+            .bind(owner)
+            .execute(&setup)
+            .await
+            .map_err(|e| format!("seed pre-030 tombstone: {e}"))?;
+
+            setup.close().await;
+
+            // Run only LegacyDb::new (never VectorDb::new / migrations/030).
+            let legacy = LegacyDb::new(&url)
+                .await
+                .map_err(|e| format!("LegacyDb::new failed: {e:?}"))?;
+
+            let versions: Vec<i64> =
+                sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                    .fetch_all(legacy.pool())
+                    .await
+                    .map_err(|e| format!("query _sqlx_migrations: {e}"))?;
+            if versions != vec![1, 2, 3] {
+                return Err(format!("expected migrations [1, 2, 3], got {versions:?}"));
+            }
+
+            let pre_existing_xid: i64 = sqlx::query_scalar(
+                "SELECT deleted_xid::text::bigint FROM memory_tombstones WHERE memory_id = 'm-conflict'",
+            )
+            .fetch_one(legacy.pool())
+            .await
+            .map_err(|e| format!("read baseline deleted_xid: {e}"))?;
+            if pre_existing_xid != 3 {
+                return Err(format!(
+                    "expected baseline deleted_xid=3, got {pre_existing_xid}"
+                ));
+            }
+
+            let batch_id = Uuid::new_v4();
+            crate::storage::security_delete_store::create_batch_and_claim_selection(
+                legacy.pool(),
+                owner,
+                batch_id,
+                &["blob-fresh".to_string(), "blob-conflict".to_string()],
+                16,
+            )
+            .await
+            .map_err(|e| format!("claim batch failed: {e:?}"))?;
+
+            let cas_ok = crate::storage::security_delete_store::cas_batch_state(
+                legacy.pool(),
+                batch_id,
+                crate::storage::security_delete_store::BATCH_AWAITING_SIGNATURE,
+                crate::storage::security_delete_store::BATCH_EXECUTING,
+            )
+            .await
+            .map_err(|e| format!("cas_batch_state failed: {e:?}"))?;
+            if !cas_ok {
+                return Err("cas_batch_state did not transition batch".into());
+            }
+
+            let finalized = crate::storage::security_delete_store::finalize_batch_deleted(
+                legacy.pool(),
+                batch_id,
+                crate::storage::security_delete_store::BATCH_EXECUTING,
+            )
+            .await
+            .map_err(|e| format!("finalize_batch_deleted failed: {e:?}"))?;
+            if finalized != Some(2) {
+                return Err(format!("expected finalized Some(2), got {finalized:?}"));
+            }
+
+            let remaining_vectors: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM vector_entries")
+                    .fetch_one(legacy.pool())
+                    .await
+                    .map_err(|e| format!("count vector_entries: {e}"))?;
+            if remaining_vectors != 0 {
+                return Err(format!(
+                    "expected 0 remaining vector_entries, got {remaining_vectors}"
+                ));
+            }
+
+            let tombstones: Vec<(String, i64)> = sqlx::query_as(
+                "SELECT memory_id, deleted_xid::text::bigint
+                 FROM memory_tombstones
+                 ORDER BY memory_id",
+            )
+            .fetch_all(legacy.pool())
+            .await
+            .map_err(|e| format!("read finalized tombstones: {e}"))?;
+            if tombstones.len() != 2
+                || tombstones[0].0 != "m-conflict"
+                || tombstones[1].0 != "m-fresh"
+                || tombstones[0].1 <= 3
+                || tombstones[1].1 <= 3
+            {
+                return Err(format!(
+                    "expected both tombstones stamped with deleted_xid > 3, got {tombstones:?}"
+                ));
+            }
+
+            // Second boot is an idempotent no-op.
+            let reopened = LegacyDb::new(&url)
+                .await
+                .map_err(|e| format!("second LegacyDb::new failed: {e:?}"))?;
+            drop(reopened);
+            drop(legacy);
+            Ok(())
+        }
+        .await;
+
+        let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+            .execute(&admin)
+            .await;
+        admin.close().await;
+
+        test_result.expect("separate legacy DB deleted_xid regression test");
     }
 }
