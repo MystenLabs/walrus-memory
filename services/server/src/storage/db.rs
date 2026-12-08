@@ -265,6 +265,10 @@ pub struct VectorInsert<'a> {
     pub agent_id: Option<&'a str>,
     pub package_id: Option<&'a str>,
     pub end_epoch: Option<i32>,
+    /// Optional original creation timestamp (e.g. on-chain creation tx
+    /// `effects.timestamp` during restore). `None` defaults to `NOW()` on insert
+    /// and preserves the existing `created_at` on conflict.
+    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 pub struct VectorDb {
@@ -1706,6 +1710,7 @@ mod tests {
             agent_id: None,
             package_id: None,
             end_epoch: None,
+            created_at: None,
         }
     }
 
@@ -1886,6 +1891,124 @@ mod tests {
             ),
             Ok(Err(error)) => panic!("restore batch failed unexpectedly: {error:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn restore_batch_preserves_distinct_on_chain_created_at_for_recent_ordering() {
+        let Some(db) = test_db().await else {
+            eprintln!("skipping DB integration test: DATABASE_URL is not configured");
+            return;
+        };
+        let suffix = uuid::Uuid::new_v4();
+        let owner = format!("0xrestore-ts-{suffix}");
+        let namespace = format!("ns-{suffix}");
+
+        // Two memories with distinct original write times: the older fact is closer
+        // to the query vector so a timestamp tie would rank it first.
+        let older_ts: chrono::DateTime<chrono::Utc> =
+            "2026-09-30T07:23:16.416599Z".parse().unwrap();
+        let newer_ts: chrono::DateTime<chrono::Utc> =
+            "2026-09-30T07:24:07.559558Z".parse().unwrap();
+
+        let mut query_vec = vec![0.0_f32; 1536];
+        query_vec[0] = 1.0;
+
+        let mut older_vec = vec![0.0_f32; 1536];
+        older_vec[0] = 0.99;
+        older_vec[1] = 0.14;
+
+        let mut newer_vec = vec![0.0_f32; 1536];
+        newer_vec[0] = 0.80;
+        newer_vec[1] = 0.60;
+
+        // 1. Original writes before forget.
+        let orig_old_id = format!("orig-old-{suffix}");
+        let orig_new_id = format!("orig-new-{suffix}");
+        let old_blob = format!("blob-old-{suffix}");
+        let new_blob = format!("blob-new-{suffix}");
+        let initial_batch = vec![
+            VectorInsert {
+                created_at: Some(older_ts),
+                ..restore_row(&orig_old_id, &owner, &namespace, &old_blob, &older_vec)
+            },
+            VectorInsert {
+                created_at: Some(newer_ts),
+                ..restore_row(&orig_new_id, &owner, &namespace, &new_blob, &newer_vec)
+            },
+        ];
+        db.insert_vectors_atomic(&initial_batch)
+            .await
+            .expect("initial insert must succeed");
+
+        // 2. Forget removes the indexed rows.
+        delete_rows_for_owner(&db, &owner).await;
+        assert_eq!(rows_for_owner(&db, &owner, &namespace).await, 0);
+
+        // 3. Restore re-inserts both memories in a SINGLE atomic transaction with
+        //    their on-chain creation timestamps, plus a third blob without a timestamp
+        //    to verify fallback to NOW().
+        let restored_old_id = format!("restored-old-{suffix}");
+        let restored_new_id = format!("restored-new-{suffix}");
+        let restored_fallback_id = format!("restored-fallback-{suffix}");
+        let fallback_blob = format!("blob-fallback-{suffix}");
+        let restored_batch = vec![
+            VectorInsert {
+                created_at: Some(older_ts),
+                ..restore_row(&restored_old_id, &owner, &namespace, &old_blob, &older_vec)
+            },
+            VectorInsert {
+                created_at: Some(newer_ts),
+                ..restore_row(&restored_new_id, &owner, &namespace, &new_blob, &newer_vec)
+            },
+            restore_row(
+                &restored_fallback_id,
+                &owner,
+                &namespace,
+                &fallback_blob,
+                &older_vec,
+            ),
+        ];
+        db.insert_vectors_atomic(&restored_batch)
+            .await
+            .expect("restore batch must succeed");
+
+        // 4. Conflict update with created_at = None preserves the restored timestamp.
+        let conflict_update = vec![restore_row(
+            &restored_old_id,
+            &owner,
+            &namespace,
+            &old_blob,
+            &older_vec,
+        )];
+        db.insert_vectors_atomic(&conflict_update)
+            .await
+            .expect("conflict update with created_at=None must succeed");
+
+        let mut hits = db
+            .search_similar(&query_vec, &owner, &namespace, 10)
+            .await
+            .expect("search_similar after restore must succeed");
+        delete_rows_for_owner(&db, &owner).await;
+
+        let by_blob: std::collections::HashMap<&str, chrono::DateTime<chrono::Utc>> = hits
+            .iter()
+            .map(|h| (h.blob_id.as_str(), h.created_at))
+            .collect();
+        assert_eq!(by_blob.get(old_blob.as_str()), Some(&older_ts));
+        assert_eq!(by_blob.get(new_blob.as_str()), Some(&newer_ts));
+        let fallback_ts = by_blob[fallback_blob.as_str()];
+        assert!(
+            fallback_ts > newer_ts,
+            "missing on-chain timestamp must fall back to NOW()"
+        );
+
+        // Recent-first ordering (created_at DESC) puts the newer correction ahead of
+        // the superseded older fact even though the older fact has higher cosine similarity.
+        hits.retain(|h| h.blob_id == old_blob || h.blob_id == new_blob);
+        hits.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].blob_id, new_blob);
+        assert_eq!(hits[1].blob_id, old_blob);
     }
 
     async fn remember_jobs_test_db() -> Option<VectorDb> {
@@ -3140,6 +3263,7 @@ impl VectorDb {
                 agent_id,
                 package_id,
                 end_epoch,
+                created_at: None,
             },
         )
         .await?;
@@ -3206,8 +3330,8 @@ impl VectorDb {
                 AppError::Internal(format!("Failed to acquire namespace insert lock: {}", e))
             })?;
         let result = sqlx::query(
-            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes, importance, agent_id, package_id, end_epoch)
-             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+            "INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes, importance, agent_id, package_id, end_epoch, created_at)
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, NOW())
              WHERE NOT EXISTS (
                  SELECT 1 FROM memory_tombstones WHERE memory_id = $1
              )
@@ -3221,6 +3345,7 @@ impl VectorDb {
                 agent_id = EXCLUDED.agent_id,
                 package_id = EXCLUDED.package_id,
                 end_epoch = EXCLUDED.end_epoch,
+                created_at = COALESCE($11, vector_entries.created_at),
                 updated_at = NOW()",
         )
         .bind(row.id)
@@ -3233,6 +3358,7 @@ impl VectorDb {
         .bind(row.agent_id)
         .bind(row.package_id)
         .bind(row.end_epoch)
+        .bind(row.created_at)
         .execute(&mut **tx)
         .await;
         // A Postgres storage-exhaustion failure is a write outage, not a user

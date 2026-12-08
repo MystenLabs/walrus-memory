@@ -750,14 +750,12 @@ async fn call_ask_llm_inner(
             || status == reqwest::StatusCode::FORBIDDEN
         {
             let _ = alerts
-                .notify_embedding_provider_auth_failed(
-                    crate::alerts::EmbeddingProviderAuthAlert {
-                        sui_network: sui_network.to_string(),
-                        status: status.as_u16(),
-                        api_base: openai_api_base.to_string(),
-                        error: body_text.clone(),
-                    },
-                )
+                .notify_embedding_provider_auth_failed(crate::alerts::EmbeddingProviderAuthAlert {
+                    sui_network: sui_network.to_string(),
+                    status: status.as_u16(),
+                    api_base: openai_api_base.to_string(),
+                    error: body_text.clone(),
+                })
                 .await;
             return Err(AppError::EmbeddingProviderUnavailable(format!(
                 "LLM API upstream error ({}): {}",
@@ -1052,9 +1050,10 @@ async fn restore_unbounded(
     let all_blob_ids: Vec<String> = on_chain_blobs.iter().map(|b| b.blob_id.clone()).collect();
     let total = all_blob_ids.len();
 
-    // Preserve on-chain provenance (agent_id/package_id) so restored rows
-    // keep the same owner-scoped read API metadata as freshly-remembered
-    // ones.
+    // Preserve on-chain provenance (agent_id/package_id) and creation timestamps
+    // so restored rows keep the same read metadata and chronological ordering as
+    // freshly-remembered ones. When duplicate Blob objects exist for the same
+    // blob_id, deterministically keep the earliest mint timestamp.
     let blob_provenance: std::collections::HashMap<String, (Option<String>, String)> =
         on_chain_blobs
             .iter()
@@ -1065,6 +1064,7 @@ async fn restore_unbounded(
                 )
             })
             .collect();
+    let on_chain_created_at = on_chain_created_at_by_blob_id(&on_chain_blobs);
 
     if total == 0 {
         // Empty for *this* namespace. `source_capped` can still be true when
@@ -1447,6 +1447,7 @@ async fn restore_unbounded(
                     Some(package_id.as_str())
                 },
                 end_epoch: None,
+                created_at: on_chain_created_at.get(blob_id).copied(),
             },
         )
         .collect();
@@ -1473,6 +1474,29 @@ async fn restore_unbounded(
         truncated,
         source_capped,
     }))
+}
+
+/// Build a `blob_id -> earliest on-chain creation timestamp` map from the
+/// sidecar's `/walrus/query-blobs` response. Keeping `.min()` ensures duplicate
+/// `Blob` objects referencing the same `blob_id` deterministically resolve to
+/// the original mint time regardless of RPC object iteration order.
+fn on_chain_created_at_by_blob_id(
+    blobs: &[walrus::OnChainBlob],
+) -> std::collections::HashMap<String, chrono::DateTime<chrono::Utc>> {
+    let mut map: std::collections::HashMap<String, chrono::DateTime<chrono::Utc>> =
+        std::collections::HashMap::new();
+    for blob in blobs {
+        if let Some(ts) = blob.created_at {
+            map.entry(blob.blob_id.clone())
+                .and_modify(|existing| {
+                    if ts < *existing {
+                        *existing = ts;
+                    }
+                })
+                .or_insert(ts);
+        }
+    }
+    map
 }
 
 #[cfg(test)]
@@ -2098,8 +2122,14 @@ mod tests {
         );
 
         for (status, body) in [
-            (401u16, r#"{"error":{"message":"User not found.","code":401}}"#),
-            (402u16, r#"{"error":{"message":"Insufficient credits","code":402}}"#),
+            (
+                401u16,
+                r#"{"error":{"message":"User not found.","code":401}}"#,
+            ),
+            (
+                402u16,
+                r#"{"error":{"message":"Insufficient credits","code":402}}"#,
+            ),
             (403u16, r#"{"error":{"message":"Key disabled","code":403}}"#),
         ] {
             let app = axum::Router::new().route(
@@ -2134,5 +2164,42 @@ mod tests {
             1,
             "/api/ask must await notify_embedding_provider_auth_failed on 401/402/403 (deduped to 1 within window)"
         );
+    }
+
+    #[test]
+    fn on_chain_created_at_map_keeps_earliest_timestamp_for_duplicate_blobs() {
+        let earlier: chrono::DateTime<chrono::Utc> = "2026-09-30T07:23:16.416Z".parse().unwrap();
+        let later: chrono::DateTime<chrono::Utc> = "2026-09-30T07:24:07.559Z".parse().unwrap();
+
+        let blobs = vec![
+            super::walrus::OnChainBlob {
+                blob_id: "blob-dup".into(),
+                object_id: "0x2".into(),
+                namespace: "default".into(),
+                package_id: "0xpkg".into(),
+                agent_id: None,
+                created_at: Some(later),
+            },
+            super::walrus::OnChainBlob {
+                blob_id: "blob-dup".into(),
+                object_id: "0x1".into(),
+                namespace: "default".into(),
+                package_id: "0xpkg".into(),
+                agent_id: None,
+                created_at: Some(earlier),
+            },
+            super::walrus::OnChainBlob {
+                blob_id: "blob-no-ts".into(),
+                object_id: "0x3".into(),
+                namespace: "default".into(),
+                package_id: "0xpkg".into(),
+                agent_id: None,
+                created_at: None,
+            },
+        ];
+
+        let map = super::on_chain_created_at_by_blob_id(&blobs);
+        assert_eq!(map.get("blob-dup"), Some(&earlier));
+        assert!(!map.contains_key("blob-no-ts"));
     }
 }

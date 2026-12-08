@@ -133,6 +133,36 @@ impl From<UploadBlobError> for AppError {
     }
 }
 
+/// Lenient deserializer for optional RFC3339 timestamps returned by the sidecar.
+/// Missing, null, empty, or malformed values fall back to `None` rather than
+/// failing the entire `/walrus/query-blobs` response.
+fn deserialize_optional_timestamp<'de, D>(
+    deserializer: D,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = serde::Deserialize::deserialize(deserializer)?;
+    let Some(text) = raw else {
+        return Ok(None);
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match chrono::DateTime::parse_from_rfc3339(trimmed) {
+        Ok(dt) => Ok(Some(dt.with_timezone(&chrono::Utc))),
+        Err(err) => {
+            tracing::warn!(
+                raw_timestamp = %trimmed,
+                error = %err,
+                "ignoring malformed on-chain blob createdAt timestamp from sidecar"
+            );
+            Ok(None)
+        }
+    }
+}
+
 /// A blob discovered from on-chain query
 #[derive(Debug, serde::Deserialize)]
 #[allow(dead_code)]
@@ -151,6 +181,13 @@ pub struct OnChainBlob {
     /// Delegate/agent public key from on-chain metadata (memwal_agent_id)
     #[serde(rename = "agentId", default)]
     pub agent_id: Option<String>,
+    /// On-chain creation transaction checkpoint timestamp (`effects.timestamp`)
+    #[serde(
+        rename = "createdAt",
+        default,
+        deserialize_with = "deserialize_optional_timestamp"
+    )]
+    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Response from sidecar query-blobs endpoint
@@ -2127,5 +2164,38 @@ mod tests {
             out.is_err(),
             "5xx must be Err (fail closed), never Ok(None)"
         );
+    }
+
+    #[test]
+    fn on_chain_blob_created_at_deserializes_leniently() {
+        let valid: super::OnChainBlob = serde_json::from_value(serde_json::json!({
+            "blobId": "b1",
+            "objectId": "0x1",
+            "namespace": "default",
+            "createdAt": "2026-09-30T07:23:16.416Z"
+        }))
+        .unwrap();
+        assert_eq!(
+            valid.created_at,
+            Some(
+                "2026-09-30T07:23:16.416Z"
+                    .parse::<chrono::DateTime<chrono::Utc>>()
+                    .unwrap()
+            )
+        );
+
+        for case in [
+            serde_json::json!({"blobId": "b2", "objectId": "0x2", "namespace": "default"}),
+            serde_json::json!({"blobId": "b3", "objectId": "0x3", "namespace": "default", "createdAt": null}),
+            serde_json::json!({"blobId": "b4", "objectId": "0x4", "namespace": "default", "createdAt": ""}),
+            serde_json::json!({"blobId": "b5", "objectId": "0x5", "namespace": "default", "createdAt": "not-a-timestamp"}),
+        ] {
+            let parsed: super::OnChainBlob = serde_json::from_value(case).unwrap();
+            assert!(
+                parsed.created_at.is_none(),
+                "missing/null/empty/invalid createdAt must deserialize to None, got {:?}",
+                parsed.created_at
+            );
+        }
     }
 }
