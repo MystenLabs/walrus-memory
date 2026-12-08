@@ -1602,12 +1602,14 @@ mod tests {
             return;
         };
         let id = format!("test-expiry-monotonic-{}", uuid::Uuid::new_v4());
+        let owner = "0x000000000000000000000000000000000000000000000000000000000000e2e1";
+        let blob_id = format!("blob-expiry-monotonic-{}", uuid::Uuid::new_v4());
 
         db.insert_vector(
             &id,
-            "0xtest-owner-expiry-monotonic",
+            owner,
             "test-ns",
-            "blob-1",
+            &blob_id,
             &[0.1_f32; 1536],
             42,
             0.5,
@@ -1666,6 +1668,11 @@ mod tests {
 
         let _ = sqlx::query("DELETE FROM vector_entries WHERE id = $1")
             .bind(&id)
+            .execute(db.pool())
+            .await;
+        let _ = sqlx::query("DELETE FROM delete_blobs_tracking WHERE owner = $1 AND blob_id = $2")
+            .bind(owner)
+            .bind(&blob_id)
             .execute(db.pool())
             .await;
     }
