@@ -98,6 +98,7 @@ export interface SidecarLeaseResponse {
 export interface SidecarReadiness {
   suiNetwork: string;
   serverKeyAddresses: string[];
+  trustedBlobUploaderAddresses?: string[];
   chainIdentifier: string;
   walrusPackageId: string;
 }
@@ -283,15 +284,19 @@ export function assertSidecarProvenance(
       `Sidecar WALRUS_PACKAGE_ID ${JSON.stringify(ready.walrusPackageId)} does not match ${expected.walrusPackageId}`,
     );
   }
-  const trusted = new Set(ready.serverKeyAddresses.map((addr) => normalizeSuiAddress(addr)));
+  const trusted = new Set(
+    [...ready.serverKeyAddresses, ...(ready.trustedBlobUploaderAddresses ?? [])].map((addr) =>
+      normalizeSuiAddress(addr),
+    ),
+  );
   const untrusted = writerAddresses
     .map((addr) => normalizeSuiAddress(addr))
     .filter((addr) => !trusted.has(addr));
   if (untrusted.length > 0) {
     throw new Error(
-      `Renewal writer address(es) not registered in sidecar SERVER_SUI_ADDRESS_SET: ${untrusted.join(', ')}. ` +
+      `Renewal writer address(es) not registered in sidecar SERVER_SUI_ADDRESS_SET / TRUSTED_BLOB_UPLOADER_ADDRESSES: ${untrusted.join(', ')}. ` +
         `Blobs created by unregistered writers are rejected by /api/restore and ignored by the expiry sweep. ` +
-        `Register these writers on the sidecar first (or pass --skip-provenance-check only for non-production tests).`,
+        `Register these writers via TRUSTED_BLOB_UPLOADER_ADDRESSES on the sidecar first (or pass --skip-provenance-check only for non-production tests).`,
     );
   }
 }
@@ -573,6 +578,9 @@ export class LiveChainClient implements ChainClient {
       suiNetwork: String(body.suiNetwork ?? ''),
       serverKeyAddresses: Array.isArray(body.serverKeyAddresses)
         ? body.serverKeyAddresses.map((x: unknown) => String(x))
+        : [],
+      trustedBlobUploaderAddresses: Array.isArray(body.trustedBlobUploaderAddresses)
+        ? body.trustedBlobUploaderAddresses.map((x: unknown) => String(x))
         : [],
       chainIdentifier: String(body.uploadExecutionIdentity?.chainIdentifier ?? ''),
       walrusPackageId: String(body.uploadExecutionIdentity?.walrusPackageId ?? ''),

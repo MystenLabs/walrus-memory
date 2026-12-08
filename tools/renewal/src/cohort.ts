@@ -52,6 +52,7 @@ export interface PlanSummary {
   renewalEpochs: number;
   maxEndEpoch: number | null;
   targetCount: number;
+  targetOwnersCount: number;
   scannedRows: number;
   eligibleUniqueBlobs: number;
   eligibleVectorEntries: number;
@@ -73,19 +74,14 @@ export interface PlanSummary {
 const DEFAULT_SUI_MIST_PER_RENEW = 25_000_000n;
 const FALLBACK_BYTES_IF_UNINDEXED = 4096;
 
-/**
- * Load opted-out Sui owner addresses from either a JSON array (`["0x..."]` or
- * `[{"owner":"0x..."}]`) or a newline-delimited text file (`#` comments ignored).
- */
-export async function loadOptOutOwners(filePath?: string): Promise<Set<string>> {
-  if (!filePath) return new Set();
+async function parseOwnerAddressFile(filePath: string, label: string): Promise<Set<string>> {
   const raw = (await readFile(filePath, 'utf8')).trim();
   if (!raw) return new Set();
 
   const out = new Set<string>();
   const addAddress = (value: unknown, idx: number) => {
     if (typeof value !== 'string' || !/^0x[0-9a-fA-F]{1,64}$/.test(value.trim())) {
-      throw new Error(`Invalid Sui address in opt-out file ${filePath} at entry ${idx}: ${String(value)}`);
+      throw new Error(`Invalid Sui address in ${label} ${filePath} at entry ${idx}: ${String(value)}`);
     }
     out.add(normalizeSuiAddress(value.trim()));
   };
@@ -93,14 +89,14 @@ export async function loadOptOutOwners(filePath?: string): Promise<Set<string>> 
   if (raw.startsWith('[')) {
     const parsed = JSON.parse(raw) as unknown[];
     if (!Array.isArray(parsed)) {
-      throw new Error(`Opt-out file ${filePath} JSON must be an array`);
+      throw new Error(`${label} ${filePath} JSON must be an array`);
     }
     parsed.forEach((entry, idx) => {
       if (typeof entry === 'string') addAddress(entry, idx);
       else if (entry && typeof entry === 'object' && 'owner' in entry) {
         addAddress((entry as { owner: unknown }).owner, idx);
       } else {
-        throw new Error(`Unsupported opt-out entry at index ${idx} in ${filePath}`);
+        throw new Error(`Unsupported entry at index ${idx} in ${label} ${filePath}`);
       }
     });
     return out;
@@ -112,6 +108,35 @@ export async function loadOptOutOwners(filePath?: string): Promise<Set<string>> 
     addAddress(trimmed, idx + 1);
   });
   return out;
+}
+
+/**
+ * Load opted-out Sui owner addresses from either a JSON array (`["0x..."]` or
+ * `[{"owner":"0x..."}]`) or a newline-delimited text file (`#` comments ignored).
+ */
+export async function loadOptOutOwners(filePath?: string): Promise<Set<string>> {
+  if (!filePath) return new Set();
+  return parseOwnerAddressFile(filePath, 'opt-out file');
+}
+
+/**
+ * Load optional target owner filter from repeatable `--owner` flags and/or
+ * `--owners-file` (same JSON/text format as `--opt-out-file`), returned sorted
+ * and canonically normalized.
+ */
+export async function loadTargetOwners(
+  cliOwners: string[] = [],
+  ownersFile?: string,
+): Promise<string[]> {
+  const out = ownersFile ? await parseOwnerAddressFile(ownersFile, 'owners file') : new Set<string>();
+  cliOwners.forEach((raw, idx) => {
+    const trimmed = raw.trim();
+    if (!/^0x[0-9a-fA-F]{1,64}$/.test(trimmed)) {
+      throw new Error(`Invalid Sui address in --owner[${idx}]: ${JSON.stringify(raw)}`);
+    }
+    out.add(normalizeSuiAddress(trimmed));
+  });
+  return [...out].sort();
 }
 
 export function computeRequestedEpochs(
@@ -139,6 +164,7 @@ export async function scanEligibleCohort(params: {
   limit: number;
   renewalEpochs: number;
   maxEndEpoch: number | null;
+  targetOwners?: string[];
   optOutOwners: ReadonlySet<string>;
   existingCount?: number;
   pageSize?: number;
@@ -146,6 +172,10 @@ export async function scanEligibleCohort(params: {
 }): Promise<CohortScanResult> {
   const systemState = await params.chain.getSystemState();
   let currentEpoch = systemState.epoch;
+  const targetOwnerSet =
+    params.targetOwners && params.targetOwners.length > 0
+      ? new Set(params.targetOwners.map((o) => normalizeOwnerKey(o)))
+      : null;
 
   const pageSize = params.pageSize ?? Math.max(100, Math.min(500, params.limit * 2));
   const alreadyInRun = params.existingCount ?? 0;
@@ -161,6 +191,7 @@ export async function scanEligibleCohort(params: {
       afterId,
       limit: pageSize,
       maxEndEpoch: params.maxEndEpoch,
+      owners: params.targetOwners && params.targetOwners.length > 0 ? params.targetOwners : undefined,
     });
     if (batch.length === 0) break;
     afterId = batch[batch.length - 1].id;
@@ -175,6 +206,9 @@ export async function scanEligibleCohort(params: {
 
     for (const row of batch) {
       const normOwner = normalizeOwnerKey(row.owner);
+      if (targetOwnerSet && !targetOwnerSet.has(normOwner)) {
+        continue;
+      }
       const obKey = ownerBlobKey(normOwner, row.blob_id);
 
       // Skip vector_entry_ids already seeded/skipped OR (owner, blob_id) already tracked in this run.
@@ -364,6 +398,7 @@ export async function buildLivePlan(params: {
   limit: number;
   renewalEpochs: number;
   maxEndEpoch: number | null;
+  targetOwners?: string[];
   optOutOwners: ReadonlySet<string>;
   writers: WriterSpec[];
   workers: number;
@@ -380,6 +415,7 @@ export async function buildLivePlan(params: {
       limit: params.limit,
       renewalEpochs: params.renewalEpochs,
       maxEndEpoch: params.maxEndEpoch,
+      targetOwners: params.targetOwners,
       optOutOwners: params.optOutOwners,
     }),
   ]);
@@ -423,6 +459,7 @@ export async function buildLivePlan(params: {
     renewalEpochs: params.renewalEpochs,
     maxEndEpoch: params.maxEndEpoch,
     targetCount: params.limit,
+    targetOwnersCount: params.targetOwners?.length ?? 0,
     scannedRows: scan.scannedRows,
     eligibleUniqueBlobs,
     eligibleVectorEntries,
@@ -463,6 +500,7 @@ export async function prepareLiveCohort(params: {
   limit: number;
   renewalEpochs: number;
   maxEndEpoch: number | null;
+  targetOwners?: string[];
   optOutOwners: ReadonlySet<string>;
   writers: WriterSpec[];
   retryOptions?: RetryOptions;
@@ -507,6 +545,7 @@ export async function prepareLiveCohort(params: {
     limit: params.limit,
     renewalEpochs: params.renewalEpochs,
     maxEndEpoch: params.maxEndEpoch,
+    targetOwners: params.targetOwners,
     optOutOwners: params.optOutOwners,
     existingCount,
     signal: params.signal,

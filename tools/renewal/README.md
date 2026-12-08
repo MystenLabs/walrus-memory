@@ -17,7 +17,7 @@ All run state, per-memory checkpoints, transaction journals, and skip lists are 
 
 - **Node.js 22.13+** (uses built-in `node:sqlite` and `node:test`).
 - **Sui CLI** configured with the target network active (`sui client active-env` must match `--network`) and the writer wallet keys loaded in the local keystore. Private keys never enter Node.
-- **Sidecar provenance registration:** Every renewal writer address must be registered in the sidecar's `SERVER_SUI_ADDRESS_SET` before running. Otherwise `/api/restore` rejects renewed Blobs and the server's expiry refresh sweep ignores them. Preflight verifies this automatically via `GET $SIDECAR_URL/ready`.
+- **Sidecar provenance registration:** Every renewal writer address must be registered in the sidecar's `SERVER_SUI_ADDRESS_SET` (via `TRUSTED_BLOB_UPLOADER_ADDRESSES` for dedicated renewal writers, or `SERVER_SUI_PRIVATE_KEYS`) before running. Otherwise `/api/restore` rejects renewed Blobs and the server's expiry refresh sweep ignores them. Preflight verifies this automatically via `GET $SIDECAR_URL/ready`.
 - **Direct Postgres URL:** Postgres session advisory locks (`pg_try_advisory_lock`) prevent concurrent operators from paying for the same cohort and abort the run immediately if the lock connection drops. Supply a direct Postgres connection URL (not a `-pooler` endpoint).
 - **Writer funding:** Each writer wallet requires settled address-balance SUI and WAL on the target network. Live runs require at least 2 distinct writers.
 
@@ -67,9 +67,12 @@ npm --prefix tools/renewal run renewal -- plan \
   --renewal-epochs 5 \
   --max-end-epoch 55 \
   --writers-file ./writers.public.json \
+  --owner 0x... \
   --opt-out-file ./opt-out.txt \
   --allow-production
 ```
+
+Pass repeatable `--owner <0x...>` or `--owners-file <path>` to scope a run to specific accounts (required when targeting a single test account or pilot cohort on a shared database; repeat the exact owner filter when resuming).
 
 ### 2. Execute / resume a run
 
@@ -99,6 +102,27 @@ npm --prefix tools/renewal run renewal -- verify --network testnet --run-id <RUN
 ```
 
 Sanitized outputs (`report.json` and `skips.json`) are written under `<state-dir>/runs/<run-id>/` with mode `0600`.
+
+## Live E2E Orchestrator (dev/testnet)
+
+Runs the full `WALM-984` (100-memory stop/resume) and `WALM-988` (concurrent SDK, MCP, Console Read API, restore, and post-expiry survival) flow against a live dev relayer:
+
+```sh
+export DATABASE_URL='postgresql://user:pass@ep-direct-host.aws.neon.tech/memwal?sslmode=require'
+export SIDECAR_URL='https://sidecar.example.com'
+export SIDECAR_AUTH_TOKEN='...'
+export MEMWAL_SERVER_URL='https://relayer.dev.memwal.ai'
+export MEMWAL_PRIVATE_KEY='...'
+export MEMWAL_ACCOUNT_ID='0x...'
+
+npm --prefix tools/renewal run e2e:live -- \
+  --phase all \
+  --owner 0xE2E_OWNER \
+  --writers-file ./writers.testnet.json \
+  --out ./e2e-evidence.json
+```
+
+Use `--phase expiry-verify --run-tag <tag>` ~25 hours later (after 1 Walrus testnet epoch) to verify survival and expiry-sweep stability after pre-renewal `Blob` objects naturally expire.
 
 ## Offline checks
 
