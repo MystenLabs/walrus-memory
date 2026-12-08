@@ -146,7 +146,7 @@ PostgreSQL with the [pgvector](https://github.com/pgvector/pgvector) extension s
 - `vector_entries` — stores 1536-dimensional embeddings linked to Walrus blob IDs, with an HNSW index for fast cosine similarity search
 - `delegate_key_cache` — caches delegate key → account mappings for fast auth
 - `accounts` — synced by the indexer for account lookups
-- `indexer_state` — tracks the indexer's event polling cursor
+- `watermarks` — the indexer's last fully committed checkpoint, so it resumes after a restart or restore
 
 **Responsibilities:**
 - Stores vector embeddings for semantic search during recall

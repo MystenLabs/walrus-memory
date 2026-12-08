@@ -11,7 +11,7 @@ import type { TestAccount } from "./fixtures/test-accounts";
 export const TITLE_FAILURE_SENTINEL = "FAIL_TITLE_GENERATION";
 
 /** Default id from lib/ai/models.ts — must be in the route's allowlist. */
-export const DEFAULT_CHAT_MODEL_ID = "google/gemini-2.5-flash";
+export const DEFAULT_CHAT_MODEL_ID = "google/gemini-3.1-flash-lite";
 
 /**
  * Log in through the API from a browser-context request so the session

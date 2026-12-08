@@ -25,14 +25,22 @@ FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates libpq5 \
     && rm -rf /var/lib/apt/lists/*
-RUN useradd -ms /bin/bash appuser
-USER appuser
+# USER is numeric so Kubernetes runAsNonRoot can verify it (a name cannot be
+# checked, and Pod Security "restricted" refuses the pod).
+RUN useradd -ms /bin/bash -u 10001 appuser
+USER 10001
 WORKDIR /app
 COPY --from=builder --chown=appuser:appuser /app/target/release/memwal-indexer ./memwal-indexer
 
-# Testnet-safe defaults. Production overrides both values with the mainnet
+# Testnet-safe defaults. Production overrides the first two with the mainnet
 # checkpoint bucket and a checkpoint before the mainnet package publish.
-# `--first-checkpoint` is used only until a database watermark exists.
+# `--first-checkpoint` only seeds a pipeline with no row in the `watermarks`
+# table (`accounts_v1`, `account_owner_deactivations_v1`); with a row,
+# including on a restored database, it resumes at the watermark's
+# checkpoint + 1.
+# INDEXER_DB_POOL_SIZE caps connections on the database shared with the
+# relayer; without the flag the framework opens up to 100.
 ENV INDEXER_REMOTE_STORE_URL=https://checkpoints.testnet.sui.io \
-    INDEXER_FIRST_CHECKPOINT=360074900
-CMD ["sh", "-c", "exec ./memwal-indexer --remote-store-url \"$INDEXER_REMOTE_STORE_URL\" --first-checkpoint \"$INDEXER_FIRST_CHECKPOINT\""]
+    INDEXER_FIRST_CHECKPOINT=360074900 \
+    INDEXER_DB_POOL_SIZE=10
+CMD ["sh", "-c", "exec ./memwal-indexer --remote-store-url \"$INDEXER_REMOTE_STORE_URL\" --first-checkpoint \"$INDEXER_FIRST_CHECKPOINT\" --db-connection-pool-size \"$INDEXER_DB_POOL_SIZE\""]

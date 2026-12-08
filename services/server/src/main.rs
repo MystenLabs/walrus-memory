@@ -6,6 +6,9 @@ mod engine;
 mod jobs;
 mod jobs_security_delete;
 mod marketing_consent;
+#[cfg(test)]
+#[path = "marketing_consent/http_tests.rs"]
+mod marketing_consent_http_tests;
 mod mcp_proxy;
 mod oauth;
 mod observability;
@@ -618,7 +621,7 @@ mod mcp_rate_limit_tests {
         }
     }
 
-    pub(super) async fn denying_redis() -> redis::aio::ConnectionManager {
+    pub(crate) async fn denying_redis() -> redis::aio::ConnectionManager {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -677,6 +680,7 @@ mod mcp_rate_limit_tests {
             allowed_origins: String::new(),
             benchmark_mode: false,
             marketing_consent: None,
+            email_delivery: Default::default(),
             writes_paused: false,
             enable_memory_deletion: false,
             enable_security_delete: false,
@@ -723,10 +727,23 @@ mod mcp_rate_limit_tests {
     ) -> Arc<AppState> {
         let pool = sqlx::postgres::PgPool::connect_lazy("postgres://memwal@127.0.0.1/memwal")
             .expect("lazy pool");
+        test_state_with(redis, pool, config)
+    }
+
+    pub(crate) fn test_state_with(
+        redis: redis::aio::ConnectionManager,
+        pool: sqlx::PgPool,
+        config: Config,
+    ) -> Arc<AppState> {
         let db = Arc::new(VectorDb::from_pool(pool.clone()));
         let http_client = reqwest::Client::new();
         let config = Arc::new(config);
-        let alerts = Arc::new(AlertManager::from_env(http_client.clone()));
+        let alerts = Arc::new(AlertManager::from_webhook_value(http_client.clone(), None));
+        let email_sender = config.email_delivery.build(
+            http_client.clone(),
+            Arc::clone(&alerts),
+            &config.sui_network,
+        );
         Arc::new(AppState {
             db: Arc::clone(&db),
             owner_policies: Arc::new(owner_rate_limits::OwnerPolicyStore::new()),
@@ -744,6 +761,7 @@ mod mcp_rate_limit_tests {
             security_delete_execution_gate: Arc::new(types::SecurityDeleteExecutionGate::new(1)),
             config: Arc::clone(&config),
             http_client: http_client.clone(),
+            email_sender,
             sui_grpc_client: None,
             delegate_keys_cache: storage::sui::new_delegate_keys_cache(),
             delegate_verify_cache: storage::sui::new_delegate_verify_cache(),
@@ -950,6 +968,282 @@ mod mcp_rate_limit_tests {
             .await
             .unwrap();
         assert_eq!(bad_nonce.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    async fn erroring_redis() -> redis::aio::ConnectionManager {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _ = socket.set_nodelay(true);
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let mut handshake_done = false;
+                    loop {
+                        match socket.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                while let Some(consumed) = resp_command_len(&buf) {
+                                    let raw = String::from_utf8_lossy(&buf[..consumed]).to_string();
+                                    buf.drain(..consumed);
+                                    let reply: &[u8] = if !handshake_done
+                                        || raw.to_ascii_uppercase().contains("PING")
+                                        || raw.to_ascii_uppercase().contains("CLIENT")
+                                        || raw.to_ascii_uppercase().contains("HELLO")
+                                    {
+                                        handshake_done = true;
+                                        b"+OK\r\n"
+                                    } else {
+                                        b"-ERR simulated redis outage\r\n"
+                                    };
+                                    if socket.write_all(reply).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let client = redis::Client::open(format!("redis://127.0.0.1:{port}")).unwrap();
+        let config = redis::aio::ConnectionManagerConfig::new()
+            .set_number_of_retries(1)
+            .set_factor(1)
+            .set_exponent_base(1)
+            .set_max_delay(50)
+            .set_connection_timeout(std::time::Duration::from_secs(2))
+            .set_response_timeout(std::time::Duration::from_secs(2));
+        client
+            .get_connection_manager_with_config(config)
+            .await
+            .expect("stub erroring redis accepts handshake")
+    }
+
+    #[tokio::test]
+    async fn signed_preauth_ipv4_mapped_ipv6_loopback_bypasses_and_trusted_header_enforces() {
+        let state = test_state(denying_redis().await).await;
+        let app = Router::new()
+            .route(
+                "/restricted",
+                axum::routing::get(|| async { StatusCode::OK }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&state),
+                rate_limit::signed_preauth_rate_limit_middleware,
+            ))
+            .with_state(state);
+
+        // IPv4-mapped IPv6 loopback: [::ffff:127.0.0.1]:12345
+        let mapped_loopback: std::net::SocketAddr =
+            std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0xffff, 0x7f00, 1], 12345));
+
+        for _ in 0..3 {
+            let mut req = Request::builder()
+                .uri("/restricted")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(mapped_loopback));
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "IPv4-mapped IPv6 loopback must bypass signed preauth limiter"
+            );
+        }
+
+        // External IP on the same denying redis must be rejected with 429
+        let external_peer: std::net::SocketAddr = "203.0.113.19:12345".parse().unwrap();
+        let mut ext_req = Request::builder()
+            .uri("/restricted")
+            .body(Body::empty())
+            .unwrap();
+        ext_req
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(external_peer));
+        let ext_response = app.oneshot(ext_req).await.unwrap();
+        assert_eq!(ext_response.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // When TRUSTED_CLIENT_IP_HEADER extracts an external IP even on a loopback peer,
+        // the request is NOT treated as internal loopback and gets rate-limited.
+        let mut hdr_cfg = rate_limit_test_config();
+        hdr_cfg.client_ip = crate::client_ip::ClientIpSource {
+            trusted_header: Some(axum::http::HeaderName::from_static("x-real-client-ip")),
+            trusted_proxy_hops: 0,
+        };
+        let hdr_state = test_state_with_config(denying_redis().await, hdr_cfg).await;
+        let hdr_app = Router::new()
+            .route(
+                "/restricted",
+                axum::routing::get(|| async { StatusCode::OK }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&hdr_state),
+                rate_limit::signed_preauth_rate_limit_middleware,
+            ))
+            .with_state(hdr_state);
+        let mut proxied_req = Request::builder()
+            .uri("/restricted")
+            .header("x-real-client-ip", "203.0.113.55")
+            .body(Body::empty())
+            .unwrap();
+        proxied_req
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(mapped_loopback));
+        let proxied_resp = hdr_app.oneshot(proxied_req).await.unwrap();
+        assert_eq!(
+            proxied_resp.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "external IP extracted from trusted client-IP header must not bypass via loopback peer"
+        );
+
+        // Non-loopback peer sending spoofed X-Forwarded-For: 127.0.0.1 with trusted_proxy_hops=1
+        // must still NOT bypass because direct_peer is external.
+        let mut xff_cfg = rate_limit_test_config();
+        xff_cfg.client_ip = crate::client_ip::ClientIpSource::with_hops(1);
+        let xff_state = test_state_with_config(denying_redis().await, xff_cfg).await;
+        let xff_app = Router::new()
+            .route(
+                "/restricted",
+                axum::routing::get(|| async { StatusCode::OK }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&xff_state),
+                rate_limit::signed_preauth_rate_limit_middleware,
+            ))
+            .with_state(xff_state);
+        let mut spoofed_req = Request::builder()
+            .uri("/restricted")
+            .header("x-forwarded-for", "127.0.0.1")
+            .body(Body::empty())
+            .unwrap();
+        spoofed_req
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(external_peer));
+        let spoofed_resp = xff_app.oneshot(spoofed_req).await.unwrap();
+        assert_eq!(
+            spoofed_resp.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "non-loopback peer spoofing X-Forwarded-For: 127.0.0.1 must not bypass loopback exemption"
+        );
+    }
+
+    #[tokio::test]
+    async fn signed_preauth_bearer_bypass_restricted_to_read_api_only() {
+        let state = test_state(denying_redis().await).await;
+        let protected_app = Router::new()
+            .route(
+                "/api/recall",
+                axum::routing::post(|| async { StatusCode::OK }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&state),
+                rate_limit::signed_preauth_rate_limit_middleware,
+            ))
+            .with_state(Arc::clone(&state));
+        let read_api_app = Router::new()
+            .route(
+                "/v1/owners/{owner}/memories",
+                axum::routing::get(|| async { StatusCode::OK }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&state),
+                rate_limit::read_api_preauth_rate_limit_middleware,
+            ))
+            .with_state(Arc::clone(&state));
+
+        let external_peer: std::net::SocketAddr = "203.0.113.20:12345".parse().unwrap();
+        let token = owner_token_auth::mint_token(
+            state.config.owner_token_secret.as_bytes(),
+            "0x1111111111111111111111111111111111111111111111111111111111111111",
+            300,
+            chrono::Utc::now().timestamp(),
+        );
+
+        // 1. Valid Console bearer token MUST NOT bypass pre-auth IP limiting on protected_routes (`/api/*`).
+        let mut protected_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/recall")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        protected_req
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(external_peer));
+        let protected_resp = protected_app.oneshot(protected_req).await.unwrap();
+        assert_eq!(
+            protected_resp.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "Console bearer token must not bypass signed preauth limiter on /api/*"
+        );
+
+        // 2. Valid Console bearer token with `memories.read` bypasses pre-auth IP limiting on read_api_routes.
+        let mut read_req = Request::builder()
+            .uri("/v1/owners/0x1/memories")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        read_req
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(external_peer));
+        let read_resp = read_api_app.clone().oneshot(read_req).await.unwrap();
+        assert_eq!(
+            read_resp.status(),
+            StatusCode::OK,
+            "valid Console bearer token must bypass read-API preauth IP limiter"
+        );
+
+        // 3. Invalid bearer token on read_api_routes is NOT exempted and gets 429.
+        let mut bad_req = Request::builder()
+            .uri("/v1/owners/0x1/memories")
+            .header(header::AUTHORIZATION, "Bearer invalid-garbage-token")
+            .body(Body::empty())
+            .unwrap();
+        bad_req
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(external_peer));
+        let bad_resp = read_api_app.oneshot(bad_req).await.unwrap();
+        assert_eq!(
+            bad_resp.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "invalid bearer token must not bypass read-API preauth limiter"
+        );
+    }
+
+    #[tokio::test]
+    async fn signed_preauth_fails_closed_503_on_redis_error() {
+        let state = test_state(erroring_redis().await).await;
+        let app = Router::new()
+            .route(
+                "/restricted",
+                axum::routing::get(|| async { StatusCode::OK }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&state),
+                rate_limit::signed_preauth_rate_limit_middleware,
+            ))
+            .with_state(state);
+
+        let external_peer: std::net::SocketAddr = "203.0.113.21:12345".parse().unwrap();
+        let mut req = Request::builder()
+            .uri("/restricted")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(external_peer));
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "signed preauth limiter must fail closed with 503 on Redis error"
+        );
     }
 
     #[tokio::test]
@@ -1375,6 +1669,7 @@ mod owner_token_active_check_tests {
             security_delete_execution_gate: Arc::new(types::SecurityDeleteExecutionGate::new(1)),
             config: Arc::clone(&config),
             http_client: http_client.clone(),
+            email_sender: None,
             sui_grpc_client: None,
             delegate_keys_cache: storage::sui::new_delegate_keys_cache(),
             delegate_verify_cache: storage::sui::new_delegate_verify_cache(),
@@ -2961,6 +3256,11 @@ async fn main() {
         .await
         .expect("initial owner policy snapshot unavailable");
 
+    let email_sender = config.email_delivery.build(
+        http_client.clone(),
+        Arc::clone(&alerts),
+        &config.sui_network,
+    );
     let state = Arc::new(AppState {
         owner_policies,
         db,
@@ -2974,6 +3274,7 @@ async fn main() {
         security_delete_execution_gate,
         config: Arc::clone(&config),
         http_client,
+        email_sender,
         sui_grpc_client,
         delegate_keys_cache: crate::storage::sui::new_delegate_keys_cache(),
         delegate_verify_cache: crate::storage::sui::new_delegate_verify_cache(),
@@ -3620,7 +3921,9 @@ async fn main() {
         // /api/accounts/{owner}/exists route. See routes::whoami.
         .route("/api/whoami", get(routes::whoami))
         // Router::layer runs middleware bottom-to-top (last added runs first).
-        // Keep auth outer so AuthInfo is in request extensions before rate limiting reads it.
+        // Keep auth outer so AuthInfo is in request extensions before rate limiting reads it,
+        // and place `signed_preauth_rate_limit_middleware` outermost so source-IP
+        // floods are rejected before body buffering, nonce writes, and Sui RPC lookups.
         .layer(middleware::from_fn_with_state(
             state.clone(),
             rate_limit::rate_limit_middleware,
@@ -3628,6 +3931,10 @@ async fn main() {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::verify_signature,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit::signed_preauth_rate_limit_middleware,
         ))
         .layer(DefaultBodyLimit::max(auth::PROTECTED_BODY_LIMIT_BYTES));
 
@@ -3645,6 +3952,11 @@ async fn main() {
     // themselves don't need to know which scheme authenticated the request.
     // `read_api_rate_limit_middleware` (not the shared `rate_limit_middleware`)
     // so this budget can never contend with writes.
+    // Outermost `read_api_preauth_rate_limit_middleware` bounds pre-auth
+    // source-IP admission for signed requests before authentication, while
+    // verified Console owner bearer tokens (carrying `memories.read`) bypass
+    // the shared-IP pre-auth layer before `verify_read_api_auth` checks
+    // Postgres/cache/Sui account active status.
     let read_api_routes = Router::new()
         .route(
             "/v1/owners/{owner}/namespaces",
@@ -3662,6 +3974,10 @@ async fn main() {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::verify_read_api_auth,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit::read_api_preauth_rate_limit_middleware,
         ))
         .layer(DefaultBodyLimit::max(auth::PROTECTED_BODY_LIMIT_BYTES));
 
@@ -3977,6 +4293,7 @@ async fn main() {
         // this deployment explicitly trusts.
         .merge(owner_token_routes)
         .merge(owner_token_probe_routes)
+        .merge(marketing_consent::owner_routes(state.clone()))
         .merge(admin_dashboard_routes)
         .layer(cors)
         // Merge after applying the deployment-wide CORS layer so its

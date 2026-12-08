@@ -18,7 +18,7 @@ use super::{
 
 const ADDRESS: &str = "consent-test-unique@example.test";
 
-pub(super) struct TestDb {
+pub(crate) struct TestDb {
     pub pool: PgPool,
     setup: PgPool,
     schema: String,
@@ -58,6 +58,12 @@ impl TestDb {
                 .execute(&pool)
                 .await
                 .unwrap();
+            sqlx::raw_sql(include_str!(
+                "../../migrations/029_marketing_consent_verification.sql"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
         }
         sqlx::raw_sql(include_str!(
             "../../../indexer/migrations/0002_owner_deactivations/up.sql"
@@ -83,7 +89,7 @@ impl TestDb {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Logs(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct Logs(Arc<Mutex<Vec<u8>>>);
 
 impl io::Write for Logs {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -95,7 +101,7 @@ impl io::Write for Logs {
 }
 
 impl Logs {
-    pub(super) fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + 'static {
+    pub(crate) fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + 'static {
         let writer = self.clone();
         tracing_subscriber::fmt()
             .with_ansi(false)
@@ -104,7 +110,7 @@ impl Logs {
             .finish()
     }
 
-    pub(super) fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
 }
@@ -422,7 +428,9 @@ async fn erase_deactivated_respects_account_version_fence_and_timestamp_fallback
         .is_none());
 
     // Address-less rows fall back to the deactivation checkpoint timestamp.
-    store::mark_prompt_dismissed(&db.pool, &owner).await.unwrap();
+    store::mark_prompt_dismissed(&db.pool, &owner)
+        .await
+        .unwrap();
     let created_ms: i64 = sqlx::query_scalar(
         "SELECT (EXTRACT(EPOCH FROM COALESCE(consented_at, created_at)) * 1000)::bigint
          FROM marketing_consent WHERE owner = $1",
