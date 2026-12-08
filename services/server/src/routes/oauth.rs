@@ -1822,9 +1822,10 @@ mod tests {
         // a 429 becomes "unregistered" on that path again (WALM-429).
         // Built twice rather than cloned: `OnchainVerifyError` is not `Clone`,
         // and both classifiers take the value.
-        let cases: [fn() -> OnchainVerifyError; 6] = [
+        let cases: [fn() -> OnchainVerifyError; 7] = [
             || OnchainVerifyError::RpcError("429".into()),
             || OnchainVerifyError::ScanCapExceeded("cap".into()),
+            || OnchainVerifyError::ConcurrencyLimitReached("saturated".into()),
             || OnchainVerifyError::KeyNotFound("absent".into()),
             || OnchainVerifyError::NotFound("missing".into()),
             || OnchainVerifyError::AccountDeactivated("dead".into()),
@@ -1901,6 +1902,7 @@ mod tests {
         for err in [
             OnchainVerifyError::RpcError("429".into()),
             OnchainVerifyError::ScanCapExceeded("cap".into()),
+            OnchainVerifyError::ConcurrencyLimitReached("saturated".into()),
             OnchainVerifyError::NotFound("missing".into()),
             OnchainVerifyError::KeyNotFound("gone".into()),
             OnchainVerifyError::AccountDeactivated("dead".into()),
