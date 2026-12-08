@@ -34,8 +34,8 @@ test("DEFAULT_CHAT_MODEL is a curated, supported model", () => {
 
 test("retired model ids are not offered or referenced", () => {
   // Retired upstream; kept here so they cannot be reintroduced by copy-paste.
-  // All three verified against OpenRouter with the production key on
-  // 2026-08-17: each returns 404 "No endpoints found".
+  // Verified against OpenRouter (2026-08-17 and 2026-12-07): each returns 404
+  // "No endpoints found".
   const retired = [
     "google/gemini-2.0-flash-001",
     "google/gemini-2.5-flash",

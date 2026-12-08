@@ -1,5 +1,5 @@
 // Curated list of models available on OpenRouter
-export const DEFAULT_CHAT_MODEL = "google/gemini-3.8-flash";
+export const DEFAULT_CHAT_MODEL = "google/gemini-3.1-flash-lite";
 
 /**
  * Model used for background chat-title generation.
@@ -9,7 +9,7 @@ export const DEFAULT_CHAT_MODEL = "google/gemini-3.8-flash";
  * returned 404 on every chat, and nothing tied it back to the models we
  * actually support. Keep this pointing at a model present in `chatModels`.
  */
-export const TITLE_MODEL = "google/gemini-3.8-flash";
+export const TITLE_MODEL = "google/gemini-3.1-flash-lite";
 
 export type ChatModel = {
   id: string;
@@ -21,8 +21,8 @@ export type ChatModel = {
 export const chatModels: ChatModel[] = [
   // Google (default for research)
   {
-    id: "google/gemini-3.8-flash",
-    name: "Gemini 3.8 Flash",
+    id: "google/gemini-3.1-flash-lite",
+    name: "Gemini 3.1 Flash Lite",
     provider: "google",
     description: "Fast and capable — great for research tasks",
   },

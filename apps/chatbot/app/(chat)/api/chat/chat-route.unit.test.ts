@@ -69,6 +69,10 @@ const state = vi.hoisted(() => {
       : null
   );
 
+  const updateChatTitleById = vi.fn(async () => undefined);
+  const generateTitleFromUserMessage = vi.fn(async () => "title");
+  const streamWrites: unknown[] = [];
+
   return {
     USER_B,
     CHAT_A,
@@ -85,6 +89,9 @@ const state = vi.hoisted(() => {
     saveMessages,
     auth,
     getChatById,
+    updateChatTitleById,
+    generateTitleFromUserMessage,
+    streamWrites,
   };
 });
 
@@ -95,7 +102,7 @@ vi.mock("@/lib/db/queries", () => ({
   getMessageCountByUserId: vi.fn(async () => 0),
   getMessagesByChatId: vi.fn(async () => []),
   saveChat: vi.fn(async () => undefined),
-  updateChatTitleById: vi.fn(async () => undefined),
+  updateChatTitleById: state.updateChatTitleById,
   createStreamId: vi.fn(async () => undefined),
   deleteChatById: vi.fn(async () => undefined),
   saveMessages: state.saveMessages,
@@ -106,16 +113,34 @@ vi.mock("ai", () => ({
   convertToModelMessages: vi.fn(async () => []),
   createUIMessageStream: vi.fn(
     (options: {
+      execute?: (args: {
+        writer: {
+          merge: (stream: unknown) => void;
+          write: (chunk: unknown) => void;
+        };
+      }) => Promise<void> | void;
       onFinish?: (event: { messages: unknown[] }) => Promise<void> | void;
     }) => {
-      state.pending.onFinish = Promise.resolve(
-        options.onFinish?.({
-          messages: [
-            { id: state.MESSAGE_A, role: "assistant", parts: state.FINISHED_A },
-            { id: state.MESSAGE_B, role: "assistant", parts: state.FINISHED_B },
-          ],
+      const execPromise = Promise.resolve(
+        options.execute?.({
+          writer: {
+            merge: () => undefined,
+            write: (chunk) => {
+              state.streamWrites.push(chunk);
+            },
+          },
         })
       ).then(() => undefined);
+      state.pending.onFinish = execPromise.then(() =>
+        Promise.resolve(
+          options.onFinish?.({
+            messages: [
+              { id: state.MESSAGE_A, role: "assistant", parts: state.FINISHED_A },
+              { id: state.MESSAGE_B, role: "assistant", parts: state.FINISHED_B },
+            ],
+          })
+        ).then(() => undefined)
+      );
       return { mocked: true };
     }
   ),
@@ -124,7 +149,7 @@ vi.mock("ai", () => ({
   ),
   generateId: vi.fn(() => "generated-id"),
   stepCountIs: vi.fn(() => ({})),
-  streamText: vi.fn(),
+  streamText: vi.fn(() => ({ toUIMessageStream: vi.fn(() => ({})) })),
 }));
 
 vi.mock("@/lib/ai/providers", () => ({
@@ -149,7 +174,7 @@ vi.mock("@/lib/ai/tools/get-weather", () => ({
 }));
 
 vi.mock("../../actions", () => ({
-  generateTitleFromUserMessage: vi.fn(async () => "title"),
+  generateTitleFromUserMessage: state.generateTitleFromUserMessage,
 }));
 
 vi.mock("resumable-stream", () => ({
@@ -199,6 +224,8 @@ function approvalRequest() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  state.streamWrites.length = 0;
+  state.generateTitleFromUserMessage.mockResolvedValue("title");
   state.auth.mockResolvedValue({
     user: { id: state.USER_B, type: "regular", email: "b@example.com" },
     expires: "",
@@ -228,5 +255,36 @@ describe("POST /api/chat tool approval", () => {
       chatId: state.CHAT_B,
       parts: state.FINISHED_B,
     });
+  });
+
+  it("does not overwrite the default chat title when title generation returns empty", async () => {
+    state.generateTitleFromUserMessage.mockResolvedValueOnce("");
+    const newChatId = "77777777-7777-4777-8777-777777777777";
+    const { POST } = await import("./route");
+    const response = await POST(
+      new Request("http://localhost/api/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          id: newChatId,
+          message: {
+            id: "88888888-8888-4888-8888-888888888888",
+            role: "user",
+            parts: [{ type: "text", text: "Hello" }],
+          },
+          selectedChatModel: "openai/gpt-4o-mini",
+          selectedVisibilityType: "private",
+          useMemWal: false,
+        }),
+      })
+    );
+    await state.pending.onFinish;
+
+    expect(response.status).toBe(200);
+    expect(state.generateTitleFromUserMessage).toHaveBeenCalledTimes(1);
+    expect(state.updateChatTitleById).not.toHaveBeenCalled();
+    expect(state.streamWrites).not.toContainEqual(
+      expect.objectContaining({ type: "data-chat-title" })
+    );
   });
 });

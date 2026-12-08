@@ -37,8 +37,8 @@ export const chatModels: ChatModel[] = [
   },
   // Google
   {
-    id: "google/gemini-3.8-flash",
-    name: "Gemini 3.8 Flash",
+    id: "google/gemini-3.1-flash-lite",
+    name: "Gemini 3.1 Flash Lite",
     provider: "google",
     description: "Ultra fast and affordable",
   },
@@ -69,7 +69,7 @@ export const chatModels: ChatModel[] = [
  * on every request, and nothing tied them back to the models the app maintains.
  * Keep both pointing at an id present in `chatModels`.
  */
-export const TITLE_MODEL = "google/gemini-3.8-flash";
+export const TITLE_MODEL = "openai/gpt-4o-mini";
 export const ARTIFACT_MODEL = "anthropic/claude-haiku-4.5";
 
 // An uncapped request is billed as if it will emit the model's whole output

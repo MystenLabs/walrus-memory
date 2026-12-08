@@ -17,7 +17,7 @@ import {
 
 // apps/researcher hit this in 2026-08: getTitleModel() hardcoded
 // "google/gemini-2.0-flash-001", OpenRouter retired it, and every title call
-// 404'd. The chatbot carried the same three ids. Nothing here can tell that a
+// 404'd. The chatbot carried the same retired ids. Nothing here can tell that a
 // model was retired upstream — that needs a live call — but these assertions do
 // catch the structural cause: an id drifting away from the curated set.
 const RETIRED_IDS = [
