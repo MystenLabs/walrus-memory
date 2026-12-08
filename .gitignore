@@ -142,6 +142,9 @@ temp/
 # Devstack local state (private keys, docker/container state — never commit)
 .devstack/
 
+# Local memory renewal state (SQLite journal, ciphertext scratch, run reports)
+.memwal-renewal/
+
 # Python bytecode
 __pycache__/
 
