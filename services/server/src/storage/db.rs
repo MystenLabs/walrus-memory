@@ -1595,6 +1595,81 @@ mod tests {
             .await;
     }
 
+    #[tokio::test]
+    async fn set_memory_expiry_never_regresses_lower_end_epoch() {
+        let Some(db) = test_db().await else {
+            eprintln!("skipping DB integration test: DATABASE_URL is not configured");
+            return;
+        };
+        let id = format!("test-expiry-monotonic-{}", uuid::Uuid::new_v4());
+
+        db.insert_vector(
+            &id,
+            "0xtest-owner-expiry-monotonic",
+            "test-ns",
+            "blob-1",
+            &[0.1_f32; 1536],
+            42,
+            0.5,
+            None,
+            None,
+            Some(500),
+        )
+        .await
+        .unwrap();
+
+        let renewed_expires_at = chrono::Utc::now() + chrono::Duration::days(30);
+        db.set_memory_expiry(&id, 520, renewed_expires_at)
+            .await
+            .unwrap();
+
+        let (epoch_before, exp_before, updated_before, xid_before): (
+            Option<i32>,
+            Option<chrono::DateTime<chrono::Utc>>,
+            chrono::DateTime<chrono::Utc>,
+            String,
+        ) = sqlx::query_as(
+            "SELECT end_epoch, expires_at, updated_at, updated_xid::text FROM vector_entries WHERE id = $1",
+        )
+        .bind(&id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(epoch_before, Some(520));
+        assert!(exp_before.is_some());
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // A stale/lower lease (e.g. from an older pre-renewal Blob object) must
+        // never overwrite end_epoch, expires_at, updated_at, or updated_xid.
+        let stale_expires_at = chrono::Utc::now() - chrono::Duration::days(1);
+        db.set_memory_expiry(&id, 490, stale_expires_at)
+            .await
+            .unwrap();
+
+        let (epoch_after, exp_after, updated_after, xid_after): (
+            Option<i32>,
+            Option<chrono::DateTime<chrono::Utc>>,
+            chrono::DateTime<chrono::Utc>,
+            String,
+        ) = sqlx::query_as(
+            "SELECT end_epoch, expires_at, updated_at, updated_xid::text FROM vector_entries WHERE id = $1",
+        )
+        .bind(&id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(epoch_after, Some(520));
+        assert_eq!(exp_after, exp_before);
+        assert_eq!(updated_after, updated_before);
+        assert_eq!(xid_after, xid_before);
+
+        let _ = sqlx::query("DELETE FROM vector_entries WHERE id = $1")
+            .bind(&id)
+            .execute(db.pool())
+            .await;
+    }
+
     // ── find_account_by_owner (backs GET /api/accounts/{owner}/exists) ──
     //
     // `accounts` is populated by the v2-indexer from onchain
@@ -4222,40 +4297,14 @@ impl VectorDb {
         Ok(())
     }
 
-    /// Write back a resolved end_epoch/expires_at for one row.
+    /// Write back a resolved end_epoch/expires_at for one row monotonically.
     ///
-    /// `updated_at` advances when `end_epoch` changes, and also whenever
-    /// `expires_at` is still NULL. The second half matters because
-    /// `insert_vector` writes `end_epoch` but not `expires_at`, so on the
-    /// mainline write path the sweep's first call finds `end_epoch` already
-    /// equal and would otherwise populate `expires_at` invisibly, leaving a
-    /// client that synced the row pre-sweep on `null` forever. This was
-    /// originally
-    /// unconditional-never: the sweep that calls this re-verifies every
-    /// row on a ~24h cadence even after it already has a value, and an
-    /// unconditional `updated_at = NOW()` on every one of those routine
-    /// re-checks would make effectively every memory reappear in Console's
-    /// `updated_after` incremental sync roughly once a day regardless of
-    /// whether anything actually changed. But that guard was too broad: it
-    /// also suppressed the *one* write that must be cursor-visible — the
-    /// first time a row's expiry resolves from `NULL` to a real value. A
-    /// client that already synced that row before the sweep ran would then
-    /// never see the populated `end_epoch`/`expires_at` on any later poll,
-    /// silently breaking expiry tracking for exactly the rows synced
-    /// before their expiry was known. Conditioning on an actual value
-    /// change satisfies both: the first real write bumps `updated_at`
-    /// (visible to sync); unchanged re-verifications don't (no spam).
-    ///
-    /// The change-check deliberately compares `end_epoch` only, not
-    /// `expires_at`. `expires_at` is derived from `end_epoch` plus
-    /// wall-clock `now` at sweep time (see `expires_at_from_epoch`), so it
-    /// recomputes to a slightly different instant on every routine
-    /// re-verification even when `end_epoch` hasn't moved at all — an
-    /// `expires_at IS DISTINCT FROM $2` condition would be true on
-    /// essentially every sweep tick and defeat the anti-spam guard this
-    /// comment describes. `expires_at` is still refreshed on every write
-    /// (it's deliberately approximate; keeping it current is harmless),
-    /// it just doesn't drive whether `updated_at` bumps.
+    /// `end_epoch` only advances (`GREATEST`), so an expiring or stale lease
+    /// from a pre-renewal `Blob` object never overwrites a renewed lease.
+    /// `expires_at` refreshes when `end_epoch` is NULL or advances/matches the
+    /// stored epoch. `updated_at` and `updated_xid` bump only when `end_epoch`
+    /// increases or `expires_at` populates from NULL at the matching epoch,
+    /// avoiding daily incremental-sync churn on unchanged re-verifications.
     pub async fn set_memory_expiry(
         &self,
         id: &str,
@@ -4264,15 +4313,23 @@ impl VectorDb {
     ) -> Result<(), AppError> {
         sqlx::query(
             "UPDATE vector_entries
-             SET end_epoch = $1,
-                 expires_at = $2,
+             SET end_epoch = GREATEST(COALESCE(end_epoch, $1), $1),
+                 expires_at = CASE
+                     WHEN end_epoch IS NULL OR end_epoch <= $1
+                     THEN $2
+                     ELSE expires_at
+                 END,
                  updated_at = CASE
-                     WHEN end_epoch IS DISTINCT FROM $1 OR expires_at IS NULL
+                     WHEN end_epoch IS NULL
+                       OR end_epoch < $1
+                       OR (end_epoch = $1 AND expires_at IS NULL)
                      THEN NOW()
                      ELSE updated_at
                  END,
                  updated_xid = CASE
-                     WHEN end_epoch IS DISTINCT FROM $1 OR expires_at IS NULL
+                     WHEN end_epoch IS NULL
+                       OR end_epoch < $1
+                       OR (end_epoch = $1 AND expires_at IS NULL)
                      THEN pg_current_xact_id()
                      ELSE updated_xid
                  END
