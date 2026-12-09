@@ -575,6 +575,36 @@ describe('multi-writer validation, address-balance guards, provenance, and advis
       ),
     );
 
+    const w3 = makeWriter('w3');
+    assert.doesNotThrow(() =>
+      assertSidecarProvenance(
+        {
+          suiNetwork: 'mainnet',
+          chainIdentifier: mainnet.chainId,
+          walrusPackageId: mainnet.walrusPackageId,
+          serverKeyAddresses: [w1.fundingAddress],
+          trustedBlobUploaderAddresses: [w2.fundingAddress],
+        },
+        mainnet,
+        [w1.fundingAddress, w2.fundingAddress],
+      ),
+    );
+    assert.throws(
+      () =>
+        assertSidecarProvenance(
+          {
+            suiNetwork: 'mainnet',
+            chainIdentifier: mainnet.chainId,
+            walrusPackageId: mainnet.walrusPackageId,
+            serverKeyAddresses: [w1.fundingAddress],
+            trustedBlobUploaderAddresses: [w2.fundingAddress],
+          },
+          mainnet,
+          [w3.fundingAddress],
+        ),
+      /TRUSTED_BLOB_UPLOADER_ADDRESSES/,
+    );
+
     const reduced = reduceSidecarLeases([
       { blobId: 'blob-dup', objectId: '0xnew', storageEndEpoch: 65 },
       { blobId: 'blob-dup', objectId: '0xold', storageEndEpoch: 51 },

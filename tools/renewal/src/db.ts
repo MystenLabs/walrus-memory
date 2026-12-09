@@ -37,6 +37,7 @@ export interface RenewalDb {
     afterId: string | null;
     limit: number;
     maxEndEpoch: number | null;
+    owners?: string[];
   }): Promise<VectorCandidateRow[]>;
   updateRenewedEntries(params: {
     vectorEntryIds: string[];
@@ -266,6 +267,7 @@ export class PostgresAdvisoryLock {
 export class PostgresRenewalDb implements RenewalDb {
   private readonly sql: ReturnType<typeof postgres>;
   private hasDeleteTrackingTable: boolean | null = null;
+  private hasUpdatedXidColumn: boolean | null = null;
 
   constructor(databaseUrl: string, maxConnections = 8) {
     this.sql = postgres(databaseUrl, { max: Math.max(2, maxConnections), idle_timeout: 20 });
@@ -314,22 +316,44 @@ export class PostgresRenewalDb implements RenewalDb {
     afterId: string | null;
     limit: number;
     maxEndEpoch: number | null;
+    owners?: string[];
   }): Promise<VectorCandidateRow[]> {
-    const rows = await this.sql`
-      SELECT v.id,
-             v.owner,
-             v.namespace,
-             v.blob_id,
-             v.end_epoch,
-             COALESCE(v.blob_size_bytes, 0)::bigint AS blob_size_bytes
-      FROM vector_entries v
-      LEFT JOIN memory_tombstones t ON t.memory_id = v.id
-      WHERE t.memory_id IS NULL
-        AND (${params.afterId}::text IS NULL OR v.id > ${params.afterId})
-        AND (${params.maxEndEpoch}::int IS NULL OR v.end_epoch IS NULL OR v.end_epoch <= ${params.maxEndEpoch})
-      ORDER BY v.id ASC
-      LIMIT ${params.limit}
-    `;
+    const ownerFilter =
+      params.owners && params.owners.length > 0
+        ? [...new Set(params.owners.flatMap((o) => [o, normalizeOwnerKey(o)]))]
+        : null;
+    const rows = ownerFilter
+      ? await this.sql`
+          SELECT v.id,
+                 v.owner,
+                 v.namespace,
+                 v.blob_id,
+                 v.end_epoch,
+                 COALESCE(v.blob_size_bytes, 0)::bigint AS blob_size_bytes
+          FROM vector_entries v
+          LEFT JOIN memory_tombstones t ON t.memory_id = v.id
+          WHERE t.memory_id IS NULL
+            AND v.owner = ANY(${ownerFilter})
+            AND (${params.afterId}::text IS NULL OR v.id > ${params.afterId})
+            AND (${params.maxEndEpoch}::int IS NULL OR v.end_epoch IS NULL OR v.end_epoch <= ${params.maxEndEpoch})
+          ORDER BY v.id ASC
+          LIMIT ${params.limit}
+        `
+      : await this.sql`
+          SELECT v.id,
+                 v.owner,
+                 v.namespace,
+                 v.blob_id,
+                 v.end_epoch,
+                 COALESCE(v.blob_size_bytes, 0)::bigint AS blob_size_bytes
+          FROM vector_entries v
+          LEFT JOIN memory_tombstones t ON t.memory_id = v.id
+          WHERE t.memory_id IS NULL
+            AND (${params.afterId}::text IS NULL OR v.id > ${params.afterId})
+            AND (${params.maxEndEpoch}::int IS NULL OR v.end_epoch IS NULL OR v.end_epoch <= ${params.maxEndEpoch})
+          ORDER BY v.id ASC
+          LIMIT ${params.limit}
+        `;
     return rows.map((r: any) => ({
       id: String(r.id),
       owner: String(r.owner),
@@ -400,27 +424,70 @@ export class PostgresRenewalDb implements RenewalDb {
       const eligibleIds = [...eligibleIdSet];
       const updatedIds: string[] = [];
       if (eligibleIds.length > 0) {
-        const updated = (await tx`
-          UPDATE vector_entries
-          SET end_epoch = GREATEST(COALESCE(end_epoch, 0), ${params.newEndEpoch}),
-              expires_at = CASE
-                WHEN end_epoch IS NULL
-                  OR end_epoch < ${params.newEndEpoch}
-                  OR (end_epoch = ${params.newEndEpoch} AND expires_at IS NULL)
-                THEN ${params.expiresAt}
-                ELSE expires_at
-              END,
-              expiry_synced_at = NOW(),
-              updated_at = CASE
-                WHEN end_epoch IS DISTINCT FROM GREATEST(COALESCE(end_epoch, 0), ${params.newEndEpoch})
-                  OR (end_epoch = ${params.newEndEpoch} AND expires_at IS NULL)
-                THEN NOW()
-                ELSE updated_at
-              END
-          WHERE id = ANY(${eligibleIds})
-            AND blob_id = ${params.blobId}
-          RETURNING id
-        `) as Array<{ id: string }>;
+        if (this.hasUpdatedXidColumn === null) {
+          const [probe] = (await tx`
+            SELECT EXISTS (
+              SELECT 1 FROM pg_attribute
+              WHERE attrelid = 'vector_entries'::regclass
+                AND attname = 'updated_xid'
+                AND NOT attisdropped
+            ) AS exists
+          `) as Array<{ exists?: boolean }>;
+          this.hasUpdatedXidColumn = Boolean(probe?.exists);
+        }
+
+        const updated = this.hasUpdatedXidColumn
+          ? ((await tx`
+              UPDATE vector_entries
+              SET end_epoch = GREATEST(COALESCE(end_epoch, ${params.newEndEpoch}), ${params.newEndEpoch}),
+                  expires_at = CASE
+                    WHEN end_epoch IS NULL
+                      OR end_epoch < ${params.newEndEpoch}
+                      OR (end_epoch = ${params.newEndEpoch} AND expires_at IS NULL)
+                    THEN ${params.expiresAt}
+                    ELSE expires_at
+                  END,
+                  expiry_synced_at = NOW(),
+                  updated_at = CASE
+                    WHEN end_epoch IS NULL
+                      OR end_epoch < ${params.newEndEpoch}
+                      OR (end_epoch = ${params.newEndEpoch} AND expires_at IS NULL)
+                    THEN NOW()
+                    ELSE updated_at
+                  END,
+                  updated_xid = CASE
+                    WHEN end_epoch IS NULL
+                      OR end_epoch < ${params.newEndEpoch}
+                      OR (end_epoch = ${params.newEndEpoch} AND expires_at IS NULL)
+                    THEN pg_current_xact_id()
+                    ELSE updated_xid
+                  END
+              WHERE id = ANY(${eligibleIds})
+                AND blob_id = ${params.blobId}
+              RETURNING id
+            `) as Array<{ id: string }>)
+          : ((await tx`
+              UPDATE vector_entries
+              SET end_epoch = GREATEST(COALESCE(end_epoch, ${params.newEndEpoch}), ${params.newEndEpoch}),
+                  expires_at = CASE
+                    WHEN end_epoch IS NULL
+                      OR end_epoch < ${params.newEndEpoch}
+                      OR (end_epoch = ${params.newEndEpoch} AND expires_at IS NULL)
+                    THEN ${params.expiresAt}
+                    ELSE expires_at
+                  END,
+                  expiry_synced_at = NOW(),
+                  updated_at = CASE
+                    WHEN end_epoch IS NULL
+                      OR end_epoch < ${params.newEndEpoch}
+                      OR (end_epoch = ${params.newEndEpoch} AND expires_at IS NULL)
+                    THEN NOW()
+                    ELSE updated_at
+                  END
+              WHERE id = ANY(${eligibleIds})
+                AND blob_id = ${params.blobId}
+              RETURNING id
+            `) as Array<{ id: string }>);
         for (const r of updated) updatedIds.push(String(r.id));
       }
 

@@ -17,7 +17,7 @@ All run state, per-memory checkpoints, transaction journals, and skip lists are 
 
 - **Node.js 22.13+** (uses built-in `node:sqlite` and `node:test`).
 - **Sui CLI** configured with the target network active (`sui client active-env` must match `--network`) and the writer wallet keys loaded in the local keystore. Private keys never enter Node.
-- **Sidecar provenance registration:** Every renewal writer address must be registered in the sidecar's `SERVER_SUI_ADDRESS_SET` before running. Otherwise `/api/restore` rejects renewed Blobs and the server's expiry refresh sweep ignores them. Preflight verifies this automatically via `GET $SIDECAR_URL/ready`.
+- **Sidecar provenance registration:** Every renewal writer address must be registered in the sidecar's `SERVER_SUI_ADDRESS_SET` (via `TRUSTED_BLOB_UPLOADER_ADDRESSES` for dedicated renewal writers, or `SERVER_SUI_PRIVATE_KEYS`) before running. Otherwise `/api/restore` rejects renewed Blobs and the server's expiry refresh sweep ignores them. Preflight verifies this automatically via `GET $SIDECAR_URL/ready`.
 - **Direct Postgres URL:** Postgres session advisory locks (`pg_try_advisory_lock`) prevent concurrent operators from paying for the same cohort and abort the run immediately if the lock connection drops. Supply a direct Postgres connection URL (not a `-pooler` endpoint).
 - **Writer funding:** Each writer wallet requires settled address-balance SUI and WAL on the target network. Live runs require at least 2 distinct writers.
 
@@ -67,9 +67,12 @@ npm --prefix tools/renewal run renewal -- plan \
   --renewal-epochs 5 \
   --max-end-epoch 55 \
   --writers-file ./writers.public.json \
+  --owner 0x... \
   --opt-out-file ./opt-out.txt \
   --allow-production
 ```
+
+Pass repeatable `--owner <0x...>` or `--owners-file <path>` to scope a run to specific accounts (required when targeting a single test account or pilot cohort on a shared database; repeat the exact owner filter when resuming).
 
 ### 2. Execute / resume a run
 

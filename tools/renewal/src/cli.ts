@@ -6,7 +6,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { LiveChainClient } from './chain.js';
-import { buildLivePlan, loadOptOutOwners, prepareLiveCohort, type LeaseSource } from './cohort.js';
+import {
+  buildLivePlan,
+  loadOptOutOwners,
+  loadTargetOwners,
+  prepareLiveCohort,
+  type LeaseSource,
+} from './cohort.js';
 import { PostgresAdvisoryLock, PostgresRenewalDb } from './db.js';
 import { MetadataWorkerPool } from './metadata.js';
 import {
@@ -61,6 +67,8 @@ export interface CliOptions {
   writersFile?: string;
   fundingAliases: string[];
   fundingPublicKeys: string[];
+  owners: string[];
+  ownersFile?: string;
   optOutFile?: string;
   suiGrpcUrl?: string;
   walrusPackageId?: string;
@@ -121,6 +129,8 @@ export function parseCliArgs(argv: string[]): CliOptions {
       'writers-file': { type: 'string' },
       'funding-alias': { type: 'string', multiple: true },
       'funding-public-key': { type: 'string', multiple: true },
+      owner: { type: 'string', multiple: true },
+      'owners-file': { type: 'string' },
       'opt-out-file': { type: 'string' },
       'sui-grpc-url': { type: 'string' },
       'walrus-package-id': { type: 'string' },
@@ -176,6 +186,14 @@ export function parseCliArgs(argv: string[]): CliOptions {
       ? parsePositiveInt(values['max-per-minute'], 60, '--max-per-minute', 10_000)
       : undefined;
 
+  let ownersFile: string | undefined;
+  if (values['owners-file'] !== undefined) {
+    ownersFile = values['owners-file'].trim();
+    if (!ownersFile) {
+      throw new Error('--owners-file must be a non-empty file path');
+    }
+  }
+
   return {
     command,
     network,
@@ -204,6 +222,8 @@ export function parseCliArgs(argv: string[]): CliOptions {
     writersFile: values['writers-file']?.trim() || undefined,
     fundingAliases: values['funding-alias'] ?? [],
     fundingPublicKeys: values['funding-public-key'] ?? [],
+    owners: values.owner ?? [],
+    ownersFile,
     optOutFile: values['opt-out-file']?.trim() || undefined,
     suiGrpcUrl: values['sui-grpc-url']?.trim() || undefined,
     walrusPackageId: values['walrus-package-id']?.trim() || undefined,
@@ -235,6 +255,8 @@ Key options:
   --writers-file <path>           JSON array of { fundingAlias, fundingPublicKey, fundingAddress? }
   --funding-alias <alias>         Repeatable paired with --funding-public-key
   --funding-public-key <b64>      Repeatable canonical 33-byte flagged Ed25519 public key
+  --owner <0x...>                 Repeatable Sui owner address filter (only renew listed owners)
+  --owners-file <path>            JSON array or newline-delimited list of target Sui owner addresses
   --opt-out-file <path>           JSON array or newline-delimited list of opted-out Sui owner addresses
   --lease-source <grpc|sidecar>   Source lease lookup backend (default: grpc; sidecar /ready still verified)
   --workers <1..64>               Concurrent memory & prepare workers (default: 8)
@@ -395,7 +417,10 @@ async function main(): Promise<void> {
       const store = new RenewalStore(opts.stateDir, { readOnly: true });
       try {
         const writers = await resolveWritersFromCli(opts);
-        const optOutOwners = await loadOptOutOwners(opts.optOutFile);
+        const [targetOwners, optOutOwners] = await Promise.all([
+          loadTargetOwners(opts.owners, opts.ownersFile),
+          loadOptOutOwners(opts.optOutFile),
+        ]);
         if (!opts.skipProvenanceCheck) {
           await chain.checkSidecarReadiness(
             sidecar!.baseUrl,
@@ -412,6 +437,7 @@ async function main(): Promise<void> {
           limit: opts.count,
           renewalEpochs: opts.renewalEpochs,
           maxEndEpoch: opts.maxEndEpoch,
+          targetOwners,
           optOutOwners,
           writers,
           workers: opts.workers,
@@ -447,6 +473,10 @@ async function main(): Promise<void> {
     }
 
     const writers = await resolveWritersFromCli(opts);
+    const [targetOwners, optOutOwners] = await Promise.all([
+      loadTargetOwners(opts.owners, opts.ownersFile),
+      loadOptOutOwners(opts.optOutFile),
+    ]);
     const activeEnv = (await exec('sui', ['client', 'active-env'])).stdout.trim();
     if (activeEnv !== networkConfig.network) {
       throw new Error(
@@ -512,6 +542,7 @@ async function main(): Promise<void> {
         renewalEpochs: opts.renewalEpochs,
         maxEndEpoch: opts.maxEndEpoch,
         targetCount: opts.count,
+        targetOwners,
         writersFingerprint: fp,
         writers,
       });
@@ -575,7 +606,6 @@ async function main(): Promise<void> {
         detail: { ...reconcileSummary },
       });
 
-      const optOutOwners = await loadOptOutOwners(opts.optOutFile);
       const prepareStartedAt = new Date().toISOString();
       const prepareStartMs = Date.now();
       let prepareItems = 0;
@@ -592,6 +622,7 @@ async function main(): Promise<void> {
           limit: opts.count,
           renewalEpochs: opts.renewalEpochs,
           maxEndEpoch: opts.maxEndEpoch,
+          targetOwners,
           optOutOwners,
           writers,
           prepareConcurrency: opts.workers,

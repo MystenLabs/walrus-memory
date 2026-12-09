@@ -34,6 +34,7 @@ export interface RunRecord {
   renewalEpochs: number;
   maxEndEpoch: number | null;
   targetCount: number;
+  targetOwners: string[];
   writersFingerprint: string;
   writers: WriterSpec[];
   status: 'running' | 'complete' | 'failed';
@@ -114,6 +115,7 @@ CREATE TABLE IF NOT EXISTS runs (
   renewal_epochs INTEGER NOT NULL,
   max_end_epoch INTEGER NULL,
   target_count INTEGER NOT NULL,
+  target_owners_json TEXT NULL,
   writers_fingerprint TEXT NOT NULL,
   writers_json TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'running',
@@ -312,6 +314,10 @@ export class RenewalStore {
     this.db.exec('PRAGMA synchronous = FULL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec(SCHEMA_SQL);
+    const runCols = this.db.prepare(`PRAGMA table_info(runs)`).all() as Array<{ name: string }>;
+    if (!runCols.some((c) => c.name === 'target_owners_json')) {
+      this.db.exec(`ALTER TABLE runs ADD COLUMN target_owners_json TEXT NULL;`);
+    }
   }
 
   private writableDb(): DatabaseSync {
@@ -339,11 +345,13 @@ export class RenewalStore {
     renewalEpochs: number;
     maxEndEpoch: number | null;
     targetCount: number;
+    targetOwners?: string[];
     writersFingerprint: string;
     writers: WriterSpec[];
   }): { run: RunRecord; resumed: boolean } {
     const db = this.writableDb();
     validateRunId(params.runId);
+    const canonicalOwners = [...new Set((params.targetOwners ?? []).map((o) => normalizeSuiAddress(o)))].sort();
     const existing = this.getRun(params.runId);
     if (existing) {
       if (existing.status === 'complete') {
@@ -376,6 +384,11 @@ export class RenewalStore {
           `Saved run ${params.runId} is bound to count=${existing.targetCount}, got ${params.targetCount}; repeat the original --count when resuming`,
         );
       }
+      if (jsonStable(existing.targetOwners) !== jsonStable(canonicalOwners)) {
+        throw new Error(
+          `Saved run ${params.runId} is bound to targetOwners=${jsonStable(existing.targetOwners)}, got ${jsonStable(canonicalOwners)}; repeat the original --owner/--owners-file when resuming`,
+        );
+      }
       if (existing.status === 'failed') {
         db.prepare(`UPDATE runs SET status = 'running', last_error = NULL WHERE run_id = ?`).run(
           params.runId,
@@ -388,14 +401,15 @@ export class RenewalStore {
 
     const createdAt = nowIso();
     db.prepare(
-      `INSERT INTO runs (run_id, network, renewal_epochs, max_end_epoch, target_count, writers_fingerprint, writers_json, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)`,
+      `INSERT INTO runs (run_id, network, renewal_epochs, max_end_epoch, target_count, target_owners_json, writers_fingerprint, writers_json, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)`,
     ).run(
       params.runId,
       params.network,
       params.renewalEpochs,
       params.maxEndEpoch,
       params.targetCount,
+      canonicalOwners.length > 0 ? jsonStable(canonicalOwners) : null,
       params.writersFingerprint,
       jsonStable(params.writers),
       createdAt,
@@ -409,12 +423,17 @@ export class RenewalStore {
       | Record<string, any>
       | undefined;
     if (!row) return null;
+    const targetOwners =
+      typeof row.target_owners_json === 'string' && row.target_owners_json.length > 0
+        ? (JSON.parse(row.target_owners_json) as string[])
+        : [];
     return {
       runId: String(row.run_id),
       network: row.network as NetworkName,
       renewalEpochs: Number(row.renewal_epochs),
       maxEndEpoch: row.max_end_epoch === null ? null : Number(row.max_end_epoch),
       targetCount: Number(row.target_count),
+      targetOwners,
       writersFingerprint: String(row.writers_fingerprint),
       writers: JSON.parse(String(row.writers_json)) as WriterSpec[],
       status: row.status as RunRecord['status'],

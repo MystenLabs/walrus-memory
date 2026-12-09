@@ -13,6 +13,7 @@ use clap::Parser;
 use diesel_migrations::{embed_migrations, EmbeddedMigrations};
 use move_core_types::account_address::AccountAddress;
 use sui_indexer_alt_framework::cluster::{Args, IndexerCluster};
+use sui_indexer_alt_framework::ingestion::{IngestConcurrencyConfig, IngestionConfig};
 use sui_indexer_alt_framework::pipeline::concurrent::ConcurrentConfig;
 use sui_indexer_alt_framework::postgres::DbArgs;
 
@@ -23,6 +24,24 @@ mod schema;
 use handler::AccountPipeline;
 
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
+
+/// Most checkpoints fetched at once. The framework's adaptive default grows to 500 while
+/// catching up, and every in-flight checkpoint is held decompressed: on testnet that came
+/// to about 3 GiB (300-415 in flight). The pipelines keep only one event type and one
+/// transaction kind per checkpoint, so 100 is plenty and keeps catch-up memory near 1 GiB.
+const MAX_INGEST_CONCURRENCY: usize = 100;
+
+fn ingestion_config() -> IngestionConfig {
+    IngestionConfig {
+        ingest_concurrency: IngestConcurrencyConfig::Adaptive {
+            initial: 1,
+            min: 1,
+            max: MAX_INGEST_CONCURRENCY,
+            dead_band: None,
+        },
+        ..IngestionConfig::default()
+    }
+}
 
 /// The framework's cluster flags plus its database flags, which `Args` leaves out.
 /// The framework's default pool is 100 connections; deployments sharing the
@@ -54,6 +73,7 @@ async fn main() -> anyhow::Result<()> {
         .with_database_url(database_url)
         .with_args(cli.cluster)
         .with_db_args(cli.db)
+        .with_ingestion_config(ingestion_config())
         .with_migrations(&MIGRATIONS)
         .build()
         .await?;
@@ -71,4 +91,19 @@ async fn main() -> anyhow::Result<()> {
 
     cluster.run().await?.join().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ingestion_is_capped_and_otherwise_default() {
+        let config = ingestion_config();
+        assert_eq!(config.ingest_concurrency.max(), MAX_INGEST_CONCURRENCY);
+        assert_eq!(config.ingest_concurrency.min(), 1);
+        let default = IngestionConfig::default();
+        assert_eq!(config.retry_interval_ms, default.retry_interval_ms);
+        assert_eq!(config.min_cohort_boundary, default.min_cohort_boundary);
+    }
 }
