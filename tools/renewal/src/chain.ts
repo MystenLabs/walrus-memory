@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { bcs } from '@mysten/sui/bcs';
+import { SuiGraphQLClient } from '@mysten/sui/graphql';
 import { SuiGrpcClient } from '@mysten/sui/grpc';
 import {
   SUI_ADDRESS_LENGTH,
@@ -43,38 +44,55 @@ function makeRpcAbortError(label: string, signal: AbortSignal): Error {
   return err;
 }
 
-export async function withRpcTimeout<T>(
+export async function runAbortableRpc<T>(
   label: string,
-  promise: Promise<T>,
   timeoutMs: number,
-  signal?: AbortSignal,
+  outerSignal: AbortSignal | undefined,
+  fn: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
-  // Prevent unhandled rejections if timeout or abort wins before the underlying RPC settles.
-  promise.catch(() => {});
-  if (signal?.aborted) {
-    throw makeRpcAbortError(label, signal);
+  if (outerSignal?.aborted) {
+    throw makeRpcAbortError(label, outerSignal);
   }
+  const ac = new AbortController();
   let timer: NodeJS.Timeout | undefined;
-  let onAbort: (() => void) | undefined;
+  let onOuterAbort: (() => void) | undefined;
   try {
+    const promise = fn(ac.signal);
+    // Prevent unhandled rejections if timeout or abort wins before the underlying RPC settles.
+    promise.catch(() => {});
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           const err = new Error(`${label} timed out after ${timeoutMs}ms`);
           err.name = 'TimeoutError';
+          ac.abort(err);
           reject(err);
         }, timeoutMs);
-        if (signal) {
-          onAbort = () => reject(makeRpcAbortError(label, signal));
-          signal.addEventListener('abort', onAbort, { once: true });
+        if (outerSignal) {
+          onOuterAbort = () => {
+            const err = makeRpcAbortError(label, outerSignal);
+            ac.abort(err);
+            reject(err);
+          };
+          outerSignal.addEventListener('abort', onOuterAbort, { once: true });
         }
       }),
     ]);
   } finally {
     if (timer) clearTimeout(timer);
-    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    if (outerSignal && onOuterAbort) outerSignal.removeEventListener('abort', onOuterAbort);
   }
+}
+
+export function withRpcTimeout<T>(
+  label: string,
+  promise: Promise<T>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<T> {
+  promise.catch(() => {});
+  return runAbortableRpc(label, timeoutMs, signal, () => promise);
 }
 
 const WALRUS_METADATA_BCS = bcs.struct('Metadata', {
@@ -126,6 +144,7 @@ export interface ChainClient extends BalanceReader {
   getWalrusClient(): WalrusClient;
   invalidateWalrusClient(): void;
   getChainIdentifier(): Promise<string>;
+  getGraphqlChainIdentifier?(signal?: AbortSignal): Promise<string>;
   getCurrentSuiEpoch(): Promise<bigint>;
   getEpochSchedule(): Promise<EpochSchedule>;
   getSystemState(): Promise<{ epoch: number; numShards: number }>;
@@ -154,7 +173,6 @@ export interface ChainClient extends BalanceReader {
   listOwnerLeases?(params: {
     owner: string;
     trustedUploaders?: ReadonlySet<string>;
-    requestedBlobIds?: ReadonlySet<string>;
     signal?: AbortSignal;
   }): Promise<SidecarLeaseResponse>;
   querySidecarLeases(params: {
@@ -342,38 +360,15 @@ query BlobCreationTransaction($objectId: SuiAddress!) {
   }
 }`;
 
-function runAbortableRpc<T>(
-  label: string,
-  timeoutMs: number,
-  outerSignal: AbortSignal | undefined,
-  fn: (signal: AbortSignal) => Promise<T>,
-): Promise<T> {
-  if (outerSignal?.aborted) {
-    return Promise.reject(makeRpcAbortError(label, outerSignal));
-  }
-  const ac = new AbortController();
-  const onOuterAbort = () => ac.abort(outerSignal!.reason);
-  if (outerSignal) {
-    outerSignal.addEventListener('abort', onOuterAbort, { once: true });
-  }
-  const timer = setTimeout(() => {
-    const err = new Error(`${label} timed out after ${timeoutMs}ms`);
-    err.name = 'TimeoutError';
-    ac.abort(err);
-  }, timeoutMs);
-  return withRpcTimeout(label, fn(ac.signal), timeoutMs, outerSignal).finally(() => {
-    clearTimeout(timer);
-    if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
-  });
-}
-
 /**
- * Generation-guarded TTL + in-flight deduplication cache.
- * Any `invalidate()` increments the generation and clears in-flight references so
- * an older in-flight RPC resolving after invalidation can never write stale values back.
+ * Per-key generation-guarded TTL + in-flight deduplication cache.
+ * Single-key and prefix invalidations only bump the affected keys so one writer's spend
+ * never discards another writer's concurrent balance fill, while global invalidation bumps
+ * `globalGen` across all entries.
  */
 class TtlDedupCache<V> {
-  private generation = 0;
+  private globalGen = 0;
+  private readonly keyGens = new Map<string, number>();
   private readonly entries = new Map<string, { value: V; expiresAtMs: number }>();
   private readonly inFlight = new Map<string, Promise<V>>();
 
@@ -393,10 +388,15 @@ class TtlDedupCache<V> {
       if (existing) return existing;
     }
 
-    const myGen = this.generation;
+    const myGlobalGen = this.globalGen;
+    const myKeyGen = this.keyGens.get(key) ?? 0;
     const req = loader()
       .then((value) => {
-        if (useCache && this.generation === myGen) {
+        if (
+          useCache &&
+          this.globalGen === myGlobalGen &&
+          (this.keyGens.get(key) ?? 0) === myKeyGen
+        ) {
           this.entries.set(key, { value, expiresAtMs: Date.now() + ttlMs });
         }
         return value;
@@ -414,22 +414,29 @@ class TtlDedupCache<V> {
   }
 
   invalidate(keyOrPrefix?: string, isPrefix = false): void {
-    this.generation += 1;
     if (!keyOrPrefix) {
+      this.globalGen += 1;
       this.entries.clear();
       this.inFlight.clear();
       return;
     }
     if (!isPrefix) {
+      this.keyGens.set(keyOrPrefix, (this.keyGens.get(keyOrPrefix) ?? 0) + 1);
       this.entries.delete(keyOrPrefix);
       this.inFlight.delete(keyOrPrefix);
       return;
     }
-    for (const k of [...this.entries.keys()]) {
-      if (k.startsWith(keyOrPrefix)) this.entries.delete(k);
+    const matched = new Set<string>();
+    for (const k of this.entries.keys()) {
+      if (k.startsWith(keyOrPrefix)) matched.add(k);
     }
-    for (const k of [...this.inFlight.keys()]) {
-      if (k.startsWith(keyOrPrefix)) this.inFlight.delete(k);
+    for (const k of this.inFlight.keys()) {
+      if (k.startsWith(keyOrPrefix)) matched.add(k);
+    }
+    for (const k of matched) {
+      this.keyGens.set(k, (this.keyGens.get(k) ?? 0) + 1);
+      this.entries.delete(k);
+      this.inFlight.delete(k);
     }
   }
 }
@@ -725,9 +732,12 @@ export class LiveChainClient implements ChainClient {
       baseDelayMs: 500,
       maxDelayMs: 15_000,
       signal: options.signal,
+      // Always allow per-item BatchGetObjects transient retries even on native SuiGrpcClient;
+      // transport-level retry exhaustion inside core.getObjects throws TransientExhaustedError,
+      // which isDefaultRetryableError rejects, so no retry amplification occurs.
       shouldRetry: (error) =>
         (Boolean(options.retryNotFound) && isConfirmedNotFoundError(error)) ||
-        (!isNative && isDefaultRetryableError(error)),
+        isDefaultRetryableError(error),
     });
   }
 
@@ -765,7 +775,7 @@ export class LiveChainClient implements ChainClient {
           signal: options.signal,
           shouldRetry: (error) =>
             (Boolean(options.retryNotFound) && isConfirmedNotFoundError(error)) ||
-            (!isNative && isDefaultRetryableError(error)),
+            isDefaultRetryableError(error),
         },
       );
     } catch (error) {
@@ -1031,33 +1041,77 @@ export class LiveChainClient implements ChainClient {
     return ready;
   }
 
+  /**
+   * Build a lightweight abortable SuiGraphQLClient bound to `this.network.suiGraphqlUrl`
+   * and `this.fetchImpl`. HTTP non-2xx responses attach `.status` for retry classification,
+   * and HTTP 200 GraphQL `errors[]` fail closed (retrying transient errors, throwing
+   * `SystemicRunError` on permanent errors) instead of silently returning null data.
+   */
+  private createGraphqlClient(signal?: AbortSignal): SuiGraphQLClient {
+    const fetchWithGuards: typeof fetch = async (input, init) => {
+      const reqSignal = signal
+        ? AbortSignal.any([AbortSignal.timeout(this.rpcReadTimeoutMs), signal])
+        : AbortSignal.timeout(this.rpcReadTimeoutMs);
+      const response = await this.fetchImpl(input, { ...init, signal: reqSignal });
+      if (!response.ok) {
+        const err = new Error(`Sui GraphQL returned HTTP ${response.status}`) as Error & {
+          status?: number;
+        };
+        err.status = response.status;
+        throw err;
+      }
+      return response;
+    };
+    const client = new SuiGraphQLClient({
+      url: this.network.suiGraphqlUrl,
+      network: this.network.network,
+      fetch: fetchWithGuards,
+    });
+    const origQuery = client.query.bind(client);
+    client.query = (async (options: any) => {
+      const res = await origQuery({ ...options, signal: options?.signal ?? signal });
+      if (Array.isArray(res?.errors) && res.errors.length > 0) {
+        const msg = res.errors.map((e: any) => String(e?.message ?? 'unknown GraphQL error')).join('; ');
+        if (
+          /rate|limit|429|timeout|timed out|unavailable|overload|internal|busy|temporar|try again/i.test(
+            msg,
+          )
+        ) {
+          throw Object.assign(new Error(`Sui GraphQL transient error: ${msg}`), { status: 503 });
+        }
+        throw new SystemicRunError(`Sui GraphQL error: ${msg}`);
+      }
+      return res;
+    }) as typeof client.query;
+    return client;
+  }
+
+  async getGraphqlChainIdentifier(signal?: AbortSignal): Promise<string> {
+    return withBackoffRetry(
+      'sui.graphql.getChainIdentifier',
+      async () => {
+        const res = await this.createGraphqlClient(signal).core.getChainIdentifier();
+        return String(res.chainIdentifier);
+      },
+      { maxAttempts: 4, baseDelayMs: 500, maxDelayMs: 10_000, signal },
+    );
+  }
+
   private async fetchArchivalCreationDigest(
     objectId: string,
     signal?: AbortSignal,
   ): Promise<string | null> {
     const data = await withBackoffRetry(
       `sui.graphql.creationTx(${objectId})`,
-      async () => {
-        const reqSignal = signal
-          ? AbortSignal.any([AbortSignal.timeout(this.rpcReadTimeoutMs), signal])
-          : AbortSignal.timeout(this.rpcReadTimeoutMs);
-        const response = await this.fetchImpl(this.network.suiGraphqlUrl, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
+      () =>
+        this.rpcReadSem.run(async () => {
+          const res = await this.createGraphqlClient(signal).query({
             query: CREATION_TRANSACTION_QUERY,
             variables: { objectId },
-          }),
-          signal: reqSignal,
-        });
-        if (isRetryableHttpStatus(response.status)) {
-          throw new Error(`Sui GraphQL returned HTTP ${response.status}`);
-        }
-        if (response.status !== 200) {
-          throw new Error(`Sui GraphQL failed with HTTP ${response.status}`);
-        }
-        return (await response.json()) as Record<string, any>;
-      },
+            signal,
+          });
+          return res as Record<string, any>;
+        }),
       { maxAttempts: 4, baseDelayMs: 500, maxDelayMs: 10_000, signal },
     );
     const obj = data?.data?.object;
@@ -1067,60 +1121,73 @@ export class LiveChainClient implements ChainClient {
     return typeof digest === 'string' && digest.length > 0 ? digest : null;
   }
 
+  private async fetchArchivalTransaction(
+    digest: string,
+    signal?: AbortSignal,
+  ): Promise<any | null> {
+    try {
+      return await withBackoffRetry(
+        `sui.graphql.getTransaction(${digest})`,
+        () =>
+          this.rpcReadSem.run(() =>
+            this.createGraphqlClient(signal).getTransaction({
+              digest,
+              include: { effects: true, transaction: true },
+            }),
+          ),
+        { maxAttempts: 4, baseDelayMs: 500, maxDelayMs: 10_000, signal },
+      );
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      if (error instanceof Error && error.message === 'Missing response data') {
+        return null;
+      }
+      throw error;
+    }
+  }
+
   /**
-   * Verify the immutable creation-transaction sender of a Blob object.
-   * Checks `previousTransaction` via gRPC first (0 GraphQL calls if that tx created the object),
-   * and falls back to archival GraphQL `objectVersionsBefore(first: 1)` when the Blob was
-   * mutated after creation (e.g. certification, metadata attachment, or transfer).
+   * Verify the immutable UID-creation transaction sender of a Blob object via archival
+   * GraphQL (`objectVersionsBefore(first: 1)` -> archival `getTransaction`), matching
+   * sidecar `/walrus/query-blobs` provenance semantics without relying on pruned gRPC history.
    */
   private async resolveBlobCreationSender(
     objectId: string,
-    previousTransaction: string | undefined,
     txCache: Map<string, Promise<any | null>>,
     signal?: AbortSignal,
   ): Promise<string | null> {
     const normObjId = normalizeSuiAddress(objectId);
-    const loadTx = (digest: string): Promise<any | null> => {
-      let p = txCache.get(digest);
-      if (!p) {
-        p = this.getTransactionOrNull(digest, { signal, confirmNotFoundAttempts: 1 });
-        txCache.set(digest, p);
-      }
-      return p;
-    };
-    const creationSenderFromTx = (res: any): string | null => {
-      const tx = res?.Transaction ?? (res?.effects && res?.transaction ? res : null);
-      if (!tx || tx.effects?.status?.success !== true) return null;
-      const created = (tx.effects.changedObjects ?? []).find(
-        (c: any) =>
-          typeof c?.objectId === 'string' &&
-          normalizeSuiAddress(c.objectId) === normObjId &&
-          c.idOperation === 'Created',
-      );
-      if (!created) return null;
-      const sender = tx.transaction?.sender;
-      return typeof sender === 'string' && sender.length > 0 ? normalizeSuiAddress(sender) : null;
-    };
-
-    if (previousTransaction) {
-      const sender = creationSenderFromTx(await loadTx(previousTransaction));
-      if (sender) return sender;
-    }
-
     const creationDigest = await this.fetchArchivalCreationDigest(normObjId, signal);
     if (!creationDigest) return null;
-    return creationSenderFromTx(await loadTx(creationDigest));
+
+    let txPromise = txCache.get(creationDigest);
+    if (!txPromise) {
+      txPromise = this.fetchArchivalTransaction(creationDigest, signal);
+      txCache.set(creationDigest, txPromise);
+    }
+    const res = await txPromise;
+    const tx = res?.Transaction ?? (res?.effects && res?.transaction ? res : null);
+    const succeeded = tx?.status?.success === true || tx?.effects?.status?.success === true;
+    if (!tx || !succeeded) return null;
+    const created = (tx.effects?.changedObjects ?? []).find(
+      (c: any) =>
+        typeof c?.objectId === 'string' &&
+        normalizeSuiAddress(c.objectId) === normObjId &&
+        c.idOperation === 'Created',
+    );
+    if (!created) return null;
+    const sender = tx.transaction?.sender;
+    return typeof sender === 'string' && sender.length > 0 ? normalizeSuiAddress(sender) : null;
   }
 
   /**
    * Single-pass direct Sui gRPC pagination over certified, deletable Walrus `Blob` objects
-   * owned by `owner`, verifying creation-sender provenance against `trustedUploaders` when
-   * provided and reducing directly by `max(storageEndEpoch)` per `blobId`.
+   * owned by `owner`, verifying creation-sender provenance via archival GraphQL against
+   * `trustedUploaders` (required on mainnet) and reducing directly by `max(storageEndEpoch)`.
    */
   async listOwnerLeases(params: {
     owner: string;
     trustedUploaders?: ReadonlySet<string>;
-    requestedBlobIds?: ReadonlySet<string>;
     signal?: AbortSignal;
   }): Promise<SidecarLeaseResponse> {
     const normOwner = normalizeSuiAddress(params.owner);
@@ -1130,6 +1197,9 @@ export class LiveChainClient implements ChainClient {
     const trusted = params.trustedUploaders
       ? new Set([...params.trustedUploaders].map((addr) => normalizeSuiAddress(addr)))
       : null;
+    if (this.network.network === 'mainnet' && (!trusted || trusted.size === 0)) {
+      throw new Error('listOwnerLeases requires non-empty trustedUploaders on mainnet');
+    }
     let cursor: string | null = null;
 
     while (true) {
@@ -1148,7 +1218,7 @@ export class LiveChainClient implements ChainClient {
                 this.sui.core.listOwnedObjects({
                   owner: normOwner,
                   type: blobType,
-                  include: { json: true, previousTransaction: Boolean(trusted) },
+                  include: { json: true },
                   cursor,
                   limit: 50,
                   signal: sig,
@@ -1162,23 +1232,20 @@ export class LiveChainClient implements ChainClient {
         blobId: string;
         objectId: string;
         storageEndEpoch: number;
-        previousTransaction?: string;
       }> = [];
       for (const obj of page.objects ?? []) {
         const json = obj?.json as Record<string, any> | null | undefined;
         if (!obj?.objectId || !json) continue;
         if (json.certified_epoch === null || json.certified_epoch === undefined) continue;
         if (json.deletable !== true) continue;
+        if (extractAddressOwner(obj) !== normOwner) continue;
         try {
           const blobId = extractBlobId(obj);
-          if (params.requestedBlobIds && !params.requestedBlobIds.has(blobId)) continue;
           const storageEndEpoch = extractBlobEndEpoch(obj);
           pageCandidates.push({
             blobId,
             objectId: obj.objectId,
             storageEndEpoch,
-            previousTransaction:
-              typeof obj.previousTransaction === 'string' ? obj.previousTransaction : undefined,
           });
         } catch {
           // Ignore malformed/non-standard Blob payloads rather than poisoning healthy objects.
@@ -1186,35 +1253,56 @@ export class LiveChainClient implements ChainClient {
       }
 
       if (trusted && pageCandidates.length > 0) {
+        const provAbort = new AbortController();
+        const onOuterAbort = () => {
+          if (!provAbort.signal.aborted) provAbort.abort(params.signal?.reason);
+        };
+        if (params.signal?.aborted) onOuterAbort();
+        else params.signal?.addEventListener('abort', onOuterAbort, { once: true });
+
         const provConcurrency = Math.min(8, pageCandidates.length);
         let pIdx = 0;
-        await Promise.all(
-          Array.from({ length: provConcurrency }, async () => {
-            while (true) {
-              if (params.signal?.aborted) {
-                throw makeRpcAbortError(`sui.listOwnerLeases(${normOwner})`, params.signal);
+        let firstProvError: unknown = null;
+        try {
+          await Promise.all(
+            Array.from({ length: provConcurrency }, async () => {
+              while (!provAbort.signal.aborted && !firstProvError) {
+                const i = pIdx++;
+                if (i >= pageCandidates.length) break;
+                const cand = pageCandidates[i];
+                try {
+                  const creator = await this.resolveBlobCreationSender(
+                    cand.objectId,
+                    txCache,
+                    provAbort.signal,
+                  );
+                  if (provAbort.signal.aborted || firstProvError) break;
+                  if (!creator || !trusted.has(creator)) continue;
+                  const prev = leasesByBlobId.get(cand.blobId);
+                  if (!prev || cand.storageEndEpoch > prev.storageEndEpoch) {
+                    leasesByBlobId.set(cand.blobId, {
+                      blobId: cand.blobId,
+                      objectId: cand.objectId,
+                      storageEndEpoch: cand.storageEndEpoch,
+                    });
+                  }
+                } catch (error) {
+                  if (!firstProvError) {
+                    firstProvError = error;
+                    if (!provAbort.signal.aborted) provAbort.abort(error);
+                  }
+                  break;
+                }
               }
-              const i = pIdx++;
-              if (i >= pageCandidates.length) break;
-              const cand = pageCandidates[i];
-              const creator = await this.resolveBlobCreationSender(
-                cand.objectId,
-                cand.previousTransaction,
-                txCache,
-                params.signal,
-              );
-              if (!creator || !trusted.has(creator)) continue;
-              const prev = leasesByBlobId.get(cand.blobId);
-              if (!prev || cand.storageEndEpoch > prev.storageEndEpoch) {
-                leasesByBlobId.set(cand.blobId, {
-                  blobId: cand.blobId,
-                  objectId: cand.objectId,
-                  storageEndEpoch: cand.storageEndEpoch,
-                });
-              }
-            }
-          }),
-        );
+            }),
+          );
+        } finally {
+          params.signal?.removeEventListener('abort', onOuterAbort);
+        }
+        if (params.signal?.aborted) {
+          throw makeRpcAbortError(`sui.listOwnerLeases(${normOwner})`, params.signal);
+        }
+        if (firstProvError) throw firstProvError;
       } else {
         for (const cand of pageCandidates) {
           const prev = leasesByBlobId.get(cand.blobId);

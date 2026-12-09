@@ -78,7 +78,12 @@ export interface CliOptions {
   walrusAggregatorUrl?: string;
 }
 
-function parsePositiveInt(raw: string | undefined, fallback: number, label: string, max: number): number {
+export function parsePositiveInt(
+  raw: string | undefined,
+  fallback: number,
+  label: string,
+  max: number,
+): number {
   if (raw === undefined) return fallback;
   const trimmed = raw.trim();
   if (!trimmed || !/^\d+$/.test(trimmed)) {
@@ -334,6 +339,24 @@ function installFetchGuard(network: 'mainnet' | 'testnet', sidecarOrigin?: strin
   globalThis.fetch = createGuardedFetch(globalThis.fetch, network, sidecarOrigin);
 }
 
+export function resolveNetworkOverridesFromEnv(
+  opts: Pick<
+    CliOptions,
+    'suiGrpcUrl' | 'suiGraphqlUrl' | 'walrusPackageId' | 'walCoinType' | 'relayUrl' | 'walrusAggregatorUrl'
+  >,
+  env: NodeJS.ProcessEnv = process.env,
+) {
+  return {
+    suiGrpcUrl: opts.suiGrpcUrl ?? (env.SUI_GRPC_URL?.trim() || undefined),
+    suiGraphqlUrl: opts.suiGraphqlUrl ?? (env.SUI_GRAPHQL_URL?.trim() || undefined),
+    walrusPackageId: opts.walrusPackageId,
+    walCoinType: opts.walCoinType,
+    relayUrl: opts.relayUrl ?? (env.WALRUS_RELAY_URL?.trim() || undefined),
+    walrusAggregatorUrl:
+      opts.walrusAggregatorUrl ?? (env.WALRUS_AGGREGATOR_URL?.trim() || undefined),
+  };
+}
+
 function logEvent(event: string, data: Record<string, unknown> = {}): void {
   console.log(jsonStable({ at: new Date().toISOString(), event, ...data }));
 }
@@ -389,15 +412,7 @@ async function main(): Promise<void> {
   const databaseUrl = process.env.DATABASE_URL?.trim();
   if (!databaseUrl) throw new Error('DATABASE_URL environment variable is required');
 
-  const networkConfig = resolveNetworkConfig(opts.network, {
-    suiGrpcUrl: opts.suiGrpcUrl ?? (process.env.SUI_GRPC_URL?.trim() || undefined),
-    suiGraphqlUrl: opts.suiGraphqlUrl ?? (process.env.SUI_GRAPHQL_URL?.trim() || undefined),
-    walrusPackageId: opts.walrusPackageId,
-    walCoinType: opts.walCoinType,
-    relayUrl: opts.relayUrl ?? (process.env.WALRUS_RELAY_URL?.trim() || undefined),
-    walrusAggregatorUrl:
-      opts.walrusAggregatorUrl ?? (process.env.WALRUS_AGGREGATOR_URL?.trim() || undefined),
-  });
+  const networkConfig = resolveNetworkConfig(opts.network, resolveNetworkOverridesFromEnv(opts));
 
   let sidecar: { baseUrl: string; origin: string } | undefined;
   const sidecarAuthToken = process.env.SIDECAR_AUTH_TOKEN?.trim() || undefined;
@@ -447,6 +462,11 @@ async function main(): Promise<void> {
               normalizeSuiAddress(addr),
             ),
           );
+          if (opts.leaseSource === 'grpc') {
+            const graphqlChainId = await chain.getGraphqlChainIdentifier();
+            const gqlCheck = assertChainIdentity(graphqlChainId, networkConfig);
+            logEvent('graphql_network_verified', { network: networkConfig.network, ...gqlCheck });
+          }
         }
         const plan = await buildLivePlan({
           db,
@@ -516,11 +536,17 @@ async function main(): Promise<void> {
           normalizeSuiAddress(addr),
         ),
       );
+      if (opts.leaseSource === 'grpc') {
+        const graphqlChainId = await chain.getGraphqlChainIdentifier();
+        const gqlCheck = assertChainIdentity(graphqlChainId, networkConfig);
+        logEvent('graphql_network_verified', { network: networkConfig.network, ...gqlCheck });
+      }
     }
 
-    // Open writable SQLite only after preflight checks and local lock acquisition succeed.
+    // Construct worker pool before acquiring local run.lock so invalid config never leaks a lock.
+    const metadataPool = new MetadataWorkerPool(opts.metadataThreads);
     const localLock = new LocalRunLock(opts.stateDir);
-    localLock.acquire();
+    let localLockAcquired = false;
     let store: RenewalStore | null = null;
     const abortController = new AbortController();
     let advisoryLockLossReason: string | null = null;
@@ -531,7 +557,6 @@ async function main(): Promise<void> {
           abortController.abort(new Error(reason));
         })
       : null;
-    const metadataPool = new MetadataWorkerPool(opts.metadataThreads);
 
     let signalReceived = false;
     const onSignal = (sig: NodeJS.Signals) => {
@@ -554,6 +579,8 @@ async function main(): Promise<void> {
     const preflightStartedAt = new Date().toISOString();
     const preflightStartMs = Date.now();
     try {
+      localLock.acquire();
+      localLockAcquired = true;
       if (advisoryLock) await advisoryLock.acquire();
       store = new RenewalStore(opts.stateDir, { readOnly: false });
 
@@ -791,7 +818,7 @@ async function main(): Promise<void> {
       await metadataPool.close();
       if (advisoryLock) await advisoryLock.release();
       store?.close();
-      localLock.release();
+      if (localLockAcquired) localLock.release();
     }
   } finally {
     await db.close();

@@ -35,7 +35,7 @@ import {
 import type { JournalRecord, MemoryRecord, RenewalStore } from './store.js';
 import { AddressBalanceLedger, enforceAddressBalanceCoinIntents } from './writers.js';
 
-const RelayCertificate = bcs.struct('Certificate', {
+export const RelayCertificate = bcs.struct('Certificate', {
   signers: bcs.vector(bcs.u16()),
   serializedMessage: bcs.byteVector(),
   signature: bcs.byteVector(),
@@ -171,7 +171,7 @@ function recordFailedOnChain(
   });
 }
 
-function shouldInvalidateWalrusOnError(error: unknown): boolean {
+export function shouldInvalidateWalrusOnError(error: unknown): boolean {
   const execErr =
     error && typeof error === 'object' && 'executionError' in error
       ? JSON.stringify((error as { executionError?: unknown }).executionError ?? '')

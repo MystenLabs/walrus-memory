@@ -9,9 +9,10 @@ import { Transaction } from '@mysten/sui/transactions';
 import { SUI_ADDRESS_LENGTH, normalizeSuiAddress } from '@mysten/sui/utils';
 import { blobIdFromInt, blobIdToInt } from '@mysten/walrus';
 import { LiveChainClient } from '../src/chain.js';
-import { parseCliArgs } from '../src/cli.js';
+import { parseCliArgs, resolveNetworkOverridesFromEnv } from '../src/cli.js';
 import { prepareLiveCohort, scanEligibleCohort } from '../src/cohort.js';
 import type { VectorCandidateRow } from '../src/db.js';
+import { MetadataWorkerPool } from '../src/metadata.js';
 import { SUI_COIN_TYPE, resolveNetworkConfig } from '../src/network.js';
 import { migrateCohort } from '../src/renew.js';
 import {
@@ -25,6 +26,7 @@ import { RenewalStore } from '../src/store.js';
 import { verifyRun } from '../src/verify.js';
 import { AddressBalanceLedger, writersFingerprint } from '../src/writers.js';
 import {
+  makeGraphqlTransactionPayload,
   makeOfflineResolveSuiClient,
   makeSigner,
   makeStubChain,
@@ -98,9 +100,10 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
     assert.equal(eAfter, 102n);
   });
 
-  it('LiveChainClient.listOwnerLeases enforces deletable, verifies gRPC+GraphQL creation provenance, and throws on abort', async () => {
+  it('LiveChainClient.listOwnerLeases verifies archival GraphQL creation provenance, rejects HTTP 200 GraphQL errors & wrong owners, enforces mainnet trustedUploaders, and throws on abort', async () => {
     const net = resolveNetworkConfig('testnet');
     const owner = normalizeSuiAddress('0xaa');
+    const otherOwner = normalizeSuiAddress('0xbb');
     const trustedSender = normalizeSuiAddress('0x1111');
     const untrustedSender = normalizeSuiAddress('0x9999');
     const blobA = blobIdFromInt(2001n);
@@ -110,34 +113,93 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
     const objNew = normalizeSuiAddress('0x0a02');
     const objSpoofed = normalizeSuiAddress('0x0a03');
     const objNonDeletable = normalizeSuiAddress('0x0a04');
+    const objWrongOwner = normalizeSuiAddress('0x0a06');
     const objB = normalizeSuiAddress('0x0b01');
 
-    let graphqlCalls = 0;
+    const creationDigestByObj: Record<string, string> = {
+      [objOld]: 'tx-create-old',
+      [objNew]: 'tx-create-new',
+      [objSpoofed]: 'tx-create-spoofed',
+      [objB]: 'tx-create-b',
+    };
+    const txPayloadByDigest: Record<string, any> = {
+      'tx-create-old': makeGraphqlTransactionPayload({
+        digest: 'tx-create-old',
+        sender: trustedSender,
+        createdObjectId: objOld,
+        owner,
+      }),
+      'tx-create-new': makeGraphqlTransactionPayload({
+        digest: 'tx-create-new',
+        sender: trustedSender,
+        createdObjectId: objNew,
+        owner,
+      }),
+      'tx-create-spoofed': makeGraphqlTransactionPayload({
+        digest: 'tx-create-spoofed',
+        sender: untrustedSender,
+        createdObjectId: objSpoofed,
+        owner,
+      }),
+      'tx-create-b': makeGraphqlTransactionPayload({
+        digest: 'tx-create-b',
+        sender: trustedSender,
+        createdObjectId: objB,
+        owner,
+      }),
+    };
+
+    let graphqlErrorMode: 'none' | 'permanent' = 'none';
+    let graphqlTxCalls = 0;
     const mockFetch: typeof fetch = async (input, init) => {
-      const url = String(input);
-      assert.equal(url, net.suiGraphqlUrl);
-      graphqlCalls += 1;
+      assert.equal(String(input), net.suiGraphqlUrl);
       const body = JSON.parse(String(init?.body ?? '{}'));
-      const objectId = normalizeSuiAddress(body.variables.objectId);
-      // objNew was mutated by cert tx; archival GraphQL returns its original creation tx digest.
-      const digest = objectId === objNew ? 'tx-create-new' : null;
-      return new Response(
-        JSON.stringify({
-          data: {
-            object: {
-              objectVersionsBefore: {
-                nodes: digest ? [{ previousTransaction: { digest } }] : [],
+      const query = String(body.query ?? '');
+      if (graphqlErrorMode === 'permanent') {
+        return new Response(
+          JSON.stringify({ data: null, errors: [{ message: 'Invalid GraphQL query schema' }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (query.includes('checkpoint(sequenceNumber: 0)')) {
+        return new Response(
+          JSON.stringify({ data: { checkpoint: { digest: net.chainId } } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (query.includes('objectVersionsBefore')) {
+        const objectId = normalizeSuiAddress(body.variables.objectId);
+        const digest = creationDigestByObj[objectId] ?? null;
+        return new Response(
+          JSON.stringify({
+            data: {
+              object: {
+                objectVersionsBefore: {
+                  nodes: digest ? [{ previousTransaction: { digest } }] : [],
+                },
               },
             },
-          },
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      );
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (query.includes('transaction(digest:')) {
+        graphqlTxCalls += 1;
+        const digest = String(body.variables.digest);
+        return new Response(
+          JSON.stringify({ data: { transaction: txPayloadByDigest[digest] ?? null } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected GraphQL query: ${query}`);
     };
 
     const client = new LiveChainClient(net, mockFetch, 60_000, 10_000, 60_000);
+    assert.equal(await client.getGraphqlChainIdentifier(), net.chainId);
+
     let pages = 0;
     let sysStateCalls = 0;
+    let grpcGetTxCalls = 0;
     (client.sui as any).core = {
       listOwnedObjects: async ({ cursor }: { cursor: string | null }) => {
         pages += 1;
@@ -148,7 +210,7 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
             objects: [
               {
                 objectId: objOld,
-                previousTransaction: 'tx-create-old',
+                owner: { AddressOwner: owner },
                 json: {
                   blob_id: blobIdToInt(blobA).toString(),
                   deletable: true,
@@ -158,7 +220,7 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
               },
               {
                 objectId: objNonDeletable,
-                previousTransaction: 'tx-create-nondeletable',
+                owner: { AddressOwner: owner },
                 json: {
                   blob_id: blobIdToInt(blobA).toString(),
                   deletable: false,
@@ -167,8 +229,18 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
                 },
               },
               {
+                objectId: objWrongOwner,
+                owner: { AddressOwner: otherOwner },
+                json: {
+                  blob_id: blobIdToInt(blobA).toString(),
+                  deletable: true,
+                  certified_epoch: 40,
+                  storage: { end_epoch: 99 },
+                },
+              },
+              {
                 objectId: normalizeSuiAddress('0x0a05'),
-                previousTransaction: 'tx-create-uncert',
+                owner: { AddressOwner: owner },
                 json: {
                   blob_id: blobIdToInt(blobA).toString(),
                   deletable: true,
@@ -184,9 +256,9 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
           cursor: null,
           objects: [
             {
-              // Spoofed high-end_epoch Blob from an untrusted uploader must be rejected!
+              // Spoofed high-end_epoch Blob from untrusted uploader must be rejected.
               objectId: objSpoofed,
-              previousTransaction: 'tx-create-spoofed',
+              owner: { AddressOwner: owner },
               json: {
                 blob_id: blobIdToInt(blobA).toString(),
                 deletable: true,
@@ -195,9 +267,8 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
               },
             },
             {
-              // Mutated after creation -> previousTransaction is certify tx -> GraphQL fallback resolves creator.
               objectId: objNew,
-              previousTransaction: 'tx-certify-new',
+              owner: { AddressOwner: owner },
               json: {
                 blob_id: blobIdToInt(blobA).toString(),
                 deletable: true,
@@ -207,7 +278,7 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
             },
             {
               objectId: objB,
-              previousTransaction: 'tx-create-b',
+              owner: { AddressOwner: owner },
               json: {
                 blob_id: blobIdToInt(blobB).toString(),
                 deletable: true,
@@ -218,24 +289,10 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
           ],
         };
       },
-      getTransaction: async ({ digest }: { digest: string }) => {
-        const makeTx = (sender: string, createdId?: string) => ({
-          Transaction: {
-            transaction: { sender },
-            effects: {
-              status: { success: true },
-              changedObjects: createdId
-                ? [{ objectId: createdId, idOperation: 'Created' }]
-                : [{ objectId: objNew, idOperation: 'None' }],
-            },
-          },
-        });
-        if (digest === 'tx-create-old') return makeTx(trustedSender, objOld);
-        if (digest === 'tx-create-spoofed') return makeTx(untrustedSender, objSpoofed);
-        if (digest === 'tx-certify-new') return makeTx(trustedSender);
-        if (digest === 'tx-create-new') return makeTx(trustedSender, objNew);
-        if (digest === 'tx-create-b') return makeTx(trustedSender, objB);
-        throw Object.assign(new Error('not found'), { code: 'NOT_FOUND' });
+      // Simulate a pruned gRPC fullnode where historical creation txs return NOT_FOUND.
+      getTransaction: async () => {
+        grpcGetTxCalls += 1;
+        throw Object.assign(new Error('pruned'), { code: 'NOT_FOUND' });
       },
     };
     (client as any).getWalrusClient = () => ({
@@ -250,11 +307,31 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
       trustedUploaders: new Set([trustedSender]),
     });
     assert.equal(pages, 2);
-    assert.equal(graphqlCalls, 1, 'only mutated objNew should hit archival GraphQL fallback');
+    assert.equal(grpcGetTxCalls, 0, 'creation provenance must query archival GraphQL, not pruned gRPC');
+    assert.equal(graphqlTxCalls, 4, 'only valid deletable owned candidates should hit archival getTransaction');
     assert.equal(res.currentEpoch, 50);
-    assert.equal(res.leasesByBlobId.get(blobA)?.objectId, objNew, 'untrusted spoof & non-deletable rejected');
+    assert.equal(res.leasesByBlobId.get(blobA)?.objectId, objNew);
     assert.equal(res.leasesByBlobId.get(blobA)?.storageEndEpoch, 60);
     assert.equal(res.leasesByBlobId.get(blobB)?.objectId, objB);
+
+    // HTTP 200 GraphQL errors[] must fail closed (never silently return null / drop blobs).
+    graphqlErrorMode = 'permanent';
+    await assert.rejects(
+      () => client.listOwnerLeases({ owner, trustedUploaders: new Set([trustedSender]) }),
+      SystemicRunError,
+    );
+    graphqlErrorMode = 'none';
+
+    // Defense-in-depth: mainnet listOwnerLeases refuses omitted or empty trustedUploaders.
+    const mainnetClient = new LiveChainClient(resolveNetworkConfig('mainnet'), mockFetch);
+    await assert.rejects(
+      () => mainnetClient.listOwnerLeases({ owner }),
+      /requires non-empty trustedUploaders on mainnet/,
+    );
+    await assert.rejects(
+      () => mainnetClient.listOwnerLeases({ owner, trustedUploaders: new Set() }),
+      /requires non-empty trustedUploaders on mainnet/,
+    );
 
     // Aborted signal must throw and never call getSystemState().
     const sysCallsBeforeAbort = sysStateCalls;
@@ -671,6 +748,32 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
       () => parseCliArgs(['plan', '--lease-source', 'invalid']),
       /--lease-source must be grpc or sidecar/,
     );
+
+    // MetadataWorkerPool cap parity with CLI --metadata-threads 1..16.
+    const pool16 = new MetadataWorkerPool(16);
+    assert.equal(pool16.threads, 16);
+    assert.throws(() => new MetadataWorkerPool(17), /between 1 and 16/);
+
+    // Env-var fallback precedence: CLI flag wins over env var; env var fills omitted CLI flag.
+    const fromEnv = resolveNetworkOverridesFromEnv(
+      {},
+      {
+        SUI_GRPC_URL: 'https://grpc.testnet.example.com',
+        SUI_GRAPHQL_URL: 'https://gql.testnet.example.com',
+        WALRUS_RELAY_URL: 'https://relay.testnet.example.com',
+        WALRUS_AGGREGATOR_URL: 'https://agg.testnet.example.com',
+      },
+    );
+    assert.equal(fromEnv.suiGrpcUrl, 'https://grpc.testnet.example.com');
+    assert.equal(fromEnv.suiGraphqlUrl, 'https://gql.testnet.example.com');
+    assert.equal(fromEnv.relayUrl, 'https://relay.testnet.example.com');
+    assert.equal(fromEnv.walrusAggregatorUrl, 'https://agg.testnet.example.com');
+
+    const cliWins = resolveNetworkOverridesFromEnv(
+      { suiGrpcUrl: 'https://cli-grpc.testnet.example.com' },
+      { SUI_GRPC_URL: 'https://env-grpc.testnet.example.com' },
+    );
+    assert.equal(cliWins.suiGrpcUrl, 'https://cli-grpc.testnet.example.com');
   });
 
   it('LiveChainClient enforces executeTransaction rate-limit-only retries, invalidates balanceCache post-spend, and guards in-flight cache races', async () => {
@@ -781,38 +884,111 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
     });
     assert.equal(invalidations, 1, 'ledger must invalidate stale-low balance and re-read once');
     release();
+
+    // 6. Per-key generation isolation: invalidating writer B must NOT discard writer A's concurrent cache fill.
+    const writerA = normalizeSuiAddress('0x78');
+    const writerB = normalizeSuiAddress('0x79');
+    let balCallsA = 0;
+    let resolveA!: (v: any) => void;
+    const prevGetBal = (client.sui as any).core.getBalance;
+    (client.sui as any).core.getBalance = async (opts: { owner: string; coinType?: string }) => {
+      if (normalizeSuiAddress(opts.owner) === writerA) {
+        balCallsA += 1;
+        if (balCallsA === 1) {
+          return new Promise((r) => {
+            resolveA = r;
+          });
+        }
+        return { balance: { balance: '888', coinBalance: '0', addressBalance: '888' } };
+      }
+      return prevGetBal(opts);
+    };
+    (client as any).installResilientCoreReadWrappers();
+    const pendingA = client.getAddressBalance(writerA, SUI_COIN_TYPE);
+    await new Promise((r) => setTimeout(r, 10));
+    client.invalidateBalanceCache(writerB);
+    resolveA({ balance: { balance: '777', coinBalance: '0', addressBalance: '777' } });
+    assert.equal(await pendingA, 777n);
+    assert.equal(
+      await client.getAddressBalance(writerA, SUI_COIN_TYPE),
+      777n,
+      'invalidating writer B must preserve writer A cache fill',
+    );
+    assert.equal(balCallsA, 1);
   });
 
-  it('LiveChainClient.getObject never deadlocks rpcReadSem when CoreClient.getObject delegates to core.getObjects', async () => {
+  it('LiveChainClient.getObject and fetchBlobMetadata retry per-item BatchGetObjects transient errors on native SuiGrpcClient without amplifying transport exhaustion', async () => {
     const net = resolveNetworkConfig('testnet');
     const client = new LiveChainClient(net, globalThis.fetch, 60_000, 2_000, 60_000, 2);
+    const dfContent = makeMetadataDfContent([['memwal_namespace', 'ok']]);
+    const targetId = normalizeSuiAddress('0xcc01');
+
+    let objCalls = 0;
+    let dfCalls = 0;
     let inFlight = 0;
     let maxInFlight = 0;
-    const stubCore: Record<string, any> = {
-      getBalance: async () => ({ balance: { balance: '0', coinBalance: '0', addressBalance: '0' } }),
-      listCoins: async () => ({ objects: [], hasNextPage: false, cursor: null }),
-      getObjects: async ({ objectIds }: { objectIds: string[] }) => {
-        inFlight += 1;
-        maxInFlight = Math.max(maxInFlight, inFlight);
-        await new Promise((r) => setTimeout(r, 20));
-        inFlight -= 1;
+
+    // Keep native CoreClient.getObject / getDynamicField delegation into core.getObjects,
+    // replacing ONLY the underlying core.getObjects transport leaf.
+    const origCore = client.sui.core as any;
+    origCore.getObjects = async ({ objectIds, include }: { objectIds: string[]; include?: any }) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 10));
+      inFlight -= 1;
+      if (include?.content) {
+        dfCalls += 1;
+        if (dfCalls === 1) {
+          return {
+            objects: [Object.assign(new Error('per-item rate limit'), { code: 'RESOURCE_EXHAUSTED' })],
+          };
+        }
         return {
-          objects: objectIds.map((id) => ({
-            objectId: id,
-            type: `${net.walrusPackageId}::blob::Blob`,
-            json: { size: '100', deletable: true, certified_epoch: 1, storage: { end_epoch: 5 } },
-          })),
+          objects: [
+            {
+              objectId: objectIds[0],
+              type: `0x2::dynamic_field::Field<vector<u8>, ${net.walrusPackageId}::metadata::Metadata>`,
+              content: dfContent,
+            },
+          ],
         };
-      },
-      async getObject(options: { objectId: string; include?: any }) {
-        const { objects } = await this.getObjects({ objectIds: [options.objectId], include: options.include });
-        return { object: objects[0] };
-      },
-      getCurrentSystemState: async () => ({ systemState: { epoch: '10', referenceGasPrice: '1000' } }),
+      }
+      objCalls += 1;
+      if (objectIds[0] === normalizeSuiAddress('0xdead')) {
+        throw new TransientExhaustedError('transport retries already exhausted');
+      }
+      if (objCalls === 1 && objectIds[0] === targetId) {
+        // Real SuiGrpcClient returns per-item gRPC errors inside res.objects[]!
+        return {
+          objects: [Object.assign(new Error('per-item unavailable'), { code: 'UNAVAILABLE' })],
+        };
+      }
+      return {
+        objects: objectIds.map((id) => ({
+          objectId: id,
+          type: `${net.walrusPackageId}::blob::Blob`,
+          json: { size: '100', deletable: true, certified_epoch: 1, storage: { end_epoch: 5 } },
+        })),
+      };
     };
-    (client.sui as any).core = stubCore;
     (client as any).installResilientCoreReadWrappers();
 
+    // 1. Native getObject recovers from per-item BatchGetObjects UNAVAILABLE error on retry.
+    const obj = await client.getObject(targetId);
+    assert.equal(obj.objectId, targetId);
+    assert.equal(objCalls, 2, 'native getObject must retry per-item transient error');
+
+    // 2. Native fetchBlobMetadata recovers from per-item BatchGetObjects RESOURCE_EXHAUSTED error on retry.
+    const meta = await client.fetchBlobMetadata(targetId);
+    assert.deepEqual(meta, { memwal_namespace: 'ok' });
+    assert.equal(dfCalls, 2, 'native fetchBlobMetadata must retry per-item transient error');
+
+    // 3. Transport-level TransientExhaustedError is NEVER amplified by outer withBackoffRetry.
+    const beforeExhaust = objCalls;
+    await assert.rejects(() => client.getObject(normalizeSuiAddress('0xdead')), TransientExhaustedError);
+    assert.equal(objCalls - beforeExhaust, 1, 'TransientExhaustedError must not retry again');
+
+    // 4. Concurrent getObject calls still never deadlock rpcReadSem.
     const ids = Array.from({ length: 8 }, (_, i) => normalizeSuiAddress(`0x${(i + 1).toString(16)}`));
     const results = await Promise.all(ids.map((id) => client.getObject(id)));
     assert.equal(results.length, 8);
