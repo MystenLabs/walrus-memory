@@ -312,6 +312,15 @@ Options:
     throw new Error(`--seed-tag must match /^[A-Za-z0-9-]{1,40}$/, got ${JSON.stringify(seedTag)}`);
   }
 
+  let stateDirArg: string | undefined;
+  if (values['state-dir'] !== undefined) {
+    const trimmed = values['state-dir'].trim();
+    if (!trimmed) {
+      throw new Error('--state-dir must be a non-empty path');
+    }
+    stateDirArg = trimmed;
+  }
+
   return {
     count: parsePositiveInt(values.count, 10_000, '--count', 100_000),
     ownerCount: parsePositiveInt(values['owner-count'], 100, '--owner-count', 5_000),
@@ -321,7 +330,7 @@ Options:
     chainConcurrency: parsePositiveInt(values['chain-concurrency'], 16, '--chain-concurrency', 32),
     metadataThreads: parsePositiveInt(values['metadata-threads'], 8, '--metadata-threads', 16),
     writersFile: values['writers-file']?.trim() || undefined,
-    stateDir: resolveStateDir(values['state-dir'] ?? '.memwal-renewal-seed'),
+    stateDir: resolveStateDir(stateDirArg ?? '.memwal-renewal-seed'),
     dryRun: Boolean(values['dry-run']),
     allowRehearsalDb: Boolean(values['allow-rehearsal-db']),
     truncateExisting: Boolean(values['truncate-existing']),
@@ -557,8 +566,8 @@ async function main(): Promise<void> {
     writers = await loadWritersFromFile(opts.writersFile, { requireMultiple: true });
   } catch (error) {
     const msg = cleanError(error).replace(
-      /\s*\(or pass --allow-single-writer[^)]*\)/i,
-      ' (rehearsal seeding requires at least 2 writers in --writers-file)',
+      /;\s*pass --allow-single-writer.*$/i,
+      '; rehearsal seeding requires at least 2 writers in --writers-file',
     );
     throw new Error(msg, { cause: error });
   }
@@ -886,6 +895,16 @@ async function main(): Promise<void> {
           baseDelayMs: 500,
           maxDelayMs: 5_000,
           signal: abortController.signal,
+          shouldRetry: (err) => {
+            if (isDefaultRetryableError(err)) return true;
+            const code =
+              err && typeof err === 'object' && 'code' in err
+                ? String((err as { code?: unknown }).code ?? '')
+                : '';
+            return /^(CONNECTION_CLOSED|CONNECT_TIMEOUT|CONNECTION_ENDED|53300|57P0[123]|40001|40P01|0800[036])$/.test(
+              code,
+            );
+          },
         },
       );
 

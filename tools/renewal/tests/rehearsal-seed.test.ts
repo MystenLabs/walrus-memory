@@ -57,6 +57,8 @@ describe('testnet rehearsal seeder: cohort shape, skewed owners, arg validation,
     assert.throws(() => parseSeedArgs(['--seed-tag', '']), /--seed-tag must match/);
     assert.throws(() => parseSeedArgs(['--seed-tag', '   ']), /--seed-tag must match/);
     assert.throws(() => parseSeedArgs(['--seed-tag', 'bad_tag']), /--seed-tag must match/);
+    assert.throws(() => parseSeedArgs(['--state-dir', '']), /--state-dir must be a non-empty/);
+    assert.throws(() => parseSeedArgs(['--state-dir', '   ']), /--state-dir must be a non-empty/);
 
     // Strict numeric-suffix regex prevents --seed-tag test from truncating rehearsal-test-10k-000000!
     const re = new RegExp(cohortVectorIdRegex('test'));
