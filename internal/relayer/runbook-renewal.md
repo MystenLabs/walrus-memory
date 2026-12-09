@@ -90,29 +90,29 @@ Complete all items before running `plan` or `run`:
    - Blobs created by unregistered writers are rejected by `/api/restore` and ignored by expiry sweeps; preflight aborts if any writer is missing.
 4. **Writer funding (settled address balance only):**
    - Run read-only `plan` first to obtain exact live `estimatedWal` and `estimatedSui` for the target cohort and `--renewal-epochs` setting, then add at least 10% retry/price-drift headroom and split evenly across all 8 writers (either upfront or per batch).
-   - Deposit SUI and WAL into each writer's **settled address balance** (`sui client send-funds --to <WRITER_ADDR> --amount <AMOUNT> [--coin-type <WAL_COIN_TYPE>]`). `tools/renewal` enforces `gasPayment = []` and address-balance `FundsWithdrawal` (no owned-coin fallback).
+   - Deposit SUI and WAL into each writer's **settled address balance** (`sui client send-funds --to <WRITER_ADDR> --amount <BASE_UNITS> [--coin-type <WAL_COIN_TYPE>]`, where `--amount` is in base units: `1 SUI = 1_000_000_000 MIST`, `1 WAL = 1_000_000_000 FROST`). `tools/renewal` enforces `gasPayment = []` and address-balance `FundsWithdrawal` (no owned-coin fallback).
 5. **Direct Postgres connection, endpoints, and state directory:**
    - Use a **direct** Postgres host (not a `-pooler` hostname) so `pg_try_advisory_lock` holds a durable session lock and immediately aborts the run if the connection drops.
-   - Choose a persistent local state directory with at least **10 GB free disk** per `25,000`-memory batch (stores `renewal.sqlite`, staged ciphertext scratch, `report.json`, and `skips.json` with mode `0600`) and create it upfront.
+   - Choose a persistent local state directory with at least **10 GB free disk** per `25,000`-memory batch (stores `renewal.sqlite`, staged ciphertext scratch, `report.json`, and `skips.json` with mode `0600`) and create it upfront with mode `0700`.
    - Export secrets and optional overrides strictly via environment variables (never write credentials to files inside the repo):
      ```sh
      export DATABASE_URL='postgresql://<user>:<pass>@<direct-host>/<db>?sslmode=require'
      export SIDECAR_URL='https://<prod-sidecar-host>'
      export SIDECAR_AUTH_TOKEN='<token>'
      export MEMWAL_RENEWAL_STATE_DIR="$HOME/memwal-renewal-mainnet"
-     mkdir -p "$MEMWAL_RENEWAL_STATE_DIR"
+     mkdir -p -m 700 "$MEMWAL_RENEWAL_STATE_DIR"
 
-     # Optional dedicated/internal endpoint overrides (read automatically by tools/renewal):
-     export SUI_GRPC_URL='https://<dedicated-mainnet-fullnode>'
-     export SUI_GRAPHQL_URL='https://<dedicated-mainnet-graphql>'
-     export WALRUS_AGGREGATOR_URL='https://<dedicated-or-fast-mainnet-aggregator>'
-     export WALRUS_RELAY_URL='https://<dedicated-mainnet-relay>'
+     # Optional dedicated/internal endpoint overrides (uncomment only if overriding public defaults):
+     # export SUI_GRPC_URL='https://<dedicated-mainnet-fullnode>'
+     # export SUI_GRAPHQL_URL='https://<dedicated-mainnet-graphql>'
+     # export WALRUS_AGGREGATOR_URL='https://<dedicated-or-fast-mainnet-aggregator>'
+     # export WALRUS_RELAY_URL='https://<dedicated-mainnet-relay>'
      ```
-   - Prepare `--opt-out-file` (newline-separated or JSON array of opted-out owner Sui addresses) if any users opted out.
+   - Prepare `--opt-out-file` (newline-separated or JSON array of opted-out owner Sui addresses) if any users opted out; omit `--opt-out-file` (or pass an empty file) if there are no opt-outs.
 
 ## Execution procedure (epoch-bounded batches)
 
-`fetchCandidateBatch` scans candidate rows ordered by `v.id ASC` (and includes rows where `end_epoch IS NULL`), not `end_epoch ASC`. To renew the earliest-expiring memories first, start `--max-end-epoch` at the **earliest expiring Walrus epoch** in the cohort and run bounded batches (`10,000–25,000` memories per batch) until `plan` reports `eligibleUniqueBlobs === 0` for that epoch before advancing `--max-end-epoch` to the next epoch.
+`fetchCandidateBatch` scans candidate rows ordered by `v.id ASC` (and includes rows where `end_epoch IS NULL`), not `end_epoch ASC`. To renew the earliest-expiring memories first, start `--max-end-epoch` at the **earliest expiring Walrus epoch** in the cohort and run bounded batches (`10,000–25,000` memories per batch) until that epoch is exhausted before advancing `--max-end-epoch` to the next epoch. An epoch is exhausted when either `plan` reports `eligibleUniqueBlobs === 0`, or the latest batch finishes with `migrated === 0` and all remaining `eligibleUniqueBlobs` correspond to previously audited `unavailable` skips in `skips.json` (since `plan` does not query the Walrus aggregator and cross-run dedup skips only `migrated` rows).
 
 The default `--lease-source sidecar` queries the sidecar's `/walrus/query-blobs` endpoint (which enforces trusted uploader provenance server-side). You may opt into `--lease-source grpc` for high-cardinality owners if needed; gRPC mode also enforces `deletable === true` and verifies immutable creation-sender provenance via gRPC + archival GraphQL (`SUI_GRAPHQL_URL`) against the sidecar's trusted uploader set.
 
@@ -135,8 +135,8 @@ npm --prefix tools/renewal run renewal -- plan \
 
 Confirm before proceeding:
 - `eligibleUniqueBlobs` matches expectations and `skipsByReason` shows no unexpected spikes.
-- `estimatedWal` fits comfortably within the 8 writers' combined settled WAL address balance.
-- Every writer holds enough settled SUI for `ceil(eligibleUniqueBlobs / 8) * 0.015 SUI` (with headroom).
+- `estimatedWal` fits comfortably within the 8 writers' combined settled WAL address balance (with >= 10% headroom).
+- Every writer holds enough settled SUI for `estimatedSui / 8` plus >= 10% headroom (`ceil(eligibleUniqueBlobs / 8) * 0.025 SUI * 1.1`, matching `plan`'s `0.025 SUI/blob` estimate so upload-relay tips, two transactions' gas, and concurrent reservation budgets never run low mid-batch).
 
 ### Step 2: Execute the batch (`~2–4h` per 10k batch)
 
@@ -161,11 +161,11 @@ npm --prefix tools/renewal run renewal -- run \
   --execute 2>&1 | tee -a "$MEMWAL_RENEWAL_STATE_DIR/run-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
 ```
 
-Pass `--new-run` only when starting the **next** batch after the previous batch reaches `status: "complete"`. Once `plan` returns `eligibleUniqueBlobs: 0` for `<EARLIEST_EXPIRING_EPOCH>`, increment `--max-end-epoch` and repeat.
+Pass `--new-run` only when starting the **next** batch after the previous batch reaches `status: "complete"`. Once `<EARLIEST_EXPIRING_EPOCH>` is exhausted (`plan` returns `eligibleUniqueBlobs: 0`, or the latest batch completes with `migrated: 0` and all remaining eligible blobs match previously audited `unavailable` skips), increment `--max-end-epoch` and repeat.
 
 ### Step 3: Monitor while running
 
-From a second terminal, inspect read-only progress at any time without interfering with locks:
+From a second terminal, inspect read-only SQLite progress at any time without interfering with locks:
 
 ```sh
 npm --prefix tools/renewal run renewal -- status \
@@ -173,9 +173,9 @@ npm --prefix tools/renewal run renewal -- status \
   --state-dir "$MEMWAL_RENEWAL_STATE_DIR"
 ```
 
-Watch for:
-- `prepare_progress` every 500 memories (`unavailableNow` should stay near 0).
-- `migrate_progress` every 100 memories / 30s (`failedAfterPayment` should remain 0; `memoriesPerMinute` should stay steady).
+Watch the `run-*.jsonl` log stream (and `status` counts) for:
+- `prepare_progress` every 500 memories in `run-*.jsonl` (`unavailableNow` should stay near 0).
+- `migrate_progress` every 100 memories / 30s in `run-*.jsonl` (`failedAfterPayment` should remain 0; `memoriesPerMinute` should stay steady).
 - Writer SUI/WAL balances if running multi-batch campaigns without full upfront funding.
 
 ## Graceful stop, crash recovery, and resume
@@ -217,7 +217,7 @@ If a run stops with `failedAfterPayment > 0` or a systemic RPC/DB error, resolve
 
 ## Verification and post-run audit
 
-`run` automatically executes `verify` upon completing migration, writing sanitized `report.json` and `skips.json` under `$MEMWAL_RENEWAL_STATE_DIR/runs/<run-id>/`. You can also re-run read-only verification independently (`~20s` per 10,000 memories):
+`run` automatically executes `verify` upon completing migration, writing sanitized `report.json` (including per-writer `balanceBefore` and `balanceAfter`) and `skips.json` under `$MEMWAL_RENEWAL_STATE_DIR/runs/<run-id>/`. You can also re-run read-only verification independently (`~20s` per 10,000 memories); archive the `run`-generated `report.json` first if you need to keep `balanceBefore`/`balanceAfter`, because standalone `verify` overwrites `report.json` without those before/after snapshots:
 
 ```sh
 npm --prefix tools/renewal run renewal -- verify \
@@ -242,12 +242,12 @@ After all batches finish and verify cleanly, sweep remaining settled WAL and SUI
 
 For each writer alias (`renewal-writer-1` .. `renewal-writer-8`):
 
-1. **Check remaining address balances:**
+1. **Check remaining WAL and SUI address balances:**
    ```sh
    sui client switch --address renewal-writer-1
    sui client balance --with-coins
    ```
-2. **Return WAL address balance first** (keep a small SUI gas reserve on the writer until the WAL transfer completes):
+2. **Return WAL address balance first** (keep a SUI gas reserve on the writer until the WAL transfer completes; `--amount` is in FROST base units):
    ```sh
    sui client send-funds \
      --to <FUNDING_WALLET_ADDRESS> \
@@ -256,20 +256,24 @@ For each writer alias (`renewal-writer-1` .. `renewal-writer-8`):
      --from-address-balance \
      --gas-budget 5000000
    ```
-3. **Return remaining SUI address balance** (reserve `5_000_000` MIST for the explicit gas budget so the sweep succeeds cleanly from address balance):
+3. **Re-check the post-WAL-sweep SUI balance** (Step 2 deducts SUI gas from the writer's SUI address balance; never reuse Step 1's pre-WAL SUI balance):
+   ```sh
+   sui client balance --with-coins
+   ```
+4. **Return remaining SUI address balance** (using the post-WAL-sweep SUI balance in MIST base units minus `5_000_000` MIST for `--gas-budget`):
    ```sh
    sui client send-funds \
      --to <FUNDING_WALLET_ADDRESS> \
-     --amount <SUI_MIST_BALANCE_MINUS_5000000> \
+     --amount <POST_WAL_SUI_MIST_BALANCE_MINUS_5000000> \
      --from-address-balance \
      --gas-budget 5000000
    ```
-4. **Record sweep transaction digests** and final zeroed/dust writer balances in the completion report.
+5. **Record sweep transaction digests** and final zeroed/dust writer balances in the completion report.
 
 ## Guardrails and troubleshooting
 
-- **`Sidecar ... writer address(es) not registered`**: Add the missing writer address(es) to the sidecar trusted uploader list and redeploy before retrying. Never pass `--skip-provenance-check` on mainnet.
-- **`Refusing pooler Postgres host`**: Switch `DATABASE_URL` to the direct (non-`-pooler`) endpoint.
+- **`Renewal writer address(es) not registered in sidecar SERVER_SUI_ADDRESS_SET / TRUSTED_BLOB_UPLOADER_ADDRESSES:`**: Add the missing writer address(es) to the sidecar trusted uploader list and redeploy before retrying. Never pass `--skip-provenance-check` on mainnet.
+- **`Database host "..." looks like a connection pooler (-pooler); Postgres session advisory locks require a direct connection URL`**: Switch `DATABASE_URL` to the direct (non-`-pooler`) endpoint.
 - **`Insufficient settled ... address balance`**: Top up the specific writer's settled address balance (not coin objects) and re-run the exact same command.
 - **Slow `prepare` phase**: Cold reads through a public Walrus aggregator cap around `~70–80 blobs/min`. Point `WALRUS_AGGREGATOR_URL` at a dedicated or higher-capacity mainnet aggregator if available, and size batches at `10,000–25,000` memories so `migrate` starts quickly and reports land incrementally.
 - **Rate limits (`RESOURCE_EXHAUSTED` / `429`)**: Lower `--chain-concurrency` (e.g. `12` -> `8`) and `--workers` (e.g. `32` -> `24`), or supply a dedicated `SUI_GRPC_URL`.
