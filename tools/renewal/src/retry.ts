@@ -376,7 +376,7 @@ export async function fetchBlobWithRetry(
 }
 
 /**
- * Generic retry helper for JSON HTTP calls (sidecar) and idempotent RPC reads.
+ * Generic retry helper for JSON HTTP calls (relayer /config, GraphQL) and idempotent RPC reads.
  * Throws TransientExhaustedError when retries are exhausted on a retryable error,
  * and rethrows non-retryable or operator-aborted errors immediately.
  */

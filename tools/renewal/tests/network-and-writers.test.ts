@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { Transaction, coinWithBalance } from '@mysten/sui/transactions';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
+import { blobIdFromInt, blobIdToInt } from '@mysten/walrus';
+import { blobIdFromU256 } from '../../../services/server/scripts/sidecar/walrus-leases.js';
 import {
   LiveChainClient,
-  assertSidecarProvenance,
-  reduceSidecarLeases,
+  assertRelayerProvenance,
+  reduceBlobLeases,
   withRpcTimeout,
 } from '../src/chain.js';
 import { createGuardedFetch } from '../src/cli.js';
@@ -42,6 +44,8 @@ describe('network config and safety guards', () => {
     assert.notEqual(mainnet.walCoinType, testnet.walCoinType);
     assert.notEqual(mainnet.walrusPackageId, testnet.walrusPackageId);
     assert.notEqual(mainnet.walrusAggregatorUrl, testnet.walrusAggregatorUrl);
+    assert.equal(mainnet.relayerUrl, 'https://relayer.memory.walrus.xyz');
+    assert.equal(testnet.relayerUrl, 'https://relayer.dev.memwal.ai');
     assert.equal(assertChainIdentity(mainnet.chainId, mainnet).shortChainId, '35834a8a');
     assert.equal(assertChainIdentity(testnet.chainId, testnet).shortChainId, '4c78adac');
     assert.throws(() => assertChainIdentity(testnet.chainId, mainnet), /Chain identifier mismatch/);
@@ -72,32 +76,44 @@ describe('network config and safety guards', () => {
       () => resolveNetworkConfig('testnet', { relayUrl: 'https://upload-relay.mainnet.walrus.space' }),
       /conflicts with --network testnet/,
     );
+    assert.throws(
+      () => resolveNetworkConfig('mainnet', { relayerUrl: NETWORK_DEFAULTS.testnet.relayerUrl }),
+      /relayerUrl .* conflicts with --network mainnet/,
+    );
+    assert.throws(
+      () => resolveNetworkConfig('testnet', { relayerUrl: NETWORK_DEFAULTS.mainnet.relayerUrl }),
+      /relayerUrl .* conflicts with --network testnet/,
+    );
+    assert.equal(
+      resolveNetworkConfig('testnet', { relayerUrl: 'http://127.0.0.1:8000/' }).relayerUrl,
+      'http://127.0.0.1:8000',
+    );
   });
 
-  it('checks hostnames in isForbiddenFetchUrl and allows explicitly configured Railway sidecar origin', () => {
-    const sidecarOrigin = 'https://memwal-sidecar-prod.up.railway.app';
+  it('checks hostnames in isForbiddenFetchUrl and allows explicitly configured relayer origin', () => {
+    const relayerOrigin = 'https://memwal-relayer-prod.up.railway.app';
     assert.equal(
-      isForbiddenFetchUrl(`${sidecarOrigin}/walrus/query-blobs`, 'mainnet', sidecarOrigin),
+      isForbiddenFetchUrl(`${relayerOrigin}/config`, 'mainnet', relayerOrigin),
       false,
     );
     assert.equal(
-      isForbiddenFetchUrl('https://aggregator.example.com/v1/blobs/testnet-id', 'mainnet', sidecarOrigin),
+      isForbiddenFetchUrl('https://aggregator.example.com/v1/blobs/testnet-id', 'mainnet', relayerOrigin),
       false,
     );
     assert.equal(
-      isForbiddenFetchUrl('https://api.enoki.mystenlabs.com/v1/foo', 'mainnet', sidecarOrigin),
+      isForbiddenFetchUrl('https://api.enoki.mystenlabs.com/v1/foo', 'mainnet', relayerOrigin),
       true,
     );
     assert.equal(
-      isForbiddenFetchUrl('https://api.openai.com/v1/embeddings', 'testnet', sidecarOrigin),
+      isForbiddenFetchUrl('https://api.openai.com/v1/embeddings', 'testnet', relayerOrigin),
       true,
     );
     assert.equal(
-      isForbiddenFetchUrl('https://aggregator.walrus-testnet.walrus.space/v1/blobs/x', 'mainnet', sidecarOrigin),
+      isForbiddenFetchUrl('https://aggregator.walrus-testnet.walrus.space/v1/blobs/x', 'mainnet', relayerOrigin),
       true,
     );
     assert.equal(
-      isForbiddenFetchUrl('https://aggregator.walrus-mainnet.walrus.space/v1/blobs/x', 'testnet', sidecarOrigin),
+      isForbiddenFetchUrl('https://aggregator.walrus-mainnet.walrus.space/v1/blobs/x', 'testnet', relayerOrigin),
       true,
     );
   });
@@ -109,8 +125,8 @@ describe('network config and safety guards', () => {
       return new Response('ok', { status: 200 });
     }) as unknown as typeof fetch;
 
-    const sidecarOrigin = 'https://memwal-sidecar-prod.up.railway.app';
-    const guarded = createGuardedFetch(fakeNativeFetch, 'mainnet', sidecarOrigin, 5_000);
+    const relayerOrigin = 'https://memwal-relayer-prod.up.railway.app';
+    const guarded = createGuardedFetch(fakeNativeFetch, 'mainnet', relayerOrigin, 5_000);
 
     // 1. @protobuf-ts/grpcweb-transport passes `signal: null` -> must attach a live AbortSignal timeout.
     await guarded('https://fullnode.mainnet.sui.io:443/sui.rpc.v2.LedgerService/GetObject', {
@@ -120,7 +136,7 @@ describe('network config and safety guards', () => {
     assert.ok(seen[0].init?.signal instanceof AbortSignal, 'signal: null must receive an AbortSignal timeout');
 
     // 2. Omitted init/signal -> must attach a live AbortSignal timeout.
-    await guarded(`${sidecarOrigin}/ready`);
+    await guarded(`${relayerOrigin}/config`);
     assert.ok(seen[1].init?.signal instanceof AbortSignal, 'omitted signal must receive an AbortSignal timeout');
 
     // 3. Explicit caller AbortSignal (e.g. @mysten/walrus 120s upload relay) -> must be preserved untouched.
@@ -527,90 +543,118 @@ describe('multi-writer validation, address-balance guards, provenance, and advis
     assert.equal(ledger.outstanding(w2.fundingAddress, SUI_COIN_TYPE), 0n);
   });
 
-  it('fails closed on missing sidecar identity, enforces SERVER_SUI_ADDRESS_SET, and takes max(storageEndEpoch)', () => {
+  it('fails closed on relayer /config provenance, checks trustedBlobUploaderAddresses, reduces max(storageEndEpoch), and matches Walrus blobId encoding', async () => {
     const mainnet = resolveNetworkConfig('mainnet');
     const w1 = makeWriter('w1');
     const w2 = makeWriter('w2');
-
-    assert.throws(
-      () =>
-        assertSidecarProvenance(
-          {
-            suiNetwork: 'mainnet',
-            chainIdentifier: '',
-            walrusPackageId: mainnet.walrusPackageId,
-            serverKeyAddresses: [w1.fundingAddress, w2.fundingAddress],
-          },
-          mainnet,
-          [w1.fundingAddress, w2.fundingAddress],
-        ),
-      /chainIdentifier/,
-    );
-
-    assert.throws(
-      () =>
-        assertSidecarProvenance(
-          {
-            suiNetwork: 'mainnet',
-            chainIdentifier: mainnet.chainId,
-            walrusPackageId: mainnet.walrusPackageId,
-            serverKeyAddresses: [w1.fundingAddress],
-          },
-          mainnet,
-          [w1.fundingAddress, w2.fundingAddress],
-        ),
-      /SERVER_SUI_ADDRESS_SET/,
-    );
-
-    assert.doesNotThrow(() =>
-      assertSidecarProvenance(
-        {
-          suiNetwork: 'mainnet',
-          chainIdentifier: mainnet.chainId,
-          walrusPackageId: mainnet.walrusPackageId,
-          serverKeyAddresses: [w1.fundingAddress, w2.fundingAddress],
-        },
-        mainnet,
-        [w1.fundingAddress, w2.fundingAddress],
-      ),
-    );
-
     const w3 = makeWriter('w3');
-    assert.doesNotThrow(() =>
-      assertSidecarProvenance(
-        {
-          suiNetwork: 'mainnet',
-          chainIdentifier: mainnet.chainId,
-          walrusPackageId: mainnet.walrusPackageId,
-          serverKeyAddresses: [w1.fundingAddress],
-          trustedBlobUploaderAddresses: [w2.fundingAddress],
-        },
-        mainnet,
-        [w1.fundingAddress, w2.fundingAddress],
-      ),
-    );
+
     assert.throws(
       () =>
-        assertSidecarProvenance(
+        assertRelayerProvenance(
           {
-            suiNetwork: 'mainnet',
-            chainIdentifier: mainnet.chainId,
-            walrusPackageId: mainnet.walrusPackageId,
-            serverKeyAddresses: [w1.fundingAddress],
-            trustedBlobUploaderAddresses: [w2.fundingAddress],
+            network: 'testnet',
+            trustedBlobUploaderAddresses: [w1.fundingAddress, w2.fundingAddress],
           },
           mainnet,
-          [w3.fundingAddress],
+          [w1.fundingAddress, w2.fundingAddress],
+        ),
+      /does not match --network mainnet/,
+    );
+
+    assert.throws(
+      () =>
+        assertRelayerProvenance(
+          {
+            network: 'mainnet',
+            trustedBlobUploaderAddresses: [],
+          },
+          mainnet,
+          [w1.fundingAddress, w2.fundingAddress],
+        ),
+      /empty trustedBlobUploaderAddresses/,
+    );
+
+    assert.throws(
+      () =>
+        assertRelayerProvenance(
+          {
+            network: 'mainnet',
+            trustedBlobUploaderAddresses: ['not-a-sui-address'],
+          },
+          mainnet,
+          [w1.fundingAddress],
+        ),
+      /invalid Sui address/,
+    );
+
+    assert.throws(
+      () =>
+        assertRelayerProvenance(
+          {
+            network: 'mainnet',
+            trustedBlobUploaderAddresses: [w1.fundingAddress, w2.fundingAddress],
+          },
+          mainnet,
+          [w1.fundingAddress, w3.fundingAddress],
         ),
       /TRUSTED_BLOB_UPLOADER_ADDRESSES/,
     );
 
-    const reduced = reduceSidecarLeases([
-      { blobId: 'blob-dup', objectId: '0xnew', storageEndEpoch: 65 },
-      { blobId: 'blob-dup', objectId: '0xold', storageEndEpoch: 51 },
+    const trusted = assertRelayerProvenance(
+      {
+        network: 'mainnet',
+        trustedBlobUploaderAddresses: [w1.fundingAddress, w2.fundingAddress],
+      },
+      mainnet,
+      [w1.fundingAddress, w2.fundingAddress],
+    );
+    assert.equal(trusted.has(w1.fundingAddress), true);
+    assert.equal(trusted.has(w2.fundingAddress), true);
+
+    // LiveChainClient.checkRelayerConfig retries transient HTTP 503 on GET /config.
+    let configCalls = 0;
+    const client = new LiveChainClient(mainnet, async (input) => {
+      assert.equal(String(input), `${mainnet.relayerUrl}/config`);
+      configCalls += 1;
+      if (configCalls === 1) {
+        return new Response('warming', { status: 503 });
+      }
+      return new Response(
+        JSON.stringify({
+          network: 'mainnet',
+          trustedBlobUploaderAddresses: [w1.fundingAddress, w2.fundingAddress],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+    const cfg = await client.checkRelayerConfig(mainnet.relayerUrl, [
+      w1.fundingAddress,
+      w2.fundingAddress,
     ]);
-    assert.equal(reduced.get('blob-dup')?.objectId, '0xnew');
+    assert.equal(configCalls, 2);
+    assert.deepEqual(cfg.trustedBlobUploaderAddresses, [w1.fundingAddress, w2.fundingAddress]);
+
+    const objNew = normalizeSuiAddress('0x2');
+    const objOld = normalizeSuiAddress('0x1');
+    const reduced = reduceBlobLeases([
+      { blobId: 'blob-dup', objectId: '0x2', storageEndEpoch: 65 },
+      { blobId: 'blob-dup', objectId: '0x1', storageEndEpoch: 51 },
+    ]);
+    assert.equal(reduced.get('blob-dup')?.objectId, objNew);
     assert.equal(reduced.get('blob-dup')?.storageEndEpoch, 65);
+    assert.notEqual(objNew, objOld);
+
+    // Shared zero-dependency blobIdFromU256 matches @mysten/walrus blobIdFromInt across small & 256-bit IDs.
+    for (const sample of [
+      0n,
+      2001n,
+      (1n << 255n) + 0x123456789abcdef0123456789abcdef0n,
+      (1n << 256n) - 1n,
+    ]) {
+      const walrusId = blobIdFromInt(sample);
+      assert.equal(blobIdFromU256(blobIdToInt(walrusId).toString()), walrusId);
+    }
   });
 
   it('PostgresAdvisoryLock handles onclose without touching dead socket, skips unlock when unacquired, and times out blackholed heartbeats', async () => {

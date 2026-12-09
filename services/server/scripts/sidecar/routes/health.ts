@@ -31,6 +31,7 @@ import { getUploadCounts } from "../concurrency.js";
 import { sidecarLog } from "../log.js";
 import { sidecarStartedAtMs, sidecarStateSnapshot } from "../state.js";
 import { errorMessage } from "../util.js";
+import { assertGraphqlChainIdentifier } from "../walrus-leases.js";
 
 const READINESS_CACHE_MS = 30_000;
 const READINESS_RPC_TIMEOUT_MS = 5_000;
@@ -93,14 +94,12 @@ export async function assertUploadExecutionIdentity(
 }
 
 async function assertProvenanceEndpointIdentity(): Promise<void> {
-    const result = await suiGraphqlClient.query<{ chainIdentifier?: string }>({
-        query: "query ProvenanceReadiness { chainIdentifier }",
-        variables: {},
-        signal: AbortSignal.timeout(READINESS_RPC_TIMEOUT_MS),
-    });
-    if (result.errors?.length || result.data?.chainIdentifier !== SUI_CHAIN_IDENTIFIER) {
-        throw new Error(`Sui archival GraphQL endpoint does not match ${SUI_NETWORK}`);
-    }
+    await assertGraphqlChainIdentifier(
+        suiGraphqlClient as any,
+        SUI_CHAIN_IDENTIFIER,
+        SUI_NETWORK,
+        AbortSignal.timeout(READINESS_RPC_TIMEOUT_MS),
+    );
 }
 
 export function registerHealthRoute(app: Express, requireProvenance = true): void {

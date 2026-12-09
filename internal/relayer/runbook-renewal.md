@@ -30,7 +30,7 @@ questions:
   - "How do I recover and resume a MemWal renewal run after a crash without double-spending WAL?"
   - "How long does a MemWal mainnet memory renewal campaign take?"
 answer: >-
-  Provision 8 dedicated Sui writer wallets funded with settled address-balance SUI and WAL, register all 8 addresses in the sidecar's trusted uploader set, and run tools/renewal in epoch-bounded batches starting with the earliest expiring epoch using a direct Postgres URL. Rehearsed on 10,000 synthetic testnet memories, migrate sustains 92.6 memories/min (40.8 memories/min end-to-end including cold public-aggregator prepare) and batched verify completes 10,000 blobs in 20.1s, projecting ~18–41 active hours per 100,000 memories depending on aggregator read latency. On a hard crash, confirm the old PID is gone, remove stale run.lock, and re-run the exact command so reconcilePending finalizes or replays exact saved BCS bytes with zero double-spend.
+  Provision 8 dedicated Sui writer wallets funded with settled address-balance SUI and WAL, register all 8 addresses in the relayer's trusted uploader set (TRUSTED_BLOB_UPLOADER_ADDRESSES, verified via public GET /config), and run tools/renewal in epoch-bounded batches starting with the earliest expiring epoch using a direct Postgres URL. Rehearsed on 10,000 synthetic testnet memories, migrate sustains 92.6 memories/min (40.8 memories/min end-to-end including cold public-aggregator prepare) and batched verify completes 10,000 blobs in 20.1s, projecting ~18–41 active hours per 100,000 memories depending on aggregator read latency. On a hard crash, confirm the old PID is gone, remove stale run.lock, and re-run the exact command so reconcilePending finalizes or replays exact saved BCS bytes with zero double-spend.
 ---
 
 When to use this: executing a mainnet renewal pilot or full mainnet renewal campaign with [`tools/renewal`](../../tools/renewal/README.md).
@@ -46,7 +46,7 @@ Measured on Sui/Walrus testnet (8 writer wallets, 100 skewed synthetic owners in
 | Step | Measured duration (10k cohort) | Rate | Notes |
 |---|---:|---:|---|
 | Read-only `plan` | `12.0s` | `50,000/min` | Zero Postgres/SQLite writes |
-| `preflight` | `1.0s` (`1.7s` resume) | — | Chain ID, direct Postgres advisory lock, sidecar `/ready` provenance, writer balances |
+| `preflight` | `1.0s` (`1.7s` resume) | — | Chain ID, archival GraphQL chain ID, direct Postgres advisory lock, relayer `/config` provenance, writer balances |
 | `prepare` — lease scan | `10.0s` | `60,000/min` | Per-owner lease cache avoids redundant scans across DB pages |
 | `prepare` — cold aggregator fetch + stage | `2h 16m 43s` (`8,203s`) | `73.1/min` | Bottlenecked by cold uncached reads on public testnet aggregator (`37.1s` p50 at c=32); `107ms` on resume |
 | `migrate` (pre-crash + resumed active) | `1h 47m 59s` (`6,479s`) | `92.6/min` | `1,289` pre-crash (`92.3/min`) + `8,711` resumed (`92.6/min`), `0` failed txs |
@@ -80,14 +80,12 @@ Complete all items before running `plan` or `run`:
 2. **8 dedicated renewal writer wallets** (private keys stay strictly in the operator's local Sui CLI keystore; never export private keys into Node or git):
    - Generate 8 Ed25519 keys in Sui CLI (`sui client new-address ed25519 renewal-writer-1` through `renewal-writer-8`).
    - Build a public-only `writers.mainnet.json` (`chmod 600`) from `sui keytool list --json` containing only `fundingAlias`, `fundingPublicKey` (33-byte flagged Ed25519 base64), and `fundingAddress`.
-3. **Sidecar provenance registration (mandatory fail-closed gate):**
-   - Add all 8 writer addresses to the production sidecar's trusted uploader set (`SERVER_SUI_ADDRESS_SET` / `TRUSTED_BLOB_UPLOADER_ADDRESSES`) and deploy before running.
-   - Verify `GET $SIDECAR_URL/ready` reports:
-     - `suiNetwork: "mainnet"`
-     - `uploadExecutionIdentity.chainIdentifier: "4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S"` (short ID `35834a8a`)
-     - `uploadExecutionIdentity.walrusPackageId: "0xfdc88f7d7cf30afab2f82e8380d11ee8f70efb90e863d1de8616fae1bb09ea77"`
-     - All 8 writer addresses in `serverKeyAddresses` / `trustedBlobUploaderAddresses`.
-   - Blobs created by unregistered writers are rejected by `/api/restore` and ignored by expiry sweeps; preflight aborts if any writer is missing.
+3. **Relayer provenance registration (mandatory fail-closed gate):**
+   - Add all 8 writer addresses to the production relayer's `TRUSTED_BLOB_UPLOADER_ADDRESSES` environment variable and deploy before running.
+   - Verify `GET https://relayer.memory.walrus.xyz/config` (or `$MEMWAL_SERVER_URL/config`) reports:
+     - `network: "mainnet"`
+     - All 8 writer addresses in `trustedBlobUploaderAddresses` (union of the relayer's upload wallets and `TRUSTED_BLOB_UPLOADER_ADDRESSES`).
+   - Blobs created by unregistered writers are rejected by `/api/restore` and ignored by expiry sweeps; preflight aborts if any writer is missing. No internal sidecar access is needed.
 4. **Writer funding (settled address balance only):**
    - Run read-only `plan` first to obtain exact live `estimatedWal` and `estimatedSui` for the target cohort and `--renewal-epochs` setting, then add at least 10% retry/price-drift headroom and split evenly across all 8 writers (either upfront or per batch).
    - Deposit SUI and WAL into each writer's **settled address balance** (`sui client send-funds --to <WRITER_ADDR> --amount <BASE_UNITS> [--coin-type <WAL_COIN_TYPE>]`, where `--amount` is in base units: `1 SUI = 1_000_000_000 MIST`, `1 WAL = 1_000_000_000 FROST`). `tools/renewal` enforces `gasPayment = []` and address-balance `FundsWithdrawal` (no owned-coin fallback).
@@ -97,12 +95,11 @@ Complete all items before running `plan` or `run`:
    - Export secrets and optional overrides strictly via environment variables (never write credentials to files inside the repo):
      ```sh
      export DATABASE_URL='postgresql://<user>:<pass>@<direct-host>/<db>?sslmode=require'
-     export SIDECAR_URL='https://<prod-sidecar-host>'
-     export SIDECAR_AUTH_TOKEN='<token>'
      export MEMWAL_RENEWAL_STATE_DIR="$HOME/memwal-renewal-mainnet"
      mkdir -p -m 700 "$MEMWAL_RENEWAL_STATE_DIR"
 
      # Optional dedicated/internal endpoint overrides (uncomment only if overriding public defaults):
+     # export MEMWAL_SERVER_URL='https://relayer.memory.walrus.xyz'
      # export SUI_GRPC_URL='https://<dedicated-mainnet-fullnode>'
      # export SUI_GRAPHQL_URL='https://<dedicated-mainnet-graphql>'
      # export WALRUS_AGGREGATOR_URL='https://<dedicated-or-fast-mainnet-aggregator>'
@@ -114,7 +111,7 @@ Complete all items before running `plan` or `run`:
 
 `fetchCandidateBatch` scans candidate rows ordered by `v.id ASC` (and includes rows where `end_epoch IS NULL`), not `end_epoch ASC`. To renew the earliest-expiring memories first, start `--max-end-epoch` at the **earliest expiring Walrus epoch** in the cohort and run bounded batches (`10,000–25,000` memories per batch) until that epoch is exhausted before advancing `--max-end-epoch` to the next epoch. An epoch is exhausted when either `plan` reports `eligibleUniqueBlobs === 0`, or a batch with `eligibleUniqueBlobs < --count` (confirming the scan reached EOF) finishes with `migrated === 0` and all remaining eligible blobs match previously audited `unavailable` skips in `skips.json` (since `plan` does not query the Walrus aggregator and cross-run dedup skips only `migrated` rows).
 
-The default `--lease-source sidecar` queries the sidecar's `/walrus/query-blobs` endpoint (which enforces trusted uploader provenance server-side). You may opt into `--lease-source grpc` for high-cardinality owners if needed; gRPC mode enumerates owned certified, deletable `Blob` objects via gRPC and verifies immutable creation-sender provenance (plus archival GraphQL genesis chain identity in preflight) via archival GraphQL (`SUI_GRAPHQL_URL`) against the sidecar's trusted uploader set.
+Owner leases are resolved directly via single-pass Sui gRPC (`SUI_GRPC_URL`) + archival GraphQL creation provenance (`SUI_GRAPHQL_URL`) against the relayer's `trustedBlobUploaderAddresses` from `GET /config`, using the shared `walrus-leases` module without calling the internal sidecar. Preflight verifies Sui gRPC and archival GraphQL genesis chain identity fail-closed before scanning.
 
 ### Step 1: Read-only plan (`~10–30s` per 10k batch)
 
@@ -129,7 +126,6 @@ npm --prefix tools/renewal run renewal -- plan \
   --writers-file "$HOME/writers.mainnet.json" \
   --opt-out-file "$HOME/opt-out.txt" \
   --state-dir "$MEMWAL_RENEWAL_STATE_DIR" \
-  --lease-source sidecar \
   --allow-production
 ```
 
@@ -156,7 +152,6 @@ npm --prefix tools/renewal run renewal -- run \
   --chain-concurrency 12 \
   --metadata-threads 8 \
   --verify-concurrency 12 \
-  --lease-source sidecar \
   --allow-production \
   --execute 2>&1 | tee -a "$MEMWAL_RENEWAL_STATE_DIR/run-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
 ```
@@ -272,7 +267,7 @@ For each writer alias (`renewal-writer-1` .. `renewal-writer-8`):
 
 ## Guardrails and troubleshooting
 
-- **`Renewal writer address(es) not registered in sidecar SERVER_SUI_ADDRESS_SET / TRUSTED_BLOB_UPLOADER_ADDRESSES:`**: Add the missing writer address(es) to the sidecar trusted uploader list and redeploy before retrying. Never pass `--skip-provenance-check` on mainnet.
+- **`Renewal writer address(es) not registered in relayer trustedBlobUploaderAddresses (TRUSTED_BLOB_UPLOADER_ADDRESSES):`**: Add the missing writer address(es) to `TRUSTED_BLOB_UPLOADER_ADDRESSES` on the relayer and redeploy before retrying. `--skip-provenance-check` is forbidden on mainnet.
 - **`Database host "..." looks like a connection pooler (-pooler); Postgres session advisory locks require a direct connection URL`**: Switch `DATABASE_URL` to the direct (non-`-pooler`) endpoint.
 - **`Insufficient settled ... address balance`**: Top up the specific writer's settled address balance (not coin objects) and re-run the exact same command.
 - **Slow `prepare` phase**: Cold reads through a public Walrus aggregator cap around `~70–80 blobs/min`. Point `WALRUS_AGGREGATOR_URL` at a dedicated or higher-capacity mainnet aggregator if available, and size batches at `10,000–25,000` memories so `migrate` starts quickly and reports land incrementally.

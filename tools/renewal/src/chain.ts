@@ -10,6 +10,13 @@ import {
   normalizeSuiAddress,
 } from '@mysten/sui/utils';
 import { WalrusClient, blobIdFromInt } from '@mysten/walrus';
+import {
+  BlobProvenanceCache,
+  createGraphqlBlobHistoryClient,
+  queryTrustedOwnerBlobLeases,
+  reduceBlobLeases,
+  type BlobLease,
+} from '../../../services/server/scripts/sidecar/walrus-leases.js';
 import type { NetworkConfig } from './network.js';
 import { SUI_COIN_TYPE } from './network.js';
 import {
@@ -30,7 +37,6 @@ const STATE_CACHE_TTL_MS = 30_000;
 const BALANCE_CACHE_TTL_MS = 5_000;
 const LIST_COINS_CACHE_TTL_MS = 30_000;
 const DEFAULT_RPC_READ_CONCURRENCY = 8;
-const SIDECAR_QUERY_CHUNK_SIZE = 500;
 const RPC_READ_TIMEOUT_MS = 30_000;
 const RPC_EXEC_TIMEOUT_MS = 60_000;
 const RECONCILE_NOT_FOUND_CONFIRM_ATTEMPTS = 3;
@@ -113,23 +119,20 @@ export interface EpochSchedule {
   observedAt: Date;
 }
 
-export interface SidecarLease {
-  blobId: string;
-  objectId: string;
-  storageEndEpoch: number;
-}
+export type OwnerLease = BlobLease;
+export { reduceBlobLeases };
 
-export interface SidecarLeaseResponse {
-  leasesByBlobId: Map<string, SidecarLease>;
+export interface OwnerLeaseResponse {
+  leasesByBlobId: Map<string, OwnerLease>;
   currentEpoch: number | null;
 }
 
-export interface SidecarReadiness {
-  suiNetwork: string;
-  serverKeyAddresses: string[];
-  trustedBlobUploaderAddresses?: string[];
-  chainIdentifier: string;
-  walrusPackageId: string;
+export interface RelayerConfig {
+  network: string;
+  trustedBlobUploaderAddresses: string[];
+  packageId?: string;
+  registryId?: string;
+  suiGrpcUrl?: string;
 }
 
 export interface StoragePriceQuote {
@@ -169,19 +172,13 @@ export interface ChainClient extends BalanceReader {
   ): Promise<any | null>;
   executeTransaction(bytes: Uint8Array, signature: string, sender?: string): Promise<any>;
   waitForTransaction(digest: string): Promise<any>;
-  checkSidecarReadiness(sidecarBaseUrl: string, writerAddresses: string[]): Promise<SidecarReadiness>;
-  listOwnerLeases?(params: {
+  checkRelayerConfig(relayerBaseUrl: string, writerAddresses: string[]): Promise<RelayerConfig>;
+  listOwnerLeases(params: {
     owner: string;
+    blobIds?: readonly string[];
     trustedUploaders?: ReadonlySet<string>;
     signal?: AbortSignal;
-  }): Promise<SidecarLeaseResponse>;
-  querySidecarLeases(params: {
-    sidecarBaseUrl: string;
-    sidecarAuthToken?: string;
-    owner: string;
-    blobIds: string[];
-    signal?: AbortSignal;
-  }): Promise<SidecarLeaseResponse>;
+  }): Promise<OwnerLeaseResponse>;
 }
 
 /**
@@ -276,89 +273,48 @@ export function computeExpiryDate(endEpoch: number, schedule: EpochSchedule): Da
 }
 
 /**
- * Reduce duplicate sidecar lease candidates for the same blobId by taking the
- * entry with the maximum storageEndEpoch (never last-wins).
+ * Fail-closed verification that the relayer's public `GET /config` reports the
+ * expected network AND includes every renewal writer address in
+ * `trustedBlobUploaderAddresses` so `/api/restore` and expiry sweeps trust
+ * renewed Blobs. Returns the canonicalized trusted uploader address set.
  */
-export function reduceSidecarLeases(
-  blobs: Array<{ blobId: string; objectId: string; storageEndEpoch: number }>,
-): Map<string, SidecarLease> {
-  const map = new Map<string, SidecarLease>();
-  for (const entry of blobs) {
-    if (!entry?.blobId || !entry?.objectId) continue;
-    const endEpoch = Number(entry.storageEndEpoch);
-    if (!Number.isInteger(endEpoch) || endEpoch < 0) continue;
-    const prev = map.get(entry.blobId);
-    if (!prev || endEpoch > prev.storageEndEpoch) {
-      map.set(entry.blobId, {
-        blobId: entry.blobId,
-        objectId: entry.objectId,
-        storageEndEpoch: endEpoch,
-      });
-    }
-  }
-  return map;
-}
-
-/**
- * Fail-closed verification that sidecar /ready reports matching network, chain,
- * Walrus package, AND that every renewal writer address is present in
- * SERVER_SUI_ADDRESS_SET so /api/restore and expiry refresh sweeps trust renewed Blobs.
- */
-export function assertSidecarProvenance(
-  ready: SidecarReadiness,
+export function assertRelayerProvenance(
+  config: RelayerConfig,
   expected: NetworkConfig,
   writerAddresses: string[],
-): void {
-  if (ready.suiNetwork !== expected.network) {
+): Set<string> {
+  if (config.network !== expected.network) {
     throw new Error(
-      `Sidecar SUI_NETWORK=${ready.suiNetwork} does not match --network ${expected.network}`,
+      `Relayer /config network=${JSON.stringify(config.network)} does not match --network ${expected.network}`,
     );
   }
-  if (!ready.chainIdentifier || ready.chainIdentifier !== expected.chainId) {
+  if (!Array.isArray(config.trustedBlobUploaderAddresses) || config.trustedBlobUploaderAddresses.length === 0) {
     throw new Error(
-      `Sidecar chainIdentifier ${JSON.stringify(ready.chainIdentifier)} does not match ${expected.network} (${expected.chainId})`,
+      `Relayer /config returned empty trustedBlobUploaderAddresses; deploy a relayer that exposes trustedBlobUploaderAddresses before running.`,
     );
   }
-  if (
-    !ready.walrusPackageId ||
-    normalizeSuiAddress(ready.walrusPackageId) !== normalizeSuiAddress(expected.walrusPackageId)
-  ) {
-    throw new Error(
-      `Sidecar WALRUS_PACKAGE_ID ${JSON.stringify(ready.walrusPackageId)} does not match ${expected.walrusPackageId}`,
-    );
+  const trusted = new Set<string>();
+  for (const rawAddr of config.trustedBlobUploaderAddresses) {
+    const trimmed = String(rawAddr ?? '').trim();
+    if (!/^0x[0-9a-fA-F]{1,64}$/.test(trimmed)) {
+      throw new Error(
+        `Relayer /config contains invalid Sui address in trustedBlobUploaderAddresses: ${JSON.stringify(rawAddr)}`,
+      );
+    }
+    trusted.add(normalizeSuiAddress(trimmed));
   }
-  const trusted = new Set(
-    [...ready.serverKeyAddresses, ...(ready.trustedBlobUploaderAddresses ?? [])].map((addr) =>
-      normalizeSuiAddress(addr),
-    ),
-  );
   const untrusted = writerAddresses
     .map((addr) => normalizeSuiAddress(addr))
     .filter((addr) => !trusted.has(addr));
   if (untrusted.length > 0) {
     throw new Error(
-      `Renewal writer address(es) not registered in sidecar SERVER_SUI_ADDRESS_SET / TRUSTED_BLOB_UPLOADER_ADDRESSES: ${untrusted.join(', ')}. ` +
+      `Renewal writer address(es) not registered in relayer trustedBlobUploaderAddresses (TRUSTED_BLOB_UPLOADER_ADDRESSES): ${untrusted.join(', ')}. ` +
         `Blobs created by unregistered writers are rejected by /api/restore and ignored by the expiry sweep. ` +
-        `Register these writers via TRUSTED_BLOB_UPLOADER_ADDRESSES on the sidecar first (or pass --skip-provenance-check only for non-production tests).`,
+        `Register these writers via TRUSTED_BLOB_UPLOADER_ADDRESSES on the relayer first (or pass --skip-provenance-check only for non-production tests).`,
     );
   }
+  return trusted;
 }
-
-const CREATION_TRANSACTION_QUERY = `
-query BlobCreationTransaction($objectId: SuiAddress!) {
-  object(address: $objectId) {
-    previousTransaction {
-      digest
-    }
-    objectVersionsBefore(first: 1) {
-      nodes {
-        previousTransaction {
-          digest
-        }
-      }
-    }
-  }
-}`;
 
 /**
  * Per-key generation-guarded TTL + in-flight deduplication cache.
@@ -1010,35 +966,33 @@ export class LiveChainClient implements ChainClient {
     );
   }
 
-  async checkSidecarReadiness(
-    sidecarBaseUrl: string,
+  async checkRelayerConfig(
+    relayerBaseUrl: string,
     writerAddresses: string[],
-  ): Promise<SidecarReadiness> {
-    const body = await withBackoffRetry('sidecar.ready', async () => {
-      const response = await this.fetchImpl(`${sidecarBaseUrl}/ready`, {
+  ): Promise<RelayerConfig> {
+    const body = await withBackoffRetry('relayer.config', async () => {
+      const response = await this.fetchImpl(`${relayerBaseUrl}/config`, {
         signal: AbortSignal.timeout(30_000),
       });
       if (isRetryableHttpStatus(response.status)) {
-        throw new Error(`Sidecar /ready returned HTTP ${response.status}`);
+        throw new Error(`Relayer /config returned HTTP ${response.status}`);
       }
       if (response.status !== 200) {
-        throw new Error(`Sidecar /ready failed with HTTP ${response.status}`);
+        throw new Error(`Relayer /config failed with HTTP ${response.status}`);
       }
       return (await response.json()) as Record<string, any>;
     });
-    const ready: SidecarReadiness = {
-      suiNetwork: String(body.suiNetwork ?? ''),
-      serverKeyAddresses: Array.isArray(body.serverKeyAddresses)
-        ? body.serverKeyAddresses.map((x: unknown) => String(x))
-        : [],
+    const config: RelayerConfig = {
+      network: String(body.network ?? ''),
       trustedBlobUploaderAddresses: Array.isArray(body.trustedBlobUploaderAddresses)
         ? body.trustedBlobUploaderAddresses.map((x: unknown) => String(x))
         : [],
-      chainIdentifier: String(body.uploadExecutionIdentity?.chainIdentifier ?? ''),
-      walrusPackageId: String(body.uploadExecutionIdentity?.walrusPackageId ?? ''),
+      packageId: typeof body.packageId === 'string' ? body.packageId : undefined,
+      registryId: typeof body.registryId === 'string' ? body.registryId : undefined,
+      suiGrpcUrl: typeof body.suiGrpcUrl === 'string' ? body.suiGrpcUrl : undefined,
     };
-    assertSidecarProvenance(ready, this.network, writerAddresses);
-    return ready;
+    assertRelayerProvenance(config, this.network, writerAddresses);
+    return config;
   }
 
   /**
@@ -1097,297 +1051,77 @@ export class LiveChainClient implements ChainClient {
     );
   }
 
-  private async fetchArchivalCreationDigest(
-    objectId: string,
-    signal?: AbortSignal,
-  ): Promise<string | null> {
-    const data = await withBackoffRetry(
-      `sui.graphql.creationTx(${objectId})`,
-      () =>
-        this.rpcReadSem.run(async () => {
-          const res = await this.createGraphqlClient(signal).query({
-            query: CREATION_TRANSACTION_QUERY,
-            variables: { objectId },
-            signal,
-          });
-          return res as Record<string, any>;
-        }),
-      { maxAttempts: 4, baseDelayMs: 500, maxDelayMs: 10_000, signal },
-    );
-    const obj = data?.data?.object;
-    const earliest = obj?.objectVersionsBefore?.nodes?.[0]?.previousTransaction?.digest;
-    const current = obj?.previousTransaction?.digest;
-    const digest = earliest ?? current ?? null;
-    return typeof digest === 'string' && digest.length > 0 ? digest : null;
-  }
-
-  private async fetchArchivalTransaction(
-    digest: string,
-    signal?: AbortSignal,
-  ): Promise<any | null> {
-    try {
-      return await withBackoffRetry(
-        `sui.graphql.getTransaction(${digest})`,
-        () =>
-          this.rpcReadSem.run(() =>
-            this.createGraphqlClient(signal).getTransaction({
-              digest,
-              include: { effects: true, transaction: true },
-            }),
-          ),
-        { maxAttempts: 4, baseDelayMs: 500, maxDelayMs: 10_000, signal },
-      );
-    } catch (error) {
-      if (signal?.aborted) throw error;
-      if (error instanceof Error && error.message === 'Missing response data') {
-        return null;
-      }
-      throw error;
-    }
-  }
-
-  /**
-   * Verify the immutable UID-creation transaction sender of a Blob object via archival
-   * GraphQL (`objectVersionsBefore(first: 1)` -> archival `getTransaction`), matching
-   * sidecar `/walrus/query-blobs` provenance semantics without relying on pruned gRPC history.
-   */
-  private async resolveBlobCreationSender(
-    objectId: string,
-    txCache: Map<string, Promise<any | null>>,
-    signal?: AbortSignal,
-  ): Promise<string | null> {
-    const normObjId = normalizeSuiAddress(objectId);
-    const creationDigest = await this.fetchArchivalCreationDigest(normObjId, signal);
-    if (!creationDigest) return null;
-
-    let txPromise = txCache.get(creationDigest);
-    if (!txPromise) {
-      txPromise = this.fetchArchivalTransaction(creationDigest, signal);
-      txCache.set(creationDigest, txPromise);
-    }
-    const res = await txPromise;
-    const tx = res?.Transaction ?? (res?.effects && res?.transaction ? res : null);
-    const succeeded = tx?.status?.success === true || tx?.effects?.status?.success === true;
-    if (!tx || !succeeded) return null;
-    const created = (tx.effects?.changedObjects ?? []).find(
-      (c: any) =>
-        typeof c?.objectId === 'string' &&
-        normalizeSuiAddress(c.objectId) === normObjId &&
-        c.idOperation === 'Created',
-    );
-    if (!created) return null;
-    const sender = tx.transaction?.sender;
-    return typeof sender === 'string' && sender.length > 0 ? normalizeSuiAddress(sender) : null;
-  }
-
   /**
    * Single-pass direct Sui gRPC pagination over certified, deletable Walrus `Blob` objects
    * owned by `owner`, verifying creation-sender provenance via archival GraphQL against
-   * `trustedUploaders` (required on mainnet) and reducing directly by `max(storageEndEpoch)`.
+   * `trustedUploaders` (required on mainnet) and reducing directly by `max(storageEndEpoch)`
+   * using the shared `walrus-leases` module.
    */
   async listOwnerLeases(params: {
     owner: string;
+    blobIds?: readonly string[];
     trustedUploaders?: ReadonlySet<string>;
     signal?: AbortSignal;
-  }): Promise<SidecarLeaseResponse> {
+  }): Promise<OwnerLeaseResponse> {
     const normOwner = normalizeSuiAddress(params.owner);
-    const blobType = `${this.network.walrusPackageId}::blob::Blob`;
-    const leasesByBlobId = new Map<string, SidecarLease>();
-    const txCache = new Map<string, Promise<any | null>>();
     const trusted = params.trustedUploaders
       ? new Set([...params.trustedUploaders].map((addr) => normalizeSuiAddress(addr)))
       : null;
     if (this.network.network === 'mainnet' && (!trusted || trusted.size === 0)) {
       throw new Error('listOwnerLeases requires non-empty trustedUploaders on mainnet');
     }
-    let cursor: string | null = null;
 
-    while (true) {
-      if (params.signal?.aborted) {
-        throw makeRpcAbortError(`sui.listOwnedObjects(${normOwner})`, params.signal);
-      }
-      const page = await withBackoffRetry(
-        `sui.listOwnedObjects(${normOwner})`,
-        () =>
-          this.rpcReadSem.run(() =>
-            runAbortableRpc(
-              `sui.listOwnedObjects(${normOwner})`,
-              this.rpcReadTimeoutMs,
-              params.signal,
-              (sig) =>
-                this.sui.core.listOwnedObjects({
-                  owner: normOwner,
-                  type: blobType,
-                  include: { json: true },
-                  cursor,
-                  limit: 50,
-                  signal: sig,
-                }),
-            ),
+    const txCache = new Map<string, Promise<any>>();
+    const provenanceCache = new BlobProvenanceCache();
+
+    return queryTrustedOwnerBlobLeases({
+      suiClient: {
+        listOwnedObjects: (input) =>
+          withBackoffRetry(
+            `sui.listOwnedObjects(${normOwner})`,
+            () =>
+              this.rpcReadSem.run(() =>
+                runAbortableRpc(
+                  `sui.listOwnedObjects(${normOwner})`,
+                  this.rpcReadTimeoutMs,
+                  params.signal,
+                  (sig) =>
+                    this.sui.core.listOwnedObjects({
+                      owner: input.owner,
+                      type: input.type,
+                      include: { json: true },
+                      cursor: input.cursor ?? null,
+                      limit: input.limit,
+                      signal: sig,
+                    }),
+                ),
+              ),
+            { signal: params.signal },
           ),
-        { signal: params.signal },
-      );
-
-      const pageCandidates: Array<{
-        blobId: string;
-        objectId: string;
-        storageEndEpoch: number;
-      }> = [];
-      for (const obj of page.objects ?? []) {
-        const json = obj?.json as Record<string, any> | null | undefined;
-        if (!obj?.objectId || !json) continue;
-        if (json.certified_epoch === null || json.certified_epoch === undefined) continue;
-        if (json.deletable !== true) continue;
-        if (extractAddressOwner(obj) !== normOwner) continue;
-        try {
-          const blobId = extractBlobId(obj);
-          const storageEndEpoch = extractBlobEndEpoch(obj);
-          pageCandidates.push({
-            blobId,
-            objectId: obj.objectId,
-            storageEndEpoch,
-          });
-        } catch {
-          // Ignore malformed/non-standard Blob payloads rather than poisoning healthy objects.
-        }
-      }
-
-      if (trusted && pageCandidates.length > 0) {
-        const provAbort = new AbortController();
-        const onOuterAbort = () => {
-          if (!provAbort.signal.aborted) provAbort.abort(params.signal?.reason);
-        };
-        if (params.signal?.aborted) onOuterAbort();
-        else params.signal?.addEventListener('abort', onOuterAbort, { once: true });
-
-        const provConcurrency = Math.min(8, pageCandidates.length);
-        let pIdx = 0;
-        let firstProvError: unknown = null;
-        try {
-          await Promise.all(
-            Array.from({ length: provConcurrency }, async () => {
-              while (!provAbort.signal.aborted && !firstProvError) {
-                const i = pIdx++;
-                if (i >= pageCandidates.length) break;
-                const cand = pageCandidates[i];
-                try {
-                  const creator = await this.resolveBlobCreationSender(
-                    cand.objectId,
-                    txCache,
-                    provAbort.signal,
-                  );
-                  if (provAbort.signal.aborted || firstProvError) break;
-                  if (!creator || !trusted.has(creator)) continue;
-                  const prev = leasesByBlobId.get(cand.blobId);
-                  if (!prev || cand.storageEndEpoch > prev.storageEndEpoch) {
-                    leasesByBlobId.set(cand.blobId, {
-                      blobId: cand.blobId,
-                      objectId: cand.objectId,
-                      storageEndEpoch: cand.storageEndEpoch,
-                    });
-                  }
-                } catch (error) {
-                  if (!firstProvError) {
-                    firstProvError = error;
-                    if (!provAbort.signal.aborted) provAbort.abort(error);
-                  }
-                  break;
-                }
-              }
+      },
+      historyClientForSignal: (workerSignal) =>
+        createGraphqlBlobHistoryClient(
+          this.createGraphqlClient(workerSignal) as any,
+          (label, fn) =>
+            withBackoffRetry(label, () => this.rpcReadSem.run(fn), {
+              maxAttempts: 4,
+              baseDelayMs: 500,
+              maxDelayMs: 10_000,
+              signal: workerSignal,
             }),
-          );
-        } finally {
-          params.signal?.removeEventListener('abort', onOuterAbort);
-        }
-        if (params.signal?.aborted) {
-          throw makeRpcAbortError(`sui.listOwnerLeases(${normOwner})`, params.signal);
-        }
-        if (firstProvError) throw firstProvError;
-      } else {
-        for (const cand of pageCandidates) {
-          const prev = leasesByBlobId.get(cand.blobId);
-          if (!prev || cand.storageEndEpoch > prev.storageEndEpoch) {
-            leasesByBlobId.set(cand.blobId, {
-              blobId: cand.blobId,
-              objectId: cand.objectId,
-              storageEndEpoch: cand.storageEndEpoch,
-            });
-          }
-        }
-      }
-
-      if (!page.hasNextPage || !page.cursor) break;
-      cursor = page.cursor;
-    }
-
-    if (params.signal?.aborted) {
-      throw makeRpcAbortError(`sui.listOwnerLeases(${normOwner})`, params.signal);
-    }
-    const { epoch } = await this.getSystemState();
-    return {
-      leasesByBlobId,
-      currentEpoch: epoch,
-    };
-  }
-
-  async querySidecarLeases(params: {
-    sidecarBaseUrl: string;
-    sidecarAuthToken?: string;
-    owner: string;
-    blobIds: string[];
-    signal?: AbortSignal;
-  }): Promise<SidecarLeaseResponse> {
-    const headers: Record<string, string> = { 'content-type': 'application/json' };
-    if (params.sidecarAuthToken) {
-      headers.authorization = `Bearer ${params.sidecarAuthToken}`;
-    }
-
-    const allBlobs: Array<{ blobId: string; objectId: string; storageEndEpoch: number }> = [];
-    let currentEpoch: number | null = null;
-
-    for (let i = 0; i < params.blobIds.length; i += SIDECAR_QUERY_CHUNK_SIZE) {
-      const chunk = params.blobIds.slice(i, i + SIDECAR_QUERY_CHUNK_SIZE);
-      const body = await withBackoffRetry(
-        `sidecar.query-blobs(${params.owner})`,
-        async () => {
-          const reqSignal = params.signal
-            ? AbortSignal.any([AbortSignal.timeout(120_000), params.signal])
-            : AbortSignal.timeout(120_000);
-          const response = await this.fetchImpl(`${params.sidecarBaseUrl}/walrus/query-blobs`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              owner: params.owner,
-              blobIds: chunk,
-              includeStorageLease: true,
-              limit: chunk.length,
-            }),
-            signal: reqSignal,
-          });
-          if (isRetryableHttpStatus(response.status)) {
-            throw new Error(`Sidecar /walrus/query-blobs returned HTTP ${response.status}`);
-          }
-          if (response.status !== 200) {
-            throw new Error(`Sidecar /walrus/query-blobs failed with HTTP ${response.status}`);
-          }
-          return (await response.json()) as {
-            blobs?: Array<{ blobId: string; objectId: string; storageEndEpoch: number }>;
-            currentEpoch?: number;
-          };
-        },
-        { signal: params.signal },
-      );
-      if (typeof body.currentEpoch === 'number') {
-        currentEpoch = currentEpoch === null ? body.currentEpoch : Math.max(currentEpoch, body.currentEpoch);
-      }
-      if (Array.isArray(body.blobs)) {
-        allBlobs.push(...body.blobs);
-      }
-    }
-
-    return {
-      leasesByBlobId: reduceSidecarLeases(allBlobs),
-      currentEpoch,
-    };
+          { signal: workerSignal, txCache },
+        ),
+      provenanceCache,
+      getCurrentEpoch: async () => (await this.getSystemState()).epoch,
+      walrusPackageId: this.network.walrusPackageId,
+      owner: normOwner,
+      blobIds: params.blobIds,
+      trustedUploaders: trusted,
+      requireCertifiedDeletable: true,
+      ignoreMalformed: true,
+      concurrency: 8,
+      wrapError: (_blob, error) => error,
+      signal: params.signal,
+    });
   }
 }

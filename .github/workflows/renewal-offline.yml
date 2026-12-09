@@ -7,10 +7,12 @@ on:
       - main
     paths:
       - "tools/renewal/**"
+      - "services/server/scripts/sidecar/walrus-leases.ts"
       - ".github/workflows/renewal-offline.yml"
   pull_request:
     paths:
       - "tools/renewal/**"
+      - "services/server/scripts/sidecar/walrus-leases.ts"
       - ".github/workflows/renewal-offline.yml"
   workflow_dispatch:
 
