@@ -38,10 +38,13 @@ export interface CohortSkipItem {
   detail: Record<string, unknown>;
 }
 
+export type LeaseSource = 'grpc' | 'sidecar';
+
 export interface CohortScanResult {
   eligible: EligibleBlobCandidate[];
   skips: CohortSkipItem[];
   scannedRows: number;
+  uniqueOwnersScanned: number;
   currentEpoch: number;
 }
 
@@ -136,23 +139,34 @@ export async function scanEligibleCohort(params: {
   runId?: string;
   sidecarBaseUrl: string;
   sidecarAuthToken?: string;
+  leaseSource?: LeaseSource;
   limit: number;
   renewalEpochs: number;
   maxEndEpoch: number | null;
   optOutOwners: ReadonlySet<string>;
   existingCount?: number;
   pageSize?: number;
+  scanConcurrency?: number;
   signal?: AbortSignal;
+  onMetric?: (event: string, data: Record<string, unknown>) => void;
 }): Promise<CohortScanResult> {
   const systemState = await params.chain.getSystemState();
   let currentEpoch = systemState.epoch;
 
-  const pageSize = params.pageSize ?? Math.max(100, Math.min(500, params.limit * 2));
+  const useGrpcLeases =
+    (params.leaseSource ?? (params.chain.listOwnerLeases ? 'grpc' : 'sidecar')) === 'grpc' &&
+    typeof params.chain.listOwnerLeases === 'function';
+  const scanConcurrency = Math.max(1, Math.min(8, params.scanConcurrency ?? 4));
+  const pageSize = params.pageSize ?? Math.max(200, Math.min(2_000, params.limit * 2));
   const alreadyInRun = params.existingCount ?? 0;
   const remainingNeeded = Math.max(0, params.limit - alreadyInRun);
 
   const eligibleByKey = new Map<string, EligibleBlobCandidate>();
   const skips: CohortSkipItem[] = [];
+  // Per-owner lease cache prevents quadratic re-scans when an owner's rows span many DB pages.
+  const ownerFullLeases = new Map<string, Map<string, SidecarLease>>();
+  const sidecarLeaseCache = new Map<string, SidecarLease | null>();
+  const scannedOwners = new Set<string>();
   let scannedRows = 0;
   let afterId: string | null = null;
 
@@ -240,27 +254,58 @@ export async function scanEligibleCohort(params: {
       }
 
       preFiltered.push(row);
-      const ownerSet = toQueryByOwner.get(normOwner) ?? new Set<string>();
-      ownerSet.add(row.blob_id);
-      toQueryByOwner.set(normOwner, ownerSet);
+      if (useGrpcLeases) {
+        if (!ownerFullLeases.has(normOwner)) {
+          const ownerSet = toQueryByOwner.get(normOwner) ?? new Set<string>();
+          ownerSet.add(row.blob_id);
+          toQueryByOwner.set(normOwner, ownerSet);
+        }
+      } else if (!sidecarLeaseCache.has(obKey)) {
+        const ownerSet = toQueryByOwner.get(normOwner) ?? new Set<string>();
+        ownerSet.add(row.blob_id);
+        toQueryByOwner.set(normOwner, ownerSet);
+      }
     }
 
-    const leaseByOwnerBlob = new Map<string, SidecarLease>();
-    for (const [owner, blobIds] of toQueryByOwner) {
-      if (params.signal?.aborted) break;
-      const response = await params.chain.querySidecarLeases({
-        sidecarBaseUrl: params.sidecarBaseUrl,
-        sidecarAuthToken: params.sidecarAuthToken,
-        owner,
-        blobIds: [...blobIds],
-        signal: params.signal,
-      });
-      if (response.currentEpoch !== null) {
-        currentEpoch = Math.max(currentEpoch, response.currentEpoch);
-      }
-      for (const [blobId, lease] of response.leasesByBlobId) {
-        leaseByOwnerBlob.set(ownerBlobKey(owner, blobId), lease);
-      }
+    const ownerTasks = [...toQueryByOwner.entries()];
+    if (ownerTasks.length > 0 && !params.signal?.aborted) {
+      let ownerIdx = 0;
+      await Promise.all(
+        Array.from({ length: Math.min(scanConcurrency, ownerTasks.length) }, async () => {
+          while (!params.signal?.aborted) {
+            const idx = ownerIdx++;
+            if (idx >= ownerTasks.length) break;
+            const [owner, blobIds] = ownerTasks[idx];
+            scannedOwners.add(owner);
+            if (useGrpcLeases) {
+              const response = await params.chain.listOwnerLeases!({
+                owner,
+                signal: params.signal,
+              });
+              if (response.currentEpoch !== null) {
+                currentEpoch = Math.max(currentEpoch, response.currentEpoch);
+              }
+              ownerFullLeases.set(owner, response.leasesByBlobId);
+            } else {
+              const requested = [...blobIds];
+              const response = await params.chain.querySidecarLeases({
+                sidecarBaseUrl: params.sidecarBaseUrl,
+                sidecarAuthToken: params.sidecarAuthToken,
+                owner,
+                blobIds: requested,
+                signal: params.signal,
+              });
+              if (response.currentEpoch !== null) {
+                currentEpoch = Math.max(currentEpoch, response.currentEpoch);
+              }
+              for (const bid of requested) {
+                const lease = response.leasesByBlobId.get(bid) ?? null;
+                sidecarLeaseCache.set(ownerBlobKey(owner, bid), lease);
+              }
+            }
+          }
+        }),
+      );
     }
 
     if (params.signal?.aborted) break;
@@ -279,7 +324,9 @@ export async function scanEligibleCohort(params: {
 
       if (eligibleByKey.size >= remainingNeeded) break;
 
-      const lease = leaseByOwnerBlob.get(obKey);
+      const lease = useGrpcLeases
+        ? ownerFullLeases.get(normOwner)?.get(row.blob_id)
+        : (sidecarLeaseCache.get(obKey) ?? undefined);
       if (!lease || !lease.objectId) {
         skips.push({
           vectorEntryId: row.id,
@@ -342,10 +389,20 @@ export async function scanEligibleCohort(params: {
     if (batch.length < pageSize) break;
   }
 
+  params.onMetric?.('scan_complete', {
+    leaseSource: useGrpcLeases ? 'grpc' : 'sidecar',
+    scannedRows,
+    uniqueOwnersScanned: scannedOwners.size,
+    eligible: eligibleByKey.size,
+    skips: skips.length,
+    currentEpoch,
+  });
+
   return {
     eligible: [...eligibleByKey.values()],
     skips,
     scannedRows,
+    uniqueOwnersScanned: scannedOwners.size,
     currentEpoch,
   };
 }
@@ -361,6 +418,7 @@ export async function buildLivePlan(params: {
   store?: RenewalStore;
   sidecarBaseUrl: string;
   sidecarAuthToken?: string;
+  leaseSource?: LeaseSource;
   limit: number;
   renewalEpochs: number;
   maxEndEpoch: number | null;
@@ -377,6 +435,7 @@ export async function buildLivePlan(params: {
       store: params.store,
       sidecarBaseUrl: params.sidecarBaseUrl,
       sidecarAuthToken: params.sidecarAuthToken,
+      leaseSource: params.leaseSource,
       limit: params.limit,
       renewalEpochs: params.renewalEpochs,
       maxEndEpoch: params.maxEndEpoch,
@@ -460,11 +519,13 @@ export async function prepareLiveCohort(params: {
   runDir: string;
   sidecarBaseUrl: string;
   sidecarAuthToken?: string;
+  leaseSource?: LeaseSource;
   limit: number;
   renewalEpochs: number;
   maxEndEpoch: number | null;
   optOutOwners: ReadonlySet<string>;
   writers: WriterSpec[];
+  prepareConcurrency?: number;
   retryOptions?: RetryOptions;
   signal?: AbortSignal;
   onMetric?: (event: string, data: Record<string, unknown>) => void;
@@ -504,12 +565,14 @@ export async function prepareLiveCohort(params: {
     runId: params.runId,
     sidecarBaseUrl: params.sidecarBaseUrl,
     sidecarAuthToken: params.sidecarAuthToken,
+    leaseSource: params.leaseSource,
     limit: params.limit,
     renewalEpochs: params.renewalEpochs,
     maxEndEpoch: params.maxEndEpoch,
     optOutOwners: params.optOutOwners,
     existingCount,
     signal: params.signal,
+    onMetric: params.onMetric,
   });
 
   for (const skip of scan.skips) {
@@ -524,59 +587,94 @@ export async function prepareLiveCohort(params: {
   }
 
   const aggregator = params.chain.network.walrusAggregatorUrl;
+  const concurrency = Math.max(1, Math.min(32, params.prepareConcurrency ?? 8));
+  const startedAtMs = Date.now();
+  const progressEvery = scan.eligible.length >= 1_000 ? 500 : 100;
+
+  let cursor = 0;
   let newlySeeded = 0;
+  let unavailableNow = 0;
+  let firstError: unknown = null;
 
-  for (const candidate of scan.eligible) {
-    if (params.signal?.aborted) break;
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, Math.max(1, scan.eligible.length)) }, async () => {
+      while (!params.signal?.aborted && !firstError) {
+        const idx = cursor++;
+        if (idx >= scan.eligible.length) break;
+        const candidate = scan.eligible[idx];
+        try {
+          const fetched = await fetchBlobWithRetry(`${aggregator}/v1/blobs/${candidate.blobId}`, {
+            ...params.retryOptions,
+            signal: params.signal ?? params.retryOptions?.signal,
+          });
+          if (fetched.status === 'not_found') {
+            for (const vid of candidate.vectorEntryIds) {
+              params.store.recordSkip({
+                runId: params.runId,
+                vectorEntryId: vid,
+                owner: candidate.owner,
+                blobId: candidate.blobId,
+                reason: 'unavailable',
+                detail: { httpStatus: fetched.httpStatus },
+              });
+            }
+            unavailableNow += 1;
+            continue;
+          }
 
-    const fetched = await fetchBlobWithRetry(`${aggregator}/v1/blobs/${candidate.blobId}`, {
-      ...params.retryOptions,
-      signal: params.signal ?? params.retryOptions?.signal,
-    });
-    if (fetched.status === 'not_found') {
-      for (const vid of candidate.vectorEntryIds) {
-        params.store.recordSkip({
-          runId: params.runId,
-          vectorEntryId: vid,
-          owner: candidate.owner,
-          blobId: candidate.blobId,
-          reason: 'unavailable',
-          detail: { httpStatus: fetched.httpStatus },
-        });
+          const bytes = fetched.bytes;
+          const sha256 = createHash('sha256').update(bytes).digest('hex');
+          const sourceMetadata = await params.chain.fetchBlobMetadata(candidate.sourceObjectId, {
+            signal: params.signal,
+          });
+          if (params.signal?.aborted) break;
+
+          const seq = nextSeq++;
+          const writer = params.writers[seq % params.writers.length];
+
+          // Write ciphertext atomically BEFORE recording the seeded row in SQLite.
+          await atomicWriteFile(path.join(cipherDir, `${seq}.bin`), bytes);
+
+          const inserted = params.store.seedMemory({
+            runId: params.runId,
+            seq,
+            owner: candidate.owner,
+            blobId: candidate.blobId,
+            vectorEntryIds: candidate.vectorEntryIds,
+            namespace: candidate.namespace,
+            sourceObjectId: candidate.sourceObjectId,
+            sourceEndEpoch: candidate.sourceEndEpoch,
+            ciphertextSha256: sha256,
+            ciphertextBytes: bytes.length,
+            sourceMetadata,
+            writerAddress: writer.fundingAddress,
+          });
+
+          if (inserted) {
+            newlySeeded += 1;
+            if (newlySeeded % progressEvery === 0) {
+              const elapsedMs = Math.max(1, Date.now() - startedAtMs);
+              params.onMetric?.('prepare_progress', {
+                runId: params.runId,
+                newlySeeded,
+                totalSeeded: existingCount + newlySeeded,
+                unavailableNow,
+                target: scan.eligible.length + existingCount,
+                elapsedMs,
+                itemsPerMinute: Math.round((newlySeeded / (elapsedMs / 60_000)) * 10) / 10,
+              });
+            }
+          }
+        } catch (error) {
+          if (!firstError) firstError = error;
+          break;
+        }
       }
-      continue;
-    }
+    }),
+  );
 
-    const bytes = fetched.bytes;
-    const sha256 = createHash('sha256').update(bytes).digest('hex');
-    const sourceMetadata = await params.chain.fetchBlobMetadata(candidate.sourceObjectId, {
-      signal: params.signal,
-    });
-    const seq = nextSeq;
-    const writer = params.writers[seq % params.writers.length];
-
-    // Write ciphertext atomically BEFORE recording the seeded row in SQLite.
-    await atomicWriteFile(path.join(cipherDir, `${seq}.bin`), bytes);
-
-    const inserted = params.store.seedMemory({
-      runId: params.runId,
-      seq,
-      owner: candidate.owner,
-      blobId: candidate.blobId,
-      vectorEntryIds: candidate.vectorEntryIds,
-      namespace: candidate.namespace,
-      sourceObjectId: candidate.sourceObjectId,
-      sourceEndEpoch: candidate.sourceEndEpoch,
-      ciphertextSha256: sha256,
-      ciphertextBytes: bytes.length,
-      sourceMetadata,
-      writerAddress: writer.fundingAddress,
-    });
-
-    if (inserted) {
-      nextSeq += 1;
-      newlySeeded += 1;
-    }
+  if (firstError) {
+    throw firstError;
   }
 
   const totalSeeded = params.store.countRunMemories(params.runId);
@@ -587,7 +685,9 @@ export async function prepareLiveCohort(params: {
     newlySeeded,
     skipped: totalSkips,
     scannedRows: scan.scannedRows,
+    uniqueOwnersScanned: scan.uniqueOwnersScanned,
     currentEpoch: scan.currentEpoch,
+    durationMs: Date.now() - startedAtMs,
   });
 
   return {

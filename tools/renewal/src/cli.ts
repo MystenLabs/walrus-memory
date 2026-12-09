@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { LiveChainClient } from './chain.js';
-import { buildLivePlan, loadOptOutOwners, prepareLiveCohort } from './cohort.js';
+import { buildLivePlan, loadOptOutOwners, prepareLiveCohort, type LeaseSource } from './cohort.js';
 import { PostgresAdvisoryLock, PostgresRenewalDb } from './db.js';
 import { MetadataWorkerPool } from './metadata.js';
 import {
@@ -46,6 +47,8 @@ export interface CliOptions {
   workers: number;
   chainConcurrency: number;
   metadataThreads: number;
+  verifyConcurrency: number;
+  leaseSource: LeaseSource;
   maxPerMinute?: number;
   runId?: string;
   newRun: boolean;
@@ -104,6 +107,8 @@ export function parseCliArgs(argv: string[]): CliOptions {
       workers: { type: 'string' },
       'chain-concurrency': { type: 'string' },
       'metadata-threads': { type: 'string' },
+      'verify-concurrency': { type: 'string' },
+      'lease-source': { type: 'string', default: 'grpc' },
       'max-per-minute': { type: 'string' },
       'run-id': { type: 'string' },
       'new-run': { type: 'boolean', default: false },
@@ -153,6 +158,19 @@ export function parseCliArgs(argv: string[]): CliOptions {
   }
 
   const defaultEpochs = network === 'mainnet' ? 15 : 5;
+  const leaseSource = values['lease-source'];
+  if (leaseSource !== 'grpc' && leaseSource !== 'sidecar') {
+    throw new Error(`--lease-source must be grpc or sidecar, got ${JSON.stringify(leaseSource)}`);
+  }
+  const workers = parsePositiveInt(values.workers, 8, '--workers', 64);
+  const chainConcurrency = parsePositiveInt(values['chain-concurrency'], 4, '--chain-concurrency', 32);
+  const metadataThreads = parsePositiveInt(values['metadata-threads'], 4, '--metadata-threads', 16);
+  const verifyConcurrency = parsePositiveInt(
+    values['verify-concurrency'],
+    Math.min(16, Math.max(4, workers)),
+    '--verify-concurrency',
+    32,
+  );
   const maxPerMinute =
     values['max-per-minute'] !== undefined
       ? parsePositiveInt(values['max-per-minute'], 60, '--max-per-minute', 10_000)
@@ -169,9 +187,11 @@ export function parseCliArgs(argv: string[]): CliOptions {
       MAX_WALRUS_EPOCHS,
     ),
     maxEndEpoch: parseOptionalNonNegInt(values['max-end-epoch'], '--max-end-epoch'),
-    workers: parsePositiveInt(values.workers, 8, '--workers', 16),
-    chainConcurrency: parsePositiveInt(values['chain-concurrency'], 4, '--chain-concurrency', 8),
-    metadataThreads: parsePositiveInt(values['metadata-threads'], 4, '--metadata-threads', 8),
+    workers,
+    chainConcurrency,
+    metadataThreads,
+    verifyConcurrency,
+    leaseSource,
     maxPerMinute,
     runId,
     newRun: Boolean(values['new-run']),
@@ -216,9 +236,11 @@ Key options:
   --funding-alias <alias>         Repeatable paired with --funding-public-key
   --funding-public-key <b64>      Repeatable canonical 33-byte flagged Ed25519 public key
   --opt-out-file <path>           JSON array or newline-delimited list of opted-out Sui owner addresses
-  --workers <1..16>               Concurrent memory workers (default: 8)
-  --chain-concurrency <1..8>      Concurrent Sui transactions (default: 4)
-  --metadata-threads <1..8>       WASM metadata worker threads (default: 4)
+  --lease-source <grpc|sidecar>   Source lease lookup backend (default: grpc; sidecar /ready still verified)
+  --workers <1..64>               Concurrent memory & prepare workers (default: 8)
+  --chain-concurrency <1..32>     Concurrent Sui transactions (default: 4)
+  --metadata-threads <1..16>      WASM metadata worker threads (default: 4)
+  --verify-concurrency <1..32>    Concurrent post-run on-chain audit workers (default: min(16, max(4, workers)))
   --max-per-minute <N>            Optional rate limit on chain transactions per minute
   --run-id <id>                   Resume or inspect an exact run ID
   --new-run                       Start a fresh run ID instead of resuming the latest incomplete run
@@ -353,8 +375,16 @@ async function main(): Promise<void> {
   const requireDirectLock = opts.command === 'run' && opts.useAdvisoryLock;
   assertDatabaseHostAllowed(databaseUrl, opts.allowProduction, requireDirectLock);
 
-  const db = new PostgresRenewalDb(databaseUrl, Math.max(4, opts.workers));
-  const chain = new LiveChainClient(networkConfig);
+  const db = new PostgresRenewalDb(databaseUrl, Math.min(16, Math.max(4, opts.workers)));
+  const rpcReadConcurrency = Math.max(8, Math.min(16, opts.chainConcurrency));
+  const chain = new LiveChainClient(
+    networkConfig,
+    globalThis.fetch,
+    undefined,
+    undefined,
+    undefined,
+    rpcReadConcurrency,
+  );
 
   try {
     const actualChainId = await chain.getChainIdentifier();
@@ -378,6 +408,7 @@ async function main(): Promise<void> {
           store,
           sidecarBaseUrl: sidecar!.baseUrl,
           sidecarAuthToken,
+          leaseSource: opts.leaseSource,
           limit: opts.count,
           renewalEpochs: opts.renewalEpochs,
           maxEndEpoch: opts.maxEndEpoch,
@@ -404,6 +435,7 @@ async function main(): Promise<void> {
           store,
           runId: opts.runId,
           runDir,
+          chainAuditConcurrency: opts.verifyConcurrency,
         });
         const { records: _records, ...summary } = report;
         console.log(jsonStable({ ...summary, reportPath: path.join(runDir, 'report.json') }));
@@ -461,6 +493,8 @@ async function main(): Promise<void> {
 
     let activeRunId: string | undefined = opts.runId;
     let runCreated = false;
+    const preflightStartedAt = new Date().toISOString();
+    const preflightStartMs = Date.now();
     try {
       if (advisoryLock) await advisoryLock.acquire();
       store = new RenewalStore(opts.stateDir, { readOnly: false });
@@ -486,6 +520,15 @@ async function main(): Promise<void> {
       const runDir = path.join(opts.stateDir, 'runs', activeRunId);
       const dbVersion = await db.serverVersion();
       const balancesBefore = await chain.getWriterBalances(writers.map((w) => w.fundingAddress));
+      store.recordPhaseTiming({
+        runId: activeRunId,
+        phase: 'preflight',
+        startedAt: preflightStartedAt,
+        endedAt: new Date().toISOString(),
+        durationMs: Date.now() - preflightStartMs,
+        itemsProcessed: writers.length,
+        detail: { resumed, leaseSource: opts.leaseSource },
+      });
       logEvent('preflight_complete', {
         runId: activeRunId,
         resumed,
@@ -519,28 +562,80 @@ async function main(): Promise<void> {
         onMetric: logEvent,
       };
 
-      await reconcilePending(engineDeps);
-
-      const optOutOwners = await loadOptOutOwners(opts.optOutFile);
-      await prepareLiveCohort({
-        db,
-        chain,
-        store,
+      const reconcileStartedAt = new Date().toISOString();
+      const reconcileStartMs = Date.now();
+      const reconcileSummary = await reconcilePending(engineDeps);
+      store.recordPhaseTiming({
         runId: activeRunId,
-        runDir,
-        sidecarBaseUrl: sidecar!.baseUrl,
-        sidecarAuthToken,
-        limit: opts.count,
-        renewalEpochs: opts.renewalEpochs,
-        maxEndEpoch: opts.maxEndEpoch,
-        optOutOwners,
-        writers,
-        retryOptions: { signal: abortController.signal },
-        signal: abortController.signal,
-        onMetric: logEvent,
+        phase: 'reconcile',
+        startedAt: reconcileStartedAt,
+        endedAt: new Date().toISOString(),
+        durationMs: Date.now() - reconcileStartMs,
+        itemsProcessed: reconcileSummary.checked,
+        detail: { ...reconcileSummary },
       });
 
-      const batchSummary = await migrateCohort(engineDeps);
+      const optOutOwners = await loadOptOutOwners(opts.optOutFile);
+      const prepareStartedAt = new Date().toISOString();
+      const prepareStartMs = Date.now();
+      let prepareItems = 0;
+      try {
+        const prepRes = await prepareLiveCohort({
+          db,
+          chain,
+          store,
+          runId: activeRunId,
+          runDir,
+          sidecarBaseUrl: sidecar!.baseUrl,
+          sidecarAuthToken,
+          leaseSource: opts.leaseSource,
+          limit: opts.count,
+          renewalEpochs: opts.renewalEpochs,
+          maxEndEpoch: opts.maxEndEpoch,
+          optOutOwners,
+          writers,
+          prepareConcurrency: opts.workers,
+          retryOptions: { signal: abortController.signal },
+          signal: abortController.signal,
+          onMetric: logEvent,
+        });
+        prepareItems = prepRes.newlySeeded;
+      } finally {
+        store.recordPhaseTiming({
+          runId: activeRunId,
+          phase: 'prepare',
+          startedAt: prepareStartedAt,
+          endedAt: new Date().toISOString(),
+          durationMs: Date.now() - prepareStartMs,
+          itemsProcessed: prepareItems,
+          detail: { resumed, leaseSource: opts.leaseSource },
+        });
+      }
+
+      const migrateStartedAt = new Date().toISOString();
+      const migrateStartMs = Date.now();
+      let batchSummary!: Awaited<ReturnType<typeof migrateCohort>>;
+      try {
+        batchSummary = await migrateCohort(engineDeps);
+      } finally {
+        const migratedThisSegment = batchSummary
+          ? Math.max(0, batchSummary.migrated - batchSummary.alreadyMigrated)
+          : 0;
+        store.recordPhaseTiming({
+          runId: activeRunId,
+          phase: 'migrate',
+          startedAt: migrateStartedAt,
+          endedAt: new Date().toISOString(),
+          durationMs: Date.now() - migrateStartMs,
+          itemsProcessed: migratedThisSegment,
+          detail: {
+            resumed,
+            workers: opts.workers,
+            chainConcurrency: opts.chainConcurrency,
+            stoppedBySystemicError: batchSummary?.stoppedBySystemicError ?? null,
+          },
+        });
+      }
       const stoppedEarly = () =>
         Boolean(advisoryLockLossReason || advisoryLock?.isLost || abortController.signal.aborted);
 
@@ -565,15 +660,57 @@ async function main(): Promise<void> {
           logEvent('run_stopped', { runId: activeRunId, reason });
           process.exitCode = 1;
         } else {
-          const report = await verifyRun({
+          const verifyStartedAt = new Date().toISOString();
+          const verifyStartMs = Date.now();
+          let report = await verifyRun({
             db,
             chain,
             store,
             runId: activeRunId,
             runDir,
+            chainAuditConcurrency: opts.verifyConcurrency,
             balancesBefore,
             balancesAfter,
             signal: abortController.signal,
+          });
+          const verifyDurationMs = Date.now() - verifyStartMs;
+          store.recordPhaseTiming({
+            runId: activeRunId,
+            phase: 'verify',
+            startedAt: verifyStartedAt,
+            endedAt: new Date().toISOString(),
+            durationMs: verifyDurationMs,
+            itemsProcessed: report.counts.migrated,
+            detail: { chainAuditConcurrency: opts.verifyConcurrency, passed: report.passed },
+          });
+          // Re-materialize performance summary in report.json to include the verify segment itself.
+          const updatedTimings = store.listPhaseTimings(activeRunId);
+          const totalActive = updatedTimings.reduce((acc, s) => acc + s.durationMs, 0);
+          report = {
+            ...report,
+            performance: {
+              ...report.performance,
+              phaseDurationsMs: {
+                ...report.performance.phaseDurationsMs,
+                verify: report.performance.phaseDurationsMs.verify + verifyDurationMs,
+                totalActive,
+              },
+              segments: updatedTimings.map((t) => ({
+                phase: t.phase,
+                startedAt: t.startedAt,
+                endedAt: t.endedAt,
+                durationMs: t.durationMs,
+                itemsProcessed: t.itemsProcessed,
+                detail: t.detail,
+              })),
+              endToEndMemoriesPerMinute:
+                report.counts.migrated > 0 && totalActive > 0
+                  ? Math.round((report.counts.migrated / (totalActive / 60_000)) * 10) / 10
+                  : null,
+            },
+          };
+          await writeFile(path.join(runDir, 'report.json'), jsonStable(report) + '\n', {
+            mode: 0o600,
           });
 
           if (batchSummary.stoppedBySystemicError || !report.passed) {
@@ -595,6 +732,9 @@ async function main(): Promise<void> {
               skipped: report.counts.skipped,
               totalSui: report.costAudit.totalSui,
               totalWal: report.costAudit.totalWal,
+              migratedMemoriesPerMinute: report.performance.migratedMemoriesPerMinute,
+              endToEndMemoriesPerMinute: report.performance.endToEndMemoriesPerMinute,
+              phaseDurationsMs: report.performance.phaseDurationsMs,
               reportPath: path.join(runDir, 'report.json'),
             });
           }

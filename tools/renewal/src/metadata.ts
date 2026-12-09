@@ -48,8 +48,8 @@ export class MetadataWorkerPool {
     options: MetadataWorkerPoolOptions = {},
   ) {
     assert.ok(
-      Number.isInteger(threads) && threads >= 1 && threads <= 8,
-      `metadataThreads must be an integer between 1 and 8, got ${threads}`,
+      Number.isInteger(threads) && threads >= 1 && threads <= 16,
+      `metadataThreads must be an integer between 1 and 16, got ${threads}`,
     );
     this.workerUrl = options.workerUrl ?? new URL('./metadata-worker.mjs', import.meta.url);
     this.maxRestarts = options.maxRestarts ?? threads * 2;
@@ -197,7 +197,7 @@ export class MetadataWorkerPool {
   async compute(params: {
     bytes: Uint8Array;
     numShards: number;
-    expectedBlobId: string;
+    expectedBlobId?: string;
   }): Promise<EncodedMetadata> {
     await this.ensureInitialized();
     if (this.closed) throw new Error('MetadataWorkerPool is closed');
@@ -214,7 +214,9 @@ export class MetadataWorkerPool {
       });
       this.pump();
     });
-    assert.equal(result.blobId, params.expectedBlobId, 'Computed blobId does not match source blobId');
+    if (params.expectedBlobId !== undefined) {
+      assert.equal(result.blobId, params.expectedBlobId, 'Computed blobId does not match source blobId');
+    }
     assert.equal(BigInt(result.unencodedLength), BigInt(params.bytes.length), 'Computed unencodedLength mismatch');
     assert.equal(result.rootHash.length, 32, 'Computed rootHash must be 32 bytes');
     assert.equal(result.encodingType, 'RS2', 'Unexpected Walrus encodingType');

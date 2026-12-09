@@ -142,7 +142,13 @@ export function isConfirmedNotFoundError(error: unknown): boolean {
 }
 
 export function isDefaultRetryableError(error: unknown): boolean {
-  if (error instanceof PerMemorySkipError || error instanceof SystemicRunError) return false;
+  if (
+    error instanceof PerMemorySkipError ||
+    error instanceof SystemicRunError ||
+    error instanceof TransientExhaustedError
+  ) {
+    return false;
+  }
   const err = error as { code?: unknown; status?: unknown; name?: unknown; message?: unknown } | null;
   if (err?.name === 'TimeoutError' || err?.name === 'AbortError') return true;
   if (
@@ -165,6 +171,27 @@ export function isDefaultRetryableError(error: unknown): boolean {
   return /\b(408|425|429|5\d\d)\b|Too Many Requests|Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|timeout|ECONNRESET|ETIMEDOUT|ENOTFOUND|EPIPE|UND_ERR|CongestedObjects|fetch failed|network error/i.test(
     msg,
   );
+}
+
+/**
+ * Narrow rate-limit detector used for safe idempotent retries of already-signed
+ * exact transaction bytes rejected pre-execution with gRPC RESOURCE_EXHAUSTED / HTTP 429.
+ * Explicitly excludes ambiguous timeouts, disconnects, and 5xx errors so ambiguous
+ * post-submission failures still stop and reconcile.
+ */
+export function isRateLimitError(error: unknown): boolean {
+  if (
+    error instanceof PerMemorySkipError ||
+    error instanceof SystemicRunError ||
+    error instanceof TransientExhaustedError
+  ) {
+    return false;
+  }
+  const err = error as { code?: unknown; status?: unknown } | null;
+  if (err?.code === 'RESOURCE_EXHAUSTED' || err?.code === 8 || err?.status === 429) {
+    return true;
+  }
+  return /\bRESOURCE_EXHAUSTED\b|\b429\b|Too Many Requests/i.test(cleanError(error));
 }
 
 function retryDelayMs(
@@ -335,5 +362,33 @@ export async function withBackoffRetry<T>(
 }
 
 export function cleanError(error: unknown): string {
-  return String(error instanceof Error ? error.message : error).slice(0, 1500);
+  if (error instanceof Error) {
+    const meta = error as Error & {
+      code?: unknown;
+      status?: unknown;
+      serviceName?: unknown;
+      methodName?: unknown;
+    };
+    const msg = error.message?.trim() ?? '';
+    const parts: string[] = [];
+    if (meta.code !== undefined && meta.code !== null && String(meta.code) !== '') {
+      parts.push(`code=${String(meta.code)}`);
+    }
+    if (meta.status !== undefined && meta.status !== null && String(meta.status) !== '') {
+      parts.push(`status=${String(meta.status)}`);
+    }
+    if (typeof meta.serviceName === 'string' && meta.serviceName) {
+      parts.push(
+        typeof meta.methodName === 'string' && meta.methodName
+          ? `${meta.serviceName}/${meta.methodName}`
+          : meta.serviceName,
+      );
+    }
+    const suffix = parts.length > 0 ? ` [${parts.join(' ')}]` : '';
+    if (msg) {
+      return `${msg}${msg.includes(String(meta.code ?? '\0')) ? '' : suffix}`.slice(0, 1500);
+    }
+    return `${error.name || 'Error'}${suffix}`.slice(0, 1500);
+  }
+  return String(error).slice(0, 1500);
 }

@@ -9,6 +9,7 @@ export const RENEWAL_ADVISORY_LOCK_KEY = '5567943435898061381';
 // filtered because the reconciler sets it EXPIRY_MARGIN_EPOCHS (~14d on mainnet)
 // ahead of real expiry; authoritative on-chain expiry check runs separately.
 export const DELETE_TRACKING_SKIP_STATES = ['deleting', 'deleted', 'deleted_external'] as const;
+const VERIFY_DB_ID_CHUNK_SIZE = 1_000;
 
 export interface VectorCandidateRow {
   id: string;
@@ -429,28 +430,40 @@ export class PostgresRenewalDb implements RenewalDb {
 
   async fetchEntriesByIds(ids: string[]): Promise<VectorVerificationRow[]> {
     if (ids.length === 0) return [];
-    const rows = await this.sql`
-      SELECT id, owner, namespace, blob_id, end_epoch, expires_at, created_at
-      FROM vector_entries
-      WHERE id = ANY(${ids})
-    `;
-    return rows.map((r: any) => ({
-      id: String(r.id),
-      owner: String(r.owner),
-      namespace: String(r.namespace),
-      blob_id: String(r.blob_id),
-      end_epoch: r.end_epoch === null || r.end_epoch === undefined ? null : Number(r.end_epoch),
-      expires_at: r.expires_at ? new Date(r.expires_at).toISOString() : null,
-      created_at: new Date(r.created_at).toISOString(),
-    }));
+    const out: VectorVerificationRow[] = [];
+    for (let i = 0; i < ids.length; i += VERIFY_DB_ID_CHUNK_SIZE) {
+      const chunk = ids.slice(i, i + VERIFY_DB_ID_CHUNK_SIZE);
+      const rows = await this.sql`
+        SELECT id, owner, namespace, blob_id, end_epoch, expires_at, created_at
+        FROM vector_entries
+        WHERE id = ANY(${chunk})
+      `;
+      for (const r of rows) {
+        out.push({
+          id: String(r.id),
+          owner: String(r.owner),
+          namespace: String(r.namespace),
+          blob_id: String(r.blob_id),
+          end_epoch: r.end_epoch === null || r.end_epoch === undefined ? null : Number(r.end_epoch),
+          expires_at: r.expires_at ? new Date(r.expires_at).toISOString() : null,
+          created_at: new Date(r.created_at).toISOString(),
+        });
+      }
+    }
+    return out;
   }
 
   async fetchTombstoneIds(ids: string[]): Promise<Set<string>> {
     if (ids.length === 0) return new Set();
-    const rows = await this.sql`
-      SELECT memory_id FROM memory_tombstones WHERE memory_id = ANY(${ids})
-    `;
-    return new Set(rows.map((r: any) => String(r.memory_id)));
+    const out = new Set<string>();
+    for (let i = 0; i < ids.length; i += VERIFY_DB_ID_CHUNK_SIZE) {
+      const chunk = ids.slice(i, i + VERIFY_DB_ID_CHUNK_SIZE);
+      const rows = await this.sql`
+        SELECT memory_id FROM memory_tombstones WHERE memory_id = ANY(${chunk})
+      `;
+      for (const r of rows) out.add(String(r.memory_id));
+    }
+    return out;
   }
 
   async close(): Promise<void> {

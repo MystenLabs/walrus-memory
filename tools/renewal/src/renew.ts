@@ -518,6 +518,9 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
   let migratedNow = 0;
   let skippedNow = 0;
   let failedAfterPaymentNow = 0;
+  const batchStartedAtMs = Date.now();
+  let lastProgressAtMs = batchStartedAtMs;
+  const progressEvery = workQueue.length >= 1_000 ? 100 : 25;
 
   const onExternalAbort = () => {
     if (!runAbort.signal.aborted) {
@@ -613,20 +616,29 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
 
           // Bind deterministic one-epoch ValidDuring expiration required by Sui for
           // address-balance gas (`gasPayment = []`) and `FundsWithdrawal` inputs.
+          // Deriving the deterministic nonce from (runId, owner, blobId, phase, rebuildTag)
+          // avoids a redundant `onlyTransactionKind` build pass (saving 5 Sui RPCs per tx).
           const priorAttempts = deps.store.getJournalEntries(deps.runId, row.owner, row.blobId, phase, 'prepared');
           const rebuildTag =
             priorAttempts.length > 0 || buildAttempt > 0
               ? `${phase}:retry:${priorAttempts.length}:${buildAttempt}:${priorAttempts.at(-1)?.digest ?? ''}`
               : '';
-          const [suiEpoch, transactionKind] = await Promise.all([
-            deps.chain.getCurrentSuiEpoch(),
-            tx.build({ client: deps.chain.sui, onlyTransactionKind: true }),
-          ]);
+          const suiEpoch = await deps.chain.getCurrentSuiEpoch();
+          const expirationSeed = Buffer.from(`${deps.runId}:${row.owner}:${row.blobId}:${phase}`);
           tx.setExpiration(
-            addressBalanceExpiration(suiEpoch, transactionKind, deps.chain.network.chainId, rebuildTag),
+            addressBalanceExpiration(suiEpoch, expirationSeed, deps.chain.network.chainId, rebuildTag),
           );
 
-          bytes = await tx.build({ client: deps.chain.sui });
+          bytes = await withBackoffRetry(
+            `sui.tx.build(${phase})`,
+            () => tx.build({ client: deps.chain.sui }),
+            {
+              maxAttempts: 6,
+              baseDelayMs: 500,
+              maxDelayMs: 15_000,
+              signal: runAbort.signal,
+            },
+          );
           const built = Transaction.from(bytes);
           digest = await built.getDigest();
           data = built.getData();
@@ -835,15 +847,13 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
       }
       assert.equal(extractBlobId(sourceObject), row.blobId, 'Source object blobId mismatch');
       assert.equal(String(sourceObject.json?.size), String(bytes.length), 'Source object size mismatch');
-      const liveMetadata = await deps.chain.fetchBlobMetadata(row.sourceObjectId, {
-        signal: runAbort.signal,
-      });
-      if (Object.keys(row.sourceMetadata).length > 0 && Object.keys(liveMetadata).length === 0) {
-        throw new SystemicRunError(
-          `Refusing to wipe non-empty sourceMetadata for ${row.sourceObjectId} with empty dynamic-field read`,
-        );
+      if (Object.keys(row.sourceMetadata).length === 0) {
+        metadata = await deps.chain.fetchBlobMetadata(row.sourceObjectId, {
+          signal: runAbort.signal,
+        });
+      } else {
+        metadata = row.sourceMetadata;
       }
-      metadata = liveMetadata;
     }
 
     // 1. Immutable lease plan (journaled before registration).
@@ -945,6 +955,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
       | { blobId: string; blobObjectId: string; txDigest: string; nonce: string }
       | undefined;
     let regReceipt = existingReg;
+    let justRegistered = false;
 
     if (regReceipt) {
       const createdId = extractCreatedBlobObjectId(regReceipt.payload, deps.chain.network.walrusPackageId);
@@ -1013,6 +1024,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
         payload: registered,
       });
       regReceipt = getFinalized(row, 'renew.register');
+      justRegistered = true;
     }
 
     // 4. Upload to Walrus upload relay & certify + transfer to original owner.
@@ -1041,78 +1053,84 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
         });
       }
     } else if (!certified) {
-      // Before uploading/re-certifying, check if a prior certify+transfer already succeeded on chain.
-      const preCertObj = await deps.chain.getObject(registered.blobObjectId, {
-        retryNotFound: true,
-        signal: runAbort.signal,
-      });
-      const preCertOwner = extractAddressOwner(preCertObj);
-      const isAlreadyTransferredAndCertified =
-        preCertOwner === normalizeSuiAddress(row.owner) &&
-        preCertObj.json?.certified_epoch !== null &&
-        preCertObj.json?.certified_epoch !== undefined;
-
-      if (isAlreadyTransferredAndCertified) {
-        // Validate every Blob invariant BEFORE journaling the adopted 'certified' checkpoint.
-        const [adoptSchedule, adoptMeta] = await Promise.all([
-          deps.chain.getEpochSchedule(),
-          deps.chain.fetchBlobMetadata(registered.blobObjectId, {
-            retryNotFound: Object.keys(metadata).length > 0,
-            signal: runAbort.signal,
-          }),
-        ]);
-        const adoptedEndEpoch = assertValidBlobObject(
-          preCertObj,
-          {
-            objectId: registered.blobObjectId,
-            owner: row.owner,
-            size: bytes.length,
-            blobId: row.blobId,
-            walrusPackageId: deps.chain.network.walrusPackageId,
-          },
-          adoptSchedule.epoch,
-        );
-        assert.ok(
-          adoptedEndEpoch > plan.inputEndEpoch && adoptedEndEpoch >= plan.targetEndEpoch,
-          'Adopted Blob lease does not meet immutable lease plan',
-        );
-        assert.deepEqual(adoptMeta, metadata, 'Adopted Blob metadata mismatch');
-
-        const adoptedDigest = String(preCertObj.previousTransaction ?? 'adopted-on-chain');
-        certified = {
-          blobId: encoded.blobId,
-          blobObjectId: registered.blobObjectId,
-          certifyDigest: adoptedDigest,
-        };
-        deps.store.appendJournal({
-          runId: deps.runId,
-          owner: row.owner,
-          blobId: row.blobId,
-          phase: 'renew.flow',
-          state: 'certified',
-          digest: adoptedDigest,
-          payload: { ...certified, adoptedFromChain: true },
-        });
-      } else {
-        assert.equal(
-          preCertOwner,
-          normalizeSuiAddress(row.writerAddress),
-          'Registered Blob must still be owned by its assigned writer before certification',
-        );
-        assert.equal(String(preCertObj.json?.size), String(bytes.length));
-        assert.equal(preCertObj.json?.deletable, true);
-        assert.equal(extractBlobId(preCertObj), row.blobId);
-        assert.ok(
-          extractBlobEndEpoch(preCertObj) >= plan.targetEndEpoch &&
-            extractBlobEndEpoch(preCertObj) > plan.inputEndEpoch,
-          'Registered Blob lease does not meet target end epoch',
-        );
-        const preCertMeta = await deps.chain.fetchBlobMetadata(registered.blobObjectId, {
-          retryNotFound: Object.keys(metadata).length > 0,
+      let isAlreadyTransferredAndCertified = false;
+      if (!justRegistered) {
+        // On resume from an existing `registered` checkpoint, inspect live chain state
+        // before uploading/re-certifying in case a prior certify+transfer already succeeded.
+        const preCertObj = await deps.chain.getObject(registered.blobObjectId, {
+          retryNotFound: true,
           signal: runAbort.signal,
         });
-        assert.deepEqual(preCertMeta, metadata, 'Registered metadata mismatch before certification');
+        const preCertOwner = extractAddressOwner(preCertObj);
+        isAlreadyTransferredAndCertified =
+          preCertOwner === normalizeSuiAddress(row.owner) &&
+          preCertObj.json?.certified_epoch !== null &&
+          preCertObj.json?.certified_epoch !== undefined;
 
+        if (isAlreadyTransferredAndCertified) {
+          // Validate every Blob invariant BEFORE journaling the adopted 'certified' checkpoint.
+          const [adoptSchedule, adoptMeta] = await Promise.all([
+            deps.chain.getEpochSchedule(),
+            deps.chain.fetchBlobMetadata(registered.blobObjectId, {
+              retryNotFound: Object.keys(metadata).length > 0,
+              signal: runAbort.signal,
+            }),
+          ]);
+          const adoptedEndEpoch = assertValidBlobObject(
+            preCertObj,
+            {
+              objectId: registered.blobObjectId,
+              owner: row.owner,
+              size: bytes.length,
+              blobId: row.blobId,
+              walrusPackageId: deps.chain.network.walrusPackageId,
+            },
+            adoptSchedule.epoch,
+          );
+          assert.ok(
+            adoptedEndEpoch > plan.inputEndEpoch && adoptedEndEpoch >= plan.targetEndEpoch,
+            'Adopted Blob lease does not meet immutable lease plan',
+          );
+          assert.deepEqual(adoptMeta, metadata, 'Adopted Blob metadata mismatch');
+
+          const adoptedDigest = String(preCertObj.previousTransaction ?? 'adopted-on-chain');
+          certified = {
+            blobId: encoded.blobId,
+            blobObjectId: registered.blobObjectId,
+            certifyDigest: adoptedDigest,
+          };
+          deps.store.appendJournal({
+            runId: deps.runId,
+            owner: row.owner,
+            blobId: row.blobId,
+            phase: 'renew.flow',
+            state: 'certified',
+            digest: adoptedDigest,
+            payload: { ...certified, adoptedFromChain: true },
+          });
+        } else {
+          assert.equal(
+            preCertOwner,
+            normalizeSuiAddress(row.writerAddress),
+            'Registered Blob must still be owned by its assigned writer before certification',
+          );
+          assert.equal(String(preCertObj.json?.size), String(bytes.length));
+          assert.equal(preCertObj.json?.deletable, true);
+          assert.equal(extractBlobId(preCertObj), row.blobId);
+          assert.ok(
+            extractBlobEndEpoch(preCertObj) >= plan.targetEndEpoch &&
+              extractBlobEndEpoch(preCertObj) > plan.inputEndEpoch,
+            'Registered Blob lease does not meet target end epoch',
+          );
+          const preCertMeta = await deps.chain.fetchBlobMetadata(registered.blobObjectId, {
+            retryNotFound: Object.keys(metadata).length > 0,
+            signal: runAbort.signal,
+          });
+          assert.deepEqual(preCertMeta, metadata, 'Registered metadata mismatch before certification');
+        }
+      }
+
+      if (!isAlreadyTransferredAndCertified) {
         let uploaded = getFlowStep(row, 'uploaded') as
           | { blobId: string; blobObjectId: string; txDigest: string; certificate: string; nonce: string }
           | undefined;
@@ -1182,6 +1200,8 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
         certReceipt = getFinalized(row, 'renew.certify_transfer');
       }
     }
+
+    assert.ok(certified, 'Certified checkpoint missing after certification');
 
     // 5. Post-certify on-chain + aggregator readback verification.
     const [newObject, newMetadata, schedule, readback] = await Promise.all([
@@ -1292,6 +1312,25 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
           try {
             await migrateOne(row);
             migratedNow += 1;
+            const nowMs = Date.now();
+            if (
+              migratedNow % progressEvery === 0 ||
+              nowMs - lastProgressAtMs >= 30_000
+            ) {
+              lastProgressAtMs = nowMs;
+              const elapsedMs = Math.max(1, nowMs - batchStartedAtMs);
+              deps.onMetric?.('migrate_progress', {
+                runId: deps.runId,
+                migrated: alreadyMigrated + migratedNow,
+                migratedThisAttempt: migratedNow,
+                total: memories.length,
+                remaining: Math.max(0, workQueue.length - migratedNow - skippedNow - failedAfterPaymentNow),
+                skipped: initiallySkipped + skippedNow,
+                failedAfterPayment: failedAfterPaymentNow,
+                elapsedMs,
+                memoriesPerMinute: Math.round((migratedNow / (elapsedMs / 60_000)) * 10) / 10,
+              });
+            }
           } catch (error) {
             const msg = cleanError(error);
             const paidOrAmbiguous = hasRegisterPaidOrAmbiguous(row);

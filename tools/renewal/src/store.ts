@@ -94,6 +94,19 @@ export interface SkipRecord {
   createdAt: string;
 }
 
+export type RunPhaseName = 'preflight' | 'reconcile' | 'prepare' | 'migrate' | 'verify';
+
+export interface PhaseTimingRecord {
+  id: number;
+  runId: string;
+  phase: RunPhaseName;
+  startedAt: string;
+  endedAt: string;
+  durationMs: number;
+  itemsProcessed: number;
+  detail: Record<string, unknown>;
+}
+
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS runs (
   run_id TEXT PRIMARY KEY,
@@ -182,6 +195,20 @@ CREATE TABLE IF NOT EXISTS skips (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_skips_unique ON skips(run_id, vector_entry_id);
+
+CREATE TABLE IF NOT EXISTS phase_timings (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  phase TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  ended_at TEXT NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  items_processed INTEGER NOT NULL DEFAULT 0,
+  detail_json TEXT NOT NULL DEFAULT '{}',
+  FOREIGN KEY (run_id) REFERENCES runs(run_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_phase_timings_run ON phase_timings(run_id, id);
 `;
 
 const SAFE_RUN_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
@@ -892,6 +919,57 @@ export class RenewalStore {
       )
       .all(runId) as Array<Record<string, any>>;
     return rows.map((r) => this.mapJournalRow(r));
+  }
+
+  recordPhaseTiming(params: {
+    runId: string;
+    phase: RunPhaseName;
+    startedAt: string;
+    endedAt: string;
+    durationMs: number;
+    itemsProcessed?: number;
+    detail?: Record<string, unknown>;
+  }): number {
+    const db = this.writableDb();
+    const result = db
+      .prepare(
+        `INSERT INTO phase_timings (run_id, phase, started_at, ended_at, duration_ms, items_processed, detail_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        params.runId,
+        params.phase,
+        params.startedAt,
+        params.endedAt,
+        Math.max(0, Math.round(params.durationMs)),
+        Math.max(0, Math.round(params.itemsProcessed ?? 0)),
+        jsonStable(params.detail ?? {}),
+      );
+    return Number(result.lastInsertRowid);
+  }
+
+  listPhaseTimings(runId: string): PhaseTimingRecord[] {
+    if (!this.db) return [];
+    try {
+      const rows = this.db
+        .prepare(`SELECT * FROM phase_timings WHERE run_id = ? ORDER BY id ASC`)
+        .all(runId) as Array<Record<string, any>>;
+      return rows.map((row) => ({
+        id: Number(row.id),
+        runId: String(row.run_id),
+        phase: row.phase as RunPhaseName,
+        startedAt: String(row.started_at),
+        endedAt: String(row.ended_at),
+        durationMs: Number(row.duration_ms),
+        itemsProcessed: Number(row.items_processed),
+        detail: JSON.parse(String(row.detail_json || '{}')) as Record<string, unknown>,
+      }));
+    } catch (error) {
+      if (error instanceof Error && /no such table:\s*phase_timings/i.test(error.message)) {
+        return [];
+      }
+      throw error;
+    }
   }
 
   private mapJournalRow(row: Record<string, any>): JournalRecord {
