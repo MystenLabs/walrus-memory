@@ -48,8 +48,8 @@ export class MetadataWorkerPool {
     options: MetadataWorkerPoolOptions = {},
   ) {
     assert.ok(
-      Number.isInteger(threads) && threads >= 1 && threads <= 8,
-      `metadataThreads must be an integer between 1 and 8, got ${threads}`,
+      Number.isInteger(threads) && threads >= 1 && threads <= 16,
+      `metadataThreads must be an integer between 1 and 16, got ${threads}`,
     );
     this.workerUrl = options.workerUrl ?? new URL('./metadata-worker.mjs', import.meta.url);
     this.maxRestarts = options.maxRestarts ?? threads * 2;

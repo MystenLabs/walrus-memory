@@ -38,10 +38,13 @@ export interface CohortSkipItem {
   detail: Record<string, unknown>;
 }
 
+export type LeaseSource = 'grpc' | 'sidecar';
+
 export interface CohortScanResult {
   eligible: EligibleBlobCandidate[];
   skips: CohortSkipItem[];
   scannedRows: number;
+  uniqueOwnersScanned: number;
   currentEpoch: number;
 }
 
@@ -179,6 +182,8 @@ export async function scanEligibleCohort(params: {
   runId?: string;
   sidecarBaseUrl: string;
   sidecarAuthToken?: string;
+  leaseSource?: LeaseSource;
+  trustedUploaders?: ReadonlySet<string>;
   limit: number;
   renewalEpochs: number;
   maxEndEpoch: number | null;
@@ -187,6 +192,7 @@ export async function scanEligibleCohort(params: {
   existingCount?: number;
   pageSize?: number;
   signal?: AbortSignal;
+  onMetric?: (event: string, data: Record<string, unknown>) => void;
 }): Promise<CohortScanResult> {
   const systemState = await params.chain.getSystemState();
   let currentEpoch = systemState.epoch;
@@ -195,12 +201,19 @@ export async function scanEligibleCohort(params: {
       ? new Set(params.targetOwners.map((o) => normalizeOwnerKey(o)))
       : null;
 
-  const pageSize = params.pageSize ?? Math.max(100, Math.min(500, params.limit * 2));
+  const useGrpcLeases =
+    params.leaseSource === 'grpc' && typeof params.chain.listOwnerLeases === 'function';
+  const scanConcurrency = 4;
+  const pageSize = params.pageSize ?? Math.max(200, Math.min(2_000, params.limit * 2));
   const alreadyInRun = params.existingCount ?? 0;
   const remainingNeeded = Math.max(0, params.limit - alreadyInRun);
 
   const eligibleByKey = new Map<string, EligibleBlobCandidate>();
   const skips: CohortSkipItem[] = [];
+  // Per-owner lease cache prevents quadratic re-scans when an owner's rows span many DB pages.
+  const ownerFullLeases = new Map<string, Map<string, SidecarLease>>();
+  const sidecarLeaseCache = new Map<string, SidecarLease | null>();
+  const scannedOwners = new Set<string>();
   let scannedRows = 0;
   let afterId: string | null = null;
 
@@ -292,27 +305,79 @@ export async function scanEligibleCohort(params: {
       }
 
       preFiltered.push(row);
-      const ownerSet = toQueryByOwner.get(normOwner) ?? new Set<string>();
-      ownerSet.add(row.blob_id);
-      toQueryByOwner.set(normOwner, ownerSet);
+      if (useGrpcLeases) {
+        if (!ownerFullLeases.has(normOwner)) {
+          const ownerSet = toQueryByOwner.get(normOwner) ?? new Set<string>();
+          ownerSet.add(row.blob_id);
+          toQueryByOwner.set(normOwner, ownerSet);
+        }
+      } else if (!sidecarLeaseCache.has(obKey)) {
+        const ownerSet = toQueryByOwner.get(normOwner) ?? new Set<string>();
+        ownerSet.add(row.blob_id);
+        toQueryByOwner.set(normOwner, ownerSet);
+      }
     }
 
-    const leaseByOwnerBlob = new Map<string, SidecarLease>();
-    for (const [owner, blobIds] of toQueryByOwner) {
-      if (params.signal?.aborted) break;
-      const response = await params.chain.querySidecarLeases({
-        sidecarBaseUrl: params.sidecarBaseUrl,
-        sidecarAuthToken: params.sidecarAuthToken,
-        owner,
-        blobIds: [...blobIds],
-        signal: params.signal,
-      });
-      if (response.currentEpoch !== null) {
-        currentEpoch = Math.max(currentEpoch, response.currentEpoch);
+    const ownerTasks = [...toQueryByOwner.entries()];
+    if (ownerTasks.length > 0 && !params.signal?.aborted) {
+      const scanAbort = new AbortController();
+      const onOuterAbort = () => {
+        if (!scanAbort.signal.aborted) scanAbort.abort(params.signal?.reason);
+      };
+      params.signal?.addEventListener('abort', onOuterAbort, { once: true });
+
+      let ownerIdx = 0;
+      let firstScanError: unknown = null;
+      try {
+        await Promise.all(
+          Array.from({ length: Math.min(scanConcurrency, ownerTasks.length) }, async () => {
+            while (!scanAbort.signal.aborted && !firstScanError) {
+              const idx = ownerIdx++;
+              if (idx >= ownerTasks.length) break;
+              const [owner, blobIds] = ownerTasks[idx];
+              scannedOwners.add(owner);
+              try {
+                if (useGrpcLeases) {
+                  const response = await params.chain.listOwnerLeases!({
+                    owner,
+                    trustedUploaders: params.trustedUploaders,
+                    signal: scanAbort.signal,
+                  });
+                  if (response.currentEpoch !== null) {
+                    currentEpoch = Math.max(currentEpoch, response.currentEpoch);
+                  }
+                  ownerFullLeases.set(owner, response.leasesByBlobId);
+                } else {
+                  const requested = [...blobIds];
+                  const response = await params.chain.querySidecarLeases({
+                    sidecarBaseUrl: params.sidecarBaseUrl,
+                    sidecarAuthToken: params.sidecarAuthToken,
+                    owner,
+                    blobIds: requested,
+                    signal: scanAbort.signal,
+                  });
+                  if (response.currentEpoch !== null) {
+                    currentEpoch = Math.max(currentEpoch, response.currentEpoch);
+                  }
+                  for (const bid of requested) {
+                    const lease = response.leasesByBlobId.get(bid) ?? null;
+                    sidecarLeaseCache.set(ownerBlobKey(owner, bid), lease);
+                  }
+                }
+              } catch (error) {
+                if (!firstScanError) {
+                  firstScanError = error;
+                  if (!scanAbort.signal.aborted) scanAbort.abort(error);
+                }
+                break;
+              }
+            }
+          }),
+        );
+      } finally {
+        params.signal?.removeEventListener('abort', onOuterAbort);
       }
-      for (const [blobId, lease] of response.leasesByBlobId) {
-        leaseByOwnerBlob.set(ownerBlobKey(owner, blobId), lease);
-      }
+      if (firstScanError) throw firstScanError;
     }
 
     if (params.signal?.aborted) break;
@@ -331,7 +396,9 @@ export async function scanEligibleCohort(params: {
 
       if (eligibleByKey.size >= remainingNeeded) break;
 
-      const lease = leaseByOwnerBlob.get(obKey);
+      const lease = useGrpcLeases
+        ? ownerFullLeases.get(normOwner)?.get(row.blob_id)
+        : (sidecarLeaseCache.get(obKey) ?? undefined);
       if (!lease || !lease.objectId) {
         skips.push({
           vectorEntryId: row.id,
@@ -394,10 +461,20 @@ export async function scanEligibleCohort(params: {
     if (batch.length < pageSize) break;
   }
 
+  params.onMetric?.('scan_complete', {
+    leaseSource: useGrpcLeases ? 'grpc' : 'sidecar',
+    scannedRows,
+    uniqueOwnersScanned: scannedOwners.size,
+    eligible: eligibleByKey.size,
+    skips: skips.length,
+    currentEpoch,
+  });
+
   return {
     eligible: [...eligibleByKey.values()],
     skips,
     scannedRows,
+    uniqueOwnersScanned: scannedOwners.size,
     currentEpoch,
   };
 }
@@ -413,6 +490,8 @@ export async function buildLivePlan(params: {
   store?: RenewalStore;
   sidecarBaseUrl: string;
   sidecarAuthToken?: string;
+  leaseSource?: LeaseSource;
+  trustedUploaders?: ReadonlySet<string>;
   limit: number;
   renewalEpochs: number;
   maxEndEpoch: number | null;
@@ -430,6 +509,8 @@ export async function buildLivePlan(params: {
       store: params.store,
       sidecarBaseUrl: params.sidecarBaseUrl,
       sidecarAuthToken: params.sidecarAuthToken,
+      leaseSource: params.leaseSource,
+      trustedUploaders: params.trustedUploaders,
       limit: params.limit,
       renewalEpochs: params.renewalEpochs,
       maxEndEpoch: params.maxEndEpoch,
@@ -515,12 +596,15 @@ export async function prepareLiveCohort(params: {
   runDir: string;
   sidecarBaseUrl: string;
   sidecarAuthToken?: string;
+  leaseSource?: LeaseSource;
+  trustedUploaders?: ReadonlySet<string>;
   limit: number;
   renewalEpochs: number;
   maxEndEpoch: number | null;
   targetOwners?: string[];
   optOutOwners: ReadonlySet<string>;
   writers: WriterSpec[];
+  prepareConcurrency?: number;
   retryOptions?: RetryOptions;
   signal?: AbortSignal;
   onMetric?: (event: string, data: Record<string, unknown>) => void;
@@ -553,21 +637,46 @@ export async function prepareLiveCohort(params: {
     };
   }
 
-  const scan = await scanEligibleCohort({
-    db: params.db,
-    chain: params.chain,
-    store: params.store,
-    runId: params.runId,
-    sidecarBaseUrl: params.sidecarBaseUrl,
-    sidecarAuthToken: params.sidecarAuthToken,
-    limit: params.limit,
-    renewalEpochs: params.renewalEpochs,
-    maxEndEpoch: params.maxEndEpoch,
-    targetOwners: params.targetOwners,
-    optOutOwners: params.optOutOwners,
-    existingCount,
-    signal: params.signal,
-  });
+  let scan: CohortScanResult;
+  try {
+    scan = await scanEligibleCohort({
+      db: params.db,
+      chain: params.chain,
+      store: params.store,
+      runId: params.runId,
+      sidecarBaseUrl: params.sidecarBaseUrl,
+      sidecarAuthToken: params.sidecarAuthToken,
+      leaseSource: params.leaseSource,
+      trustedUploaders: params.trustedUploaders,
+      limit: params.limit,
+      renewalEpochs: params.renewalEpochs,
+      maxEndEpoch: params.maxEndEpoch,
+      targetOwners: params.targetOwners,
+      optOutOwners: params.optOutOwners,
+      existingCount,
+      signal: params.signal,
+      onMetric: params.onMetric,
+    });
+  } catch (error) {
+    if (params.signal?.aborted) {
+      const totalSeeded = params.store.countRunMemories(params.runId);
+      const totalSkips = params.store.listSkips(params.runId).length;
+      params.onMetric?.('prepare_interrupted', {
+        runId: params.runId,
+        totalSeeded,
+        newlySeeded: 0,
+        skipped: totalSkips,
+      });
+      return {
+        totalSeeded,
+        newlySeeded: 0,
+        skipped: totalSkips,
+        scannedRows: 0,
+        currentEpoch: 0,
+      };
+    }
+    throw error;
+  }
 
   for (const skip of scan.skips) {
     params.store.recordSkip({
@@ -581,70 +690,130 @@ export async function prepareLiveCohort(params: {
   }
 
   const aggregator = params.chain.network.walrusAggregatorUrl;
+  const concurrency = Math.max(1, Math.min(64, params.prepareConcurrency ?? 8));
+  const startedAtMs = Date.now();
+  const progressEvery = scan.eligible.length >= 1_000 ? 500 : 100;
+
+  const prepAbort = new AbortController();
+  const onOuterAbort = () => {
+    if (!prepAbort.signal.aborted) {
+      prepAbort.abort(params.signal?.reason);
+    }
+  };
+  if (params.signal?.aborted) {
+    onOuterAbort();
+  } else {
+    params.signal?.addEventListener('abort', onOuterAbort, { once: true });
+  }
+
+  let cursor = 0;
   let newlySeeded = 0;
+  let unavailableNow = 0;
+  let firstError: unknown = null;
 
-  for (const candidate of scan.eligible) {
-    if (params.signal?.aborted) break;
+  try {
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, Math.max(1, scan.eligible.length)) }, async () => {
+        while (!prepAbort.signal.aborted && !firstError) {
+          const idx = cursor++;
+          if (idx >= scan.eligible.length) break;
+          const candidate = scan.eligible[idx];
+          try {
+            const fetched = await fetchBlobWithRetry(`${aggregator}/v1/blobs/${candidate.blobId}`, {
+              ...params.retryOptions,
+              signal: prepAbort.signal,
+            });
+            if (prepAbort.signal.aborted || firstError) break;
+            if (fetched.status === 'not_found') {
+              for (const vid of candidate.vectorEntryIds) {
+                params.store.recordSkip({
+                  runId: params.runId,
+                  vectorEntryId: vid,
+                  owner: candidate.owner,
+                  blobId: candidate.blobId,
+                  reason: 'unavailable',
+                  detail: { httpStatus: fetched.httpStatus },
+                });
+              }
+              unavailableNow += 1;
+              continue;
+            }
 
-    const fetched = await fetchBlobWithRetry(`${aggregator}/v1/blobs/${candidate.blobId}`, {
-      ...params.retryOptions,
-      signal: params.signal ?? params.retryOptions?.signal,
-    });
-    if (fetched.status === 'not_found') {
-      for (const vid of candidate.vectorEntryIds) {
-        params.store.recordSkip({
-          runId: params.runId,
-          vectorEntryId: vid,
-          owner: candidate.owner,
-          blobId: candidate.blobId,
-          reason: 'unavailable',
-          detail: { httpStatus: fetched.httpStatus },
-        });
-      }
-      continue;
-    }
+            const bytes = fetched.bytes;
+            const sha256 = createHash('sha256').update(bytes).digest('hex');
+            const sourceMetadata = await params.chain.fetchBlobMetadata(candidate.sourceObjectId, {
+              signal: prepAbort.signal,
+            });
+            if (prepAbort.signal.aborted || firstError) break;
 
-    const bytes = fetched.bytes;
-    const sha256 = createHash('sha256').update(bytes).digest('hex');
-    const sourceMetadata = await params.chain.fetchBlobMetadata(candidate.sourceObjectId, {
-      signal: params.signal,
-    });
-    const seq = nextSeq;
-    const writer = params.writers[seq % params.writers.length];
+            const seq = nextSeq++;
+            const writer = params.writers[seq % params.writers.length];
 
-    // Write ciphertext atomically BEFORE recording the seeded row in SQLite.
-    await atomicWriteFile(path.join(cipherDir, `${seq}.bin`), bytes);
+            // Write ciphertext atomically BEFORE recording the seeded row in SQLite.
+            await atomicWriteFile(path.join(cipherDir, `${seq}.bin`), bytes);
 
-    const inserted = params.store.seedMemory({
-      runId: params.runId,
-      seq,
-      owner: candidate.owner,
-      blobId: candidate.blobId,
-      vectorEntryIds: candidate.vectorEntryIds,
-      namespace: candidate.namespace,
-      sourceObjectId: candidate.sourceObjectId,
-      sourceEndEpoch: candidate.sourceEndEpoch,
-      ciphertextSha256: sha256,
-      ciphertextBytes: bytes.length,
-      sourceMetadata,
-      writerAddress: writer.fundingAddress,
-    });
+            const inserted = params.store.seedMemory({
+              runId: params.runId,
+              seq,
+              owner: candidate.owner,
+              blobId: candidate.blobId,
+              vectorEntryIds: candidate.vectorEntryIds,
+              namespace: candidate.namespace,
+              sourceObjectId: candidate.sourceObjectId,
+              sourceEndEpoch: candidate.sourceEndEpoch,
+              ciphertextSha256: sha256,
+              ciphertextBytes: bytes.length,
+              sourceMetadata,
+              writerAddress: writer.fundingAddress,
+            });
 
-    if (inserted) {
-      nextSeq += 1;
-      newlySeeded += 1;
-    }
+            if (inserted) {
+              newlySeeded += 1;
+              if (newlySeeded % progressEvery === 0) {
+                const elapsedMs = Math.max(1, Date.now() - startedAtMs);
+                params.onMetric?.('prepare_progress', {
+                  runId: params.runId,
+                  newlySeeded,
+                  totalSeeded: existingCount + newlySeeded,
+                  unavailableNow,
+                  target: scan.eligible.length + existingCount,
+                  elapsedMs,
+                  itemsPerMinute: Math.round((newlySeeded / (elapsedMs / 60_000)) * 10) / 10,
+                });
+              }
+            }
+          } catch (error) {
+            if (params.signal?.aborted) break;
+            if (!firstError) {
+              firstError = error;
+              if (!prepAbort.signal.aborted) {
+                prepAbort.abort(error);
+              }
+            }
+            break;
+          }
+        }
+      }),
+    );
+  } finally {
+    params.signal?.removeEventListener('abort', onOuterAbort);
+  }
+
+  if (firstError) {
+    throw firstError;
   }
 
   const totalSeeded = params.store.countRunMemories(params.runId);
   const totalSkips = params.store.listSkips(params.runId).length;
-  params.onMetric?.('prepare_complete', {
+  params.onMetric?.(params.signal?.aborted ? 'prepare_interrupted' : 'prepare_complete', {
     runId: params.runId,
     totalSeeded,
     newlySeeded,
     skipped: totalSkips,
     scannedRows: scan.scannedRows,
+    uniqueOwnersScanned: scan.uniqueOwnersScanned,
     currentEpoch: scan.currentEpoch,
+    durationMs: Date.now() - startedAtMs,
   });
 
   return {

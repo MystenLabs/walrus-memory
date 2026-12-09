@@ -290,6 +290,7 @@ export function enforceAddressBalanceCoinIntents(transaction: Transaction): void
 
 export interface BalanceReader {
   getAddressBalance(owner: string, coinType: string): Promise<bigint>;
+  invalidateBalanceCache?(owner?: string, coinType?: string): void;
 }
 
 /**
@@ -345,8 +346,12 @@ export class AddressBalanceLedger {
     const gate = prev.then(async () => {
       const checked = await Promise.all(
         [...required.entries()].map(async ([coinType, amount]) => {
-          const available = await this.reader.getAddressBalance(sender, coinType);
+          let available = await this.reader.getAddressBalance(sender, coinType);
           const reserved = this.outstanding(sender, coinType);
+          if (available < reserved + amount && this.reader.invalidateBalanceCache) {
+            this.reader.invalidateBalanceCache(sender, coinType);
+            available = await this.reader.getAddressBalance(sender, coinType);
+          }
           if (available < reserved + amount) {
             throw new Error(
               `Insufficient settled ${coinType} address balance for writer ${sender}: available ${available}, reserved ${reserved}, needed ${amount}`,
