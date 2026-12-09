@@ -144,6 +144,7 @@ temp/
 
 # Local memory renewal state (SQLite journal, ciphertext scratch, run reports)
 .memwal-renewal/
+.memwal-renewal-seed/
 
 # Python bytecode
 __pycache__/

@@ -1,7 +1,7 @@
 ---
 title: "Mainnet Memory Renewal Runbook"
 description: >-
-  End-to-end operator runbook for executing, resuming, verifying, and sweeping funds after the MemWal mainnet memory renewal run using tools/renewal, timed from a 10,000-memory testnet rehearsal.
+  End-to-end operator runbook for executing, resuming, verifying, and sweeping funds after a MemWal mainnet memory renewal campaign using tools/renewal, timed from a 10,000-memory testnet rehearsal.
 keywords:
   - Walrus Memory
   - MemWal
@@ -28,12 +28,12 @@ goal:
 questions:
   - "How do I run the MemWal mainnet memory renewal CLI safely across 8 writer wallets?"
   - "How do I recover and resume a MemWal renewal run after a crash without double-spending WAL?"
-  - "How long does the full MemWal mainnet memory renewal run take?"
+  - "How long does a MemWal mainnet memory renewal campaign take?"
 answer: >-
-  Provision 8 dedicated Sui writer wallets funded with settled address-balance SUI and WAL, register all 8 addresses in the sidecar's trusted uploader set, and run tools/renewal in oldest-expiry-first batches using a direct Postgres URL. Rehearsed on 10,000 production-shaped testnet memories, migrate sustains 92.6 memories/min (40.8 memories/min end-to-end including cold public-aggregator prepare) and batched verify completes 10,000 blobs in 20.1s, projecting 45–103 active hours (3–6 calendar days with margin) for Cohort A (~252.6k memories). On a hard crash, confirm the old PID is gone, remove stale run.lock, and re-run the exact command so reconcilePending finalizes or replays exact saved BCS bytes with zero double-spend.
+  Provision 8 dedicated Sui writer wallets funded with settled address-balance SUI and WAL, register all 8 addresses in the sidecar's trusted uploader set, and run tools/renewal in epoch-bounded batches starting with the earliest expiring epoch using a direct Postgres URL. Rehearsed on 10,000 synthetic testnet memories, migrate sustains 92.6 memories/min (40.8 memories/min end-to-end including cold public-aggregator prepare) and batched verify completes 10,000 blobs in 20.1s, projecting ~18–41 active hours per 100,000 memories depending on aggregator read latency. On a hard crash, confirm the old PID is gone, remove stale run.lock, and re-run the exact command so reconcilePending finalizes or replays exact saved BCS bytes with zero double-spend.
 ---
 
-When to use this: executing the mainnet renewal pilot or full mainnet renewal campaign with [`tools/renewal`](../../tools/renewal/README.md).
+When to use this: executing a mainnet renewal pilot or full mainnet renewal campaign with [`tools/renewal`](../../tools/renewal/README.md).
 
 ## Overview and timed schedule
 
@@ -41,29 +41,30 @@ Each unique eligible `(owner, blob_id)` pair runs a resumable 2-transaction flow
 
 ### Measured 10,000-memory testnet rehearsal timings
 
-Measured on Sui/Walrus testnet (`epoch 605`, 8 writer wallets, 100 skewed owners including a 2,000-blob whale owner, production size mix `p50=676 B` / `avg=1,894 B` / `p99=23.2 KB` / `max=553 KB`, flags `--workers 32 --chain-concurrency 12 --metadata-threads 8 --verify-concurrency 12 --lease-source grpc`):
+Measured on Sui/Walrus testnet (8 writer wallets, 100 skewed synthetic owners including a 2,000-blob heavy owner, multi-bucket ciphertext size mix `p50=676 B` / `avg=1,894 B` / `p99=23.2 KB` / `max=553 KB`, flags `--workers 32 --chain-concurrency 12 --metadata-threads 8 --verify-concurrency 12`):
 
 | Step | Measured duration (10k cohort) | Rate | Notes |
 |---|---:|---:|---|
-| Read-only `plan` | `12.0s` | `50,000/min` | Single-pass per-owner gRPC lease scan; zero DB/SQLite writes |
+| Read-only `plan` | `12.0s` | `50,000/min` | Zero Postgres/SQLite writes |
 | `preflight` | `1.0s` (`1.7s` resume) | — | Chain ID, direct Postgres advisory lock, sidecar `/ready` provenance, writer balances |
-| `prepare` — lease scan (`grpc`) | `10.0s` | `60,000/min` | 100 unique owners scanned once across DB pages |
+| `prepare` — lease scan | `10.0s` | `60,000/min` | Per-owner lease cache avoids redundant scans across DB pages |
 | `prepare` — cold aggregator fetch + stage | `2h 16m 43s` (`8,203s`) | `73.1/min` | Bottlenecked by cold uncached reads on public testnet aggregator (`37.1s` p50 at c=32); `107ms` on resume |
 | `migrate` (pre-crash + resumed active) | `1h 47m 59s` (`6,479s`) | `92.6/min` | `1,289` pre-crash (`92.3/min`) + `8,711` resumed (`92.6/min`), `0` failed txs |
 | Crash recovery (`SIGKILL` + `reconcile`) | `8.85s` (`reconcile`) + `<5s` lock clear | — | `8` in-flight `prepared` txs reconciled (`5` finalized on-chain, `3` exact-byte replayed, `0` double-spend) |
 | `verify` (batched 50-object gRPC + DB audit) | `20.1s` | `29,785/min` | Audits all `10,000` Postgres rows, `10,000` on-chain `Blob` objects, and `10,000` metadata dynamic fields (`0` failures) |
 | **Total active (clean 10k batch)** | **`4h 05m 13s`** | **`40.8/min` end-to-end** | Dominated 56% by public cold-aggregator `prepare`, 44% by `migrate` |
 
-### Projected mainnet window
+### Scaling projections
 
-Counts from live production `vector_entries` (`memwal`, 2026-12-08; first expiry epoch 51 / `2027-02-23`):
+Project active runtime for any target cohort size `N` using the rehearsal rates (`N / 92.6` minutes with warm/fast aggregator reads; `N / 40.8` minutes with cold public aggregator reads), and add at least 25% operational buffer:
 
-| Mainnet cohort | Memories | Active @ `92.6/min` (fast/warm aggregator) | Active @ `40.8/min` (cold public aggregator) | Planned calendar window (+25% ops buffer) |
-|---|---:|---:|---:|---|
-| **Cohort A** (known-future renewables) | `252,585` | `45.5h` (`1.9d`) | `103.2h` (`4.3d`) | **3–6 days** (`57h–129h`) |
-| **Cohort B** (A + `111,656` null `end_epoch` if synced) | `364,241` | `65.6h` (`2.7d`) | `148.8h` (`6.2d`) | **4–8 days** (`82h–186h`) |
+| Illustrative cohort size (`N`) | Active @ `92.6/min` (fast/warm aggregator) | Active @ `40.8/min` (cold public aggregator) | Planned calendar window (+25% ops buffer) |
+|---|---:|---:|---|
+| `10,000` (single batch) | `1.8h` | `4.1h` | `2.5–5.5 hours` |
+| `100,000` memories | `18.0h` | `40.8h` | `1–2.5 days` |
+| `250,000` memories | `45.0h` | `102.1h` | `2.5–5.5 days` |
 
-Mainnet throughput depends on mainnet aggregator cold-read speed, mainnet upload relay latency, and whether an internal/dedicated `SUI_GRPC_URL` is used. Validate live mainnet throughput during the 1,000-memory mainnet pilot before locking the full campaign schedule.
+Mainnet throughput depends on mainnet aggregator cold-read speed, mainnet upload relay latency, and whether a dedicated `SUI_GRPC_URL` is configured. Validate live mainnet throughput during an initial small pilot batch before locking the full campaign schedule.
 
 ## Prerequisites and preflight checklist
 
@@ -81,31 +82,39 @@ Complete all items before running `plan` or `run`:
    - Build a public-only `writers.mainnet.json` (`chmod 600`) from `sui keytool list --json` containing only `fundingAlias`, `fundingPublicKey` (33-byte flagged Ed25519 base64), and `fundingAddress`.
 3. **Sidecar provenance registration (mandatory fail-closed gate):**
    - Add all 8 writer addresses to the production sidecar's trusted uploader set (`SERVER_SUI_ADDRESS_SET` / `TRUSTED_BLOB_UPLOADER_ADDRESSES`) and deploy before running.
-   - Verify `GET $SIDECAR_URL/ready` reports `suiNetwork: "mainnet"`, mainnet `chainIdentifier` (`35834a8a`), mainnet `walrusPackageId`, and all 8 writer addresses.
+   - Verify `GET $SIDECAR_URL/ready` reports:
+     - `suiNetwork: "mainnet"`
+     - `uploadExecutionIdentity.chainIdentifier: "4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S"` (short ID `35834a8a`)
+     - `uploadExecutionIdentity.walrusPackageId: "0xfdc88f7d7cf30afab2f82e8380d11ee8f70efb90e863d1de8616fae1bb09ea77"`
+     - All 8 writer addresses in `serverKeyAddresses` / `trustedBlobUploaderAddresses`.
    - Blobs created by unregistered writers are rejected by `/api/restore` and ignored by expiry sweeps; preflight aborts if any writer is missing.
 4. **Writer funding (settled address balance only):**
-   - Budget reference (price date `2026-12-02`, 15 epochs + 10% retry margin):
-     - Cohort A: **~29.6k WAL + ~3.0k SUI** (~3,700 WAL + ~375 SUI per writer if funded upfront, or fund per batch).
-     - Cohort B (if nulls enter scope): **~42.9k WAL + ~4.3k SUI**.
-   - Deposit SUI and WAL as **settled address balance** (`0x2::coin::send_funds` / `sui client send-funds`) across all 8 writers. `tools/renewal` enforces `gasPayment = []` and address-balance `FundsWithdrawal` (no owned-coin fallback).
-5. **Direct Postgres connection and opt-out list:**
-   - Use a **direct** Neon/Postgres host (not a `-pooler` hostname) so `pg_try_advisory_lock` holds a durable session lock and immediately aborts the run if the connection drops.
-   - Export secrets strictly via environment variables (never write to files inside the repo):
+   - Run read-only `plan` first to obtain exact live `estimatedWal` and `estimatedSui` for the target cohort and `--renewal-epochs` setting, then add at least 10% retry/price-drift headroom and split evenly across all 8 writers (either upfront or per batch).
+   - Deposit SUI and WAL into each writer's **settled address balance** (`sui client send-funds --to <WRITER_ADDR> --amount <AMOUNT> [--coin-type <WAL_COIN_TYPE>]`). `tools/renewal` enforces `gasPayment = []` and address-balance `FundsWithdrawal` (no owned-coin fallback).
+5. **Direct Postgres connection, endpoints, and state directory:**
+   - Use a **direct** Postgres host (not a `-pooler` hostname) so `pg_try_advisory_lock` holds a durable session lock and immediately aborts the run if the connection drops.
+   - Choose a persistent local state directory with at least **10 GB free disk** per `25,000`-memory batch (stores `renewal.sqlite`, staged ciphertext scratch, `report.json`, and `skips.json` with mode `0600`) and create it upfront.
+   - Export secrets and optional overrides strictly via environment variables (never write credentials to files inside the repo):
      ```sh
      export DATABASE_URL='postgresql://<user>:<pass>@<direct-host>/<db>?sslmode=require'
      export SIDECAR_URL='https://<prod-sidecar-host>'
      export SIDECAR_AUTH_TOKEN='<token>'
-     # Optional dedicated/internal endpoints:
+     export MEMWAL_RENEWAL_STATE_DIR="$HOME/memwal-renewal-mainnet"
+     mkdir -p "$MEMWAL_RENEWAL_STATE_DIR"
+
+     # Optional dedicated/internal endpoint overrides (read automatically by tools/renewal):
      export SUI_GRPC_URL='https://<dedicated-mainnet-fullnode>'
+     export SUI_GRAPHQL_URL='https://<dedicated-mainnet-graphql>'
      export WALRUS_AGGREGATOR_URL='https://<dedicated-or-fast-mainnet-aggregator>'
+     export WALRUS_RELAY_URL='https://<dedicated-mainnet-relay>'
      ```
    - Prepare `--opt-out-file` (newline-separated or JSON array of opted-out owner Sui addresses) if any users opted out.
-6. **Persistent state directory:**
-   - Choose a local directory with at least **10 GB free disk** per `25,000`-memory batch (stores `renewal.sqlite`, staged ciphertext scratch, `report.json`, and `skips.json` with mode `0600`), e.g. `export RENEWAL_STATE_DIR="$HOME/memwal-renewal-mainnet"`.
 
-## Execution procedure (oldest expiry first)
+## Execution procedure (epoch-bounded batches)
 
-Run in bounded epoch-ordered batches (`10,000–25,000` memories per batch) using `--max-end-epoch` and `--count`, starting with the earliest expiring epoch (`epoch 51` first, then advancing `--max-end-epoch`). Each batch gets a clean `report.json` and `skips.json`; cross-run deduplication in SQLite automatically skips already-renewed `(owner, blob_id)` pairs.
+`fetchCandidateBatch` scans candidate rows ordered by `v.id ASC` (and includes rows where `end_epoch IS NULL`), not `end_epoch ASC`. To renew the earliest-expiring memories first, start `--max-end-epoch` at the **earliest expiring Walrus epoch** in the cohort and run bounded batches (`10,000–25,000` memories per batch) until `plan` reports `eligibleUniqueBlobs === 0` for that epoch before advancing `--max-end-epoch` to the next epoch.
+
+The default `--lease-source sidecar` queries the sidecar's `/walrus/query-blobs` endpoint (which enforces trusted uploader provenance server-side). You may opt into `--lease-source grpc` for high-cardinality owners if needed; gRPC mode also enforces `deletable === true` and verifies immutable creation-sender provenance via gRPC + archival GraphQL (`SUI_GRAPHQL_URL`) against the sidecar's trusted uploader set.
 
 ### Step 1: Read-only plan (`~10–30s` per 10k batch)
 
@@ -116,11 +125,11 @@ npm --prefix tools/renewal run renewal -- plan \
   --network mainnet \
   --count 10000 \
   --renewal-epochs 15 \
-  --max-end-epoch 55 \
+  --max-end-epoch <EARLIEST_EXPIRING_EPOCH> \
   --writers-file "$HOME/writers.mainnet.json" \
   --opt-out-file "$HOME/opt-out.txt" \
-  --state-dir "$RENEWAL_STATE_DIR" \
-  --lease-source grpc \
+  --state-dir "$MEMWAL_RENEWAL_STATE_DIR" \
+  --lease-source sidecar \
   --allow-production
 ```
 
@@ -131,27 +140,28 @@ Confirm before proceeding:
 
 ### Step 2: Execute the batch (`~2–4h` per 10k batch)
 
-Launch in a persistent `tmux` / `screen` session and tee JSONL logs to a local operator log file:
+Launch in a persistent `tmux` / `screen` session with `set -o pipefail` so any runner error propagates out of the `tee` pipeline:
 
 ```sh
+set -o pipefail
 npm --prefix tools/renewal run renewal -- run \
   --network mainnet \
   --count 10000 \
   --renewal-epochs 15 \
-  --max-end-epoch 55 \
+  --max-end-epoch <EARLIEST_EXPIRING_EPOCH> \
   --writers-file "$HOME/writers.mainnet.json" \
   --opt-out-file "$HOME/opt-out.txt" \
-  --state-dir "$RENEWAL_STATE_DIR" \
+  --state-dir "$MEMWAL_RENEWAL_STATE_DIR" \
   --workers 32 \
   --chain-concurrency 12 \
   --metadata-threads 8 \
   --verify-concurrency 12 \
-  --lease-source grpc \
+  --lease-source sidecar \
   --allow-production \
-  --execute 2>&1 | tee -a "$RENEWAL_STATE_DIR/run-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
+  --execute 2>&1 | tee -a "$MEMWAL_RENEWAL_STATE_DIR/run-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
 ```
 
-Pass `--new-run` only when starting the **next** batch after the previous batch reaches `status: "complete"`.
+Pass `--new-run` only when starting the **next** batch after the previous batch reaches `status: "complete"`. Once `plan` returns `eligibleUniqueBlobs: 0` for `<EARLIEST_EXPIRING_EPOCH>`, increment `--max-end-epoch` and repeat.
 
 ### Step 3: Monitor while running
 
@@ -160,7 +170,7 @@ From a second terminal, inspect read-only progress at any time without interferi
 ```sh
 npm --prefix tools/renewal run renewal -- status \
   --network mainnet \
-  --state-dir "$RENEWAL_STATE_DIR"
+  --state-dir "$MEMWAL_RENEWAL_STATE_DIR"
 ```
 
 Watch for:
@@ -172,7 +182,7 @@ Watch for:
 
 ### Planned pause (`SIGINT` / `SIGTERM`)
 
-Press `Ctrl-C` once (`SIGINT`). The runner stops dequeuing new work, waits for in-flight transactions to finish journaling, releases the Postgres advisory lock and local `run.lock`, and exits cleanly.
+Press `Ctrl-C` once (`SIGINT`). The runner stops dequeuing new work, waits for in-flight transactions to finish journaling, releases the Postgres advisory lock and local `run.lock`, and exits cleanly with `run_stopped`.
 
 Resume by re-running the **exact same `run` command** (same `--count`, `--renewal-epochs`, `--max-end-epoch`, `--writers-file`, and `--state-dir`; do **not** pass `--new-run`).
 
@@ -182,7 +192,7 @@ If the process dies abruptly, `run.lock` remains on disk and up to `chainConcurr
 
 1. **Inspect `run.lock` and verify the old process is dead:**
    ```sh
-   cat "$RENEWAL_STATE_DIR/run.lock"
+   cat "$MEMWAL_RENEWAL_STATE_DIR/run.lock"
    ps -p <PID_FROM_LOCK>
    ```
    Never delete `run.lock` while `<PID_FROM_LOCK>` is still alive.
@@ -190,11 +200,11 @@ If the process dies abruptly, `run.lock` remains on disk and up to `chainConcurr
    ```sh
    npm --prefix tools/renewal run renewal -- status \
      --network mainnet \
-     --state-dir "$RENEWAL_STATE_DIR"
+     --state-dir "$MEMWAL_RENEWAL_STATE_DIR"
    ```
 3. **Remove the stale local lock file** (Postgres releases the dead session's advisory lock automatically on TCP disconnect):
    ```sh
-   rm "$RENEWAL_STATE_DIR/run.lock"
+   rm "$MEMWAL_RENEWAL_STATE_DIR/run.lock"
    ```
 4. **Re-run the exact same `run` command.** On startup:
    - `reconcilePending` inspects every `pendingPrepared` digest on-chain (confirming `NOT_FOUND` across multiple attempts to absorb replica lag).
@@ -207,13 +217,13 @@ If a run stops with `failedAfterPayment > 0` or a systemic RPC/DB error, resolve
 
 ## Verification and post-run audit
 
-`run` automatically executes `verify` upon completing migration, writing sanitized `report.json` and `skips.json` under `$RENEWAL_STATE_DIR/runs/<run-id>/`. You can also re-run read-only verification independently (`~20s` per 10,000 memories):
+`run` automatically executes `verify` upon completing migration, writing sanitized `report.json` and `skips.json` under `$MEMWAL_RENEWAL_STATE_DIR/runs/<run-id>/`. You can also re-run read-only verification independently (`~20s` per 10,000 memories):
 
 ```sh
 npm --prefix tools/renewal run renewal -- verify \
   --network mainnet \
   --run-id <RUN_ID> \
-  --state-dir "$RENEWAL_STATE_DIR" \
+  --state-dir "$MEMWAL_RENEWAL_STATE_DIR" \
   --verify-concurrency 12 \
   --allow-production
 ```
@@ -224,7 +234,7 @@ Confirm all acceptance checks in `report.json`:
 - `dbAudit.failures.length === 0` and `chainAudit.failures.length === 0`
 - Review `skipsByReason` and `skips.json` to classify any skipped memories (`expired`, `unavailable`, `missing_object`, `opted_out`, `already_renewed`).
 - Archive sanitized `report.json` and `skips.json` (contains only digests, object IDs, blob IDs, and aggregate cost/timing metrics — no keys or plaintext).
-- Spot-check recall via the production API on test/team accounts (for the mainnet pilot and full-run completion report).
+- Spot-check recall via the API on an authorized verification account to confirm end-to-end decrypt and restore.
 
 ## Sweeping leftover writer funds
 
@@ -237,9 +247,23 @@ For each writer alias (`renewal-writer-1` .. `renewal-writer-8`):
    sui client switch --address renewal-writer-1
    sui client balance --with-coins
    ```
-2. **Return WAL address balance first** (keep a small SUI gas reserve on the writer until WAL transfer completes):
-   - Withdraw the exact WAL address balance and transfer it to the funding wallet (`0x2::coin::redeem_funds` -> `transfer_objects` or `sui client ptb` with `--move-call 0x2::coin::send_funds` targeting the funding wallet).
-3. **Return remaining SUI address balance** (leave enough for gas on the sweep transaction, or pay gas from address balance with `gasPayment = []` and withdraw `balance - 5_000_000 MIST`).
+2. **Return WAL address balance first** (keep a small SUI gas reserve on the writer until the WAL transfer completes):
+   ```sh
+   sui client send-funds \
+     --to <FUNDING_WALLET_ADDRESS> \
+     --amount <WAL_FROST_BALANCE> \
+     --coin-type 0x356a26eb9e012a68958082340d4c4116e7f55615cf27affcff209cf0ae544f59::wal::WAL \
+     --from-address-balance \
+     --gas-budget 5000000
+   ```
+3. **Return remaining SUI address balance** (reserve `5_000_000` MIST for the explicit gas budget so the sweep succeeds cleanly from address balance):
+   ```sh
+   sui client send-funds \
+     --to <FUNDING_WALLET_ADDRESS> \
+     --amount <SUI_MIST_BALANCE_MINUS_5000000> \
+     --from-address-balance \
+     --gas-budget 5000000
+   ```
 4. **Record sweep transaction digests** and final zeroed/dust writer balances in the completion report.
 
 ## Guardrails and troubleshooting

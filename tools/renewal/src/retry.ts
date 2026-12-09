@@ -141,7 +141,8 @@ export function isConfirmedNotFoundError(error: unknown): boolean {
   return /\bNOT_FOUND\b|\bnot found\b|\bdoes not exist\b/i.test(msg);
 }
 
-export function isDefaultRetryableError(error: unknown): boolean {
+function matchesDefaultRetryable(error: unknown, depth = 0): boolean {
+  if (!error || depth > 5) return false;
   if (
     error instanceof PerMemorySkipError ||
     error instanceof SystemicRunError ||
@@ -149,15 +150,21 @@ export function isDefaultRetryableError(error: unknown): boolean {
   ) {
     return false;
   }
-  const err = error as { code?: unknown; status?: unknown; name?: unknown; message?: unknown } | null;
-  if (err?.name === 'TimeoutError' || err?.name === 'AbortError') return true;
+  const err = error as {
+    code?: unknown;
+    status?: unknown;
+    name?: unknown;
+    message?: unknown;
+    cause?: unknown;
+  };
+  if (err.name === 'TimeoutError' || err.name === 'AbortError') return true;
   if (
-    (typeof err?.code === 'string' || typeof err?.code === 'number') &&
+    (typeof err.code === 'string' || typeof err.code === 'number') &&
     RETRYABLE_GRPC_CODES.has(err.code)
   ) {
     return true;
   }
-  if (typeof err?.status === 'number' && isRetryableHttpStatus(err.status)) {
+  if (typeof err.status === 'number' && isRetryableHttpStatus(err.status)) {
     return true;
   }
   const msg = cleanError(error);
@@ -168,9 +175,47 @@ export function isDefaultRetryableError(error: unknown): boolean {
   ) {
     return true;
   }
-  return /\b(408|425|429|5\d\d)\b|Too Many Requests|Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|timeout|ECONNRESET|ETIMEDOUT|ENOTFOUND|EPIPE|UND_ERR|CongestedObjects|fetch failed|network error/i.test(
-    msg,
-  );
+  if (
+    /\b(408|425|429|5\d\d)\b|Too Many Requests|Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|timeout|ECONNRESET|ETIMEDOUT|ENOTFOUND|EPIPE|UND_ERR|CongestedObjects|fetch failed|network error/i.test(
+      msg,
+    )
+  ) {
+    return true;
+  }
+  if (err.cause && err.cause !== error) {
+    return matchesDefaultRetryable(err.cause, depth + 1);
+  }
+  return false;
+}
+
+export function isDefaultRetryableError(error: unknown): boolean {
+  return matchesDefaultRetryable(error, 0);
+}
+
+function matchesRateLimit(error: unknown, depth = 0): boolean {
+  if (!error || depth > 5) return false;
+  if (
+    error instanceof PerMemorySkipError ||
+    error instanceof SystemicRunError ||
+    error instanceof TransientExhaustedError
+  ) {
+    return false;
+  }
+  const err = error as { code?: unknown; status?: unknown; cause?: unknown };
+  if (err.code === 'RESOURCE_EXHAUSTED' || err.code === 8 || err.status === 429) {
+    return true;
+  }
+  if (
+    /\bRESOURCE_EXHAUSTED\b|\b(?:HTTP|status(?:Code)?)[=:\s]+429\b|Too Many Requests/i.test(
+      cleanError(error),
+    )
+  ) {
+    return true;
+  }
+  if (err.cause && err.cause !== error) {
+    return matchesRateLimit(err.cause, depth + 1);
+  }
+  return false;
 }
 
 /**
@@ -180,18 +225,45 @@ export function isDefaultRetryableError(error: unknown): boolean {
  * post-submission failures still stop and reconcile.
  */
 export function isRateLimitError(error: unknown): boolean {
-  if (
-    error instanceof PerMemorySkipError ||
-    error instanceof SystemicRunError ||
-    error instanceof TransientExhaustedError
-  ) {
-    return false;
+  return matchesRateLimit(error, 0);
+}
+
+export class Semaphore {
+  private available: number;
+  private readonly waiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
+
+  constructor(limit: number) {
+    this.available = Math.max(1, limit);
   }
-  const err = error as { code?: unknown; status?: unknown } | null;
-  if (err?.code === 'RESOURCE_EXHAUSTED' || err?.code === 8 || err?.status === 429) {
-    return true;
+
+  cancelWaiters(error: Error): void {
+    for (const waiter of this.waiters.splice(0)) {
+      waiter.reject(error);
+    }
   }
-  return /\bRESOURCE_EXHAUSTED\b|\b429\b|Too Many Requests/i.test(cleanError(error));
+
+  async run<T>(
+    fn: () => Promise<T>,
+    options: { isCancelled?: () => boolean; makeCancelError?: () => Error } = {},
+  ): Promise<T> {
+    const cancelErr = () => options.makeCancelError?.() ?? new Error('Semaphore acquisition cancelled');
+    if (options.isCancelled?.()) throw cancelErr();
+    if (this.available > 0) {
+      this.available -= 1;
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        this.waiters.push({ resolve, reject });
+      });
+    }
+    try {
+      if (options.isCancelled?.()) throw cancelErr();
+      return await fn();
+    } finally {
+      const next = this.waiters.shift();
+      if (next) next.resolve();
+      else this.available += 1;
+    }
+  }
 }
 
 function retryDelayMs(
@@ -386,7 +458,9 @@ export function cleanError(error: unknown): string {
     }
     const suffix = parts.length > 0 ? ` [${parts.join(' ')}]` : '';
     if (msg) {
-      return `${msg}${msg.includes(String(meta.code ?? '\0')) ? '' : suffix}`.slice(0, 1500);
+      const codeAlreadyInMsg =
+        typeof meta.code === 'string' && meta.code.length >= 3 && msg.includes(meta.code);
+      return `${msg}${codeAlreadyInMsg ? '' : suffix}`.slice(0, 1500);
     }
     return `${error.name || 'Error'}${suffix}`.slice(0, 1500);
   }

@@ -28,6 +28,7 @@ import {
 } from './network.js';
 import { extractCreatedBlobObjectId } from './renew.js';
 import {
+  Semaphore,
   cleanError,
   isDefaultRetryableError,
   withBackoffRetry,
@@ -50,18 +51,18 @@ const RelayCertificate = bcs.struct('Certificate', {
 });
 
 /**
- * Production ciphertext size mix measured on Neon `production / memwal`
- * (`vector_entries` with non-null future `end_epoch`, 252,585 rows, 2026-12-08).
+ * Synthetic multi-bucket ciphertext size distribution approximating typical
+ * encrypted memory payloads (mostly 256B–4KiB with a heavy tail up to ~768KiB).
  */
 export const PRODUCTION_SIZE_BUCKETS = [
-  { label: '1B-512B', weight: 95_366, minBytes: 292, maxBytes: 512, targetAvgBytes: 397 },
-  { label: '513B-1KiB', weight: 72_804, minBytes: 513, maxBytes: 1_024, targetAvgBytes: 713 },
-  { label: '1KiB-2KiB', weight: 20_115, minBytes: 1_025, maxBytes: 2_048, targetAvgBytes: 1_393 },
-  { label: '2KiB-4KiB', weight: 55_652, minBytes: 2_049, maxBytes: 4_096, targetAvgBytes: 2_649 },
-  { label: '4KiB-16KiB', weight: 6_103, minBytes: 4_097, maxBytes: 16_384, targetAvgBytes: 7_228 },
-  { label: '16KiB-64KiB', weight: 2_268, minBytes: 16_385, maxBytes: 65_536, targetAvgBytes: 34_687 },
-  { label: '64KiB-256KiB', weight: 247, minBytes: 65_537, maxBytes: 262_144, targetAvgBytes: 112_620 },
-  { label: '256KiB-1MiB', weight: 30, minBytes: 262_145, maxBytes: 855_325, targetAvgBytes: 493_443 },
+  { label: '256B-512B', weight: 3_800, minBytes: 256, maxBytes: 512, targetAvgBytes: 384 },
+  { label: '513B-1KiB', weight: 2_900, minBytes: 513, maxBytes: 1_024, targetAvgBytes: 720 },
+  { label: '1KiB-2KiB', weight: 800, minBytes: 1_025, maxBytes: 2_048, targetAvgBytes: 1_400 },
+  { label: '2KiB-4KiB', weight: 2_150, minBytes: 2_049, maxBytes: 4_096, targetAvgBytes: 2_650 },
+  { label: '4KiB-16KiB', weight: 240, minBytes: 4_097, maxBytes: 16_384, targetAvgBytes: 7_200 },
+  { label: '16KiB-64KiB', weight: 95, minBytes: 16_385, maxBytes: 65_536, targetAvgBytes: 34_000 },
+  { label: '64KiB-256KiB', weight: 12, minBytes: 65_537, maxBytes: 262_144, targetAvgBytes: 115_000 },
+  { label: '256KiB-768KiB', weight: 3, minBytes: 262_145, maxBytes: 786_432, targetAvgBytes: 480_000 },
 ] as const;
 
 const TOTAL_BUCKET_WEIGHT = PRODUCTION_SIZE_BUCKETS.reduce((acc, b) => acc + b.weight, 0);
@@ -125,8 +126,8 @@ export function assignSkewedOwnerIndex(seq: number, totalCount: number, ownerCou
   if (ownerCount <= 1) return 0;
   const whaleQuota = Math.max(1, Math.floor(totalCount * 0.2));
   if (seq < whaleQuota) return 0;
-  if (ownerCount >= 6) {
-    const mediumOwners = Math.min(5, ownerCount - 1);
+  if (ownerCount >= 7) {
+    const mediumOwners = Math.min(5, ownerCount - 2);
     const mediumQuota = whaleQuota + Math.floor(totalCount * 0.2);
     if (seq < mediumQuota) {
       return 1 + ((seq - whaleQuota) % mediumOwners);
@@ -232,25 +233,6 @@ export function generateDeterministicCiphertext(seedTag: string, seq: number, si
   return out;
 }
 
-class Semaphore {
-  private available: number;
-  private readonly waiters: Array<() => void> = [];
-  constructor(limit: number) {
-    this.available = limit;
-  }
-  async run<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.available > 0) this.available -= 1;
-    else await new Promise<void>((r) => this.waiters.push(r));
-    try {
-      return await fn();
-    } finally {
-      const next = this.waiters.shift();
-      if (next) next();
-      else this.available += 1;
-    }
-  }
-}
-
 interface SeedCliOptions {
   count: number;
   ownerCount: number;
@@ -266,7 +248,6 @@ interface SeedCliOptions {
   truncateExisting: boolean;
   suiGrpcUrl?: string;
   relayUrl?: string;
-  walrusAggregatorUrl?: string;
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number, label: string, max: number): number {
@@ -301,7 +282,6 @@ function parseSeedArgs(argv: string[]): SeedCliOptions {
       'truncate-existing': { type: 'boolean', default: false },
       'sui-grpc-url': { type: 'string' },
       'relay-url': { type: 'string' },
-      'walrus-aggregator-url': { type: 'string' },
       help: { type: 'boolean', short: 'h', default: false },
     },
   });
@@ -309,30 +289,35 @@ function parseSeedArgs(argv: string[]): SeedCliOptions {
   if (values.help) {
     console.log(`Usage: npm run rehearsal:seed -- [options]
 
-Seeds a production-shaped testnet Walrus Blob + vector_entries cohort for scale rehearsal.
-Strictly locked to Sui/Walrus TESTNET; refuses any mainnet chain or database.
+Seeds a synthetic testnet Walrus Blob + vector_entries cohort for scale rehearsal.
+Strictly locked to Sui/Walrus TESTNET; refuses mainnet chains and non-rehearsal databases.
 
 Options:
   --count <1..100000>            Number of memories to seed (default: 10000)
   --owner-count <1..5000>        Distinct synthetic owners with skewed distribution (default: 100)
-  --seed-tag <tag>               Deterministic cohort tag (default: rehearsal)
+  --seed-tag <tag>               Deterministic cohort tag [A-Za-z0-9-] (default: rehearsal)
   --seed-epochs <1..53>          Initial Walrus testnet lease epochs (default: 2)
   --writers-file <path>          Public writers JSON file (required unless --dry-run)
   --workers <1..64>              Concurrent seeding workers (default: 16)
   --chain-concurrency <1..32>    Concurrent Sui transactions (default: 16)
   --metadata-threads <1..16>     WASM metadata encoding threads (default: 8)
   --state-dir <dir>              Local resumable SQLite directory (default: .memwal-renewal-seed)
-  --dry-run                      Print cohort shape & cost estimate without touching chain or DB
-  --allow-rehearsal-db           Required for non-localhost DATABASE_URL (still rejects mainnet DBs)
-  --truncate-existing            Clear existing vector_entries on the isolated rehearsal DB before seeding
+  --dry-run                      Print cohort shape & size percentiles without touching chain or DB
+  --allow-rehearsal-db           Required for non-localhost DATABASE_URL (still rejects non-rehearsal DBs)
+  --truncate-existing            Delete existing rehearsal-<seed-tag>-* rows before seeding
 `);
     process.exit(0);
+  }
+
+  const seedTag = (values['seed-tag'] ?? 'rehearsal').trim() || 'rehearsal';
+  if (!/^[A-Za-z0-9-]{1,40}$/.test(seedTag)) {
+    throw new Error(`--seed-tag must match /^[A-Za-z0-9-]{1,40}$/, got ${JSON.stringify(seedTag)}`);
   }
 
   return {
     count: parsePositiveInt(values.count, 10_000, '--count', 100_000),
     ownerCount: parsePositiveInt(values['owner-count'], 100, '--owner-count', 5_000),
-    seedTag: (values['seed-tag'] ?? 'rehearsal').trim() || 'rehearsal',
+    seedTag,
     seedEpochs: parsePositiveInt(values['seed-epochs'], 2, '--seed-epochs', MAX_WALRUS_EPOCHS),
     workers: parsePositiveInt(values.workers, 16, '--workers', 64),
     chainConcurrency: parsePositiveInt(values['chain-concurrency'], 16, '--chain-concurrency', 32),
@@ -344,7 +329,6 @@ Options:
     truncateExisting: Boolean(values['truncate-existing']),
     suiGrpcUrl: values['sui-grpc-url']?.trim() || undefined,
     relayUrl: values['relay-url']?.trim() || undefined,
-    walrusAggregatorUrl: values['walrus-aggregator-url']?.trim() || undefined,
   };
 }
 
@@ -380,24 +364,72 @@ function openSeedStore(stateDir: string): DatabaseSync {
   return db;
 }
 
-async function assertNotMainnetDatabase(sql: ReturnType<typeof postgres>): Promise<void> {
+export type SqlQueryable = (strings: TemplateStringsArray, ...values: any[]) => Promise<any[]>;
+
+/**
+ * Fail-closed target-DB guard for the testnet rehearsal seeder:
+ * - Rejects any database whose `watermarks.chain_id` matches mainnet or does not match testnet.
+ * - Rejects any database containing non-`rehearsal-%` rows in `vector_entries` or `memory_tombstones`
+ *   (so server-only databases without an indexer `watermarks` table still fail closed).
+ */
+export async function assertNotMainnetDatabase(sql: SqlQueryable): Promise<void> {
   const [hasWatermarks] = await sql`
     SELECT to_regclass('watermarks') IS NOT NULL AS exists
   `;
-  if (!hasWatermarks?.exists) return;
-  const rows = await sql`
-    SELECT DISTINCT encode(chain_id, 'hex') AS hex_chain_id
-    FROM watermarks
-    WHERE chain_id IS NOT NULL
+  if (hasWatermarks?.exists) {
+    const rows = await sql`
+      SELECT DISTINCT encode(chain_id, 'hex') AS hex_chain_id
+      FROM watermarks
+      WHERE chain_id IS NOT NULL
+    `;
+    for (const row of rows) {
+      const hex = String(row.hex_chain_id ?? '').toLowerCase();
+      if (hex.startsWith(NETWORK_DEFAULTS.mainnet.shortChainId)) {
+        throw new Error(
+          `REFUSING to seed against a MAINNET database (watermarks.chain_id starts with ${NETWORK_DEFAULTS.mainnet.shortChainId})`,
+        );
+      }
+      if (!hex.startsWith(NETWORK_DEFAULTS.testnet.shortChainId)) {
+        throw new Error(
+          `REFUSING to seed against a non-testnet database (watermarks.chain_id ${JSON.stringify(hex)} does not match testnet ${NETWORK_DEFAULTS.testnet.shortChainId})`,
+        );
+      }
+    }
+  }
+
+  const [nonRehearsalVectors] = await sql`
+    SELECT COUNT(*)::int AS cnt FROM vector_entries WHERE id NOT LIKE 'rehearsal-%'
   `;
-  for (const row of rows) {
-    const hex = String(row.hex_chain_id ?? '').toLowerCase();
-    if (hex.startsWith(NETWORK_DEFAULTS.mainnet.shortChainId)) {
+  if (Number(nonRehearsalVectors?.cnt ?? 0) > 0) {
+    throw new Error(
+      `REFUSING to seed against a database with ${nonRehearsalVectors.cnt} non-rehearsal vector_entries row(s); use a dedicated empty or rehearsal-only testnet database`,
+    );
+  }
+
+  const [hasTombstones] = await sql`
+    SELECT to_regclass('memory_tombstones') IS NOT NULL AS exists
+  `;
+  if (hasTombstones?.exists) {
+    const [nonRehearsalTombstones] = await sql`
+      SELECT COUNT(*)::int AS cnt FROM memory_tombstones WHERE memory_id NOT LIKE 'rehearsal-%'
+    `;
+    if (Number(nonRehearsalTombstones?.cnt ?? 0) > 0) {
       throw new Error(
-        `REFUSING to seed against a MAINNET database (watermarks.chain_id starts with ${NETWORK_DEFAULTS.mainnet.shortChainId})`,
+        `REFUSING to seed against a database with ${nonRehearsalTombstones.cnt} non-rehearsal memory_tombstones row(s); use a dedicated rehearsal-only testnet database`,
       );
     }
   }
+}
+
+function shouldInvalidateSeedWalrusOnError(error: unknown): boolean {
+  const causeMsg =
+    error && typeof error === 'object' && 'cause' in error && (error as { cause?: unknown }).cause
+      ? cleanError((error as { cause?: unknown }).cause)
+      : '';
+  const msg = `${cleanError(error)} ${causeMsg}`;
+  return /destroy_zero|balance::split|epoch|committee|storage price|TransactionExpired|has expired/i.test(
+    msg,
+  );
 }
 
 async function main(): Promise<void> {
@@ -425,13 +457,17 @@ async function main(): Promise<void> {
   if (!databaseUrl) throw new Error('DATABASE_URL environment variable is required');
   if (!opts.writersFile) throw new Error('--writers-file <path> is required');
 
-  assertDatabaseHostAllowed(databaseUrl, opts.allowRehearsalDb, false);
+  try {
+    assertDatabaseHostAllowed(databaseUrl, opts.allowRehearsalDb, false);
+  } catch (error) {
+    const msg = cleanError(error).replace('--allow-production', '--allow-rehearsal-db');
+    throw new Error(msg, { cause: error });
+  }
   const writers: WriterSpec[] = await loadWritersFromFile(opts.writersFile, { requireMultiple: true });
 
   const networkConfig = resolveNetworkConfig('testnet', {
-    suiGrpcUrl: opts.suiGrpcUrl,
-    relayUrl: opts.relayUrl,
-    walrusAggregatorUrl: opts.walrusAggregatorUrl,
+    suiGrpcUrl: opts.suiGrpcUrl ?? (process.env.SUI_GRPC_URL?.trim() || undefined),
+    relayUrl: opts.relayUrl ?? (process.env.WALRUS_RELAY_URL?.trim() || undefined),
   });
   globalThis.fetch = createGuardedFetch(globalThis.fetch, 'testnet');
 
@@ -466,6 +502,16 @@ async function main(): Promise<void> {
 
   try {
     await assertNotMainnetDatabase(sql);
+    const [updatedXidProbe] = (await sql`
+      SELECT EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'vector_entries'::regclass
+          AND attname = 'updated_xid'
+          AND NOT attisdropped
+      ) AS exists
+    `) as Array<{ exists?: boolean }>;
+    const hasUpdatedXidColumn = Boolean(updatedXidProbe?.exists);
+
     if (opts.truncateExisting) {
       const doneBefore = (
         seedStore
@@ -477,9 +523,15 @@ async function main(): Promise<void> {
           `Refusing --truncate-existing when local seed.sqlite already has ${doneBefore} completed items for tag ${opts.seedTag}`,
         );
       }
-      await sql`DELETE FROM memory_tombstones`;
-      await sql`DELETE FROM vector_entries`;
-      logEvent('seed_truncated_existing', { seedTag: opts.seedTag });
+      const tagPrefix = `rehearsal-${opts.seedTag}-%`;
+      const [hasTombstones] = await sql`
+        SELECT to_regclass('memory_tombstones') IS NOT NULL AS exists
+      `;
+      if (hasTombstones?.exists) {
+        await sql`DELETE FROM memory_tombstones WHERE memory_id LIKE ${tagPrefix}`;
+      }
+      await sql`DELETE FROM vector_entries WHERE id LIKE ${tagPrefix}`;
+      logEvent('seed_truncated_existing', { seedTag: opts.seedTag, prefix: tagPrefix });
     }
 
     const existingRows = seedStore
@@ -543,18 +595,27 @@ async function main(): Promise<void> {
         let digest!: string;
         let data!: ReturnType<Transaction['getData']>;
         for (let attempt = 0; attempt < 2; attempt++) {
+          if (abortController.signal.aborted) throw new Error('Seed aborted');
           try {
-            const tx = buildTx();
-            tx.setSenderIfNotSet(sender);
-            enforceAddressBalanceCoinIntents(tx);
-            tx.setGasPayment([]);
-            const suiEpoch = await chain.getCurrentSuiEpoch();
-            tx.setExpiration(
-              addressBalanceExpiration(suiEpoch, Buffer.from(`${opts.seedTag}:${tag}`), networkConfig.chainId, `${attempt}`),
-            );
             bytes = await withBackoffRetry(
               `seed.tx.build(${tag})`,
-              () => tx.build({ client: chain.sui }),
+              async () => {
+                if (abortController.signal.aborted) throw new Error('Seed aborted');
+                const tx = buildTx();
+                tx.setSenderIfNotSet(sender);
+                enforceAddressBalanceCoinIntents(tx);
+                tx.setGasPayment([]);
+                const suiEpoch = await chain.getCurrentSuiEpoch();
+                tx.setExpiration(
+                  addressBalanceExpiration(
+                    suiEpoch,
+                    Buffer.from(`${opts.seedTag}:${tag}`),
+                    networkConfig.chainId,
+                    `${attempt}`,
+                  ),
+                );
+                return tx.build({ client: chain.sui });
+              },
               {
                 maxAttempts: 6,
                 baseDelayMs: 500,
@@ -567,7 +628,8 @@ async function main(): Promise<void> {
             data = built.getData();
             break;
           } catch (error) {
-            if (attempt === 0) {
+            if (abortController.signal.aborted) throw error;
+            if (attempt === 0 && shouldInvalidateSeedWalrusOnError(error)) {
               chain.invalidateWalrusClient();
               continue;
             }
@@ -576,9 +638,11 @@ async function main(): Promise<void> {
         }
 
         const release = await ledger.reserveForTransaction(data);
+        let submittedToChain = false;
         try {
           const signed = await signer.signTransaction(bytes);
-          const execRes = await chain.executeTransaction(bytes, signed.signature);
+          submittedToChain = true;
+          const execRes = await chain.executeTransaction(bytes, signed.signature, sender);
           if (execRes?.FailedTransaction) {
             throw new Error(`On-chain tx failed (${digest}): ${JSON.stringify(execRes.FailedTransaction.status)}`);
           }
@@ -590,6 +654,9 @@ async function main(): Promise<void> {
           assert.ok(finalTx, `Missing finalized transaction for ${digest}`);
           return { digest, transaction: finalTx };
         } finally {
+          if (submittedToChain) {
+            chain.invalidateBalanceCache(sender);
+          }
           release();
         }
       });
@@ -600,7 +667,7 @@ async function main(): Promise<void> {
       const bytes = generateDeterministicCiphertext(opts.seedTag, item.seq, item.sizeBytes);
       const sha256 = createHash('sha256').update(bytes).digest('hex');
       const sysState = await chain.getSystemState();
-      const computed = await metadataPool.compute({
+      const computed = await metadataPool.computeUnverified({
         bytes,
         numShards: sysState.numShards,
       });
@@ -682,30 +749,63 @@ async function main(): Promise<void> {
       const endEpoch = extractBlobEndEpoch(obj);
       const expiresAt = computeExpiryDate(endEpoch, schedule);
 
-      await sql`
-        INSERT INTO vector_entries (
-          id, owner, blob_id, embedding, namespace, blob_size_bytes,
-          importance, end_epoch, expires_at, expiry_synced_at
-        ) VALUES (
-          ${item.vectorEntryId},
-          ${item.owner},
-          ${computed.blobId},
-          ${UNIT_EMBEDDING_LITERAL}::vector,
-          ${item.namespace},
-          ${bytes.length},
-          0.5,
-          ${endEpoch},
-          ${expiresAt},
-          NOW()
-        )
-        ON CONFLICT (id) DO UPDATE SET
-          blob_id = EXCLUDED.blob_id,
-          blob_size_bytes = EXCLUDED.blob_size_bytes,
-          end_epoch = EXCLUDED.end_epoch,
-          expires_at = EXCLUDED.expires_at,
-          expiry_synced_at = NOW(),
-          updated_at = NOW()
-      `;
+      if (hasUpdatedXidColumn) {
+        await sql`
+          INSERT INTO vector_entries (
+            id, owner, blob_id, embedding, namespace, blob_size_bytes,
+            importance, end_epoch, expires_at, expiry_synced_at, updated_xid
+          ) VALUES (
+            ${item.vectorEntryId},
+            ${item.owner},
+            ${computed.blobId},
+            ${UNIT_EMBEDDING_LITERAL}::vector,
+            ${item.namespace},
+            ${bytes.length},
+            0.5,
+            ${endEpoch},
+            ${expiresAt},
+            NOW(),
+            pg_current_xact_id()
+          )
+          ON CONFLICT (id) DO UPDATE SET
+            owner = EXCLUDED.owner,
+            namespace = EXCLUDED.namespace,
+            blob_id = EXCLUDED.blob_id,
+            blob_size_bytes = EXCLUDED.blob_size_bytes,
+            end_epoch = EXCLUDED.end_epoch,
+            expires_at = EXCLUDED.expires_at,
+            expiry_synced_at = NOW(),
+            updated_at = NOW(),
+            updated_xid = pg_current_xact_id()
+        `;
+      } else {
+        await sql`
+          INSERT INTO vector_entries (
+            id, owner, blob_id, embedding, namespace, blob_size_bytes,
+            importance, end_epoch, expires_at, expiry_synced_at
+          ) VALUES (
+            ${item.vectorEntryId},
+            ${item.owner},
+            ${computed.blobId},
+            ${UNIT_EMBEDDING_LITERAL}::vector,
+            ${item.namespace},
+            ${bytes.length},
+            0.5,
+            ${endEpoch},
+            ${expiresAt},
+            NOW()
+          )
+          ON CONFLICT (id) DO UPDATE SET
+            owner = EXCLUDED.owner,
+            namespace = EXCLUDED.namespace,
+            blob_id = EXCLUDED.blob_id,
+            blob_size_bytes = EXCLUDED.blob_size_bytes,
+            end_epoch = EXCLUDED.end_epoch,
+            expires_at = EXCLUDED.expires_at,
+            expiry_synced_at = NOW(),
+            updated_at = NOW()
+        `;
+      }
 
       upsertItem.run(
         opts.seedTag,
@@ -737,12 +837,7 @@ async function main(): Promise<void> {
           if (idx >= pending.length) break;
           const item = pending[idx];
           try {
-            await withBackoffRetry(`seedOne(${item.seq})`, () => seedOne(item), {
-              maxAttempts: 3,
-              baseDelayMs: 1_000,
-              signal: abortController.signal,
-              shouldRetry: (err) => isDefaultRetryableError(err),
-            });
+            await seedOne(item);
             newlySeeded += 1;
             if (newlySeeded % 100 === 0 || newlySeeded === pending.length) {
               const elapsedMs = Math.max(1, Date.now() - startMs);

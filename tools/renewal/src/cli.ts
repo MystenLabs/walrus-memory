@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
+import { normalizeSuiAddress } from '@mysten/sui/utils';
 import { LiveChainClient } from './chain.js';
 import {
   buildLivePlan,
@@ -71,6 +71,7 @@ export interface CliOptions {
   ownersFile?: string;
   optOutFile?: string;
   suiGrpcUrl?: string;
+  suiGraphqlUrl?: string;
   walrusPackageId?: string;
   walCoinType?: string;
   relayUrl?: string;
@@ -116,7 +117,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
       'chain-concurrency': { type: 'string' },
       'metadata-threads': { type: 'string' },
       'verify-concurrency': { type: 'string' },
-      'lease-source': { type: 'string', default: 'grpc' },
+      'lease-source': { type: 'string', default: 'sidecar' },
       'max-per-minute': { type: 'string' },
       'run-id': { type: 'string' },
       'new-run': { type: 'boolean', default: false },
@@ -133,6 +134,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
       'owners-file': { type: 'string' },
       'opt-out-file': { type: 'string' },
       'sui-grpc-url': { type: 'string' },
+      'sui-graphql-url': { type: 'string' },
       'walrus-package-id': { type: 'string' },
       'wal-coin-type': { type: 'string' },
       'relay-url': { type: 'string' },
@@ -226,6 +228,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
     ownersFile,
     optOutFile: values['opt-out-file']?.trim() || undefined,
     suiGrpcUrl: values['sui-grpc-url']?.trim() || undefined,
+    suiGraphqlUrl: values['sui-graphql-url']?.trim() || undefined,
     walrusPackageId: values['walrus-package-id']?.trim() || undefined,
     walCoinType: values['wal-coin-type']?.trim() || undefined,
     relayUrl: values['relay-url']?.trim() || undefined,
@@ -247,6 +250,13 @@ Required env:
   SIDECAR_URL         MemWal sidecar base URL (plan/run only)
   SIDECAR_AUTH_TOKEN  Optional bearer token for sidecar /walrus/query-blobs (plan/run)
 
+Optional env overrides:
+  MEMWAL_RENEWAL_STATE_DIR  Local SQLite & scratch directory (default: .memwal-renewal)
+  SUI_GRPC_URL              Override Sui gRPC fullnode URL (same as --sui-grpc-url)
+  SUI_GRAPHQL_URL           Override Sui archival GraphQL URL (same as --sui-graphql-url)
+  WALRUS_AGGREGATOR_URL     Override Walrus aggregator URL (same as --walrus-aggregator-url)
+  WALRUS_RELAY_URL          Override Walrus upload relay URL (same as --relay-url)
+
 Key options:
   --network <testnet|mainnet>     Target network (default: testnet)
   --count <N>                     Max unique blobs to renew in this run (default: 100)
@@ -258,7 +268,7 @@ Key options:
   --owner <0x...>                 Repeatable Sui owner address filter (only renew listed owners)
   --owners-file <path>            JSON array or newline-delimited list of target Sui owner addresses
   --opt-out-file <path>           JSON array or newline-delimited list of opted-out Sui owner addresses
-  --lease-source <grpc|sidecar>   Source lease lookup backend (default: grpc; sidecar /ready still verified)
+  --lease-source <sidecar|grpc>   Source lease lookup backend (default: sidecar; grpc verifies creation provenance)
   --workers <1..64>               Concurrent memory & prepare workers (default: 8)
   --chain-concurrency <1..32>     Concurrent Sui transactions (default: 4)
   --metadata-threads <1..16>      WASM metadata worker threads (default: 4)
@@ -372,16 +382,21 @@ async function main(): Promise<void> {
   if (opts.command === 'run' && !opts.execute) {
     throw new Error('Mutating `run` requires --execute (use `plan` for read-only estimation)');
   }
+  if (opts.network === 'mainnet' && opts.leaseSource === 'grpc' && opts.skipProvenanceCheck) {
+    throw new Error('--lease-source grpc cannot be combined with --skip-provenance-check on mainnet');
+  }
 
   const databaseUrl = process.env.DATABASE_URL?.trim();
   if (!databaseUrl) throw new Error('DATABASE_URL environment variable is required');
 
   const networkConfig = resolveNetworkConfig(opts.network, {
-    suiGrpcUrl: opts.suiGrpcUrl,
+    suiGrpcUrl: opts.suiGrpcUrl ?? (process.env.SUI_GRPC_URL?.trim() || undefined),
+    suiGraphqlUrl: opts.suiGraphqlUrl ?? (process.env.SUI_GRAPHQL_URL?.trim() || undefined),
     walrusPackageId: opts.walrusPackageId,
     walCoinType: opts.walCoinType,
-    relayUrl: opts.relayUrl,
-    walrusAggregatorUrl: opts.walrusAggregatorUrl,
+    relayUrl: opts.relayUrl ?? (process.env.WALRUS_RELAY_URL?.trim() || undefined),
+    walrusAggregatorUrl:
+      opts.walrusAggregatorUrl ?? (process.env.WALRUS_AGGREGATOR_URL?.trim() || undefined),
   });
 
   let sidecar: { baseUrl: string; origin: string } | undefined;
@@ -421,10 +436,16 @@ async function main(): Promise<void> {
           loadTargetOwners(opts.owners, opts.ownersFile),
           loadOptOutOwners(opts.optOutFile),
         ]);
+        let trustedUploaders: Set<string> | undefined;
         if (!opts.skipProvenanceCheck) {
-          await chain.checkSidecarReadiness(
+          const ready = await chain.checkSidecarReadiness(
             sidecar!.baseUrl,
             writers.map((w) => w.fundingAddress),
+          );
+          trustedUploaders = new Set(
+            [...ready.serverKeyAddresses, ...(ready.trustedBlobUploaderAddresses ?? [])].map((addr) =>
+              normalizeSuiAddress(addr),
+            ),
           );
         }
         const plan = await buildLivePlan({
@@ -434,6 +455,7 @@ async function main(): Promise<void> {
           sidecarBaseUrl: sidecar!.baseUrl,
           sidecarAuthToken,
           leaseSource: opts.leaseSource,
+          trustedUploaders,
           limit: opts.count,
           renewalEpochs: opts.renewalEpochs,
           maxEndEpoch: opts.maxEndEpoch,
@@ -483,10 +505,16 @@ async function main(): Promise<void> {
         `Sui CLI active-env is ${JSON.stringify(activeEnv)}, expected ${JSON.stringify(networkConfig.network)}`,
       );
     }
+    let trustedUploaders: Set<string> | undefined;
     if (!opts.skipProvenanceCheck) {
-      await chain.checkSidecarReadiness(
+      const ready = await chain.checkSidecarReadiness(
         sidecar!.baseUrl,
         writers.map((w) => w.fundingAddress),
+      );
+      trustedUploaders = new Set(
+        [...ready.serverKeyAddresses, ...(ready.trustedBlobUploaderAddresses ?? [])].map((addr) =>
+          normalizeSuiAddress(addr),
+        ),
       );
     }
 
@@ -606,6 +634,9 @@ async function main(): Promise<void> {
         detail: { ...reconcileSummary },
       });
 
+      const stoppedEarly = () =>
+        Boolean(advisoryLockLossReason || advisoryLock?.isLost || abortController.signal.aborted);
+
       const prepareStartedAt = new Date().toISOString();
       const prepareStartMs = Date.now();
       let prepareItems = 0;
@@ -619,6 +650,7 @@ async function main(): Promise<void> {
           sidecarBaseUrl: sidecar!.baseUrl,
           sidecarAuthToken,
           leaseSource: opts.leaseSource,
+          trustedUploaders,
           limit: opts.count,
           renewalEpochs: opts.renewalEpochs,
           maxEndEpoch: opts.maxEndEpoch,
@@ -641,6 +673,17 @@ async function main(): Promise<void> {
           itemsProcessed: prepareItems,
           detail: { resumed, leaseSource: opts.leaseSource },
         });
+      }
+
+      if (stoppedEarly()) {
+        const reason =
+          advisoryLockLossReason ??
+          (advisoryLock?.isLost ? 'Postgres session advisory lock lost' : null) ??
+          'Interrupted by signal during prepare; re-run to resume cleanly';
+        store.markRunStatus(activeRunId, 'failed', reason);
+        logEvent('run_stopped', { runId: activeRunId, reason });
+        process.exitCode = 1;
+        return;
       }
 
       const migrateStartedAt = new Date().toISOString();
@@ -667,8 +710,6 @@ async function main(): Promise<void> {
           },
         });
       }
-      const stoppedEarly = () =>
-        Boolean(advisoryLockLossReason || advisoryLock?.isLost || abortController.signal.aborted);
 
       if (stoppedEarly()) {
         const reason =
@@ -691,9 +732,7 @@ async function main(): Promise<void> {
           logEvent('run_stopped', { runId: activeRunId, reason });
           process.exitCode = 1;
         } else {
-          const verifyStartedAt = new Date().toISOString();
-          const verifyStartMs = Date.now();
-          let report = await verifyRun({
+          const report = await verifyRun({
             db,
             chain,
             store,
@@ -702,46 +741,8 @@ async function main(): Promise<void> {
             chainAuditConcurrency: opts.verifyConcurrency,
             balancesBefore,
             balancesAfter,
+            recordTiming: true,
             signal: abortController.signal,
-          });
-          const verifyDurationMs = Date.now() - verifyStartMs;
-          store.recordPhaseTiming({
-            runId: activeRunId,
-            phase: 'verify',
-            startedAt: verifyStartedAt,
-            endedAt: new Date().toISOString(),
-            durationMs: verifyDurationMs,
-            itemsProcessed: report.counts.migrated,
-            detail: { chainAuditConcurrency: opts.verifyConcurrency, passed: report.passed },
-          });
-          // Re-materialize performance summary in report.json to include the verify segment itself.
-          const updatedTimings = store.listPhaseTimings(activeRunId);
-          const totalActive = updatedTimings.reduce((acc, s) => acc + s.durationMs, 0);
-          report = {
-            ...report,
-            performance: {
-              ...report.performance,
-              phaseDurationsMs: {
-                ...report.performance.phaseDurationsMs,
-                verify: report.performance.phaseDurationsMs.verify + verifyDurationMs,
-                totalActive,
-              },
-              segments: updatedTimings.map((t) => ({
-                phase: t.phase,
-                startedAt: t.startedAt,
-                endedAt: t.endedAt,
-                durationMs: t.durationMs,
-                itemsProcessed: t.itemsProcessed,
-                detail: t.detail,
-              })),
-              endToEndMemoriesPerMinute:
-                report.counts.migrated > 0 && totalActive > 0
-                  ? Math.round((report.counts.migrated / (totalActive / 60_000)) * 10) / 10
-                  : null,
-            },
-          };
-          await writeFile(path.join(runDir, 'report.json'), jsonStable(report) + '\n', {
-            mode: 0o600,
           });
 
           if (batchSummary.stoppedBySystemicError || !report.passed) {

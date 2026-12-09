@@ -21,6 +21,7 @@ import type { MetadataWorkerPool } from './metadata.js';
 import { MAX_WALRUS_EPOCHS, SUI_COIN_TYPE } from './network.js';
 import {
   PerMemorySkipError,
+  Semaphore,
   SystemicRunError,
   TransientExhaustedError,
   cleanError,
@@ -175,8 +176,14 @@ function shouldInvalidateWalrusOnError(error: unknown): boolean {
     error && typeof error === 'object' && 'executionError' in error
       ? JSON.stringify((error as { executionError?: unknown }).executionError ?? '')
       : '';
-  const msg = `${cleanError(error)} ${execErr}`;
-  return /destroy_zero|balance::split|epoch|committee|storage price/i.test(msg);
+  const causeMsg =
+    error && typeof error === 'object' && 'cause' in error && (error as { cause?: unknown }).cause
+      ? cleanError((error as { cause?: unknown }).cause)
+      : '';
+  const msg = `${cleanError(error)} ${causeMsg} ${execErr}`;
+  return /destroy_zero|balance::split|epoch|committee|storage price|TransactionExpired|has expired/i.test(
+    msg,
+  );
 }
 
 async function isPreparedExpired(data: any, chain: ChainClient): Promise<boolean> {
@@ -230,40 +237,6 @@ class RunAbortedError extends SystemicRunError {
   constructor(message = 'Renewal run stopped or aborted') {
     super(message);
     this.name = 'RunAbortedError';
-  }
-}
-
-class Semaphore {
-  private available: number;
-  private readonly waiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
-
-  constructor(limit: number) {
-    this.available = limit;
-  }
-
-  cancelWaiters(error: Error): void {
-    for (const waiter of this.waiters.splice(0)) {
-      waiter.reject(error);
-    }
-  }
-
-  async run<T>(fn: () => Promise<T>, isCancelled?: () => boolean): Promise<T> {
-    if (isCancelled?.()) throw new RunAbortedError();
-    if (this.available > 0) {
-      this.available -= 1;
-    } else {
-      await new Promise<void>((resolve, reject) => {
-        this.waiters.push({ resolve, reject });
-      });
-    }
-    try {
-      if (isCancelled?.()) throw new RunAbortedError();
-      return await fn();
-    } finally {
-      const next = this.waiters.shift();
-      if (next) next.resolve();
-      else this.available += 1;
-    }
   }
 }
 
@@ -411,7 +384,7 @@ export async function reconcilePending(deps: RenewEngineDeps): Promise<Reconcile
         phase: entry.phase,
         digest,
       });
-      const execResult = await deps.chain.executeTransaction(bytes, signed.signature);
+      const execResult = await deps.chain.executeTransaction(bytes, signed.signature, sender);
       const parsedExec = transactionOf(execResult);
       if (parsedExec.kind === 'failed') {
         recordFailedOnChain(deps, {
@@ -446,6 +419,7 @@ export async function reconcilePending(deps: RenewEngineDeps): Promise<Reconcile
       recordFinalizedFromChain(deps, entry, digest, parsedFinal.tx);
       summary.replayed += 1;
     } finally {
+      deps.chain.invalidateBalanceCache?.(sender);
       release();
     }
   }
@@ -601,37 +575,48 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
       }
       const sender = normalizeSuiAddress(signer.toSuiAddress());
 
-      // Build + simulate inside try/catch so stale WalrusClient price/epoch SimulationErrors
-      // invalidate the cached client and rebuild/retry once before any payment is submitted.
+      // Build + simulate inside try/catch so stale WalrusClient price/epoch/TransactionExpired
+      // errors invalidate the cached client and rebuild once before any payment is submitted.
+      // Construct a fresh Transaction (and refresh suiEpoch/expiration) inside every backoff retry
+      // attempt so rejected async Walrus thunks cached in Transaction.#pendingPromises are never reused.
       let bytes!: Uint8Array;
       let digest!: string;
       let data!: ReturnType<Transaction['getData']>;
       for (let buildAttempt = 0; buildAttempt < 2; buildAttempt++) {
         assertActive();
         try {
-          const tx = buildTx();
-          tx.setSenderIfNotSet(sender);
-          enforceAddressBalanceCoinIntents(tx);
-          tx.setGasPayment([]);
-
-          // Bind deterministic one-epoch ValidDuring expiration required by Sui for
-          // address-balance gas (`gasPayment = []`) and `FundsWithdrawal` inputs.
-          // Deriving the deterministic nonce from (runId, owner, blobId, phase, rebuildTag)
-          // avoids a redundant `onlyTransactionKind` build pass (saving 5 Sui RPCs per tx).
-          const priorAttempts = deps.store.getJournalEntries(deps.runId, row.owner, row.blobId, phase, 'prepared');
-          const rebuildTag =
-            priorAttempts.length > 0 || buildAttempt > 0
-              ? `${phase}:retry:${priorAttempts.length}:${buildAttempt}:${priorAttempts.at(-1)?.digest ?? ''}`
-              : '';
-          const suiEpoch = await deps.chain.getCurrentSuiEpoch();
-          const expirationSeed = Buffer.from(`${deps.runId}:${row.owner}:${row.blobId}:${phase}`);
-          tx.setExpiration(
-            addressBalanceExpiration(suiEpoch, expirationSeed, deps.chain.network.chainId, rebuildTag),
-          );
-
           bytes = await withBackoffRetry(
             `sui.tx.build(${phase})`,
-            () => tx.build({ client: deps.chain.sui }),
+            async () => {
+              assertActive();
+              const tx = buildTx();
+              tx.setSenderIfNotSet(sender);
+              enforceAddressBalanceCoinIntents(tx);
+              tx.setGasPayment([]);
+
+              // Bind deterministic one-epoch ValidDuring expiration required by Sui for
+              // address-balance gas (`gasPayment = []`) and `FundsWithdrawal` inputs.
+              // Deriving the deterministic nonce from (runId, owner, blobId, phase, rebuildTag)
+              // avoids a redundant `onlyTransactionKind` build pass (saving 5 Sui RPCs per tx).
+              const priorAttempts = deps.store.getJournalEntries(
+                deps.runId,
+                row.owner,
+                row.blobId,
+                phase,
+                'prepared',
+              );
+              const rebuildTag =
+                priorAttempts.length > 0 || buildAttempt > 0
+                  ? `${phase}:retry:${priorAttempts.length}:${buildAttempt}:${priorAttempts.at(-1)?.digest ?? ''}`
+                  : '';
+              const suiEpoch = await deps.chain.getCurrentSuiEpoch();
+              const expirationSeed = Buffer.from(`${deps.runId}:${row.owner}:${row.blobId}:${phase}`);
+              tx.setExpiration(
+                addressBalanceExpiration(suiEpoch, expirationSeed, deps.chain.network.chainId, rebuildTag),
+              );
+
+              return tx.build({ client: deps.chain.sui });
+            },
             {
               maxAttempts: 6,
               baseDelayMs: 500,
@@ -691,7 +676,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
         const signed = await signer.signTransaction(bytes);
         assertActive();
         submittedToChain = true;
-        const execResult = await deps.chain.executeTransaction(bytes, signed.signature);
+        const execResult = await deps.chain.executeTransaction(bytes, signed.signature, sender);
         const parsedExec = transactionOf(execResult);
         if (parsedExec.kind === 'failed') {
           if (shouldInvalidateWalrusOnError(JSON.stringify(parsedExec.status))) {
@@ -765,9 +750,12 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
         }
         throw error;
       } finally {
+        if (submittedToChain) {
+          deps.chain.invalidateBalanceCache?.(sender);
+        }
         release();
       }
-    }, shouldStop);
+    }, { isCancelled: shouldStop, makeCancelError: () => new RunAbortedError() });
   };
 
   const migrateOne = async (row: MemoryRecord): Promise<void> => {

@@ -484,6 +484,7 @@ describe('live plan and resume-safe cohort preparation', () => {
             maxEndEpoch: 60,
             optOutOwners: new Set(),
             writers,
+            prepareConcurrency: 1,
             retryOptions: {
               maxAttempts: 2,
               baseDelayMs: 1,

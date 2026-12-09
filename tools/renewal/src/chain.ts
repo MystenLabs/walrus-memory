@@ -12,6 +12,7 @@ import { WalrusClient, blobIdFromInt } from '@mysten/walrus';
 import type { NetworkConfig } from './network.js';
 import { SUI_COIN_TYPE } from './network.js';
 import {
+  Semaphore,
   SystemicRunError,
   cleanError,
   isConfirmedNotFoundError,
@@ -147,10 +148,15 @@ export interface ChainClient extends BalanceReader {
     digest: string,
     options?: { signal?: AbortSignal; confirmNotFoundAttempts?: number; confirmNotFoundDelayMs?: number },
   ): Promise<any | null>;
-  executeTransaction(bytes: Uint8Array, signature: string): Promise<any>;
+  executeTransaction(bytes: Uint8Array, signature: string, sender?: string): Promise<any>;
   waitForTransaction(digest: string): Promise<any>;
   checkSidecarReadiness(sidecarBaseUrl: string, writerAddresses: string[]): Promise<SidecarReadiness>;
-  listOwnerLeases?(params: { owner: string; signal?: AbortSignal }): Promise<SidecarLeaseResponse>;
+  listOwnerLeases?(params: {
+    owner: string;
+    trustedUploaders?: ReadonlySet<string>;
+    requestedBlobIds?: ReadonlySet<string>;
+    signal?: AbortSignal;
+  }): Promise<SidecarLeaseResponse>;
   querySidecarLeases(params: {
     sidecarBaseUrl: string;
     sidecarAuthToken?: string;
@@ -320,21 +326,110 @@ export function assertSidecarProvenance(
   }
 }
 
-class RpcReadSemaphore {
-  private available: number;
-  private readonly waiters: Array<() => void> = [];
-  constructor(limit: number) {
-    this.available = Math.max(1, limit);
+const CREATION_TRANSACTION_QUERY = `
+query BlobCreationTransaction($objectId: SuiAddress!) {
+  object(address: $objectId) {
+    previousTransaction {
+      digest
+    }
+    objectVersionsBefore(first: 1) {
+      nodes {
+        previousTransaction {
+          digest
+        }
+      }
+    }
   }
-  async run<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.available > 0) this.available -= 1;
-    else await new Promise<void>((resolve) => this.waiters.push(resolve));
-    try {
-      return await fn();
-    } finally {
-      const next = this.waiters.shift();
-      if (next) next();
-      else this.available += 1;
+}`;
+
+function runAbortableRpc<T>(
+  label: string,
+  timeoutMs: number,
+  outerSignal: AbortSignal | undefined,
+  fn: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  if (outerSignal?.aborted) {
+    return Promise.reject(makeRpcAbortError(label, outerSignal));
+  }
+  const ac = new AbortController();
+  const onOuterAbort = () => ac.abort(outerSignal!.reason);
+  if (outerSignal) {
+    outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    const err = new Error(`${label} timed out after ${timeoutMs}ms`);
+    err.name = 'TimeoutError';
+    ac.abort(err);
+  }, timeoutMs);
+  return withRpcTimeout(label, fn(ac.signal), timeoutMs, outerSignal).finally(() => {
+    clearTimeout(timer);
+    if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
+  });
+}
+
+/**
+ * Generation-guarded TTL + in-flight deduplication cache.
+ * Any `invalidate()` increments the generation and clears in-flight references so
+ * an older in-flight RPC resolving after invalidation can never write stale values back.
+ */
+class TtlDedupCache<V> {
+  private generation = 0;
+  private readonly entries = new Map<string, { value: V; expiresAtMs: number }>();
+  private readonly inFlight = new Map<string, Promise<V>>();
+
+  getOrLoad(
+    key: string,
+    ttlMs: number,
+    loader: () => Promise<V>,
+    signal?: AbortSignal,
+  ): Promise<V> {
+    const useCache = !signal && ttlMs > 0;
+    if (useCache) {
+      const cached = this.entries.get(key);
+      if (cached && Date.now() < cached.expiresAtMs) {
+        return Promise.resolve(cached.value);
+      }
+      const existing = this.inFlight.get(key);
+      if (existing) return existing;
+    }
+
+    const myGen = this.generation;
+    const req = loader()
+      .then((value) => {
+        if (useCache && this.generation === myGen) {
+          this.entries.set(key, { value, expiresAtMs: Date.now() + ttlMs });
+        }
+        return value;
+      })
+      .finally(() => {
+        if (this.inFlight.get(key) === req) {
+          this.inFlight.delete(key);
+        }
+      });
+
+    if (useCache) {
+      this.inFlight.set(key, req);
+    }
+    return req;
+  }
+
+  invalidate(keyOrPrefix?: string, isPrefix = false): void {
+    this.generation += 1;
+    if (!keyOrPrefix) {
+      this.entries.clear();
+      this.inFlight.clear();
+      return;
+    }
+    if (!isPrefix) {
+      this.entries.delete(keyOrPrefix);
+      this.inFlight.delete(keyOrPrefix);
+      return;
+    }
+    for (const k of [...this.entries.keys()]) {
+      if (k.startsWith(keyOrPrefix)) this.entries.delete(k);
+    }
+    for (const k of [...this.inFlight.keys()]) {
+      if (k.startsWith(keyOrPrefix)) this.inFlight.delete(k);
     }
   }
 }
@@ -343,23 +438,15 @@ export class LiveChainClient implements ChainClient {
   readonly sui: SuiGrpcClient;
   private walrusInstance: WalrusClient | null = null;
   private walrusCreatedAtMs = 0;
-  private suiEpochCache: { value: bigint; expiresAtMs: number } | null = null;
-  private suiEpochInFlight: Promise<bigint> | null = null;
-  private suiSystemStateCache: { value: any; expiresAtMs: number } | null = null;
-  private suiSystemStateInFlight: Promise<any> | null = null;
-  private chainIdCache: any | null = null;
-  private chainIdInFlight: Promise<any> | null = null;
-  private refGasPriceCache: { value: any; expiresAtMs: number } | null = null;
-  private refGasPriceInFlight: Promise<any> | null = null;
-  private readonly balanceCache = new Map<string, { value: any; expiresAtMs: number }>();
-  private readonly balanceInFlight = new Map<string, Promise<any>>();
-  private readonly listCoinsCache = new Map<string, { value: any; expiresAtMs: number }>();
-  private readonly listCoinsInFlight = new Map<string, Promise<any>>();
-  private readonly rpcReadSem: RpcReadSemaphore;
-  private systemStateCache: { value: { epoch: number; numShards: number }; expiresAtMs: number } | null = null;
-  private systemStateInFlight: Promise<{ epoch: number; numShards: number }> | null = null;
-  private epochScheduleCache: { value: EpochSchedule; expiresAtMs: number } | null = null;
-  private epochScheduleInFlight: Promise<EpochSchedule> | null = null;
+  private readonly suiSystemStateCache = new TtlDedupCache<any>();
+  private readonly balanceCache = new TtlDedupCache<any>();
+  private readonly listCoinsCache = new TtlDedupCache<any>();
+  private readonly systemStateCache = new TtlDedupCache<{ epoch: number; numShards: number }>();
+  private readonly epochScheduleCache = new TtlDedupCache<EpochSchedule>();
+  private readonly rpcReadSem: Semaphore;
+  private nativeGetObjectRef: unknown = null;
+  private nativeGetDynamicFieldRef: unknown = null;
+  private wrappedGetCurrentSystemStateRef: unknown = null;
 
   constructor(
     readonly network: NetworkConfig,
@@ -370,187 +457,126 @@ export class LiveChainClient implements ChainClient {
     rpcReadConcurrency = DEFAULT_RPC_READ_CONCURRENCY,
   ) {
     this.sui = new SuiGrpcClient({ network: network.network, baseUrl: network.suiGrpcUrl });
-    this.rpcReadSem = new RpcReadSemaphore(rpcReadConcurrency);
+    this.rpcReadSem = new Semaphore(rpcReadConcurrency);
     this.installResilientCoreReadWrappers();
   }
 
   invalidateBalanceCache(owner?: string, coinType?: string): void {
     if (owner && coinType) {
-      this.balanceCache.delete(`${normalizeSuiAddress(owner)}|${normalizeStructTag(coinType)}`);
+      this.balanceCache.invalidate(`${normalizeSuiAddress(owner)}|${normalizeStructTag(coinType)}`);
       return;
     }
-    this.balanceCache.clear();
+    if (owner) {
+      this.balanceCache.invalidate(`${normalizeSuiAddress(owner)}|`, true);
+      return;
+    }
+    this.balanceCache.invalidate();
   }
 
   /**
-   * Wrap read-only `sui.core` methods invoked internally by `@mysten/sui` during
-   * `tx.build()` (`CoinWithBalance`, `core-resolver`) so public-fullnode
-   * `RESOURCE_EXHAUSTED` / `429` / `5xx` bursts retry with backoff instead of
-   * tripping `@mysten/sui`'s unattached-promise bug in `CoinWithBalance`.
+   * Wrap leaf read-only `sui.core` methods invoked internally by `@mysten/sui` during
+   * `tx.build()` (`CoinWithBalance`, `core-resolver`) and by `LiveChainClient` reads so
+   * public-fullnode `RESOURCE_EXHAUSTED` / `429` / `5xx` bursts retry with backoff instead
+   * of tripping `@mysten/sui`'s unattached-promise bug in `CoinWithBalance`.
    * Mutating `executeTransaction` is intentionally NEVER wrapped here.
    */
   private installResilientCoreReadWrappers(): void {
     const core = this.sui.core as any;
     const retryOpts = { maxAttempts: 6, baseDelayMs: 500, maxDelayMs: 15_000 };
+    this.nativeGetObjectRef = core.getObject;
+    this.nativeGetDynamicFieldRef = (this.sui as any).getDynamicField;
 
-    const origGetBalance = core.getBalance.bind(core);
-    core.getBalance = (options: { owner: string; coinType?: string; signal?: AbortSignal }) => {
-      const key = `${normalizeSuiAddress(options.owner)}|${normalizeStructTag(options.coinType ?? SUI_COIN_TYPE)}`;
-      const now = Date.now();
-      if (!options.signal && this.stateCacheTtlMs > 0) {
-        const cached = this.balanceCache.get(key);
-        if (cached && now < cached.expiresAtMs) return Promise.resolve(cached.value);
-        const existing = this.balanceInFlight.get(key);
-        if (existing) return existing;
-      }
-      const req = withBackoffRetry(
-        'sui.core.getBalance',
-        () =>
-          this.rpcReadSem.run(() =>
-            withRpcTimeout('sui.core.getBalance', origGetBalance(options), this.rpcReadTimeoutMs, options.signal),
-          ),
-        { ...retryOpts, signal: options.signal },
-      )
-        .then((res) => {
-          if (this.stateCacheTtlMs > 0) {
-            this.balanceCache.set(key, {
-              value: res,
-              expiresAtMs: Date.now() + Math.min(this.stateCacheTtlMs, BALANCE_CACHE_TTL_MS),
-            });
-          }
-          return res;
-        })
-        .finally(() => {
-          if (this.balanceInFlight.get(key) === req) this.balanceInFlight.delete(key);
-        });
-      if (!options.signal) this.balanceInFlight.set(key, req);
-      return req;
-    };
+    if (typeof core.getBalance === 'function') {
+      const origGetBalance = core.getBalance.bind(core);
+      core.getBalance = (options: { owner: string; coinType?: string; signal?: AbortSignal }) => {
+        const key = `${normalizeSuiAddress(options.owner)}|${normalizeStructTag(options.coinType ?? SUI_COIN_TYPE)}`;
+        const ttl = this.stateCacheTtlMs > 0 ? Math.min(this.stateCacheTtlMs, BALANCE_CACHE_TTL_MS) : 0;
+        return this.balanceCache.getOrLoad(
+          key,
+          ttl,
+          () =>
+            withBackoffRetry(
+              'sui.core.getBalance',
+              () =>
+                this.rpcReadSem.run(() =>
+                  runAbortableRpc('sui.core.getBalance', this.rpcReadTimeoutMs, options.signal, (sig) =>
+                    origGetBalance({ ...options, signal: sig }),
+                  ),
+                ),
+              { ...retryOpts, signal: options.signal },
+            ),
+          options.signal,
+        );
+      };
+    }
 
-    const origListCoins = core.listCoins.bind(core);
-    core.listCoins = (options: { owner: string; coinType?: string; cursor?: string | null; limit?: number; signal?: AbortSignal }) => {
-      const key = `${normalizeSuiAddress(options.owner)}|${normalizeStructTag(options.coinType ?? SUI_COIN_TYPE)}|${options.cursor ?? ''}|${options.limit ?? ''}`;
-      const now = Date.now();
-      if (!options.signal && this.stateCacheTtlMs > 0) {
-        const cached = this.listCoinsCache.get(key);
-        if (cached && now < cached.expiresAtMs) return Promise.resolve(cached.value);
-        const existing = this.listCoinsInFlight.get(key);
-        if (existing) return existing;
-      }
-      const req = withBackoffRetry(
-        'sui.core.listCoins',
-        () =>
-          this.rpcReadSem.run(() =>
-            withRpcTimeout('sui.core.listCoins', origListCoins(options), this.rpcReadTimeoutMs, options.signal),
-          ),
-        { ...retryOpts, signal: options.signal },
-      )
-        .then((res) => {
-          if (this.stateCacheTtlMs > 0) {
-            this.listCoinsCache.set(key, {
-              value: res,
-              expiresAtMs: Date.now() + Math.min(this.stateCacheTtlMs, LIST_COINS_CACHE_TTL_MS),
-            });
-          }
-          return res;
-        })
-        .finally(() => {
-          if (this.listCoinsInFlight.get(key) === req) this.listCoinsInFlight.delete(key);
-        });
-      if (!options.signal) this.listCoinsInFlight.set(key, req);
-      return req;
-    };
+    if (typeof core.listCoins === 'function') {
+      const origListCoins = core.listCoins.bind(core);
+      core.listCoins = (options: {
+        owner: string;
+        coinType?: string;
+        cursor?: string | null;
+        limit?: number;
+        signal?: AbortSignal;
+      }) => {
+        const key = `${normalizeSuiAddress(options.owner)}|${normalizeStructTag(options.coinType ?? SUI_COIN_TYPE)}|${options.cursor ?? ''}|${options.limit ?? ''}`;
+        const ttl = this.stateCacheTtlMs > 0 ? Math.min(this.stateCacheTtlMs, LIST_COINS_CACHE_TTL_MS) : 0;
+        return this.listCoinsCache.getOrLoad(
+          key,
+          ttl,
+          () =>
+            withBackoffRetry(
+              'sui.core.listCoins',
+              () =>
+                this.rpcReadSem.run(() =>
+                  runAbortableRpc('sui.core.listCoins', this.rpcReadTimeoutMs, options.signal, (sig) =>
+                    origListCoins({ ...options, signal: sig }),
+                  ),
+                ),
+              { ...retryOpts, signal: options.signal },
+            ),
+          options.signal,
+        );
+      };
+    }
 
-    const origGetObjects = core.getObjects.bind(core);
-    core.getObjects = (options: { objectIds: string[]; include?: any; signal?: AbortSignal }) =>
-      withBackoffRetry(
-        'sui.core.getObjects',
-        () =>
-          this.rpcReadSem.run(() =>
-            withRpcTimeout('sui.core.getObjects', origGetObjects(options), this.rpcReadTimeoutMs, options.signal),
-          ),
-        { ...retryOpts, signal: options.signal },
-      );
+    if (typeof core.getObjects === 'function') {
+      const origGetObjects = core.getObjects.bind(core);
+      core.getObjects = (options: { objectIds: string[]; include?: any; signal?: AbortSignal }) =>
+        withBackoffRetry(
+          'sui.core.getObjects',
+          () =>
+            this.rpcReadSem.run(() =>
+              runAbortableRpc('sui.core.getObjects', this.rpcReadTimeoutMs, options.signal, (sig) =>
+                origGetObjects({ ...options, signal: sig }),
+              ),
+            ),
+          { ...retryOpts, signal: options.signal },
+        );
+    }
 
-    // Note: simulateTransaction may invoke prepareForSerialization -> core.getObjects/getBalance,
-    // so it must NOT hold rpcReadSem directly (would risk re-entrant semaphore deadlock).
-    const origSimulate = core.simulateTransaction.bind(core);
-    core.simulateTransaction = (options: any) =>
-      withBackoffRetry(
-        'sui.core.simulateTransaction',
-        () => withRpcTimeout('sui.core.simulateTransaction', origSimulate(options), this.rpcReadTimeoutMs, options?.signal),
-        { ...retryOpts, signal: options?.signal },
-      );
-
-    const origSystemState = core.getCurrentSystemState.bind(core);
-    core.getCurrentSystemState = (options?: { signal?: AbortSignal }) => {
-      const now = Date.now();
-      if (this.stateCacheTtlMs > 0 && this.suiSystemStateCache && now < this.suiSystemStateCache.expiresAtMs) {
-        return Promise.resolve(this.suiSystemStateCache.value);
-      }
-      if (this.suiSystemStateInFlight) return this.suiSystemStateInFlight;
-      const req = withBackoffRetry(
-        'sui.core.getCurrentSystemState',
-        () => withRpcTimeout('sui.core.getCurrentSystemState', origSystemState(options), this.rpcReadTimeoutMs, options?.signal),
-        { ...retryOpts, signal: options?.signal },
-      )
-        .then((res) => {
-          if (this.stateCacheTtlMs > 0) {
-            this.suiSystemStateCache = { value: res, expiresAtMs: Date.now() + this.stateCacheTtlMs };
-          }
-          return res;
-        })
-        .finally(() => {
-          if (this.suiSystemStateInFlight === req) this.suiSystemStateInFlight = null;
-        });
-      this.suiSystemStateInFlight = req;
-      return req;
-    };
-
-    const origChainId = core.getChainIdentifier.bind(core);
-    core.getChainIdentifier = (options?: { signal?: AbortSignal }) => {
-      if (this.chainIdCache) return Promise.resolve(this.chainIdCache);
-      if (this.chainIdInFlight) return this.chainIdInFlight;
-      const req = withBackoffRetry(
-        'sui.core.getChainIdentifier',
-        () => withRpcTimeout('sui.core.getChainIdentifier', origChainId(options), this.rpcReadTimeoutMs, options?.signal),
-        { ...retryOpts, signal: options?.signal },
-      )
-        .then((res) => {
-          this.chainIdCache = res;
-          return res;
-        })
-        .finally(() => {
-          if (this.chainIdInFlight === req) this.chainIdInFlight = null;
-        });
-      this.chainIdInFlight = req;
-      return req;
-    };
-
-    const origRefGasPrice = core.getReferenceGasPrice.bind(core);
-    core.getReferenceGasPrice = (options?: { signal?: AbortSignal }) => {
-      const now = Date.now();
-      if (this.stateCacheTtlMs > 0 && this.refGasPriceCache && now < this.refGasPriceCache.expiresAtMs) {
-        return Promise.resolve(this.refGasPriceCache.value);
-      }
-      if (this.refGasPriceInFlight) return this.refGasPriceInFlight;
-      const req = withBackoffRetry(
-        'sui.core.getReferenceGasPrice',
-        () => withRpcTimeout('sui.core.getReferenceGasPrice', origRefGasPrice(options), this.rpcReadTimeoutMs, options?.signal),
-        { ...retryOpts, signal: options?.signal },
-      )
-        .then((res) => {
-          if (this.stateCacheTtlMs > 0) {
-            this.refGasPriceCache = { value: res, expiresAtMs: Date.now() + this.stateCacheTtlMs };
-          }
-          return res;
-        })
-        .finally(() => {
-          if (this.refGasPriceInFlight === req) this.refGasPriceInFlight = null;
-        });
-      this.refGasPriceInFlight = req;
-      return req;
-    };
+    if (typeof core.getCurrentSystemState === 'function') {
+      const origSystemState = core.getCurrentSystemState.bind(core);
+      core.getCurrentSystemState = (options?: { signal?: AbortSignal }) =>
+        this.suiSystemStateCache.getOrLoad(
+          'current',
+          this.stateCacheTtlMs,
+          () =>
+            withBackoffRetry(
+              'sui.core.getCurrentSystemState',
+              () =>
+                runAbortableRpc(
+                  'sui.core.getCurrentSystemState',
+                  this.rpcReadTimeoutMs,
+                  options?.signal,
+                  (sig) => origSystemState({ ...(options ?? {}), signal: sig }),
+                ),
+              { ...retryOpts, signal: options?.signal },
+            ),
+          options?.signal,
+        );
+      this.wrappedGetCurrentSystemStateRef = core.getCurrentSystemState;
+    }
   }
 
   /**
@@ -578,123 +604,58 @@ export class LiveChainClient implements ChainClient {
   invalidateWalrusClient(): void {
     this.walrusInstance = null;
     this.walrusCreatedAtMs = 0;
-    this.suiEpochCache = null;
-    this.suiEpochInFlight = null;
-    this.suiSystemStateCache = null;
-    this.suiSystemStateInFlight = null;
-    this.refGasPriceCache = null;
-    this.refGasPriceInFlight = null;
-    this.balanceCache.clear();
-    this.listCoinsCache.clear();
-    this.systemStateCache = null;
-    this.systemStateInFlight = null;
-    this.epochScheduleCache = null;
-    this.epochScheduleInFlight = null;
+    this.suiSystemStateCache.invalidate();
+    this.balanceCache.invalidate();
+    this.listCoinsCache.invalidate();
+    this.systemStateCache.invalidate();
+    this.epochScheduleCache.invalidate();
   }
 
   async getChainIdentifier(): Promise<string> {
     const res = await withBackoffRetry('sui.getChainIdentifier', () =>
-      withRpcTimeout(
-        'sui.getChainIdentifier',
-        this.sui.core.getChainIdentifier(),
-        this.rpcReadTimeoutMs,
+      runAbortableRpc('sui.getChainIdentifier', this.rpcReadTimeoutMs, undefined, (sig) =>
+        this.sui.core.getChainIdentifier({ signal: sig }),
       ),
     );
     return String(res.chainIdentifier);
   }
 
   async getCurrentSuiEpoch(): Promise<bigint> {
-    const now = Date.now();
-    if (this.stateCacheTtlMs > 0 && this.suiEpochCache && now < this.suiEpochCache.expiresAtMs) {
-      return this.suiEpochCache.value;
-    }
-    if (this.suiEpochInFlight) return this.suiEpochInFlight;
-    const req = withBackoffRetry('sui.getCurrentSystemState', () =>
-      withRpcTimeout(
-        'sui.getCurrentSystemState',
-        this.sui.core.getCurrentSystemState(),
-        this.rpcReadTimeoutMs,
-      ),
-    )
-      .then((res) => {
-        const epoch = BigInt(res.systemState.epoch);
-        if (this.stateCacheTtlMs > 0) {
-          this.suiEpochCache = { value: epoch, expiresAtMs: Date.now() + this.stateCacheTtlMs };
-        }
-        return epoch;
-      })
-      .finally(() => {
-        if (this.suiEpochInFlight === req) this.suiEpochInFlight = null;
-      });
-    this.suiEpochInFlight = req;
-    return req;
+    // When sui.core.getCurrentSystemState is our installed wrapper, invoke it directly so there
+    // is a single cache entry ('current') and a single timeout/retry layer. When replaced in unit
+    // tests, fall back to the same generation-guarded cache.
+    const res =
+      this.sui.core.getCurrentSystemState === this.wrappedGetCurrentSystemStateRef
+        ? await this.sui.core.getCurrentSystemState()
+        : await this.suiSystemStateCache.getOrLoad('current', this.stateCacheTtlMs, () =>
+            this.sui.core.getCurrentSystemState(),
+          );
+    return BigInt(res.systemState.epoch);
   }
 
   async getEpochSchedule(): Promise<EpochSchedule> {
-    const now = Date.now();
-    if (
-      this.stateCacheTtlMs > 0 &&
-      this.epochScheduleCache &&
-      now < this.epochScheduleCache.expiresAtMs
-    ) {
-      return this.epochScheduleCache.value;
-    }
-    if (this.epochScheduleInFlight) return this.epochScheduleInFlight;
-    const req = withBackoffRetry('walrus.epochSchedule', async () => {
-      const client = this.getWalrusClient();
-      const [staking, system] = await Promise.all([client.stakingState(), client.systemState()]);
-      const epoch = Number(system.committee.epoch);
-      const durationMs = Number(staking.epoch_duration);
-      assert.ok(Number.isInteger(epoch) && Number.isSafeInteger(durationMs) && durationMs > 0);
-      return { epoch, durationMs, observedAt: new Date() };
-    })
-      .then((schedule) => {
-        if (this.stateCacheTtlMs > 0) {
-          this.epochScheduleCache = {
-            value: schedule,
-            expiresAtMs: Date.now() + this.stateCacheTtlMs,
-          };
-        }
-        return schedule;
-      })
-      .finally(() => {
-        if (this.epochScheduleInFlight === req) this.epochScheduleInFlight = null;
-      });
-    this.epochScheduleInFlight = req;
-    return req;
+    return this.epochScheduleCache.getOrLoad('current', this.stateCacheTtlMs, () =>
+      withBackoffRetry('walrus.epochSchedule', async () => {
+        const client = this.getWalrusClient();
+        const [staking, system] = await Promise.all([client.stakingState(), client.systemState()]);
+        const epoch = Number(system.committee.epoch);
+        const durationMs = Number(staking.epoch_duration);
+        assert.ok(Number.isInteger(epoch) && Number.isSafeInteger(durationMs) && durationMs > 0);
+        return { epoch, durationMs, observedAt: new Date() };
+      }),
+    );
   }
 
   async getSystemState(): Promise<{ epoch: number; numShards: number }> {
-    const now = Date.now();
-    if (
-      this.stateCacheTtlMs > 0 &&
-      this.systemStateCache &&
-      now < this.systemStateCache.expiresAtMs
-    ) {
-      return this.systemStateCache.value;
-    }
-    if (this.systemStateInFlight) return this.systemStateInFlight;
-    const req = withBackoffRetry('walrus.systemState', async () => {
-      const system = await this.getWalrusClient().systemState();
-      const epoch = Number(system.committee.epoch);
-      const numShards = Number(system.committee.n_shards);
-      assert.ok(Number.isInteger(epoch) && Number.isInteger(numShards) && numShards > 0);
-      return { epoch, numShards };
-    })
-      .then((state) => {
-        if (this.stateCacheTtlMs > 0) {
-          this.systemStateCache = {
-            value: state,
-            expiresAtMs: Date.now() + this.stateCacheTtlMs,
-          };
-        }
-        return state;
-      })
-      .finally(() => {
-        if (this.systemStateInFlight === req) this.systemStateInFlight = null;
-      });
-    this.systemStateInFlight = req;
-    return req;
+    return this.systemStateCache.getOrLoad('current', this.stateCacheTtlMs, () =>
+      withBackoffRetry('walrus.systemState', async () => {
+        const system = await this.getWalrusClient().systemState();
+        const epoch = Number(system.committee.epoch);
+        const numShards = Number(system.committee.n_shards);
+        assert.ok(Number.isInteger(epoch) && Number.isInteger(numShards) && numShards > 0);
+        return { epoch, numShards };
+      }),
+    );
   }
 
   async estimateStorageCost(sizeBytes: number, epochs: number): Promise<StoragePriceQuote> {
@@ -709,19 +670,16 @@ export class LiveChainClient implements ChainClient {
   }
 
   async getAddressBalance(owner: string, coinType: string): Promise<bigint> {
-    const res = await withBackoffRetry('sui.getBalance', () =>
-      withRpcTimeout(
-        'sui.getBalance',
-        this.sui.core.getBalance({ owner: normalizeSuiAddress(owner), coinType }),
-        this.rpcReadTimeoutMs,
-      ),
-    );
+    // Single retry/timeout layer owned by wrapped sui.core.getBalance.
+    const res = await this.sui.core.getBalance({ owner: normalizeSuiAddress(owner), coinType });
     return BigInt(res.balance.addressBalance);
   }
 
   async getWriterBalances(
     addresses: string[],
   ): Promise<Record<string, { suiMist: string; walFrost: string }>> {
+    // Always invalidate cached balances so balancesBefore / balancesAfter reflect live chain state.
+    this.invalidateBalanceCache();
     const out: Record<string, { suiMist: string; walFrost: string }> = {};
     for (const raw of addresses) {
       const addr = normalizeSuiAddress(raw);
@@ -738,56 +696,63 @@ export class LiveChainClient implements ChainClient {
     objectId: string,
     options: { retryNotFound?: boolean; signal?: AbortSignal } = {},
   ): Promise<any> {
-    // Note: CoreClient.getObject delegates to core.getObjects, which already gates
-    // leaf gRPC requests through rpcReadSem. Never acquire rpcReadSem here (re-entrancy deadlock).
-    return withBackoffRetry(
-      `sui.getObject(${objectId})`,
-      async () => {
-        const res = await withRpcTimeout(
-          `sui.getObject(${objectId})`,
-          this.sui.core.getObject({
-            objectId,
-            include: { json: true, previousTransaction: true },
-          }),
-          this.rpcReadTimeoutMs,
-          options.signal,
-        );
-        if (!res.object) {
-          throw Object.assign(new Error(`Object ${objectId} not found`), { code: 'NOT_FOUND' });
-        }
-        return res.object;
-      },
-      {
-        maxAttempts: 6,
-        baseDelayMs: 500,
-        maxDelayMs: 15_000,
+    // Native CoreClient.getObject delegates to wrapped core.getObjects which already owns
+    // leaf retries, rpcReadSem, and per-attempt abortable timeouts. Only apply outer timeout
+    // when core.getObject was replaced (e.g. unit-test mocks).
+    const isNative = this.sui.core.getObject === this.nativeGetObjectRef;
+    const callOnce = async () => {
+      const promise = this.sui.core.getObject({
+        objectId,
+        include: { json: true, previousTransaction: true },
         signal: options.signal,
-        shouldRetry: (error) =>
-          isDefaultRetryableError(error) ||
-          (Boolean(options.retryNotFound) && isConfirmedNotFoundError(error)),
-      },
-    );
+      });
+      const res = isNative
+        ? await promise
+        : await withRpcTimeout(
+            `sui.getObject(${objectId})`,
+            promise,
+            this.rpcReadTimeoutMs,
+            options.signal,
+          );
+      if (!res.object) {
+        throw Object.assign(new Error(`Object ${objectId} not found`), { code: 'NOT_FOUND' });
+      }
+      return res.object;
+    };
+
+    return withBackoffRetry(`sui.getObject(${objectId})`, callOnce, {
+      maxAttempts: 6,
+      baseDelayMs: 500,
+      maxDelayMs: 15_000,
+      signal: options.signal,
+      shouldRetry: (error) =>
+        (Boolean(options.retryNotFound) && isConfirmedNotFoundError(error)) ||
+        (!isNative && isDefaultRetryableError(error)),
+    });
   }
 
   async fetchBlobMetadata(
     objectId: string,
     options: { retryNotFound?: boolean; signal?: AbortSignal } = {},
   ): Promise<Record<string, string>> {
+    const isNative = (this.sui as any).getDynamicField === this.nativeGetDynamicFieldRef;
     try {
-      // Note: CoreClient.getDynamicField delegates to core.getObjects, which already gates
-      // leaf gRPC requests through rpcReadSem. Never acquire rpcReadSem here (re-entrancy deadlock).
       return await withBackoffRetry(
         `sui.getDynamicField(${objectId})`,
         async () => {
-          const dynField = await withRpcTimeout<any>(
-            `sui.getDynamicField(${objectId})`,
-            (this.sui as any).getDynamicField({
-              parentId: objectId,
-              name: METADATA_FIELD_NAME_GRPC,
-            }),
-            this.rpcReadTimeoutMs,
-            options.signal,
-          );
+          const promise = (this.sui as any).getDynamicField({
+            parentId: objectId,
+            name: METADATA_FIELD_NAME_GRPC,
+            signal: options.signal,
+          });
+          const dynField = isNative
+            ? await promise
+            : await withRpcTimeout<any>(
+                `sui.getDynamicField(${objectId})`,
+                promise,
+                this.rpcReadTimeoutMs,
+                options.signal,
+              );
           const valueBcs = dynField?.dynamicField?.value?.bcs;
           if (!valueBcs) return {};
           const parsed = WALRUS_METADATA_BCS.parse(valueBcs);
@@ -799,8 +764,8 @@ export class LiveChainClient implements ChainClient {
           maxDelayMs: 15_000,
           signal: options.signal,
           shouldRetry: (error) =>
-            isDefaultRetryableError(error) ||
-            (Boolean(options.retryNotFound) && isConfirmedNotFoundError(error)),
+            (Boolean(options.retryNotFound) && isConfirmedNotFoundError(error)) ||
+            (!isNative && isDefaultRetryableError(error)),
         },
       );
     } catch (error) {
@@ -815,6 +780,56 @@ export class LiveChainClient implements ChainClient {
   }
 
   /**
+   * Fetch objects in batches of 50 with per-item transient error retries and strict abort propagation.
+   */
+  private async batchGetWithItemRetries(
+    objectIds: string[],
+    include: Record<string, boolean>,
+    label: string,
+    signal?: AbortSignal,
+  ): Promise<Map<string, any | Error>> {
+    const out = new Map<string, any | Error>();
+    const BATCH_SIZE = 50;
+    const MAX_ITEM_RETRIES = 4;
+
+    for (let i = 0; i < objectIds.length; i += BATCH_SIZE) {
+      if (signal?.aborted) throw makeRpcAbortError(label, signal);
+      let pendingIds = objectIds.slice(i, i + BATCH_SIZE);
+
+      for (let attempt = 1; attempt <= MAX_ITEM_RETRIES && pendingIds.length > 0; attempt++) {
+        if (signal?.aborted) throw makeRpcAbortError(label, signal);
+        const res = await this.sui.core.getObjects({
+          objectIds: pendingIds,
+          include,
+          signal,
+        });
+        const nextRetry: string[] = [];
+        for (let j = 0; j < pendingIds.length; j++) {
+          const id = pendingIds[j];
+          const obj = res.objects?.[j];
+          if (!obj) {
+            out.set(id, Object.assign(new Error(`Object ${id} not found`), { code: 'NOT_FOUND' }));
+          } else if (
+            obj instanceof Error &&
+            attempt < MAX_ITEM_RETRIES &&
+            !isConfirmedNotFoundError(obj) &&
+            isDefaultRetryableError(obj)
+          ) {
+            nextRetry.push(id);
+          } else {
+            out.set(id, obj);
+          }
+        }
+        pendingIds = nextRetry;
+        if (pendingIds.length > 0) {
+          await sleepWithSignal(Math.min(5_000, 300 * 2 ** (attempt - 1)), signal);
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
    * Batched object read via Sui gRPC `BatchGetObjects` (50 IDs per RPC) to cut
    * large-cohort verification traffic by 50x and stay well below fullnode rate limits.
    */
@@ -822,27 +837,12 @@ export class LiveChainClient implements ChainClient {
     objectIds: string[],
     options: { signal?: AbortSignal } = {},
   ): Promise<Map<string, any | Error>> {
-    const out = new Map<string, any | Error>();
-    const BATCH_SIZE = 50;
-    for (let i = 0; i < objectIds.length; i += BATCH_SIZE) {
-      if (options.signal?.aborted) break;
-      const chunk = objectIds.slice(i, i + BATCH_SIZE);
-      const res = await this.sui.core.getObjects({
-        objectIds: chunk,
-        include: { json: true, previousTransaction: true },
-        signal: options.signal,
-      });
-      for (let j = 0; j < chunk.length; j++) {
-        const id = chunk[j];
-        const obj = res.objects?.[j];
-        if (!obj) {
-          out.set(id, Object.assign(new Error(`Object ${id} not found`), { code: 'NOT_FOUND' }));
-        } else {
-          out.set(id, obj);
-        }
-      }
-    }
-    return out;
+    return this.batchGetWithItemRetries(
+      objectIds,
+      { json: true, previousTransaction: true },
+      'sui.getObjectsBatch',
+      options.signal,
+    );
   }
 
   /**
@@ -854,42 +854,51 @@ export class LiveChainClient implements ChainClient {
     options: { signal?: AbortSignal } = {},
   ): Promise<Map<string, Record<string, string> | Error>> {
     const out = new Map<string, Record<string, string> | Error>();
-    const BATCH_SIZE = 50;
     const prefixLen = SUI_ADDRESS_LENGTH + METADATA_FIELD_NAME_GRPC.bcs.length;
+    const fieldToParent = new Map<string, string>();
+    const fieldIds: string[] = [];
 
-    for (let i = 0; i < objectIds.length; i += BATCH_SIZE) {
-      if (options.signal?.aborted) break;
-      const chunk = objectIds.slice(i, i + BATCH_SIZE);
-      const fieldIds = chunk.map((parentId) =>
-        deriveDynamicFieldID(parentId, METADATA_FIELD_NAME_GRPC.type, METADATA_FIELD_NAME_GRPC.bcs),
+    for (const parentId of objectIds) {
+      const fieldId = deriveDynamicFieldID(
+        parentId,
+        METADATA_FIELD_NAME_GRPC.type,
+        METADATA_FIELD_NAME_GRPC.bcs,
       );
-      const res = await this.sui.core.getObjects({
-        objectIds: fieldIds,
-        include: { content: true },
-        signal: options.signal,
-      });
-      for (let j = 0; j < chunk.length; j++) {
-        const parentId = chunk[j];
-        const fieldObj = res.objects?.[j] as any;
-        if (!fieldObj) {
+      fieldToParent.set(fieldId, parentId);
+      fieldIds.push(fieldId);
+    }
+
+    const rawFields = await this.batchGetWithItemRetries(
+      fieldIds,
+      { content: true },
+      'sui.fetchBlobMetadataBatch',
+      options.signal,
+    );
+
+    for (const fieldId of fieldIds) {
+      if (options.signal?.aborted) {
+        throw makeRpcAbortError('sui.fetchBlobMetadataBatch', options.signal);
+      }
+      const parentId = fieldToParent.get(fieldId)!;
+      const fieldObj = rawFields.get(fieldId) as any;
+      if (!fieldObj) {
+        out.set(parentId, {});
+        continue;
+      }
+      if (fieldObj instanceof Error) {
+        out.set(parentId, isConfirmedNotFoundError(fieldObj) ? {} : fieldObj);
+        continue;
+      }
+      try {
+        const content = (await fieldObj.content) as Uint8Array | undefined;
+        if (!content || content.length <= prefixLen) {
           out.set(parentId, {});
           continue;
         }
-        if (fieldObj instanceof Error) {
-          out.set(parentId, isConfirmedNotFoundError(fieldObj) ? {} : fieldObj);
-          continue;
-        }
-        try {
-          const content = (await fieldObj.content) as Uint8Array | undefined;
-          if (!content || content.length <= prefixLen) {
-            out.set(parentId, {});
-            continue;
-          }
-          const parsed = WALRUS_METADATA_BCS.parse(content.slice(prefixLen));
-          out.set(parentId, Object.fromEntries(parsed.metadata.entries()));
-        } catch (error) {
-          out.set(parentId, error instanceof Error ? error : new Error(cleanError(error)));
-        }
+        const parsed = WALRUS_METADATA_BCS.parse(content.slice(prefixLen));
+        out.set(parentId, Object.fromEntries(parsed.metadata.entries()));
+      } catch (error) {
+        out.set(parentId, error instanceof Error ? error : new Error(cleanError(error)));
       }
     }
     return out;
@@ -912,14 +921,16 @@ export class LiveChainClient implements ChainClient {
         return await withBackoffRetry(
           `sui.getTransaction(${digest})`,
           () =>
-            withRpcTimeout(
+            runAbortableRpc(
               `sui.getTransaction(${digest})`,
-              this.sui.core.getTransaction({
-                digest,
-                include: { effects: true, transaction: true, objectTypes: true, events: true },
-              }),
               this.rpcReadTimeoutMs,
               options.signal,
+              (sig) =>
+                this.sui.core.getTransaction({
+                  digest,
+                  include: { effects: true, transaction: true, objectTypes: true, events: true },
+                  signal: sig,
+                }),
             ),
           { signal: options.signal },
         );
@@ -941,29 +952,34 @@ export class LiveChainClient implements ChainClient {
     return null;
   }
 
-  async executeTransaction(bytes: Uint8Array, signature: string): Promise<any> {
-    // Retry ONLY explicit pre-execution rate-limit responses (RESOURCE_EXHAUSTED / 429)
+  async executeTransaction(bytes: Uint8Array, signature: string, sender?: string): Promise<any> {
+    // Retry ONLY explicit pre-execution rate-limit responses (RESOURCE_EXHAUSTED / HTTP 429)
     // using the exact same signed bytes (idempotent by Sui digest). Ambiguous timeouts,
     // disconnects, and 5xx errors propagate immediately so reconcilePending resolves them.
-    return withBackoffRetry(
-      'sui.executeTransaction',
-      () =>
-        withRpcTimeout(
-          'sui.executeTransaction',
-          this.sui.core.executeTransaction({
-            transaction: bytes,
-            signatures: [signature],
-            include: { effects: true, transaction: true, objectTypes: true, events: true },
-          }),
-          RPC_EXEC_TIMEOUT_MS,
-        ),
-      {
-        maxAttempts: 5,
-        baseDelayMs: 1_000,
-        maxDelayMs: 15_000,
-        shouldRetry: isRateLimitError,
-      },
-    );
+    try {
+      return await withBackoffRetry(
+        'sui.executeTransaction',
+        () =>
+          withRpcTimeout(
+            'sui.executeTransaction',
+            this.sui.core.executeTransaction({
+              transaction: bytes,
+              signatures: [signature],
+              include: { effects: true, transaction: true, objectTypes: true, events: true },
+            }),
+            RPC_EXEC_TIMEOUT_MS,
+          ),
+        {
+          maxAttempts: 5,
+          baseDelayMs: 1_000,
+          maxDelayMs: 15_000,
+          shouldRetry: isRateLimitError,
+        },
+      );
+    } finally {
+      // Always invalidate cached pre-spend balances for the spent writer after execution.
+      this.invalidateBalanceCache(sender);
+    }
   }
 
   async waitForTransaction(digest: string): Promise<any> {
@@ -1015,50 +1031,200 @@ export class LiveChainClient implements ChainClient {
     return ready;
   }
 
+  private async fetchArchivalCreationDigest(
+    objectId: string,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    const data = await withBackoffRetry(
+      `sui.graphql.creationTx(${objectId})`,
+      async () => {
+        const reqSignal = signal
+          ? AbortSignal.any([AbortSignal.timeout(this.rpcReadTimeoutMs), signal])
+          : AbortSignal.timeout(this.rpcReadTimeoutMs);
+        const response = await this.fetchImpl(this.network.suiGraphqlUrl, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            query: CREATION_TRANSACTION_QUERY,
+            variables: { objectId },
+          }),
+          signal: reqSignal,
+        });
+        if (isRetryableHttpStatus(response.status)) {
+          throw new Error(`Sui GraphQL returned HTTP ${response.status}`);
+        }
+        if (response.status !== 200) {
+          throw new Error(`Sui GraphQL failed with HTTP ${response.status}`);
+        }
+        return (await response.json()) as Record<string, any>;
+      },
+      { maxAttempts: 4, baseDelayMs: 500, maxDelayMs: 10_000, signal },
+    );
+    const obj = data?.data?.object;
+    const earliest = obj?.objectVersionsBefore?.nodes?.[0]?.previousTransaction?.digest;
+    const current = obj?.previousTransaction?.digest;
+    const digest = earliest ?? current ?? null;
+    return typeof digest === 'string' && digest.length > 0 ? digest : null;
+  }
+
   /**
-   * Single-pass direct Sui gRPC pagination over all certified Walrus `Blob` objects
-   * owned by `owner`, reduced by `max(storageEndEpoch)` per `blobId`. Avoids
-   * per-chunk sidecar re-scans and archival GraphQL bottlenecks on high-cardinality owners.
+   * Verify the immutable creation-transaction sender of a Blob object.
+   * Checks `previousTransaction` via gRPC first (0 GraphQL calls if that tx created the object),
+   * and falls back to archival GraphQL `objectVersionsBefore(first: 1)` when the Blob was
+   * mutated after creation (e.g. certification, metadata attachment, or transfer).
+   */
+  private async resolveBlobCreationSender(
+    objectId: string,
+    previousTransaction: string | undefined,
+    txCache: Map<string, Promise<any | null>>,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    const normObjId = normalizeSuiAddress(objectId);
+    const loadTx = (digest: string): Promise<any | null> => {
+      let p = txCache.get(digest);
+      if (!p) {
+        p = this.getTransactionOrNull(digest, { signal, confirmNotFoundAttempts: 1 });
+        txCache.set(digest, p);
+      }
+      return p;
+    };
+    const creationSenderFromTx = (res: any): string | null => {
+      const tx = res?.Transaction ?? (res?.effects && res?.transaction ? res : null);
+      if (!tx || tx.effects?.status?.success !== true) return null;
+      const created = (tx.effects.changedObjects ?? []).find(
+        (c: any) =>
+          typeof c?.objectId === 'string' &&
+          normalizeSuiAddress(c.objectId) === normObjId &&
+          c.idOperation === 'Created',
+      );
+      if (!created) return null;
+      const sender = tx.transaction?.sender;
+      return typeof sender === 'string' && sender.length > 0 ? normalizeSuiAddress(sender) : null;
+    };
+
+    if (previousTransaction) {
+      const sender = creationSenderFromTx(await loadTx(previousTransaction));
+      if (sender) return sender;
+    }
+
+    const creationDigest = await this.fetchArchivalCreationDigest(normObjId, signal);
+    if (!creationDigest) return null;
+    return creationSenderFromTx(await loadTx(creationDigest));
+  }
+
+  /**
+   * Single-pass direct Sui gRPC pagination over certified, deletable Walrus `Blob` objects
+   * owned by `owner`, verifying creation-sender provenance against `trustedUploaders` when
+   * provided and reducing directly by `max(storageEndEpoch)` per `blobId`.
    */
   async listOwnerLeases(params: {
     owner: string;
+    trustedUploaders?: ReadonlySet<string>;
+    requestedBlobIds?: ReadonlySet<string>;
     signal?: AbortSignal;
   }): Promise<SidecarLeaseResponse> {
     const normOwner = normalizeSuiAddress(params.owner);
     const blobType = `${this.network.walrusPackageId}::blob::Blob`;
-    const candidates: Array<{ blobId: string; objectId: string; storageEndEpoch: number }> = [];
+    const leasesByBlobId = new Map<string, SidecarLease>();
+    const txCache = new Map<string, Promise<any | null>>();
+    const trusted = params.trustedUploaders
+      ? new Set([...params.trustedUploaders].map((addr) => normalizeSuiAddress(addr)))
+      : null;
     let cursor: string | null = null;
 
-    while (!params.signal?.aborted) {
+    while (true) {
+      if (params.signal?.aborted) {
+        throw makeRpcAbortError(`sui.listOwnedObjects(${normOwner})`, params.signal);
+      }
       const page = await withBackoffRetry(
         `sui.listOwnedObjects(${normOwner})`,
         () =>
-          withRpcTimeout(
-            `sui.listOwnedObjects(${normOwner})`,
-            this.sui.core.listOwnedObjects({
-              owner: normOwner,
-              type: blobType,
-              include: { json: true },
-              cursor,
-              limit: 50,
-              signal: params.signal,
-            }),
-            this.rpcReadTimeoutMs,
-            params.signal,
+          this.rpcReadSem.run(() =>
+            runAbortableRpc(
+              `sui.listOwnedObjects(${normOwner})`,
+              this.rpcReadTimeoutMs,
+              params.signal,
+              (sig) =>
+                this.sui.core.listOwnedObjects({
+                  owner: normOwner,
+                  type: blobType,
+                  include: { json: true, previousTransaction: Boolean(trusted) },
+                  cursor,
+                  limit: 50,
+                  signal: sig,
+                }),
+            ),
           ),
         { signal: params.signal },
       );
 
+      const pageCandidates: Array<{
+        blobId: string;
+        objectId: string;
+        storageEndEpoch: number;
+        previousTransaction?: string;
+      }> = [];
       for (const obj of page.objects ?? []) {
         const json = obj?.json as Record<string, any> | null | undefined;
         if (!obj?.objectId || !json) continue;
         if (json.certified_epoch === null || json.certified_epoch === undefined) continue;
+        if (json.deletable !== true) continue;
         try {
           const blobId = extractBlobId(obj);
+          if (params.requestedBlobIds && !params.requestedBlobIds.has(blobId)) continue;
           const storageEndEpoch = extractBlobEndEpoch(obj);
-          candidates.push({ blobId, objectId: obj.objectId, storageEndEpoch });
+          pageCandidates.push({
+            blobId,
+            objectId: obj.objectId,
+            storageEndEpoch,
+            previousTransaction:
+              typeof obj.previousTransaction === 'string' ? obj.previousTransaction : undefined,
+          });
         } catch {
           // Ignore malformed/non-standard Blob payloads rather than poisoning healthy objects.
+        }
+      }
+
+      if (trusted && pageCandidates.length > 0) {
+        const provConcurrency = Math.min(8, pageCandidates.length);
+        let pIdx = 0;
+        await Promise.all(
+          Array.from({ length: provConcurrency }, async () => {
+            while (true) {
+              if (params.signal?.aborted) {
+                throw makeRpcAbortError(`sui.listOwnerLeases(${normOwner})`, params.signal);
+              }
+              const i = pIdx++;
+              if (i >= pageCandidates.length) break;
+              const cand = pageCandidates[i];
+              const creator = await this.resolveBlobCreationSender(
+                cand.objectId,
+                cand.previousTransaction,
+                txCache,
+                params.signal,
+              );
+              if (!creator || !trusted.has(creator)) continue;
+              const prev = leasesByBlobId.get(cand.blobId);
+              if (!prev || cand.storageEndEpoch > prev.storageEndEpoch) {
+                leasesByBlobId.set(cand.blobId, {
+                  blobId: cand.blobId,
+                  objectId: cand.objectId,
+                  storageEndEpoch: cand.storageEndEpoch,
+                });
+              }
+            }
+          }),
+        );
+      } else {
+        for (const cand of pageCandidates) {
+          const prev = leasesByBlobId.get(cand.blobId);
+          if (!prev || cand.storageEndEpoch > prev.storageEndEpoch) {
+            leasesByBlobId.set(cand.blobId, {
+              blobId: cand.blobId,
+              objectId: cand.objectId,
+              storageEndEpoch: cand.storageEndEpoch,
+            });
+          }
         }
       }
 
@@ -1066,9 +1232,12 @@ export class LiveChainClient implements ChainClient {
       cursor = page.cursor;
     }
 
+    if (params.signal?.aborted) {
+      throw makeRpcAbortError(`sui.listOwnerLeases(${normOwner})`, params.signal);
+    }
     const { epoch } = await this.getSystemState();
     return {
-      leasesByBlobId: reduceSidecarLeases(candidates),
+      leasesByBlobId,
       currentEpoch: epoch,
     };
   }

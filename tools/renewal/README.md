@@ -6,7 +6,7 @@ Production-safe CLI for renewing expiring Walrus Blob objects for existing MemWa
 
 Each eligible unique `(owner, blob_id)` pair goes through a resumable 2-transaction flow:
 
-1. **Plan / Prepare:** Reads `vector_entries` using keyset pagination, excludes tombstones, active `delete_blobs_tracking` rows (`deleting`, `deleted`, `deleted_external` when the legacy table exists), and opted-out owners (`--opt-out-file`), resolves authoritative on-chain leases once per unique owner via single-pass Sui gRPC (`--lease-source grpc`, default) or the sidecar (`--lease-source sidecar`) reducing duplicate `blob_id` entries by maximum `storageEndEpoch`, and downloads encrypted ciphertext + metadata concurrently (`--workers`) with backoff retries on 408/425/429/5xx/network errors.
+1. **Plan / Prepare:** Reads `vector_entries` using keyset pagination, excludes tombstones, active `delete_blobs_tracking` rows (`deleting`, `deleted`, `deleted_external` when the legacy table exists), and opted-out owners (`--opt-out-file`), resolves authoritative on-chain leases via the sidecar (`--lease-source sidecar`, default) or opt-in single-pass Sui gRPC (`--lease-source grpc`, which verifies `deletable === true` and immutable creation-sender provenance via gRPC + archival GraphQL against the sidecar's trusted uploader set) reducing duplicate `blob_id` entries by maximum `storageEndEpoch`, and downloads encrypted ciphertext + metadata concurrently (`--workers`) with backoff retries on 408/425/429/5xx/network errors.
 2. **Register (`renew.register`):** Binds a deterministic one-epoch `ValidDuring` address-balance expiration, pays Walrus storage + upload relay tip from the assigned writer's address balance (no owned-coin fallback), and creates a new deletable Walrus `Blob` with identical original metadata attributes.
 3. **Upload & Certify + Transfer (`renew.certify_transfer`):** Uploads unchanged ciphertext to the Walrus upload relay (with backoff retry), certifies the new `Blob`, and transfers ownership directly to the original memory owner. Unchanged-ciphertext renewals do not invoke `seal_encrypt_fence`, so historical memories from accounts that rotated `access_counter_version` remain renewable.
 4. **Verify & Commit:** Re-reads the certified `Blob` object, attributes, and aggregator bytes, then monotonically updates `vector_entries.end_epoch`, `expires_at`, and `expiry_synced_at` across all sibling rows matching `(owner, blob_id)` without touching `metadata_synced_at` or failing on concurrent user updates/deletes.
@@ -51,9 +51,14 @@ Create a public writers file (never commit private keys; use `sui keytool list -
 Secrets are read strictly from environment variables and are never written to disk:
 
 ```sh
-export DATABASE_URL='postgresql://user:pass@ep-direct-host.aws.neon.tech/memwal?sslmode=require'
+export DATABASE_URL='postgresql://user:pass@db-direct.example.com/app?sslmode=require'
 export SIDECAR_URL='https://sidecar.example.com'
 export SIDECAR_AUTH_TOKEN='...'
+# Optional endpoint overrides (also available as CLI flags):
+# export SUI_GRPC_URL='https://fullnode.mainnet.sui.io:443'
+# export SUI_GRAPHQL_URL='https://graphql.mainnet.sui.io/graphql'
+# export WALRUS_AGGREGATOR_URL='https://aggregator.walrus-mainnet.walrus.space'
+# export WALRUS_RELAY_URL='https://upload-relay.mainnet.walrus.space'
 ```
 
 ### 1. Read-only plan
@@ -88,7 +93,7 @@ npm --prefix tools/renewal run renewal -- run \
   --chain-concurrency 16 \
   --metadata-threads 8 \
   --verify-concurrency 16 \
-  --lease-source grpc \
+  --lease-source sidecar \
   --allow-production \
   --execute
 ```
