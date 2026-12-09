@@ -320,44 +320,64 @@ export async function scanEligibleCohort(params: {
 
     const ownerTasks = [...toQueryByOwner.entries()];
     if (ownerTasks.length > 0 && !params.signal?.aborted) {
+      const scanAbort = new AbortController();
+      const onOuterAbort = () => {
+        if (!scanAbort.signal.aborted) scanAbort.abort(params.signal?.reason);
+      };
+      params.signal?.addEventListener('abort', onOuterAbort, { once: true });
+
       let ownerIdx = 0;
-      await Promise.all(
-        Array.from({ length: Math.min(scanConcurrency, ownerTasks.length) }, async () => {
-          while (!params.signal?.aborted) {
-            const idx = ownerIdx++;
-            if (idx >= ownerTasks.length) break;
-            const [owner, blobIds] = ownerTasks[idx];
-            scannedOwners.add(owner);
-            if (useGrpcLeases) {
-              const response = await params.chain.listOwnerLeases!({
-                owner,
-                trustedUploaders: params.trustedUploaders,
-                signal: params.signal,
-              });
-              if (response.currentEpoch !== null) {
-                currentEpoch = Math.max(currentEpoch, response.currentEpoch);
-              }
-              ownerFullLeases.set(owner, response.leasesByBlobId);
-            } else {
-              const requested = [...blobIds];
-              const response = await params.chain.querySidecarLeases({
-                sidecarBaseUrl: params.sidecarBaseUrl,
-                sidecarAuthToken: params.sidecarAuthToken,
-                owner,
-                blobIds: requested,
-                signal: params.signal,
-              });
-              if (response.currentEpoch !== null) {
-                currentEpoch = Math.max(currentEpoch, response.currentEpoch);
-              }
-              for (const bid of requested) {
-                const lease = response.leasesByBlobId.get(bid) ?? null;
-                sidecarLeaseCache.set(ownerBlobKey(owner, bid), lease);
+      let firstScanError: unknown = null;
+      try {
+        await Promise.all(
+          Array.from({ length: Math.min(scanConcurrency, ownerTasks.length) }, async () => {
+            while (!scanAbort.signal.aborted && !firstScanError) {
+              const idx = ownerIdx++;
+              if (idx >= ownerTasks.length) break;
+              const [owner, blobIds] = ownerTasks[idx];
+              scannedOwners.add(owner);
+              try {
+                if (useGrpcLeases) {
+                  const response = await params.chain.listOwnerLeases!({
+                    owner,
+                    trustedUploaders: params.trustedUploaders,
+                    signal: scanAbort.signal,
+                  });
+                  if (response.currentEpoch !== null) {
+                    currentEpoch = Math.max(currentEpoch, response.currentEpoch);
+                  }
+                  ownerFullLeases.set(owner, response.leasesByBlobId);
+                } else {
+                  const requested = [...blobIds];
+                  const response = await params.chain.querySidecarLeases({
+                    sidecarBaseUrl: params.sidecarBaseUrl,
+                    sidecarAuthToken: params.sidecarAuthToken,
+                    owner,
+                    blobIds: requested,
+                    signal: scanAbort.signal,
+                  });
+                  if (response.currentEpoch !== null) {
+                    currentEpoch = Math.max(currentEpoch, response.currentEpoch);
+                  }
+                  for (const bid of requested) {
+                    const lease = response.leasesByBlobId.get(bid) ?? null;
+                    sidecarLeaseCache.set(ownerBlobKey(owner, bid), lease);
+                  }
+                }
+              } catch (error) {
+                if (!firstScanError) {
+                  firstScanError = error;
+                  if (!scanAbort.signal.aborted) scanAbort.abort(error);
+                }
+                break;
               }
             }
-          }
-        }),
-      );
+          }),
+        );
+      } finally {
+        params.signal?.removeEventListener('abort', onOuterAbort);
+      }
+      if (firstScanError) throw firstScanError;
     }
 
     if (params.signal?.aborted) break;
