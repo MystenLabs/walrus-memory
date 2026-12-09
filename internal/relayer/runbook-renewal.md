@@ -33,7 +33,7 @@ answer: >-
   Provision 8 dedicated Sui writer wallets funded with settled address-balance SUI and WAL, register all 8 addresses in the sidecar's trusted uploader set, and run tools/renewal in oldest-expiry-first batches using a direct Postgres URL. Rehearsed on 10,000 production-shaped testnet memories, migrate sustains 92.6 memories/min (40.8 memories/min end-to-end including cold public-aggregator prepare) and batched verify completes 10,000 blobs in 20.1s, projecting 45–103 active hours (3–6 calendar days with margin) for Cohort A (~252.6k memories). On a hard crash, confirm the old PID is gone, remove stale run.lock, and re-run the exact command so reconcilePending finalizes or replays exact saved BCS bytes with zero double-spend.
 ---
 
-When to use this: executing the mainnet renewal pilot (`WALM-990`) or full mainnet renewal campaign (`WALM-991`) with [`tools/renewal`](../../tools/renewal/README.md).
+When to use this: executing the mainnet renewal pilot or full mainnet renewal campaign with [`tools/renewal`](../../tools/renewal/README.md).
 
 ## Overview and timed schedule
 
@@ -63,7 +63,7 @@ Counts from live production `vector_entries` (`memwal`, 2026-12-08; first expiry
 | **Cohort A** (known-future renewables) | `252,585` | `45.5h` (`1.9d`) | `103.2h` (`4.3d`) | **3–6 days** (`57h–129h`) |
 | **Cohort B** (A + `111,656` null `end_epoch` if synced) | `364,241` | `65.6h` (`2.7d`) | `148.8h` (`6.2d`) | **4–8 days** (`82h–186h`) |
 
-Mainnet throughput depends on mainnet aggregator cold-read speed, mainnet upload relay latency, and whether an internal/dedicated `SUI_GRPC_URL` is used. Validate live mainnet throughput during the `WALM-990` 1,000-memory pilot before locking the `WALM-991` schedule.
+Mainnet throughput depends on mainnet aggregator cold-read speed, mainnet upload relay latency, and whether an internal/dedicated `SUI_GRPC_URL` is used. Validate live mainnet throughput during the 1,000-memory mainnet pilot before locking the full campaign schedule.
 
 ## Prerequisites and preflight checklist
 
@@ -84,7 +84,7 @@ Complete all items before running `plan` or `run`:
    - Verify `GET $SIDECAR_URL/ready` reports `suiNetwork: "mainnet"`, mainnet `chainIdentifier` (`35834a8a`), mainnet `walrusPackageId`, and all 8 writer addresses.
    - Blobs created by unregistered writers are rejected by `/api/restore` and ignored by expiry sweeps; preflight aborts if any writer is missing.
 4. **Writer funding (settled address balance only):**
-   - Budget reference (`WALM-987`, price date `2026-12-02`, 15 epochs + 10% retry margin):
+   - Budget reference (price date `2026-12-02`, 15 epochs + 10% retry margin):
      - Cohort A: **~29.6k WAL + ~3.0k SUI** (~3,700 WAL + ~375 SUI per writer if funded upfront, or fund per batch).
      - Cohort B (if nulls enter scope): **~42.9k WAL + ~4.3k SUI**.
    - Deposit SUI and WAL as **settled address balance** (`0x2::coin::send_funds` / `sui client send-funds`) across all 8 writers. `tools/renewal` enforces `gasPayment = []` and address-balance `FundsWithdrawal` (no owned-coin fallback).
@@ -224,11 +224,11 @@ Confirm all acceptance checks in `report.json`:
 - `dbAudit.failures.length === 0` and `chainAudit.failures.length === 0`
 - Review `skipsByReason` and `skips.json` to classify any skipped memories (`expired`, `unavailable`, `missing_object`, `opted_out`, `already_renewed`).
 - Archive sanitized `report.json` and `skips.json` (contains only digests, object IDs, blob IDs, and aggregate cost/timing metrics — no keys or plaintext).
-- Spot-check recall via the production API on test/team accounts (for `WALM-990` pilot and `WALM-991` completion report).
+- Spot-check recall via the production API on test/team accounts (for the mainnet pilot and full-run completion report).
 
 ## Sweeping leftover writer funds
 
-After all batches finish and verify cleanly, sweep remaining settled WAL and SUI address balances from each of the 8 writer wallets back to the approved funding wallet (`WALM-987`).
+After all batches finish and verify cleanly, sweep remaining settled WAL and SUI address balances from each of the 8 writer wallets back to the approved funding wallet.
 
 For each writer alias (`renewal-writer-1` .. `renewal-writer-8`):
 
@@ -240,7 +240,7 @@ For each writer alias (`renewal-writer-1` .. `renewal-writer-8`):
 2. **Return WAL address balance first** (keep a small SUI gas reserve on the writer until WAL transfer completes):
    - Withdraw the exact WAL address balance and transfer it to the funding wallet (`0x2::coin::redeem_funds` -> `transfer_objects` or `sui client ptb` with `--move-call 0x2::coin::send_funds` targeting the funding wallet).
 3. **Return remaining SUI address balance** (leave enough for gas on the sweep transaction, or pay gas from address balance with `gasPayment = []` and withdraw `balance - 5_000_000 MIST`).
-4. **Record sweep transaction digests** and final zeroed/dust writer balances in the `WALM-991` completion report.
+4. **Record sweep transaction digests** and final zeroed/dust writer balances in the completion report.
 
 ## Guardrails and troubleshooting
 

@@ -289,7 +289,7 @@ function parseSeedArgs(argv: string[]): SeedCliOptions {
     options: {
       count: { type: 'string' },
       'owner-count': { type: 'string' },
-      'seed-tag': { type: 'string', default: 'walm989' },
+      'seed-tag': { type: 'string', default: 'rehearsal' },
       'seed-epochs': { type: 'string' },
       workers: { type: 'string' },
       'chain-concurrency': { type: 'string' },
@@ -315,7 +315,7 @@ Strictly locked to Sui/Walrus TESTNET; refuses any mainnet chain or database.
 Options:
   --count <1..100000>            Number of memories to seed (default: 10000)
   --owner-count <1..5000>        Distinct synthetic owners with skewed distribution (default: 100)
-  --seed-tag <tag>               Deterministic cohort tag (default: walm989)
+  --seed-tag <tag>               Deterministic cohort tag (default: rehearsal)
   --seed-epochs <1..53>          Initial Walrus testnet lease epochs (default: 2)
   --writers-file <path>          Public writers JSON file (required unless --dry-run)
   --workers <1..64>              Concurrent seeding workers (default: 16)
@@ -332,7 +332,7 @@ Options:
   return {
     count: parsePositiveInt(values.count, 10_000, '--count', 100_000),
     ownerCount: parsePositiveInt(values['owner-count'], 100, '--owner-count', 5_000),
-    seedTag: (values['seed-tag'] ?? 'walm989').trim() || 'walm989',
+    seedTag: (values['seed-tag'] ?? 'rehearsal').trim() || 'rehearsal',
     seedEpochs: parsePositiveInt(values['seed-epochs'], 2, '--seed-epochs', MAX_WALRUS_EPOCHS),
     workers: parsePositiveInt(values.workers, 16, '--workers', 64),
     chainConcurrency: parsePositiveInt(values['chain-concurrency'], 16, '--chain-concurrency', 32),
