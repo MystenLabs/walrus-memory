@@ -7,7 +7,6 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
-import { bcs } from '@mysten/sui/bcs';
 import { Transaction } from '@mysten/sui/transactions';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
 import postgres from 'postgres';
@@ -17,7 +16,7 @@ import {
   computeExpiryDate,
   extractBlobEndEpoch,
 } from '../src/chain.js';
-import { createGuardedFetch } from '../src/cli.js';
+import { createGuardedFetch, parsePositiveInt } from '../src/cli.js';
 import { MetadataWorkerPool } from '../src/metadata.js';
 import {
   MAX_WALRUS_EPOCHS,
@@ -26,7 +25,11 @@ import {
   assertDatabaseHostAllowed,
   resolveNetworkConfig,
 } from '../src/network.js';
-import { extractCreatedBlobObjectId } from '../src/renew.js';
+import {
+  RelayCertificate,
+  extractCreatedBlobObjectId,
+  shouldInvalidateWalrusOnError,
+} from '../src/renew.js';
 import {
   Semaphore,
   cleanError,
@@ -44,11 +47,12 @@ import {
 
 const exec = promisify(execFile);
 
-const RelayCertificate = bcs.struct('Certificate', {
-  signers: bcs.vector(bcs.u16()),
-  serializedMessage: bcs.byteVector(),
-  signature: bcs.byteVector(),
-});
+class SeedAbortedError extends Error {
+  constructor(message = 'Seed aborted') {
+    super(message);
+    this.name = 'SeedAbortedError';
+  }
+}
 
 /**
  * Synthetic multi-bucket ciphertext size distribution approximating typical
@@ -70,7 +74,7 @@ const REHEARSAL_NAMESPACES = ['default', 'work', 'personal', 'agent-session', 'c
 const EMBEDDING_DIM = 1536;
 const UNIT_EMBEDDING_LITERAL = `[1,${Array.from({ length: EMBEDDING_DIM - 1 }, () => '0').join(',')}]`;
 
-/** Fast deterministic PRNG (Mulberry32) for reproducible production-shaped cohorts. */
+/** Fast deterministic PRNG (Mulberry32) for reproducible synthetic cohorts. */
 export function createSeededRng(seed: number): () => number {
   let state = seed >>> 0;
   return () => {
@@ -118,8 +122,8 @@ export function buildSyntheticOwners(ownerCount: number, seedTag: string): strin
 }
 
 /**
- * Mirrors production owner skew (1 whale owner ~20% of blobs, a small tier of medium
- * owners ~20%, and a long tail of small owners ~60%) so per-owner lease scan caching
+ * Synthetic skewed owner distribution (1 heavy owner ~20% of blobs, a small tier of medium
+ * owners ~20%, and a long tail of smaller owners ~60%) so per-owner lease scan caching
  * is realistically exercised during rehearsal.
  */
 export function assignSkewedOwnerIndex(seq: number, totalCount: number, ownerCount: number): number {
@@ -169,7 +173,7 @@ export function buildRehearsalCohortPlan(params: {
   seedTag: string;
   seed?: number;
 }): RehearsalCohortPlan {
-  const rng = createSeededRng(params.seed ?? 989_2026);
+  const rng = createSeededRng(params.seed ?? 2026_0101);
   const owners = buildSyntheticOwners(params.ownerCount, params.seedTag);
   const items: RehearsalSeedItem[] = [];
   const buckets: Record<string, number> = {};
@@ -250,20 +254,7 @@ interface SeedCliOptions {
   relayUrl?: string;
 }
 
-function parsePositiveInt(raw: string | undefined, fallback: number, label: string, max: number): number {
-  if (raw === undefined) return fallback;
-  const trimmed = raw.trim();
-  if (!trimmed || !/^\d+$/.test(trimmed)) {
-    throw new Error(`${label} must be an integer between 1 and ${max}, got ${JSON.stringify(raw)}`);
-  }
-  const n = Number(trimmed);
-  if (!Number.isInteger(n) || n < 1 || n > max) {
-    throw new Error(`${label} must be an integer between 1 and ${max}, got ${JSON.stringify(raw)}`);
-  }
-  return n;
-}
-
-function parseSeedArgs(argv: string[]): SeedCliOptions {
+export function parseSeedArgs(argv: string[]): SeedCliOptions {
   const { values } = parseArgs({
     args: argv,
     allowPositionals: false,
@@ -292,24 +283,31 @@ function parseSeedArgs(argv: string[]): SeedCliOptions {
 Seeds a synthetic testnet Walrus Blob + vector_entries cohort for scale rehearsal.
 Strictly locked to Sui/Walrus TESTNET; refuses mainnet chains and non-rehearsal databases.
 
+Environment:
+  DATABASE_URL                   Postgres connection URL (required unless --dry-run)
+  SUI_GRPC_URL                   Optional testnet Sui gRPC fullnode override
+  WALRUS_RELAY_URL               Optional testnet Walrus upload relay override
+
 Options:
   --count <1..100000>            Number of memories to seed (default: 10000)
   --owner-count <1..5000>        Distinct synthetic owners with skewed distribution (default: 100)
   --seed-tag <tag>               Deterministic cohort tag [A-Za-z0-9-] (default: rehearsal)
   --seed-epochs <1..53>          Initial Walrus testnet lease epochs (default: 2)
-  --writers-file <path>          Public writers JSON file (required unless --dry-run)
+  --writers-file <path>          Public writers JSON file with >= 2 writers (required unless --dry-run)
   --workers <1..64>              Concurrent seeding workers (default: 16)
   --chain-concurrency <1..32>    Concurrent Sui transactions (default: 16)
   --metadata-threads <1..16>     WASM metadata encoding threads (default: 8)
   --state-dir <dir>              Local resumable SQLite directory (default: .memwal-renewal-seed)
+  --sui-grpc-url <url>           Override testnet Sui gRPC fullnode URL
+  --relay-url <url>              Override testnet Walrus upload relay URL
   --dry-run                      Print cohort shape & size percentiles without touching chain or DB
   --allow-rehearsal-db           Required for non-localhost DATABASE_URL (still rejects non-rehearsal DBs)
-  --truncate-existing            Delete existing rehearsal-<seed-tag>-* rows before seeding
+  --truncate-existing            Delete existing ^rehearsal-<seed-tag>-[0-9]+$ rows before seeding
 `);
     process.exit(0);
   }
 
-  const seedTag = (values['seed-tag'] ?? 'rehearsal').trim() || 'rehearsal';
+  const seedTag = (values['seed-tag'] ?? 'rehearsal').trim();
   if (!/^[A-Za-z0-9-]{1,40}$/.test(seedTag)) {
     throw new Error(`--seed-tag must match /^[A-Za-z0-9-]{1,40}$/, got ${JSON.stringify(seedTag)}`);
   }
@@ -366,9 +364,26 @@ function openSeedStore(stateDir: string): DatabaseSync {
 
 export type SqlQueryable = (strings: TemplateStringsArray, ...values: any[]) => Promise<any[]>;
 
+export function cohortVectorIdRegex(seedTag: string): string {
+  assert.match(seedTag, /^[A-Za-z0-9-]{1,40}$/, `Invalid seedTag ${JSON.stringify(seedTag)}`);
+  return `^rehearsal-${seedTag}-[0-9]+$`;
+}
+
+export async function truncateRehearsalCohort(sql: SqlQueryable, seedTag: string): Promise<string> {
+  const pattern = cohortVectorIdRegex(seedTag);
+  const [hasTombstones] = await sql`
+    SELECT to_regclass('memory_tombstones') IS NOT NULL AS exists
+  `;
+  if (hasTombstones?.exists) {
+    await sql`DELETE FROM memory_tombstones WHERE memory_id ~ ${pattern}`;
+  }
+  await sql`DELETE FROM vector_entries WHERE id ~ ${pattern}`;
+  return pattern;
+}
+
 /**
  * Fail-closed target-DB guard for the testnet rehearsal seeder:
- * - Rejects any database whose `watermarks.chain_id` matches mainnet or does not match testnet.
+ * - When `watermarks` exists, requires >= 1 row and rejects any NULL, mainnet, or non-testnet `chain_id`.
  * - Rejects any database containing non-`rehearsal-%` rows in `vector_entries` or `memory_tombstones`
  *   (so server-only databases without an indexer `watermarks` table still fail closed).
  */
@@ -380,10 +395,19 @@ export async function assertNotMainnetDatabase(sql: SqlQueryable): Promise<void>
     const rows = await sql`
       SELECT DISTINCT encode(chain_id, 'hex') AS hex_chain_id
       FROM watermarks
-      WHERE chain_id IS NOT NULL
     `;
+    if (rows.length === 0) {
+      throw new Error(
+        'REFUSING to seed against a database with empty watermarks table (cannot verify testnet chain_id)',
+      );
+    }
     for (const row of rows) {
-      const hex = String(row.hex_chain_id ?? '').toLowerCase();
+      if (row.hex_chain_id === null || row.hex_chain_id === undefined || String(row.hex_chain_id) === '') {
+        throw new Error(
+          'REFUSING to seed against a database with NULL watermarks.chain_id (cannot verify testnet chain_id)',
+        );
+      }
+      const hex = String(row.hex_chain_id).toLowerCase();
       if (hex.startsWith(NETWORK_DEFAULTS.mainnet.shortChainId)) {
         throw new Error(
           `REFUSING to seed against a MAINNET database (watermarks.chain_id starts with ${NETWORK_DEFAULTS.mainnet.shortChainId})`,
@@ -398,11 +422,13 @@ export async function assertNotMainnetDatabase(sql: SqlQueryable): Promise<void>
   }
 
   const [nonRehearsalVectors] = await sql`
-    SELECT COUNT(*)::int AS cnt FROM vector_entries WHERE id NOT LIKE 'rehearsal-%'
+    SELECT EXISTS (
+      SELECT 1 FROM vector_entries WHERE id NOT LIKE 'rehearsal-%' LIMIT 1
+    ) AS has_rows
   `;
-  if (Number(nonRehearsalVectors?.cnt ?? 0) > 0) {
+  if (nonRehearsalVectors?.has_rows) {
     throw new Error(
-      `REFUSING to seed against a database with ${nonRehearsalVectors.cnt} non-rehearsal vector_entries row(s); use a dedicated empty or rehearsal-only testnet database`,
+      'REFUSING to seed against a database containing non-rehearsal vector_entries rows; use a dedicated empty or rehearsal-only testnet database',
     );
   }
 
@@ -411,25 +437,88 @@ export async function assertNotMainnetDatabase(sql: SqlQueryable): Promise<void>
   `;
   if (hasTombstones?.exists) {
     const [nonRehearsalTombstones] = await sql`
-      SELECT COUNT(*)::int AS cnt FROM memory_tombstones WHERE memory_id NOT LIKE 'rehearsal-%'
+      SELECT EXISTS (
+        SELECT 1 FROM memory_tombstones WHERE memory_id NOT LIKE 'rehearsal-%' LIMIT 1
+      ) AS has_rows
     `;
-    if (Number(nonRehearsalTombstones?.cnt ?? 0) > 0) {
+    if (nonRehearsalTombstones?.has_rows) {
       throw new Error(
-        `REFUSING to seed against a database with ${nonRehearsalTombstones.cnt} non-rehearsal memory_tombstones row(s); use a dedicated rehearsal-only testnet database`,
+        'REFUSING to seed against a database containing non-rehearsal memory_tombstones rows; use a dedicated rehearsal-only testnet database',
       );
     }
   }
 }
 
-function shouldInvalidateSeedWalrusOnError(error: unknown): boolean {
-  const causeMsg =
-    error && typeof error === 'object' && 'cause' in error && (error as { cause?: unknown }).cause
-      ? cleanError((error as { cause?: unknown }).cause)
-      : '';
-  const msg = `${cleanError(error)} ${causeMsg}`;
-  return /destroy_zero|balance::split|epoch|committee|storage price|TransactionExpired|has expired/i.test(
-    msg,
-  );
+async function upsertRehearsalVectorEntry(
+  sql: SqlQueryable,
+  hasUpdatedXidColumn: boolean,
+  params: {
+    id: string;
+    owner: string;
+    blobId: string;
+    namespace: string;
+    sizeBytes: number;
+    endEpoch: number;
+    expiresAt: Date;
+  },
+): Promise<void> {
+  if (hasUpdatedXidColumn) {
+    await sql`
+      INSERT INTO vector_entries (
+        id, owner, blob_id, embedding, namespace, blob_size_bytes,
+        importance, end_epoch, expires_at, expiry_synced_at, updated_xid
+      ) VALUES (
+        ${params.id},
+        ${params.owner},
+        ${params.blobId},
+        ${UNIT_EMBEDDING_LITERAL}::vector,
+        ${params.namespace},
+        ${params.sizeBytes},
+        0.5,
+        ${params.endEpoch},
+        ${params.expiresAt},
+        NOW(),
+        pg_current_xact_id()
+      )
+      ON CONFLICT (id) DO UPDATE SET
+        owner = EXCLUDED.owner,
+        namespace = EXCLUDED.namespace,
+        blob_id = EXCLUDED.blob_id,
+        blob_size_bytes = EXCLUDED.blob_size_bytes,
+        end_epoch = EXCLUDED.end_epoch,
+        expires_at = EXCLUDED.expires_at,
+        expiry_synced_at = NOW(),
+        updated_at = NOW(),
+        updated_xid = pg_current_xact_id()
+    `;
+    return;
+  }
+  await sql`
+    INSERT INTO vector_entries (
+      id, owner, blob_id, embedding, namespace, blob_size_bytes,
+      importance, end_epoch, expires_at, expiry_synced_at
+    ) VALUES (
+      ${params.id},
+      ${params.owner},
+      ${params.blobId},
+      ${UNIT_EMBEDDING_LITERAL}::vector,
+      ${params.namespace},
+      ${params.sizeBytes},
+      0.5,
+      ${params.endEpoch},
+      ${params.expiresAt},
+      NOW()
+    )
+    ON CONFLICT (id) DO UPDATE SET
+      owner = EXCLUDED.owner,
+      namespace = EXCLUDED.namespace,
+      blob_id = EXCLUDED.blob_id,
+      blob_size_bytes = EXCLUDED.blob_size_bytes,
+      end_epoch = EXCLUDED.end_epoch,
+      expires_at = EXCLUDED.expires_at,
+      expiry_synced_at = NOW(),
+      updated_at = NOW()
+  `;
 }
 
 async function main(): Promise<void> {
@@ -463,7 +552,16 @@ async function main(): Promise<void> {
     const msg = cleanError(error).replace('--allow-production', '--allow-rehearsal-db');
     throw new Error(msg, { cause: error });
   }
-  const writers: WriterSpec[] = await loadWritersFromFile(opts.writersFile, { requireMultiple: true });
+  let writers: WriterSpec[];
+  try {
+    writers = await loadWritersFromFile(opts.writersFile, { requireMultiple: true });
+  } catch (error) {
+    const msg = cleanError(error).replace(
+      /\s*\(or pass --allow-single-writer[^)]*\)/i,
+      ' (rehearsal seeding requires at least 2 writers in --writers-file)',
+    );
+    throw new Error(msg, { cause: error });
+  }
 
   const networkConfig = resolveNetworkConfig('testnet', {
     suiGrpcUrl: opts.suiGrpcUrl ?? (process.env.SUI_GRPC_URL?.trim() || undefined),
@@ -489,19 +587,27 @@ async function main(): Promise<void> {
   assertChainIdentity(actualChainId, networkConfig);
 
   const sql = postgres(databaseUrl, { max: Math.min(16, Math.max(4, opts.workers)), idle_timeout: 20 });
-  const seedStore = openSeedStore(opts.stateDir);
   const metadataPool = new MetadataWorkerPool(opts.metadataThreads);
+  const chainSem = new Semaphore(opts.chainConcurrency);
+  let seedStore: DatabaseSync | null = null;
 
   const abortController = new AbortController();
+  const triggerAbort = (reason: unknown) => {
+    if (!abortController.signal.aborted) {
+      abortController.abort(reason);
+    }
+    chainSem.cancelWaiters(new SeedAbortedError());
+  };
   const onSignal = (sig: NodeJS.Signals) => {
     logEvent('seed_shutdown_signal', { signal: sig });
-    abortController.abort(new Error(`Interrupted by ${sig}`));
+    triggerAbort(new Error(`Interrupted by ${sig}`));
   };
   process.on('SIGINT', onSignal);
   process.on('SIGTERM', onSignal);
 
   try {
     await assertNotMainnetDatabase(sql);
+    seedStore = openSeedStore(opts.stateDir);
     const [updatedXidProbe] = (await sql`
       SELECT EXISTS (
         SELECT 1 FROM pg_attribute
@@ -523,15 +629,8 @@ async function main(): Promise<void> {
           `Refusing --truncate-existing when local seed.sqlite already has ${doneBefore} completed items for tag ${opts.seedTag}`,
         );
       }
-      const tagPrefix = `rehearsal-${opts.seedTag}-%`;
-      const [hasTombstones] = await sql`
-        SELECT to_regclass('memory_tombstones') IS NOT NULL AS exists
-      `;
-      if (hasTombstones?.exists) {
-        await sql`DELETE FROM memory_tombstones WHERE memory_id LIKE ${tagPrefix}`;
-      }
-      await sql`DELETE FROM vector_entries WHERE id LIKE ${tagPrefix}`;
-      logEvent('seed_truncated_existing', { seedTag: opts.seedTag, prefix: tagPrefix });
+      const pattern = await truncateRehearsalCohort(sql, opts.seedTag);
+      logEvent('seed_truncated_existing', { seedTag: opts.seedTag, pattern });
     }
 
     const existingRows = seedStore
@@ -563,7 +662,6 @@ async function main(): Promise<void> {
       writers.map((w) => [w.fundingAddress, new CliSigner(w.fundingAlias, w.fundingPublicKey)]),
     );
     const ledger = new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), chain);
-    const chainSem = new Semaphore(opts.chainConcurrency);
 
     const upsertItem = seedStore.prepare(`
       INSERT INTO seed_items (
@@ -586,80 +684,102 @@ async function main(): Promise<void> {
       buildTx: () => Transaction,
       tag: string,
     ): Promise<{ digest: string; transaction: any }> => {
-      return chainSem.run(async () => {
-        if (abortController.signal.aborted) throw new Error('Seed aborted');
-        const signer = signers.get(writerAddress)!;
-        const sender = normalizeSuiAddress(signer.toSuiAddress());
+      return chainSem.run(
+        async () => {
+          if (abortController.signal.aborted) throw new SeedAbortedError();
+          const signer = signers.get(writerAddress)!;
+          const sender = normalizeSuiAddress(signer.toSuiAddress());
 
-        let bytes!: Uint8Array;
-        let digest!: string;
-        let data!: ReturnType<Transaction['getData']>;
-        for (let attempt = 0; attempt < 2; attempt++) {
-          if (abortController.signal.aborted) throw new Error('Seed aborted');
+          let bytes!: Uint8Array;
+          let digest!: string;
+          let data!: ReturnType<Transaction['getData']>;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            if (abortController.signal.aborted) throw new SeedAbortedError();
+            try {
+              bytes = await withBackoffRetry(
+                `seed.tx.build(${tag})`,
+                async () => {
+                  if (abortController.signal.aborted) throw new SeedAbortedError();
+                  const tx = buildTx();
+                  tx.setSenderIfNotSet(sender);
+                  enforceAddressBalanceCoinIntents(tx);
+                  tx.setGasPayment([]);
+                  const suiEpoch = await chain.getCurrentSuiEpoch();
+                  tx.setExpiration(
+                    addressBalanceExpiration(
+                      suiEpoch,
+                      Buffer.from(`${opts.seedTag}:${tag}`),
+                      networkConfig.chainId,
+                      `${attempt}`,
+                    ),
+                  );
+                  return tx.build({ client: chain.sui });
+                },
+                {
+                  maxAttempts: 6,
+                  baseDelayMs: 500,
+                  maxDelayMs: 15_000,
+                  signal: abortController.signal,
+                },
+              );
+              const built = Transaction.from(bytes);
+              digest = await built.getDigest();
+              data = built.getData();
+              break;
+            } catch (error) {
+              if (abortController.signal.aborted || error instanceof SeedAbortedError) throw error;
+              if (shouldInvalidateWalrusOnError(error)) {
+                chain.invalidateWalrusClient();
+                if (attempt === 0) continue;
+              }
+              throw error;
+            }
+          }
+
+          if (abortController.signal.aborted) throw new SeedAbortedError();
+          const release = await ledger.reserveForTransaction(data);
+          let submittedToChain = false;
           try {
-            bytes = await withBackoffRetry(
-              `seed.tx.build(${tag})`,
-              async () => {
-                if (abortController.signal.aborted) throw new Error('Seed aborted');
-                const tx = buildTx();
-                tx.setSenderIfNotSet(sender);
-                enforceAddressBalanceCoinIntents(tx);
-                tx.setGasPayment([]);
-                const suiEpoch = await chain.getCurrentSuiEpoch();
-                tx.setExpiration(
-                  addressBalanceExpiration(
-                    suiEpoch,
-                    Buffer.from(`${opts.seedTag}:${tag}`),
-                    networkConfig.chainId,
-                    `${attempt}`,
-                  ),
-                );
-                return tx.build({ client: chain.sui });
-              },
-              {
-                maxAttempts: 6,
-                baseDelayMs: 500,
-                maxDelayMs: 15_000,
-                signal: abortController.signal,
-              },
-            );
-            const built = Transaction.from(bytes);
-            digest = await built.getDigest();
-            data = built.getData();
-            break;
+            if (abortController.signal.aborted) throw new SeedAbortedError();
+            const signed = await signer.signTransaction(bytes);
+            if (abortController.signal.aborted) throw new SeedAbortedError();
+            submittedToChain = true;
+            const execRes = await chain.executeTransaction(bytes, signed.signature, sender);
+            if (execRes?.FailedTransaction) {
+              const statusStr = JSON.stringify(execRes.FailedTransaction.status);
+              if (shouldInvalidateWalrusOnError(statusStr)) {
+                chain.invalidateWalrusClient();
+              }
+              throw new Error(`On-chain tx failed (${digest}): ${statusStr}`);
+            }
+            const waited = await chain.waitForTransaction(digest);
+            if (waited?.FailedTransaction) {
+              const statusStr = JSON.stringify(waited.FailedTransaction.status);
+              if (shouldInvalidateWalrusOnError(statusStr)) {
+                chain.invalidateWalrusClient();
+              }
+              throw new Error(`Finalized tx failed (${digest}): ${statusStr}`);
+            }
+            const finalTx = waited?.Transaction ?? execRes?.Transaction;
+            assert.ok(finalTx, `Missing finalized transaction for ${digest}`);
+            return { digest, transaction: finalTx };
           } catch (error) {
-            if (abortController.signal.aborted) throw error;
-            if (attempt === 0 && shouldInvalidateSeedWalrusOnError(error)) {
+            if (shouldInvalidateWalrusOnError(error)) {
               chain.invalidateWalrusClient();
-              continue;
             }
             throw error;
+          } finally {
+            if (submittedToChain) {
+              chain.invalidateBalanceCache(sender);
+            }
+            release();
           }
-        }
-
-        const release = await ledger.reserveForTransaction(data);
-        let submittedToChain = false;
-        try {
-          const signed = await signer.signTransaction(bytes);
-          submittedToChain = true;
-          const execRes = await chain.executeTransaction(bytes, signed.signature, sender);
-          if (execRes?.FailedTransaction) {
-            throw new Error(`On-chain tx failed (${digest}): ${JSON.stringify(execRes.FailedTransaction.status)}`);
-          }
-          const waited = await chain.waitForTransaction(digest);
-          if (waited?.FailedTransaction) {
-            throw new Error(`Finalized tx failed (${digest}): ${JSON.stringify(waited.FailedTransaction.status)}`);
-          }
-          const finalTx = waited?.Transaction ?? execRes?.Transaction;
-          assert.ok(finalTx, `Missing finalized transaction for ${digest}`);
-          return { digest, transaction: finalTx };
-        } finally {
-          if (submittedToChain) {
-            chain.invalidateBalanceCache(sender);
-          }
-          release();
-        }
-      });
+        },
+        {
+          isCancelled: () => abortController.signal.aborted,
+          makeCancelError: () => new SeedAbortedError(),
+        },
+      );
     };
 
     const seedOne = async (item: RehearsalSeedItem): Promise<void> => {
@@ -749,63 +869,25 @@ async function main(): Promise<void> {
       const endEpoch = extractBlobEndEpoch(obj);
       const expiresAt = computeExpiryDate(endEpoch, schedule);
 
-      if (hasUpdatedXidColumn) {
-        await sql`
-          INSERT INTO vector_entries (
-            id, owner, blob_id, embedding, namespace, blob_size_bytes,
-            importance, end_epoch, expires_at, expiry_synced_at, updated_xid
-          ) VALUES (
-            ${item.vectorEntryId},
-            ${item.owner},
-            ${computed.blobId},
-            ${UNIT_EMBEDDING_LITERAL}::vector,
-            ${item.namespace},
-            ${bytes.length},
-            0.5,
-            ${endEpoch},
-            ${expiresAt},
-            NOW(),
-            pg_current_xact_id()
-          )
-          ON CONFLICT (id) DO UPDATE SET
-            owner = EXCLUDED.owner,
-            namespace = EXCLUDED.namespace,
-            blob_id = EXCLUDED.blob_id,
-            blob_size_bytes = EXCLUDED.blob_size_bytes,
-            end_epoch = EXCLUDED.end_epoch,
-            expires_at = EXCLUDED.expires_at,
-            expiry_synced_at = NOW(),
-            updated_at = NOW(),
-            updated_xid = pg_current_xact_id()
-        `;
-      } else {
-        await sql`
-          INSERT INTO vector_entries (
-            id, owner, blob_id, embedding, namespace, blob_size_bytes,
-            importance, end_epoch, expires_at, expiry_synced_at
-          ) VALUES (
-            ${item.vectorEntryId},
-            ${item.owner},
-            ${computed.blobId},
-            ${UNIT_EMBEDDING_LITERAL}::vector,
-            ${item.namespace},
-            ${bytes.length},
-            0.5,
-            ${endEpoch},
-            ${expiresAt},
-            NOW()
-          )
-          ON CONFLICT (id) DO UPDATE SET
-            owner = EXCLUDED.owner,
-            namespace = EXCLUDED.namespace,
-            blob_id = EXCLUDED.blob_id,
-            blob_size_bytes = EXCLUDED.blob_size_bytes,
-            end_epoch = EXCLUDED.end_epoch,
-            expires_at = EXCLUDED.expires_at,
-            expiry_synced_at = NOW(),
-            updated_at = NOW()
-        `;
-      }
+      await withBackoffRetry(
+        `seed.db.upsert(${item.vectorEntryId})`,
+        () =>
+          upsertRehearsalVectorEntry(sql, hasUpdatedXidColumn, {
+            id: item.vectorEntryId,
+            owner: item.owner,
+            blobId: computed.blobId,
+            namespace: item.namespace,
+            sizeBytes: bytes.length,
+            endEpoch,
+            expiresAt,
+          }),
+        {
+          maxAttempts: 4,
+          baseDelayMs: 500,
+          maxDelayMs: 5_000,
+          signal: abortController.signal,
+        },
+      );
 
       upsertItem.run(
         opts.seedTag,
@@ -852,6 +934,9 @@ async function main(): Promise<void> {
               });
             }
           } catch (error) {
+            if (error instanceof SeedAbortedError || abortController.signal.aborted) {
+              break;
+            }
             failures += 1;
             const msg = cleanError(error);
             upsertItem.run(
@@ -871,8 +956,8 @@ async function main(): Promise<void> {
               new Date().toISOString(),
             );
             logEvent('seed_item_failed', { seq: item.seq, error: msg });
-            if (/Insufficient settled|Insufficient .* address balance|aborted/i.test(msg)) {
-              abortController.abort(error);
+            if (/Insufficient settled|Insufficient .* address balance/i.test(msg)) {
+              triggerAbort(error);
               break;
             }
           }
@@ -880,16 +965,18 @@ async function main(): Promise<void> {
       }),
     );
 
-    const balancesAfter = await chain.getWriterBalances(writers.map((w) => w.fundingAddress));
+    const balancesAfter = abortController.signal.aborted
+      ? undefined
+      : await chain.getWriterBalances(writers.map((w) => w.fundingAddress));
     const elapsedMs = Date.now() - startMs;
-    logEvent('seed_complete', {
+    logEvent(abortController.signal.aborted ? 'seed_stopped' : 'seed_complete', {
       seedTag: opts.seedTag,
       totalDone: doneSeqs.size + newlySeeded,
       newlySeeded,
       failures,
       durationMs: elapsedMs,
       itemsPerMinute: Math.round((newlySeeded / (Math.max(1, elapsedMs) / 60_000)) * 10) / 10,
-      balancesAfter,
+      ...(balancesAfter ? { balancesAfter } : {}),
     });
     if (failures > 0 || abortController.signal.aborted) {
       process.exitCode = 1;
@@ -898,7 +985,7 @@ async function main(): Promise<void> {
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
     await metadataPool.close();
-    seedStore.close();
+    seedStore?.close();
     await sql.end({ timeout: 5 });
   }
 }

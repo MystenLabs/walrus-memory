@@ -4,11 +4,14 @@ import {
   assertNotMainnetDatabase,
   assignSkewedOwnerIndex,
   buildRehearsalCohortPlan,
+  cohortVectorIdRegex,
   generateDeterministicCiphertext,
+  parseSeedArgs,
+  truncateRehearsalCohort,
   type SqlQueryable,
 } from '../scripts/rehearsal-seed.js';
 
-describe('testnet rehearsal seeder: cohort shape, skewed owners, and fail-closed DB guards', () => {
+describe('testnet rehearsal seeder: cohort shape, skewed owners, arg validation, and fail-closed DB guards', () => {
   it('generates multi-bucket synthetic size distribution and deterministic distinct ciphertext', () => {
     const plan = buildRehearsalCohortPlan({
       count: 10_000,
@@ -48,13 +51,44 @@ describe('testnet rehearsal seeder: cohort shape, skewed owners, and fail-closed
     }
   });
 
-  it('assertNotMainnetDatabase fails closed on mainnet/non-testnet watermarks or any non-rehearsal rows', async () => {
+  it('parseSeedArgs rejects explicit blank --seed-tag and cohortVectorIdRegex isolates hyphenated tags', async () => {
+    assert.equal(parseSeedArgs([]).seedTag, 'rehearsal');
+    assert.equal(parseSeedArgs(['--seed-tag', 'test-v2']).seedTag, 'test-v2');
+    assert.throws(() => parseSeedArgs(['--seed-tag', '']), /--seed-tag must match/);
+    assert.throws(() => parseSeedArgs(['--seed-tag', '   ']), /--seed-tag must match/);
+    assert.throws(() => parseSeedArgs(['--seed-tag', 'bad_tag']), /--seed-tag must match/);
+
+    // Strict numeric-suffix regex prevents --seed-tag test from truncating rehearsal-test-10k-000000!
+    const re = new RegExp(cohortVectorIdRegex('test'));
+    assert.equal(re.test('rehearsal-test-000000'), true);
+    assert.equal(re.test('rehearsal-test-123456'), true);
+    assert.equal(re.test('rehearsal-test-10k-000000'), false);
+    assert.equal(re.test('rehearsal-test-v2-000000'), false);
+    assert.equal(re.test('rehearsal-other-000000'), false);
+
+    const deletes: Array<{ query: string; values: any[] }> = [];
+    const mockSql: SqlQueryable = async (strings, ...values) => {
+      const query = strings.join(' ').trim();
+      if (query.includes("to_regclass('memory_tombstones')")) return [{ exists: true }];
+      deletes.push({ query, values });
+      return [];
+    };
+    const pattern = await truncateRehearsalCohort(mockSql, 'test');
+    assert.equal(pattern, '^rehearsal-test-[0-9]+$');
+    assert.equal(deletes.length, 2);
+    assert.match(deletes[0].query, /DELETE FROM memory_tombstones WHERE memory_id ~/);
+    assert.deepEqual(deletes[0].values, ['^rehearsal-test-[0-9]+$']);
+    assert.match(deletes[1].query, /DELETE FROM vector_entries WHERE id ~/);
+    assert.deepEqual(deletes[1].values, ['^rehearsal-test-[0-9]+$']);
+  });
+
+  it('assertNotMainnetDatabase fails closed on empty/NULL/mainnet/non-testnet watermarks or any non-rehearsal rows', async () => {
     const makeMockSql = (opts: {
       hasWatermarks: boolean;
-      watermarks?: string[];
-      nonRehearsalVectors?: number;
+      watermarks?: Array<string | null>;
+      hasNonRehearsalVectors?: boolean;
       hasTombstones?: boolean;
-      nonRehearsalTombstones?: number;
+      hasNonRehearsalTombstones?: boolean;
     }): SqlQueryable => {
       return async (strings) => {
         const query = strings.join(' ');
@@ -62,17 +96,28 @@ describe('testnet rehearsal seeder: cohort shape, skewed owners, and fail-closed
         if (query.includes('FROM watermarks')) {
           return (opts.watermarks ?? []).map((hex_chain_id) => ({ hex_chain_id }));
         }
-        if (query.includes('FROM vector_entries')) return [{ cnt: opts.nonRehearsalVectors ?? 0 }];
+        if (query.includes('FROM vector_entries')) {
+          return [{ has_rows: Boolean(opts.hasNonRehearsalVectors) }];
+        }
         if (query.includes("to_regclass('memory_tombstones')")) {
           return [{ exists: opts.hasTombstones ?? true }];
         }
         if (query.includes('FROM memory_tombstones')) {
-          return [{ cnt: opts.nonRehearsalTombstones ?? 0 }];
+          return [{ has_rows: Boolean(opts.hasNonRehearsalTombstones) }];
         }
         return [];
       };
     };
 
+    // Empty watermarks table or NULL chain_id must fail closed!
+    await assert.rejects(
+      () => assertNotMainnetDatabase(makeMockSql({ hasWatermarks: true, watermarks: [] })),
+      /empty watermarks/,
+    );
+    await assert.rejects(
+      () => assertNotMainnetDatabase(makeMockSql({ hasWatermarks: true, watermarks: [null] })),
+      /NULL watermarks\.chain_id/,
+    );
     await assert.rejects(
       () => assertNotMainnetDatabase(makeMockSql({ hasWatermarks: true, watermarks: ['35834a8a01'] })),
       /MAINNET/,
@@ -82,23 +127,27 @@ describe('testnet rehearsal seeder: cohort shape, skewed owners, and fail-closed
       /non-testnet/,
     );
     await assert.rejects(
-      () => assertNotMainnetDatabase(makeMockSql({ hasWatermarks: false, nonRehearsalVectors: 42 })),
+      () => assertNotMainnetDatabase(makeMockSql({ hasWatermarks: false, hasNonRehearsalVectors: true })),
       /non-rehearsal vector_entries/,
     );
     await assert.rejects(
       () =>
         assertNotMainnetDatabase(
-          makeMockSql({ hasWatermarks: false, nonRehearsalVectors: 0, nonRehearsalTombstones: 3 }),
+          makeMockSql({
+            hasWatermarks: false,
+            hasNonRehearsalVectors: false,
+            hasNonRehearsalTombstones: true,
+          }),
         ),
       /non-rehearsal memory_tombstones/,
     );
 
-    // Clean empty/rehearsal-only testnet DB passes (with or without watermarks table).
+    // Clean empty/rehearsal-only testnet DB passes (with verified testnet watermark or without watermarks table).
     await assertNotMainnetDatabase(
-      makeMockSql({ hasWatermarks: true, watermarks: ['4c78adac00'], nonRehearsalVectors: 0 }),
+      makeMockSql({ hasWatermarks: true, watermarks: ['4c78adac00'], hasNonRehearsalVectors: false }),
     );
     await assertNotMainnetDatabase(
-      makeMockSql({ hasWatermarks: false, nonRehearsalVectors: 0, hasTombstones: false }),
+      makeMockSql({ hasWatermarks: false, hasNonRehearsalVectors: false, hasTombstones: false }),
     );
   });
 });
