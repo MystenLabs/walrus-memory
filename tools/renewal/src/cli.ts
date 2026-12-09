@@ -375,7 +375,7 @@ async function verifyRelayerAndGraphqlProvenance(
     writers.map((w) => w.fundingAddress),
   );
   const trustedUploaders = new Set(
-    relayerConfig.trustedBlobUploaderAddresses.map((addr) => normalizeSuiAddress(addr)),
+    relayerConfig.trustedBlobUploaderAddresses.map((addr) => normalizeSuiAddress(addr.trim())),
   );
   logEvent('relayer_provenance_verified', {
     relayerUrl: networkConfig.relayerUrl,

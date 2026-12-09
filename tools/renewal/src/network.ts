@@ -67,6 +67,15 @@ const OTHER_NETWORK_HOST_PATTERNS: Readonly<Record<NetworkName, RegExp>> = {
 
 const FORBIDDEN_SERVICE_HOST_PATTERN = /enoki|openai|openrouter/i;
 
+const OPPOSITE_DEFAULT_RELAYER_HOSTS: Readonly<Record<NetworkName, string>> = {
+  mainnet: new URL(NETWORK_DEFAULTS.testnet.relayerUrl).hostname.toLowerCase(),
+  testnet: new URL(NETWORK_DEFAULTS.mainnet.relayerUrl).hostname.toLowerCase(),
+};
+
+function isOppositeDefaultRelayerHost(hostname: string, network: NetworkName): boolean {
+  return hostname.toLowerCase().replace(/\.+$/, '') === OPPOSITE_DEFAULT_RELAYER_HOSTS[network];
+}
+
 function stripTrailingSlash(url: string): string {
   return url.replace(/\/+$/, '');
 }
@@ -82,7 +91,10 @@ function validateEndpointUrl(label: string, raw: string, network: NetworkName): 
     parsed.protocol === 'https:' || parsed.protocol === 'http:',
     `${label} must use http or https protocol`,
   );
-  if (OTHER_NETWORK_HOST_PATTERNS[network].test(parsed.hostname)) {
+  if (
+    OTHER_NETWORK_HOST_PATTERNS[network].test(parsed.hostname) ||
+    isOppositeDefaultRelayerHost(parsed.hostname, network)
+  ) {
     throw new Error(`${label} (${parsed.origin}) conflicts with --network ${network}`);
   }
   return stripTrailingSlash(parsed.href);
@@ -124,9 +136,6 @@ export function resolveNetworkConfig(
     overrides.relayerUrl || base.relayerUrl,
     network,
   );
-  if (new URL(relayerUrl).origin === new URL(opposite.relayerUrl).origin) {
-    throw new Error(`relayerUrl (${relayerUrl}) conflicts with --network ${network}`);
-  }
 
   return {
     ...base,
@@ -176,7 +185,12 @@ export function isForbiddenFetchUrl(
   } catch {
     return true;
   }
-  if (FORBIDDEN_SERVICE_HOST_PATTERN.test(parsed.hostname)) return true;
+  if (
+    FORBIDDEN_SERVICE_HOST_PATTERN.test(parsed.hostname) ||
+    isOppositeDefaultRelayerHost(parsed.hostname, network)
+  ) {
+    return true;
+  }
   if (allowedRelayerOrigin && parsed.origin === allowedRelayerOrigin) return false;
   return OTHER_NETWORK_HOST_PATTERNS[network].test(parsed.hostname);
 }

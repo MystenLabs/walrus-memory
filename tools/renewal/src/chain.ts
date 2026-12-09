@@ -980,19 +980,26 @@ export class LiveChainClient implements ChainClient {
       if (response.status !== 200) {
         throw new Error(`Relayer /config failed with HTTP ${response.status}`);
       }
-      return (await response.json()) as Record<string, any>;
+      return (await response.json()) as unknown;
     });
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+      throw new Error('Relayer /config must return a JSON object');
+    }
+    const record = body as Record<string, unknown>;
     const config: RelayerConfig = {
-      network: String(body.network ?? ''),
-      trustedBlobUploaderAddresses: Array.isArray(body.trustedBlobUploaderAddresses)
-        ? body.trustedBlobUploaderAddresses.map((x: unknown) => String(x))
+      network: String(record.network ?? ''),
+      trustedBlobUploaderAddresses: Array.isArray(record.trustedBlobUploaderAddresses)
+        ? record.trustedBlobUploaderAddresses.map((x: unknown) => String(x))
         : [],
-      packageId: typeof body.packageId === 'string' ? body.packageId : undefined,
-      registryId: typeof body.registryId === 'string' ? body.registryId : undefined,
-      suiGrpcUrl: typeof body.suiGrpcUrl === 'string' ? body.suiGrpcUrl : undefined,
+      packageId: typeof record.packageId === 'string' ? record.packageId : undefined,
+      registryId: typeof record.registryId === 'string' ? record.registryId : undefined,
+      suiGrpcUrl: typeof record.suiGrpcUrl === 'string' ? record.suiGrpcUrl : undefined,
     };
-    assertRelayerProvenance(config, this.network, writerAddresses);
-    return config;
+    const trusted = assertRelayerProvenance(config, this.network, writerAddresses);
+    return {
+      ...config,
+      trustedBlobUploaderAddresses: [...trusted],
+    };
   }
 
   /**

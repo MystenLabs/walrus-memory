@@ -225,7 +225,7 @@ export async function scanEligibleCohort(params: {
       batch.map((r) => ({ owner: r.owner, blobId: r.blob_id })),
     );
 
-    const toQueryByOwner = new Map<string, Set<string>>();
+    const ownersToQuery = new Set<string>();
     const preFiltered: VectorCandidateRow[] = [];
 
     for (const row of batch) {
@@ -299,13 +299,11 @@ export async function scanEligibleCohort(params: {
 
       preFiltered.push(row);
       if (!ownerFullLeases.has(normOwner)) {
-        const ownerSet = toQueryByOwner.get(normOwner) ?? new Set<string>();
-        ownerSet.add(row.blob_id);
-        toQueryByOwner.set(normOwner, ownerSet);
+        ownersToQuery.add(normOwner);
       }
     }
 
-    const ownerTasks = [...toQueryByOwner.entries()];
+    const ownerTasks = [...ownersToQuery];
     if (ownerTasks.length > 0 && !params.signal?.aborted) {
       const scanAbort = new AbortController();
       const onOuterAbort = () => {
@@ -321,7 +319,7 @@ export async function scanEligibleCohort(params: {
             while (!scanAbort.signal.aborted && !firstScanError) {
               const idx = ownerIdx++;
               if (idx >= ownerTasks.length) break;
-              const [owner] = ownerTasks[idx];
+              const owner = ownerTasks[idx];
               scannedOwners.add(owner);
               try {
                 const response = await params.chain.listOwnerLeases({

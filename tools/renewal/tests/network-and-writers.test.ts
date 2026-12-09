@@ -81,7 +81,23 @@ describe('network config and safety guards', () => {
       /relayerUrl .* conflicts with --network mainnet/,
     );
     assert.throws(
+      () => resolveNetworkConfig('mainnet', { relayerUrl: 'http://relayer.dev.memwal.ai' }),
+      /relayerUrl .* conflicts with --network mainnet/,
+    );
+    assert.throws(
+      () => resolveNetworkConfig('mainnet', { relayerUrl: 'https://relayer.dev.memwal.ai:8443' }),
+      /relayerUrl .* conflicts with --network mainnet/,
+    );
+    assert.throws(
       () => resolveNetworkConfig('testnet', { relayerUrl: NETWORK_DEFAULTS.mainnet.relayerUrl }),
+      /relayerUrl .* conflicts with --network testnet/,
+    );
+    assert.throws(
+      () => resolveNetworkConfig('testnet', { relayerUrl: 'http://relayer.memory.walrus.xyz' }),
+      /relayerUrl .* conflicts with --network testnet/,
+    );
+    assert.throws(
+      () => resolveNetworkConfig('testnet', { relayerUrl: 'https://relayer.memory.walrus.xyz:8443' }),
       /relayerUrl .* conflicts with --network testnet/,
     );
     assert.equal(
@@ -115,6 +131,47 @@ describe('network config and safety guards', () => {
     assert.equal(
       isForbiddenFetchUrl('https://aggregator.walrus-mainnet.walrus.space/v1/blobs/x', 'testnet', relayerOrigin),
       true,
+    );
+    // Opposite network default relayer hosts are blocked even if passed as allowedRelayerOrigin or over http/custom port.
+    assert.equal(
+      isForbiddenFetchUrl(
+        `${NETWORK_DEFAULTS.testnet.relayerUrl}/config`,
+        'mainnet',
+        new URL(NETWORK_DEFAULTS.testnet.relayerUrl).origin,
+      ),
+      true,
+    );
+    assert.equal(
+      isForbiddenFetchUrl('http://relayer.dev.memwal.ai:8443/config', 'mainnet', relayerOrigin),
+      true,
+    );
+    assert.equal(
+      isForbiddenFetchUrl(
+        `${NETWORK_DEFAULTS.mainnet.relayerUrl}/config`,
+        'testnet',
+        new URL(NETWORK_DEFAULTS.mainnet.relayerUrl).origin,
+      ),
+      true,
+    );
+    assert.equal(
+      isForbiddenFetchUrl('http://relayer.memory.walrus.xyz:8443/config', 'testnet', relayerOrigin),
+      true,
+    );
+    assert.equal(
+      isForbiddenFetchUrl(
+        `${NETWORK_DEFAULTS.mainnet.relayerUrl}/config`,
+        'mainnet',
+        new URL(NETWORK_DEFAULTS.mainnet.relayerUrl).origin,
+      ),
+      false,
+    );
+    assert.equal(
+      isForbiddenFetchUrl(
+        `${NETWORK_DEFAULTS.testnet.relayerUrl}/config`,
+        'testnet',
+        new URL(NETWORK_DEFAULTS.testnet.relayerUrl).origin,
+      ),
+      false,
     );
   });
 
@@ -612,7 +669,7 @@ describe('multi-writer validation, address-balance guards, provenance, and advis
     assert.equal(trusted.has(w1.fundingAddress), true);
     assert.equal(trusted.has(w2.fundingAddress), true);
 
-    // LiveChainClient.checkRelayerConfig retries transient HTTP 503 on GET /config.
+    // LiveChainClient.checkRelayerConfig retries transient HTTP 503 on GET /config and returns canonical deduplicated addresses.
     let configCalls = 0;
     const client = new LiveChainClient(mainnet, async (input) => {
       assert.equal(String(input), `${mainnet.relayerUrl}/config`);
@@ -623,7 +680,11 @@ describe('multi-writer validation, address-balance guards, provenance, and advis
       return new Response(
         JSON.stringify({
           network: 'mainnet',
-          trustedBlobUploaderAddresses: [w1.fundingAddress, w2.fundingAddress],
+          trustedBlobUploaderAddresses: [
+            `  0x${w1.fundingAddress.slice(2).toUpperCase()}  `,
+            ` ${w2.fundingAddress} `,
+            w1.fundingAddress,
+          ],
         }),
         { status: 200, headers: { 'content-type': 'application/json' } },
       );
@@ -634,6 +695,27 @@ describe('multi-writer validation, address-balance guards, provenance, and advis
     ]);
     assert.equal(configCalls, 2);
     assert.deepEqual(cfg.trustedBlobUploaderAddresses, [w1.fundingAddress, w2.fundingAddress]);
+    assert.deepEqual(
+      cfg.trustedBlobUploaderAddresses.map((addr) => normalizeSuiAddress(addr)),
+      [w1.fundingAddress, w2.fundingAddress],
+    );
+
+    // LiveChainClient.checkRelayerConfig rejects non-object JSON bodies (null, []).
+    for (const invalidBody of [null, []]) {
+      let calls = 0;
+      const badBodyClient = new LiveChainClient(mainnet, async () => {
+        calls += 1;
+        return new Response(JSON.stringify(invalidBody), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      });
+      await assert.rejects(
+        () => badBodyClient.checkRelayerConfig(mainnet.relayerUrl, [w1.fundingAddress]),
+        /JSON object/,
+      );
+      assert.equal(calls, 1);
+    }
 
     const objNew = normalizeSuiAddress('0x2');
     const objOld = normalizeSuiAddress('0x1');
@@ -655,6 +737,8 @@ describe('multi-writer validation, address-balance guards, provenance, and advis
       const walrusId = blobIdFromInt(sample);
       assert.equal(blobIdFromU256(blobIdToInt(walrusId).toString()), walrusId);
     }
+    assert.throws(() => blobIdFromU256('-1'), RangeError);
+    assert.throws(() => blobIdFromU256((1n << 256n).toString()), RangeError);
   });
 
   it('PostgresAdvisoryLock handles onclose without touching dead socket, skips unlock when unacquired, and times out blackholed heartbeats', async () => {

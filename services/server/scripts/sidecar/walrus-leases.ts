@@ -108,9 +108,14 @@ export function ownerMatchesRecipient(recipient: unknown, owner: string): boolea
   );
 }
 
+const MAX_U256 = (1n << 256n) - 1n;
+
 /** Convert an on-chain U256 decimal blob_id into Walrus base64url (32-byte little-endian). */
 export function blobIdFromU256(decimalStr: string): string {
   const bigInt = BigInt(decimalStr);
+  if (bigInt < 0n || bigInt > MAX_U256) {
+    throw new RangeError(`U256 blob_id out of range: ${decimalStr}`);
+  }
   const hex = bigInt.toString(16).padStart(64, '0');
   const bytesLE = new Uint8Array(32);
   for (let i = 0; i < 32; i++) {
