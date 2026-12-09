@@ -112,9 +112,9 @@ Complete all items before running `plan` or `run`:
 
 ## Execution procedure (epoch-bounded batches)
 
-`fetchCandidateBatch` scans candidate rows ordered by `v.id ASC` (and includes rows where `end_epoch IS NULL`), not `end_epoch ASC`. To renew the earliest-expiring memories first, start `--max-end-epoch` at the **earliest expiring Walrus epoch** in the cohort and run bounded batches (`10,000–25,000` memories per batch) until that epoch is exhausted before advancing `--max-end-epoch` to the next epoch. An epoch is exhausted when either `plan` reports `eligibleUniqueBlobs === 0`, or the latest batch finishes with `migrated === 0` and all remaining `eligibleUniqueBlobs` correspond to previously audited `unavailable` skips in `skips.json` (since `plan` does not query the Walrus aggregator and cross-run dedup skips only `migrated` rows).
+`fetchCandidateBatch` scans candidate rows ordered by `v.id ASC` (and includes rows where `end_epoch IS NULL`), not `end_epoch ASC`. To renew the earliest-expiring memories first, start `--max-end-epoch` at the **earliest expiring Walrus epoch** in the cohort and run bounded batches (`10,000–25,000` memories per batch) until that epoch is exhausted before advancing `--max-end-epoch` to the next epoch. An epoch is exhausted when either `plan` reports `eligibleUniqueBlobs === 0`, or a batch with `eligibleUniqueBlobs < --count` (confirming the scan reached EOF) finishes with `migrated === 0` and all remaining eligible blobs match previously audited `unavailable` skips in `skips.json` (since `plan` does not query the Walrus aggregator and cross-run dedup skips only `migrated` rows).
 
-The default `--lease-source sidecar` queries the sidecar's `/walrus/query-blobs` endpoint (which enforces trusted uploader provenance server-side). You may opt into `--lease-source grpc` for high-cardinality owners if needed; gRPC mode also enforces `deletable === true` and verifies immutable creation-sender provenance via gRPC + archival GraphQL (`SUI_GRAPHQL_URL`) against the sidecar's trusted uploader set.
+The default `--lease-source sidecar` queries the sidecar's `/walrus/query-blobs` endpoint (which enforces trusted uploader provenance server-side). You may opt into `--lease-source grpc` for high-cardinality owners if needed; gRPC mode enumerates owned certified, deletable `Blob` objects via gRPC and verifies immutable creation-sender provenance (plus archival GraphQL genesis chain identity in preflight) via archival GraphQL (`SUI_GRAPHQL_URL`) against the sidecar's trusted uploader set.
 
 ### Step 1: Read-only plan (`~10–30s` per 10k batch)
 
@@ -161,7 +161,7 @@ npm --prefix tools/renewal run renewal -- run \
   --execute 2>&1 | tee -a "$MEMWAL_RENEWAL_STATE_DIR/run-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
 ```
 
-Pass `--new-run` only when starting the **next** batch after the previous batch reaches `status: "complete"`. Once `<EARLIEST_EXPIRING_EPOCH>` is exhausted (`plan` returns `eligibleUniqueBlobs: 0`, or the latest batch completes with `migrated: 0` and all remaining eligible blobs match previously audited `unavailable` skips), increment `--max-end-epoch` and repeat.
+Pass `--new-run` only when starting the **next** batch after the previous batch reaches `status: "complete"`. Once `<EARLIEST_EXPIRING_EPOCH>` is exhausted (`plan` returns `eligibleUniqueBlobs: 0`, or a batch with `eligibleUniqueBlobs < --count` completes with `migrated: 0` and all remaining eligible blobs match previously audited `unavailable` skips), increment `--max-end-epoch` and repeat.
 
 ### Step 3: Monitor while running
 
