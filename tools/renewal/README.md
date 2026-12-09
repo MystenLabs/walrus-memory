@@ -111,6 +111,21 @@ npm --prefix tools/renewal run renewal -- verify --network testnet --run-id <RUN
 
 Sanitized outputs (`report.json` and `skips.json`) are written under `<state-dir>/runs/<run-id>/` with mode `0600`. `report.json` includes per-phase timings (`preflight`, `reconcile`, `prepare`, `migrate`, `verify`), throughput (`migratedMemoriesPerMinute`, `endToEndMemoriesPerMinute`), and cohort size-mix percentiles.
 
+### 4. Testnet scale rehearsal seeder
+
+Seeds a synthetic testnet cohort (`scripts/rehearsal-seed.ts`; strictly locked to Sui/Walrus testnet, fails closed on mainnet/non-testnet watermarks or any non-rehearsal database rows):
+
+```sh
+npm --prefix tools/renewal run rehearsal:seed -- \
+  --count 10000 \
+  --owner-count 100 \
+  --seed-epochs 2 \
+  --writers-file ./writers.testnet.json \
+  --workers 32 \
+  --chain-concurrency 16 \
+  --allow-rehearsal-db
+```
+
 ## Offline checks
 
 ```sh
