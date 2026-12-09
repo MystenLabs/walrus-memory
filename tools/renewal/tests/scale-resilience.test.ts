@@ -13,13 +13,6 @@ import { parseCliArgs } from '../src/cli.js';
 import { prepareLiveCohort, scanEligibleCohort } from '../src/cohort.js';
 import type { VectorCandidateRow } from '../src/db.js';
 import { SUI_COIN_TYPE, resolveNetworkConfig } from '../src/network.js';
-import {
-  assertNotMainnetDatabase,
-  assignSkewedOwnerIndex,
-  buildRehearsalCohortPlan,
-  generateDeterministicCiphertext,
-  type SqlQueryable,
-} from '../src/rehearsal-seed.js';
 import { migrateCohort } from '../src/renew.js';
 import {
   SystemicRunError,
@@ -678,88 +671,6 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
       () => parseCliArgs(['plan', '--lease-source', 'invalid']),
       /--lease-source must be grpc or sidecar/,
     );
-  });
-
-  it('rehearsal cohort generator, skewed owner assignment (including ownerCount=6), and fail-closed DB guard', async () => {
-    const plan = buildRehearsalCohortPlan({
-      count: 10_000,
-      ownerCount: 100,
-      seedTag: 'test-10k',
-    });
-    assert.equal(plan.count, 10_000);
-    assert.equal(plan.ownerCount, 100);
-    assert.equal(plan.whaleOwnerBlobs, 2_000);
-    assert.ok(plan.avgBytes >= 1_400 && plan.avgBytes <= 2_300, `unexpected avgBytes ${plan.avgBytes}`);
-    assert.ok(plan.p50Bytes >= 500 && plan.p50Bytes <= 900, `unexpected p50Bytes ${plan.p50Bytes}`);
-    assert.ok(plan.p99Bytes >= 10_000 && plan.p99Bytes <= 40_000, `unexpected p99Bytes ${plan.p99Bytes}`);
-    assert.ok(plan.minBytes >= 256);
-    assert.ok(plan.maxBytes <= 786_432);
-
-    // Exhaustively check ownerCount edge cases including ownerCount === 6 (previously divided by % 0 -> NaN).
-    for (const ownerCount of [1, 2, 5, 6, 7, 100]) {
-      for (let seq = 0; seq < 100; seq++) {
-        const idx = assignSkewedOwnerIndex(seq, 100, ownerCount);
-        assert.ok(
-          Number.isInteger(idx) && idx >= 0 && idx < ownerCount,
-          `ownerCount=${ownerCount} seq=${seq} produced invalid index ${idx}`,
-        );
-      }
-    }
-
-    const a = generateDeterministicCiphertext('test-10k', 0, 512);
-    const b = generateDeterministicCiphertext('test-10k', 1, 512);
-    assert.equal(a.length, 512);
-    assert.notDeepEqual(a, b, 'distinct items must produce distinct opaque ciphertext bytes');
-
-    // assertNotMainnetDatabase fail-closed checks:
-    const makeMockSql = (opts: {
-      hasWatermarks: boolean;
-      watermarks?: string[];
-      nonRehearsalVectors?: number;
-      hasTombstones?: boolean;
-      nonRehearsalTombstones?: number;
-    }): SqlQueryable => {
-      return async (strings) => {
-        const query = strings.join(' ');
-        if (query.includes("to_regclass('watermarks')")) return [{ exists: opts.hasWatermarks }];
-        if (query.includes('FROM watermarks')) {
-          return (opts.watermarks ?? []).map((hex_chain_id) => ({ hex_chain_id }));
-        }
-        if (query.includes('FROM vector_entries')) return [{ cnt: opts.nonRehearsalVectors ?? 0 }];
-        if (query.includes("to_regclass('memory_tombstones')")) {
-          return [{ exists: opts.hasTombstones ?? true }];
-        }
-        if (query.includes('FROM memory_tombstones')) {
-          return [{ cnt: opts.nonRehearsalTombstones ?? 0 }];
-        }
-        return [];
-      };
-    };
-
-    await assert.rejects(
-      () => assertNotMainnetDatabase(makeMockSql({ hasWatermarks: true, watermarks: ['35834a8a01'] })),
-      /MAINNET/,
-    );
-    await assert.rejects(
-      () => assertNotMainnetDatabase(makeMockSql({ hasWatermarks: true, watermarks: ['deadbeef01'] })),
-      /non-testnet/,
-    );
-    await assert.rejects(
-      () => assertNotMainnetDatabase(makeMockSql({ hasWatermarks: false, nonRehearsalVectors: 42 })),
-      /non-rehearsal vector_entries/,
-    );
-    await assert.rejects(
-      () =>
-        assertNotMainnetDatabase(
-          makeMockSql({ hasWatermarks: false, nonRehearsalVectors: 0, nonRehearsalTombstones: 3 }),
-        ),
-      /non-rehearsal memory_tombstones/,
-    );
-    // Clean empty/rehearsal-only testnet DB passes.
-    await assertNotMainnetDatabase(
-      makeMockSql({ hasWatermarks: true, watermarks: ['4c78adac00'], nonRehearsalVectors: 0 }),
-    );
-    await assertNotMainnetDatabase(makeMockSql({ hasWatermarks: false, nonRehearsalVectors: 0 }));
   });
 
   it('LiveChainClient enforces executeTransaction rate-limit-only retries, invalidates balanceCache post-spend, and guards in-flight cache races', async () => {

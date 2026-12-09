@@ -8,7 +8,6 @@
   },
   "scripts": {
     "renewal": "tsx src/cli.ts",
-    "rehearsal:seed": "tsx src/rehearsal-seed.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test --import tsx 'tests/*.test.ts'"
   },
