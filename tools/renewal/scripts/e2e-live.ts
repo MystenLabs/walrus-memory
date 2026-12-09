@@ -8,7 +8,6 @@ import { cleanError } from '../src/retry.js';
 import { jsonStable } from '../src/store.js';
 import { E2eMemWalClient } from './e2e/client.js';
 import { runConcurrencyPhase } from './e2e/concurrency.js';
-import { assertSafeTestnetTarget } from './e2e/guards.js';
 import {
   e2eNamespaces,
   runCleanupPhase,
@@ -20,9 +19,11 @@ import {
 } from './e2e/phases.js';
 import {
   assertNoSecretOrPlaintextLeak,
+  assertSafeTestnetTarget,
   E2eDb,
   extractDatabasePasswordTokens,
   scrubSecrets,
+  validateStopAfterBounds,
 } from './e2e/runner.js';
 
 type Phase = 'all' | 'preflight' | 'seed' | 'stop-resume' | 'concurrency' | 'expiry-verify' | 'cleanup';
@@ -41,17 +42,18 @@ function printUsage(): void {
 
 Options:
   --phase <all|preflight|seed|stop-resume|concurrency|expiry-verify|cleanup>  (default: all)
-  --owner <0x...>                  Dedicated E2E test account owner address (required)
-  --writers-file <path>            Public writers JSON with >=2 testnet writers (required)
-  --opt-out-owner <0x...>          Optional second owner for --opt-out-file skip check
-  --run-tag <tag>                  Namespace tag (reuse across seed -> expiry-verify)
-  --state-dir <dir>                Scratch SQLite/report directory (default: /tmp/memwal-renewal-e2e)
-  --bulk-count <N>                 Stop/resume bulk memory count (default: 100)
-  --stop-after <N>                 Intentional SIGINT trigger count (default: 35)
-  --renewal-epochs <N>             Target testnet epochs (default: 6)
-  --concurrency-max-per-minute <N> Rate cap during concurrency phase (default: 30)
-  --delete-old-blob                Run walrus delete --object-id on 1 renewed short-lease blob
-  --out <path>                     Write sanitized JSON evidence artifact
+  --owner <0x...>                    Dedicated E2E test account owner address (required)
+  --writers-file <path>              Public writers JSON with >=2 testnet writers (required)
+  --opt-out-owner <0x...>            Optional second owner for --opt-out-file skip check
+  --run-tag <tag>                    Namespace tag (reuse across seed -> expiry-verify)
+  --state-dir <dir>                  Scratch SQLite/report directory (default: /tmp/memwal-renewal-e2e)
+  --bulk-count <N>                   Stop/resume bulk memory count (default: 100)
+  --stop-after <N>                   Intentional SIGINT trigger count (default: 35, must be < --bulk-count)
+  --renewal-epochs <N>               Target testnet epochs (default: 6)
+  --concurrency-max-per-minute <N>   Rate cap during concurrency phase (default: 30)
+  --expiry-sweep-timeout-sec <N>     Max wait for 5-min relayer expiry sweep in expiry-verify (default: 420)
+  --delete-old-blob                  Run walrus delete --object-id on 1 renewed short-lease blob
+  --out <path>                       Write sanitized JSON evidence artifact
 
 Required env (never written to disk or artifacts):
   DATABASE_URL, SIDECAR_URL, MEMWAL_PRIVATE_KEY, MEMWAL_ACCOUNT_ID
@@ -75,6 +77,7 @@ async function main(): Promise<void> {
       'stop-after': { type: 'string' },
       'renewal-epochs': { type: 'string' },
       'concurrency-max-per-minute': { type: 'string' },
+      'expiry-sweep-timeout-sec': { type: 'string' },
       'delete-old-blob': { type: 'boolean', default: false },
       out: { type: 'string' },
       help: { type: 'boolean', short: 'h', default: false },
@@ -101,6 +104,21 @@ async function main(): Promise<void> {
   }
   if (!values.owner) throw new Error('--owner <0x...> is required');
   if (!values['writers-file']) throw new Error('--writers-file <path> is required');
+
+  const bulkCount = parsePosInt(values['bulk-count'], 100, '--bulk-count');
+  const stopAfter = parsePosInt(values['stop-after'], 35, '--stop-after');
+  const renewalEpochs = parsePosInt(values['renewal-epochs'], 6, '--renewal-epochs');
+  const concurrencyMaxPerMinute = parsePosInt(
+    values['concurrency-max-per-minute'],
+    30,
+    '--concurrency-max-per-minute',
+  );
+  const expirySweepTimeoutSec = parsePosInt(
+    values['expiry-sweep-timeout-sec'],
+    420,
+    '--expiry-sweep-timeout-sec',
+  );
+  validateStopAfterBounds(phase, bulkCount, stopAfter);
 
   const databaseUrl = process.env.DATABASE_URL?.trim();
   const sidecarUrl = process.env.SIDECAR_URL?.trim();
@@ -161,18 +179,15 @@ async function main(): Promise<void> {
       writersFile,
       stateDir,
       databaseUrl,
-      sidecarUrl,
+      sidecarUrl: guard.sidecarBaseUrl,
       sidecarAuthToken: process.env.SIDECAR_AUTH_TOKEN?.trim() || undefined,
       client,
       db,
-      bulkCount: parsePosInt(values['bulk-count'], 100, '--bulk-count'),
-      stopAfter: parsePosInt(values['stop-after'], 35, '--stop-after'),
-      renewalEpochs: parsePosInt(values['renewal-epochs'], 6, '--renewal-epochs'),
-      concurrencyMaxPerMinute: parsePosInt(
-        values['concurrency-max-per-minute'],
-        30,
-        '--concurrency-max-per-minute',
-      ),
+      bulkCount,
+      stopAfter,
+      renewalEpochs,
+      concurrencyMaxPerMinute,
+      expirySweepTimeoutSec,
       deleteOldBlobCli: Boolean(values['delete-old-blob']),
       signal: runAbort.signal,
     };
@@ -180,7 +195,7 @@ async function main(): Promise<void> {
     const evidence: Record<string, unknown> = {
       runTag,
       network: ctx.network,
-      serverUrl,
+      serverUrl: guard.serverBaseUrl,
       owner: ctx.owner,
       startedAt: new Date().toISOString(),
       phases: {} as Record<string, unknown>,
@@ -193,7 +208,7 @@ async function main(): Promise<void> {
       phases.stopResume = await runStopResumePhase(ctx, activeForbiddenTokens);
     }
     if (phase === 'all' || phase === 'concurrency') {
-      phases.concurrency = await runConcurrencyPhase(ctx, activeForbiddenTokens);
+      phases.concurrency = await runConcurrencyPhase(ctx, guard, activeForbiddenTokens);
     }
     if (phase === 'expiry-verify') phases.expiryVerify = await runExpiryVerifyPhase(ctx);
     if (phase === 'cleanup') phases.cleanup = await runCleanupPhase(ctx);

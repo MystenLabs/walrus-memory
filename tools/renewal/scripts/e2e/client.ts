@@ -1,20 +1,33 @@
 import assert from 'node:assert/strict';
-import { createHash, createPrivateKey, createPublicKey, randomUUID, sign } from 'node:crypto';
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  randomUUID,
+  sign,
+  type KeyObject,
+} from 'node:crypto';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {
   MemWal,
   type DeletedMemorySummary,
-  type HealthResult,
   type MemoriesResult,
   type MemorySummary,
-  type RecallResult,
-  type RestoreResult,
 } from '@mysten-incubation/memwal';
 import { decodeSuiPrivateKey } from '@mysten/sui/cryptography';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
-import { openMcpSession, type McpSession } from './mcp.js';
+import { sleepWithSignal } from '../../src/retry.js';
 
 const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
 const MAX_BULK_BATCH = 20;
+
+const BLOB_ID_RE = /\bblob_id=([A-Za-z0-9_-]+)/;
+const JOB_ID_RE = /\bjob_id=([0-9a-f-]+)/i;
+const STILL_UPLOADING_RE = /STILL UPLOADING/i;
+const MCP_RECALL_EMPTY_RE = /No matching memories|outside maxDistance/i;
+const MCP_RECALL_DEGRADED_RE = /could not be decrypted|failed to download or decrypt|were omitted/i;
+const MCP_RECALL_HIT_LINE_RE = /^\s*1\.\s+\[score=/m;
 
 export interface MemWalClientConfig {
   serverUrl: string;
@@ -29,7 +42,56 @@ export interface RelayerConfig {
   registryId?: string;
 }
 
-export function parseEd25519Seed(raw: string): { seedHex: string; publicKeyHex: string } {
+export interface McpToolCallResult {
+  isError: boolean;
+  text: string;
+}
+
+export interface McpSession {
+  callTool: (
+    name: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+  ) => Promise<McpToolCallResult>;
+  close: () => Promise<void>;
+}
+
+function makeAbortError(label: string, signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  if (reason instanceof Error) return reason;
+  const err = new Error(typeof reason === 'string' && reason ? reason : `${label} aborted`);
+  err.name = 'AbortError';
+  return err;
+}
+
+function raceWithAbort<T>(label: string, promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(makeAbortError(label, signal));
+  }
+  promise.catch(() => {});
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(makeAbortError(label, signal));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+export function parseEd25519Seed(raw: string): {
+  seedHex: string;
+  publicKeyHex: string;
+  privKey: KeyObject;
+} {
   const trimmed = raw.trim();
   let seed: Buffer;
   if (trimmed.startsWith('suiprivkey')) {
@@ -47,7 +109,7 @@ export function parseEd25519Seed(raw: string): { seedHex: string; publicKeyHex: 
     type: 'pkcs8',
   });
   const spki = createPublicKey(privKey).export({ format: 'der', type: 'spki' }) as Buffer;
-  return { seedHex: seed.toString('hex'), publicKeyHex: spki.subarray(-32).toString('hex') };
+  return { seedHex: seed.toString('hex'), publicKeyHex: spki.subarray(-32).toString('hex'), privKey };
 }
 
 export class E2eMemWalClient {
@@ -56,8 +118,8 @@ export class E2eMemWalClient {
   readonly seedHex: string;
   readonly publicKeyHex: string;
   readonly ownerBearerToken?: string;
-  private readonly sdk: MemWal;
-  private readonly privKey: ReturnType<typeof createPrivateKey>;
+  readonly sdk: MemWal;
+  private readonly privKey: KeyObject;
 
   constructor(cfg: MemWalClientConfig) {
     this.serverUrl = cfg.serverUrl.replace(/\/+$/, '');
@@ -65,12 +127,8 @@ export class E2eMemWalClient {
     const parsed = parseEd25519Seed(cfg.delegatePrivateKey);
     this.seedHex = parsed.seedHex;
     this.publicKeyHex = parsed.publicKeyHex;
+    this.privKey = parsed.privKey;
     this.ownerBearerToken = cfg.ownerBearerToken?.trim() || undefined;
-    this.privKey = createPrivateKey({
-      key: Buffer.concat([ED25519_PKCS8_PREFIX, Buffer.from(this.seedHex, 'hex')]),
-      format: 'der',
-      type: 'pkcs8',
-    });
     this.sdk = MemWal.create({
       key: this.seedHex,
       accountId: this.accountId,
@@ -84,7 +142,11 @@ export class E2eMemWalClient {
   }
 
   /** Signed POST helper for admin endpoints (`/api/stats`, `/api/forget`) not exposed on the public SDK. */
-  private async signedPost<T>(pathAndQuery: string, body: Record<string, unknown>, timeoutMs = 60_000): Promise<T> {
+  private async signedPost<T>(
+    pathAndQuery: string,
+    body: Record<string, unknown>,
+    opts: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<T> {
     const bodyStr = JSON.stringify(body);
     const bodyHash = createHash('sha256').update(bodyStr).digest('hex');
     const timestamp = Math.floor(Date.now() / 1000).toString();
@@ -92,6 +154,8 @@ export class E2eMemWalClient {
     const canonical = `${timestamp}.POST.${pathAndQuery}.${bodyHash}.${nonce}.${this.accountId}`;
     const sigHex = sign(null, Buffer.from(canonical, 'utf8'), this.privKey).toString('hex');
 
+    const timeoutSignal = AbortSignal.timeout(opts.timeoutMs ?? 60_000);
+    const reqSignal = opts.signal ? AbortSignal.any([timeoutSignal, opts.signal]) : timeoutSignal;
     const res = await fetch(`${this.serverUrl}${pathAndQuery}`, {
       method: 'POST',
       headers: {
@@ -103,7 +167,7 @@ export class E2eMemWalClient {
         'x-account-id': this.accountId,
       },
       body: bodyStr,
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: reqSignal,
     });
     const text = await res.text();
     if (!res.ok) {
@@ -118,16 +182,15 @@ export class E2eMemWalClient {
     return (await res.json()) as RelayerConfig;
   }
 
-  async health(): Promise<HealthResult> {
-    return this.sdk.health();
-  }
-
   async stats(namespace: string): Promise<{ owner: string; namespace: string; memory_count: number; storage_bytes: number }> {
     return this.signedPost('/api/stats', { namespace });
   }
 
-  async forget(namespace: string): Promise<{ deleted: number; namespace: string; owner: string }> {
-    return this.signedPost('/api/forget', { namespace });
+  async forget(
+    namespace: string,
+    signal?: AbortSignal,
+  ): Promise<{ deleted: number; namespace: string; owner: string }> {
+    return this.signedPost('/api/forget', { namespace }, { signal });
   }
 
   async rememberBulkAndWait(
@@ -159,26 +222,38 @@ export class E2eMemWalClient {
     return blobIds;
   }
 
-  async rememberAndWait(namespace: string, text: string, timeoutMs = 120_000): Promise<{ jobId: string; blobId: string }> {
-    const res = await this.sdk.rememberAndWait(text, namespace, { timeoutMs, pollIntervalMs: 2_000 });
-    return { jobId: res.job_id ?? res.id, blobId: res.blob_id };
-  }
-
-  async recall(
+  /** Abort-aware single remember + poll wrapper so teardown never blocks on a 120s SDK wait. */
+  async rememberAndWait(
     namespace: string,
-    query: string,
-    opts: { limit?: number; sort?: 'relevance' | 'recent' } = {},
-  ): Promise<RecallResult> {
-    return this.sdk.recall({
-      query,
-      namespace,
-      limit: opts.limit ?? 20,
-      ...(opts.sort ? { sort: opts.sort } : {}),
-    });
-  }
+    text: string,
+    opts: { timeoutMs?: number; pollIntervalMs?: number; signal?: AbortSignal } = {},
+  ): Promise<{ jobId: string; blobId: string }> {
+    const timeoutMs = opts.timeoutMs ?? 120_000;
+    const pollIntervalMs = opts.pollIntervalMs ?? 2_000;
+    const signal = opts.signal;
+    if (signal?.aborted) throw makeAbortError('SDK remember', signal);
 
-  async restore(namespace: string, limit = 20): Promise<RestoreResult> {
-    return this.sdk.restore(namespace, limit);
+    const accepted = await raceWithAbort('SDK rememberAsync', this.sdk.rememberAsync(text, namespace), signal);
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (signal?.aborted) throw makeAbortError('SDK remember poll', signal);
+      const status = await raceWithAbort(
+        'SDK getRememberStatus',
+        this.sdk.getRememberStatus(accepted.job_id),
+        signal,
+      );
+      if (status.status === 'done') {
+        assert.ok(status.blob_id, `Remember job ${accepted.job_id} completed without blob_id`);
+        return { jobId: accepted.job_id, blobId: status.blob_id };
+      }
+      if (status.status === 'failed' || status.status === 'not_found') {
+        throw new Error(`Remember job ${accepted.job_id} ${status.status}: ${status.error ?? 'unknown error'}`);
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await sleepWithSignal(Math.min(pollIntervalMs, remaining), signal);
+    }
+    throw new Error(`Remember job ${accepted.job_id} did not complete within ${timeoutMs}ms`);
   }
 
   async listAllMemories(
@@ -226,4 +301,140 @@ export class E2eMemWalClient {
   mcpSession(): Promise<McpSession> {
     return openMcpSession(this.serverUrl, this.seedHex, this.accountId);
   }
+}
+
+function extractToolText(result: Record<string, unknown>): string {
+  const content = result.content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((block: any) => (block && typeof block.text === 'string' ? block.text : ''))
+    .filter(Boolean)
+    .join('\n');
+}
+
+/** Drive the live relayer Streamable HTTP MCP endpoint (`POST /api/mcp`) via `@modelcontextprotocol/sdk`. */
+export async function openMcpSession(
+  serverUrl: string,
+  seedHex: string,
+  accountId: string,
+): Promise<McpSession> {
+  const endpoint = new URL(`${serverUrl.replace(/\/+$/, '')}/api/mcp`);
+  const transport = new StreamableHTTPClientTransport(endpoint, {
+    requestInit: {
+      headers: {
+        authorization: `Bearer ${seedHex}`,
+        'x-memwal-account-id': accountId,
+        'x-memwal-client': 'renewal-e2e',
+      },
+    },
+  });
+  const client = new Client({ name: 'renewal-e2e', version: '1.0.0' });
+  await client.connect(transport);
+
+  return {
+    callTool: async (name, args, signal) => {
+      const result = await client.callTool(
+        { name, arguments: args },
+        undefined,
+        signal ? { signal } : undefined,
+      );
+      return {
+        isError: result.isError === true,
+        text: extractToolText(result),
+      };
+    },
+    close: async () => {
+      await transport.terminateSession().catch(() => {});
+      await client.close().catch(() => {});
+    },
+  };
+}
+
+/**
+ * Verify a `memwal_recall` MCP tool reply returned at least one non-degraded decrypted hit.
+ * Fails on tool errors, empty/cutoff replies, partial decrypt-drop notices, or missing hit lines.
+ */
+export function assertMcpRecallHealthy(
+  result: McpToolCallResult,
+  expectedSubstring?: string,
+): void {
+  assert.equal(result.isError, false, `MCP recall returned isError=true: ${result.text}`);
+  if (MCP_RECALL_EMPTY_RE.test(result.text)) {
+    throw new Error(`MCP recall returned no hits: ${result.text}`);
+  }
+  if (MCP_RECALL_DEGRADED_RE.test(result.text)) {
+    throw new Error(`MCP recall reported dropped/undecryptable hits: ${result.text}`);
+  }
+  if (!MCP_RECALL_HIT_LINE_RE.test(result.text)) {
+    throw new Error(`MCP recall reply did not include numbered scored hits: ${result.text}`);
+  }
+  if (expectedSubstring && !result.text.includes(expectedSubstring)) {
+    throw new Error('MCP recall hits did not contain expected namespace sentinel');
+  }
+}
+
+/**
+ * Submit a `memwal_remember` tool call and verify durable completion (`blob_id=`).
+ * Supports inline completion and async `memwal_remember_status` polling; aborts cleanly on `signal`.
+ */
+export async function rememberViaMcpAndWait(
+  session: Pick<McpSession, 'callTool'>,
+  params: {
+    namespace: string;
+    text: string;
+    timeoutMs?: number;
+    pollWaitMs?: number;
+    pollDelayMs?: number;
+    signal?: AbortSignal;
+  },
+): Promise<{ blobId: string; jobId: string | null }> {
+  if (params.signal?.aborted) {
+    throw makeAbortError('MCP remember', params.signal);
+  }
+  const initial = await session.callTool(
+    'memwal_remember',
+    { namespace: params.namespace, text: params.text },
+    params.signal,
+  );
+  assert.equal(initial.isError, false, `MCP remember failed: ${initial.text}`);
+
+  const inlineBlob = BLOB_ID_RE.exec(initial.text)?.[1];
+  if (inlineBlob) {
+    return { blobId: inlineBlob, jobId: JOB_ID_RE.exec(initial.text)?.[1] ?? null };
+  }
+
+  const jobId = JOB_ID_RE.exec(initial.text)?.[1];
+  assert.ok(jobId, `MCP remember returned neither blob_id nor job_id: ${initial.text}`);
+
+  const timeoutMs = params.timeoutMs ?? 120_000;
+  const pollWaitMs = params.pollWaitMs ?? 30_000;
+  const pollDelayMs = params.pollDelayMs ?? 1_500;
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    if (params.signal?.aborted) {
+      throw makeAbortError('MCP remember poll', params.signal);
+    }
+    const remainingMs = Math.max(1_000, deadline - Date.now());
+    const status = await session.callTool(
+      'memwal_remember_status',
+      { job_id: jobId, waitMs: Math.min(pollWaitMs, remainingMs) },
+      params.signal,
+    );
+    assert.equal(status.isError, false, `MCP remember_status error for ${jobId}: ${status.text}`);
+
+    const landedBlob = BLOB_ID_RE.exec(status.text)?.[1];
+    if (landedBlob) {
+      return { blobId: landedBlob, jobId };
+    }
+    if (STILL_UPLOADING_RE.test(status.text)) {
+      const left = deadline - Date.now();
+      if (left <= 0 || left <= pollDelayMs) break;
+      await sleepWithSignal(pollDelayMs, params.signal);
+      continue;
+    }
+    throw new Error(`MCP remember_status for ${jobId} returned unexpected response: ${status.text}`);
+  }
+
+  throw new Error(`MCP remember job ${jobId} did not produce blob_id within ${timeoutMs}ms`);
 }

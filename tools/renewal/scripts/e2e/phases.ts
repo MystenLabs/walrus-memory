@@ -3,13 +3,14 @@ import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
+import { sleepWithSignal } from '../../src/retry.js';
 import type { E2eMemWalClient } from './client.js';
-import type { TestnetGuardResult } from './guards.js';
 import {
   assertExactlyOnceRenewalJournal,
   assertNoSecretOrPlaintextLeak,
   spawnRenewalCli,
   type E2eDb,
+  type TestnetGuardResult,
 } from './runner.js';
 
 export interface E2eLiveContext {
@@ -28,6 +29,7 @@ export interface E2eLiveContext {
   stopAfter: number;
   renewalEpochs: number;
   concurrencyMaxPerMinute: number;
+  expirySweepTimeoutSec: number;
   deleteOldBlobCli: boolean;
   signal: AbortSignal;
 }
@@ -75,7 +77,7 @@ export async function runPreflightPhase(
   ctx: E2eLiveContext,
   guard: TestnetGuardResult,
 ): Promise<Record<string, unknown>> {
-  const health = await ctx.client.health();
+  const health = await ctx.client.sdk.health();
   assert.equal(health.status, 'ok', `Relayer /health not ok: ${JSON.stringify(health)}`);
   assert.equal(health.write_ready, true, `Relayer write_ready is false: ${JSON.stringify(health)}`);
 
@@ -204,29 +206,78 @@ export async function runStopResumePhase(
   };
 }
 
-export async function runExpiryVerifyPhase(ctx: E2eLiveContext): Promise<Record<string, unknown>> {
+export async function runExpiryVerifyPhase(
+  ctx: Pick<E2eLiveContext, 'runTag' | 'owner' | 'db' | 'client' | 'expirySweepTimeoutSec' | 'signal'>,
+  pollIntervalMs = 5_000,
+): Promise<Record<string, unknown>> {
   const ns = e2eNamespaces(ctx.runTag);
   const normOwner = normalizeSuiAddress(ctx.owner);
-  const rows = await ctx.db.fetchVectorChecksums(normOwner, [ns.short]);
-  const ids = [...rows.keys()];
+  const beforeRows = await ctx.db.fetchVectorChecksums(normOwner, [ns.short]);
+  const ids = [...beforeRows.keys()];
   assert.ok(ids.length > 0, `No rows found in ${ns.short} for expiry-verify`);
 
-  // Force relayer expiry sweep on short-lease test rows and confirm end_epoch never regresses.
+  // Clear expiry_synced_at and wait for the relayer's 5-minute background sweep to re-sync all rows.
   await ctx.db.resetExpirySyncedAt(ids);
-  const recall = await ctx.client.recall(ns.short, `e2e-sentinel-${ctx.runTag}-short`, { limit: 10 });
+  const timeoutMs = ctx.expirySweepTimeoutSec * 1_000;
+  const deadline = Date.now() + timeoutMs;
+  const waitStartedAt = Date.now();
+  let afterRows = await ctx.db.fetchVectorChecksums(normOwner, [ns.short]);
+
+  while (!ids.every((id) => Boolean(afterRows.get(id)?.expirySyncedAt))) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      const pendingCount = ids.filter((id) => !afterRows.get(id)?.expirySyncedAt).length;
+      throw new Error(
+        `Timed out after ${ctx.expirySweepTimeoutSec}s waiting for relayer expiry sweep (${pendingCount}/${ids.length} rows still unsynced in ${ns.short})`,
+      );
+    }
+    await sleepWithSignal(Math.min(pollIntervalMs, remaining), ctx.signal);
+    afterRows = await ctx.db.fetchVectorChecksums(normOwner, [ns.short]);
+  }
+  const sweepWaitMs = Date.now() - waitStartedAt;
+
+  for (const [id, before] of beforeRows) {
+    const after = afterRows.get(id);
+    assert.ok(after, `Short-lease vector ${id} missing after expiry sweep`);
+    assert.ok(after.expirySyncedAt !== null, `Vector ${id} still has NULL expiry_synced_at`);
+    assert.ok(after.endEpoch !== null, `Vector ${id} has NULL end_epoch after expiry sweep`);
+    if (before.endEpoch !== null) {
+      assert.ok(
+        after.endEpoch >= before.endEpoch,
+        `Vector ${id} end_epoch regressed during expiry sweep: ${before.endEpoch} -> ${after.endEpoch}`,
+      );
+    }
+  }
+
+  const recall = await ctx.client.sdk.recall({
+    query: `e2e-sentinel-${ctx.runTag}-short`,
+    namespace: ns.short,
+    limit: 10,
+  });
   assert.ok(recall.results.length > 0, 'Renewed memory missing from recall after old object expiry');
   assert.equal(recall.dropped_count ?? 0, 0, 'Recall dropped expired-old-object memory');
 
   const listing = await ctx.client.listAllMemories(normOwner);
   const shortItems = listing.memories.filter((m) => m.namespace_id === ns.short);
-  assert.ok(shortItems.length > 0, 'Short-lease renewed memories missing from Read API');
+  assert.ok(
+    shortItems.length >= beforeRows.size,
+    `Short-lease renewed memories missing from Read API (${shortItems.length}/${beforeRows.size})`,
+  );
   for (const item of shortItems) {
     assert.equal(item.status, 'active', `Memory ${item.memory_id} flipped to ${item.status}`);
     assert.ok(item.end_epoch !== null && item.expires_at !== null, `Missing expiry on ${item.memory_id}`);
+    const before = beforeRows.get(item.memory_id);
+    if (before?.endEpoch !== null && before?.endEpoch !== undefined) {
+      assert.ok(
+        item.end_epoch >= before.endEpoch,
+        `Read API end_epoch regressed for ${item.memory_id}: ${before.endEpoch} -> ${item.end_epoch}`,
+      );
+    }
   }
   return {
     checkedCount: shortItems.length,
     recalledCount: recall.results.length,
+    sweepWaitMs,
     statuses: shortItems.map((i) => ({ id: i.memory_id, end_epoch: i.end_epoch, status: i.status })),
   };
 }

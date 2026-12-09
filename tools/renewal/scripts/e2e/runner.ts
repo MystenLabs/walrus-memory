@@ -1,21 +1,258 @@
+import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { normalizeSuiAddress } from '@mysten/sui/utils';
 import postgres from 'postgres';
+import { LiveChainClient, type SidecarReadiness } from '../../src/chain.js';
 import { RENEWAL_ADVISORY_LOCK_KEY } from '../../src/db.js';
+import {
+  assertDatabaseHostAllowed,
+  parseSidecarUrl,
+  resolveNetworkConfig,
+} from '../../src/network.js';
 import { RenewalStore } from '../../src/store.js';
-import { buildSanitizedChildEnv } from './secrets.js';
-
-export {
-  assertNoSecretOrPlaintextLeak,
-  buildSanitizedChildEnv,
-  extractDatabasePasswordTokens,
-  scrubSecrets,
-} from './secrets.js';
+import { loadWritersFromFile, type WriterSpec } from '../../src/writers.js';
+import type { E2eMemWalClient, RelayerConfig } from './client.js';
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CLI_ENTRY = path.join(PACKAGE_ROOT, 'src', 'cli.ts');
 const TSX_LOADER = path.join(PACKAGE_ROOT, 'node_modules', 'tsx', 'dist', 'esm', 'index.mjs');
+
+const PROD_TOKEN_RE = /(^|[-_.])(prod|production|mainnet)($|[-_.])/i;
+const PRODUCTION_RELAYER_HOSTS = new Set(['relayer.memwal.ai', 'relayer.memory.walrus.xyz']);
+
+const STRIPPED_CHILD_ENV_KEYS = [
+  'MEMWAL_PRIVATE_KEY',
+  'MEMWAL_OWNER_BEARER_TOKEN',
+  'MEMWAL_DELEGATE_KEY',
+] as const;
+
+const SECRET_REGEXES = [
+  /suiprivkey1[a-z0-9]+/gi,
+  /Bearer\s+[A-Za-z0-9._-]{20,}/g,
+  /postgres(?:ql)?:\/\/[^/\s:@]+:[^/\s@]+@/gi,
+];
+
+/** Build child env without E2E client secrets (`MEMWAL_PRIVATE_KEY`, `MEMWAL_OWNER_BEARER_TOKEN`). */
+export function buildSanitizedChildEnv(
+  extra?: NodeJS.ProcessEnv,
+  base: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  for (const key of STRIPPED_CHILD_ENV_KEYS) {
+    delete env[key];
+  }
+  if (extra) {
+    Object.assign(env, extra);
+  }
+  return env;
+}
+
+/** Extract password tokens (raw + URL-decoded + full URL) from a Postgres connection URL. */
+export function extractDatabasePasswordTokens(databaseUrl: string): string[] {
+  const tokens = new Set<string>();
+  const trimmed = databaseUrl.trim();
+  if (!trimmed) return [];
+  tokens.add(trimmed);
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.password) {
+      tokens.add(parsed.password);
+      try {
+        const decoded = decodeURIComponent(parsed.password);
+        if (decoded) tokens.add(decoded);
+      } catch {
+        // Keep raw password token if malformed percent-encoding.
+      }
+    }
+  } catch {
+    // Keep full trimmed string only.
+  }
+  return [...tokens];
+}
+
+/** Scrub secret patterns and known sensitive tokens from a log/error string. */
+export function scrubSecrets(text: string, forbiddenTokens: string[]): string {
+  let out = text;
+  for (const rx of SECRET_REGEXES) {
+    out = out.replace(rx, '[REDACTED]');
+  }
+  const sorted = [...new Set(forbiddenTokens.filter((t) => t && t.length >= 4))].sort(
+    (a, b) => b.length - a.length,
+  );
+  for (const token of sorted) {
+    out = out.split(token).join('[REDACTED]');
+  }
+  return out;
+}
+
+/**
+ * Scan logs, stderr, and output files to prove zero private keys, DB passwords,
+ * bearer tokens, or user plaintext sentinels leaked into artifacts or console logs.
+ */
+export async function assertNoSecretOrPlaintextLeak(
+  sources: Array<{ label: string; content?: string; filePath?: string; optional?: boolean }>,
+  forbiddenTokens: string[],
+): Promise<void> {
+  const checks = [...new Set(forbiddenTokens.filter((t) => t && t.length >= 4))];
+  for (const src of sources) {
+    let body = '';
+    if (src.content !== undefined) {
+      body = src.content;
+    } else if (src.filePath) {
+      if (src.optional && !existsSync(src.filePath)) continue;
+      body = await readFile(src.filePath, 'utf8');
+    }
+    for (const rx of SECRET_REGEXES) {
+      rx.lastIndex = 0;
+      if (rx.test(body)) {
+        throw new Error(`Secret pattern ${rx} leaked in ${src.label}`);
+      }
+    }
+    for (const token of checks) {
+      if (body.includes(token)) {
+        throw new Error(`Sensitive/plaintext token leaked in ${src.label}`);
+      }
+    }
+  }
+}
+
+export function assertSafeTestnetServerUrl(serverUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(serverUrl);
+  } catch {
+    throw new Error('MEMWAL_SERVER_URL must be a valid http(s) URL');
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(`MEMWAL_SERVER_URL must use http or https protocol, got ${parsed.protocol}`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (PRODUCTION_RELAYER_HOSTS.has(host) || PROD_TOKEN_RE.test(host)) {
+    throw new Error(
+      `Refusing to run live E2E harness against production/mainnet relayer host ${JSON.stringify(host)}`,
+    );
+  }
+  return parsed.href.replace(/\/+$/, '');
+}
+
+export function assertSafeTestnetSidecarUrl(sidecarUrl: string): string {
+  const { baseUrl } = parseSidecarUrl(sidecarUrl);
+  const host = new URL(baseUrl).hostname.toLowerCase();
+  if (PROD_TOKEN_RE.test(host)) {
+    throw new Error(
+      `Refusing to run live E2E harness against production/mainnet sidecar host ${JSON.stringify(host)}`,
+    );
+  }
+  return baseUrl;
+}
+
+export function assertSafeTestnetDatabaseUrl(databaseUrl: string): void {
+  // Enforce direct (non-pooler) Postgres URL upfront, matching PostgresAdvisoryLock.
+  assertDatabaseHostAllowed(databaseUrl, true, true);
+  const parsed = new URL(databaseUrl);
+  const host = parsed.hostname.toLowerCase();
+  const dbName = decodeURIComponent(parsed.pathname.replace(/^\/+/, '')).toLowerCase();
+  if (PROD_TOKEN_RE.test(host) || (dbName && PROD_TOKEN_RE.test(dbName))) {
+    throw new Error(
+      `Refusing to run live E2E harness against production/mainnet database target (${host}/${dbName || '?'})`,
+    );
+  }
+}
+
+export function assertSafeRelayerConfig(config: RelayerConfig): void {
+  const network = String(config.network ?? '').trim().toLowerCase();
+  if (network !== 'testnet') {
+    throw new Error(
+      `Refusing to run live E2E harness: relayer GET /config reported network=${JSON.stringify(config.network)}, expected "testnet"`,
+    );
+  }
+}
+
+export function assertSafeSidecarReadiness(ready: SidecarReadiness): void {
+  const network = String(ready.suiNetwork ?? '').trim().toLowerCase();
+  if (network !== 'testnet') {
+    throw new Error(
+      `Refusing to run live E2E harness: sidecar reported suiNetwork=${JSON.stringify(ready.suiNetwork)}, expected "testnet"`,
+    );
+  }
+}
+
+export function countTrustedUploaders(ready: SidecarReadiness): number {
+  const union = new Set(
+    [...ready.serverKeyAddresses, ...(ready.trustedBlobUploaderAddresses ?? [])].map((addr) =>
+      normalizeSuiAddress(addr),
+    ),
+  );
+  return union.size;
+}
+
+export function validateStopAfterBounds(phase: string, bulkCount: number, stopAfter: number): void {
+  if ((phase === 'all' || phase === 'stop-resume') && stopAfter >= bulkCount) {
+    throw new Error(
+      `--stop-after (${stopAfter}) must be strictly less than --bulk-count (${bulkCount})`,
+    );
+  }
+}
+
+export interface TestnetGuardResult {
+  serverBaseUrl: string;
+  sidecarBaseUrl: string;
+  relayerConfig: RelayerConfig;
+  sidecarReadiness: SidecarReadiness;
+  writers: WriterSpec[];
+  trustedUploaderCount: number;
+  chain: LiveChainClient;
+}
+
+/**
+ * Upfront safety verification executed before ANY phase writes blobs, mutates Postgres,
+ * calls `/api/forget`, or spawns `tools/renewal` with `--allow-production`.
+ */
+export async function assertSafeTestnetTarget(params: {
+  serverUrl: string;
+  sidecarUrl: string;
+  databaseUrl: string;
+  writersFile: string;
+  owner: string;
+  statsNamespace: string;
+  client: E2eMemWalClient;
+}): Promise<TestnetGuardResult> {
+  const serverBaseUrl = assertSafeTestnetServerUrl(params.serverUrl);
+  const sidecarBaseUrl = assertSafeTestnetSidecarUrl(params.sidecarUrl);
+  assertSafeTestnetDatabaseUrl(params.databaseUrl);
+
+  const relayerConfig = await params.client.config();
+  assertSafeRelayerConfig(relayerConfig);
+
+  const writers = await loadWritersFromFile(params.writersFile, { requireMultiple: true });
+  const chain = new LiveChainClient(resolveNetworkConfig('testnet'));
+  const sidecarReadiness = await chain.checkSidecarReadiness(
+    sidecarBaseUrl,
+    writers.map((w) => w.fundingAddress),
+  );
+  assertSafeSidecarReadiness(sidecarReadiness);
+
+  const stats = await params.client.stats(params.statsNamespace);
+  assert.equal(
+    normalizeSuiAddress(stats.owner),
+    normalizeSuiAddress(params.owner),
+    'Delegate key resolved owner does not match --owner',
+  );
+
+  return {
+    serverBaseUrl,
+    sidecarBaseUrl,
+    relayerConfig,
+    sidecarReadiness,
+    writers,
+    trustedUploaderCount: countTrustedUploaders(sidecarReadiness),
+    chain,
+  };
+}
 
 export interface CliRunResult {
   exitCode: number | null;
@@ -159,6 +396,7 @@ export interface VectorChecksumRow {
   namespace: string;
   endEpoch: number | null;
   expiresAt: string | null;
+  expirySyncedAt: string | null;
   importance: number | null;
   embeddingMd5: string;
 }
@@ -214,6 +452,7 @@ export class E2eDb {
              namespace,
              end_epoch,
              expires_at,
+             expiry_synced_at,
              importance,
              md5(embedding::text) AS embedding_md5
       FROM vector_entries
@@ -227,6 +466,7 @@ export class E2eDb {
         namespace: String(r.namespace),
         endEpoch: r.end_epoch === null ? null : Number(r.end_epoch),
         expiresAt: r.expires_at ? new Date(r.expires_at).toISOString() : null,
+        expirySyncedAt: r.expiry_synced_at ? new Date(r.expiry_synced_at).toISOString() : null,
         importance: r.importance === null ? null : Number(r.importance),
         embeddingMd5: String(r.embedding_md5),
       });

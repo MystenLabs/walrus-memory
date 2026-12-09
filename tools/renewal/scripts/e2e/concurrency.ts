@@ -4,14 +4,20 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
-import { rememberViaMcpAndWait } from './mcp.js';
+import { sleepWithSignal } from '../../src/retry.js';
+import { assertMcpRecallHealthy, rememberViaMcpAndWait } from './client.js';
 import {
   e2eNamespaces,
   seedNamespace,
   sharedRenewalStateDir,
   type E2eLiveContext,
 } from './phases.js';
-import { assertNoSecretOrPlaintextLeak, spawnRenewalCli } from './runner.js';
+import {
+  assertNoSecretOrPlaintextLeak,
+  spawnRenewalCli,
+  type CliRunResult,
+  type TestnetGuardResult,
+} from './runner.js';
 
 const exec = promisify(execFile);
 
@@ -23,6 +29,7 @@ function observeBackground<T>(promise: Promise<T>): Promise<T> {
 
 export async function runConcurrencyPhase(
   ctx: E2eLiveContext,
+  guard: TestnetGuardResult,
   forbiddenTokens: string[],
 ): Promise<Record<string, unknown>> {
   const ns = e2eNamespaces(ctx.runTag);
@@ -60,6 +67,7 @@ export async function runConcurrencyPhase(
   let forgotDuringRun = false;
   let updatedImportanceDuringRun = false;
   let renewalDone = false;
+  let settledRenewal: Promise<CliRunResult> | null = null;
   const backgroundTasks: Array<Promise<unknown>> = [];
   const concurrentOps: Array<Promise<unknown>> = [];
 
@@ -78,9 +86,10 @@ export async function runConcurrencyPhase(
         ],
         signal: phaseAbort.signal,
         onEvent: (ev) => {
+          if (phaseAbort.signal.aborted) return;
           if (ev.event === 'prepare_complete' && !forgotDuringRun) {
             forgotDuringRun = true;
-            const op = observeBackground(ctx.client.forget(ns.forget));
+            const op = observeBackground(ctx.client.forget(ns.forget, phaseAbort.signal));
             concurrentOps.push(op);
             backgroundTasks.push(op);
           }
@@ -93,17 +102,17 @@ export async function runConcurrencyPhase(
         },
       }),
     );
-    const settledRenewal = observeBackground(
+    settledRenewal = observeBackground(
       renewalPromise.finally(() => {
         renewalDone = true;
       }),
     );
-    backgroundTasks.push(settledRenewal);
 
     const concurrentWrite = observeBackground(
       ctx.client.rememberAndWait(
         ns.live,
         `e2e-sentinel-${ctx.runTag}-concurrent-write: switched editor to Helix`,
+        { signal: phaseAbort.signal },
       ),
     );
     backgroundTasks.push(concurrentWrite);
@@ -112,27 +121,39 @@ export async function runConcurrencyPhase(
       rememberViaMcpAndWait(mcp, {
         namespace: ns.live,
         text: `e2e-sentinel-${ctx.runTag}-mcp-write: prefers dark mode terminal`,
+        signal: phaseAbort.signal,
       }),
     );
     backgroundTasks.push(mcpWrite);
 
+    const liveSentinelPrefix = `e2e-sentinel-${ctx.runTag}-live`;
     while (!renewalDone) {
       if (phaseAbort.signal.aborted) {
         throw new Error('Concurrency phase aborted');
       }
-      const sdkRecall = await ctx.client.recall(ns.live, `e2e-sentinel-${ctx.runTag}-live`, { limit: 15 });
+      const sdkRecall = await ctx.client.sdk.recall({
+        query: liveSentinelPrefix,
+        namespace: ns.live,
+        limit: 15,
+      });
       assert.ok(sdkRecall.results.length > 0, 'SDK recall returned 0 results during renewal');
       assert.equal(sdkRecall.dropped_count ?? 0, 0, 'SDK recall dropped hits during renewal');
       recallSamples += 1;
 
-      const mcpRecall = await mcp.callTool('memwal_recall', {
-        namespace: ns.live,
-        query: `e2e-sentinel-${ctx.runTag}-live`,
-        limit: 5,
-      });
-      assert.equal(mcpRecall.isError, false, `MCP recall error during renewal: ${mcpRecall.text}`);
+      const mcpRecall = await mcp.callTool(
+        'memwal_recall',
+        { namespace: ns.live, query: liveSentinelPrefix, limit: 5 },
+        phaseAbort.signal,
+      );
+      assertMcpRecallHealthy(mcpRecall, liveSentinelPrefix);
       mcpRecallSamples += 1;
-      await new Promise((r) => setTimeout(r, 3_000));
+
+      if (!renewalDone) {
+        await Promise.race([
+          sleepWithSignal(3_000, phaseAbort.signal),
+          settledRenewal.then(() => undefined, () => undefined),
+        ]);
+      }
     }
 
     const [renewRes, wroteSdk, wroteMcp] = await Promise.all([settledRenewal, concurrentWrite, mcpWrite]);
@@ -149,7 +170,11 @@ export async function runConcurrencyPhase(
     }
 
     // Verify forgotten namespace stays deleted (0 hits) and surfaces tombstones in Read API.
-    const forgetRecall = await ctx.client.recall(ns.forget, `e2e-sentinel-${ctx.runTag}-forget`, { limit: 10 });
+    const forgetRecall = await ctx.client.sdk.recall({
+      query: `e2e-sentinel-${ctx.runTag}-forget`,
+      namespace: ns.forget,
+      limit: 10,
+    });
     assert.equal(forgetRecall.results.length, 0, 'Forgotten namespace still recalled after renewal');
 
     // Console incremental Read API check (Ed25519 + optional owner bearer token).
@@ -164,28 +189,83 @@ export async function runConcurrencyPhase(
       bearerChecked = true;
     }
 
-    // Restore provenance check on renewed namespace.
-    await ctx.client.forget(ns.restore);
-    const restored = await ctx.client.restore(ns.restore, 20);
-    assert.ok(restored.restored >= 5, `Expected >=5 restored renewed blobs, got ${JSON.stringify(restored)}`);
-
-    // Optional fast old-object burn survival check when local walrus CLI owns the test account.
     const completeEv = renewRes.events.find((e) => e.event === 'run_complete');
     const runId = String(completeEv?.runId ?? '');
     const reportPath = path.join(runStateDir, 'runs', runId, 'report.json');
     const skipsPath = path.join(runStateDir, 'runs', runId, 'skips.json');
     const report = JSON.parse(await readFile(reportPath, 'utf8')) as Record<string, any>;
+    const migratedRecords = Array.isArray(report.records)
+      ? report.records.filter((r: any) => r.stage === 'migrated')
+      : [];
+    const migratedByBlob = new Map<string, any>(migratedRecords.map((r: any) => [String(r.blobId), r]));
+
+    // Restore provenance check: query sidecar leases by exact blobIds (unbounded by /api/restore's
+    // 100-object owner-wide scan cap) to prove renewed objects pass trusted-uploader provenance,
+    // then exercise /api/restore end-to-end and assert full count when uncapped.
+    const restoreRows = await ctx.db.fetchVectorChecksums(normOwner, [ns.restore]);
+    const restoreBlobIds = [...new Set([...restoreRows.values()].map((r) => r.blobId))];
+    assert.ok(restoreBlobIds.length >= 5, `Expected >=5 rows in ${ns.restore}, got ${restoreBlobIds.length}`);
+
+    const sidecarLeases = await guard.chain.querySidecarLeases({
+      sidecarBaseUrl: ctx.sidecarUrl,
+      sidecarAuthToken: ctx.sidecarAuthToken,
+      owner: normOwner,
+      blobIds: restoreBlobIds,
+      signal: ctx.signal,
+    });
+    for (const blobId of restoreBlobIds) {
+      const lease = sidecarLeases.leasesByBlobId.get(blobId);
+      assert.ok(lease, `Sidecar provenance check rejected renewed blob ${blobId}`);
+      const row = [...restoreRows.values()].find((r) => r.blobId === blobId);
+      const rec = migratedByBlob.get(blobId);
+      const minExpectedEpoch = Math.max(row?.endEpoch ?? 0, Number(rec?.newEndEpoch ?? 0));
+      if (minExpectedEpoch > 0) {
+        assert.ok(
+          lease.storageEndEpoch >= minExpectedEpoch,
+          `Sidecar lease for ${blobId} regressed: got ${lease.storageEndEpoch}, expected >= ${minExpectedEpoch}`,
+        );
+      }
+      if (rec?.newObjectId && Number(rec.newEndEpoch) === lease.storageEndEpoch) {
+        assert.equal(
+          lease.objectId,
+          rec.newObjectId,
+          `Sidecar did not surface renewed objectId ${rec.newObjectId} for ${blobId} (got ${lease.objectId})`,
+        );
+      }
+    }
+
+    await ctx.client.forget(ns.restore);
+    const restored = await ctx.client.sdk.restore(ns.restore, 20);
+    assert.equal(restored.failed, 0, `Restore reported permanent failures: ${JSON.stringify(restored)}`);
+    if (!restored.source_capped) {
+      assert.ok(
+        restored.restored >= restoreBlobIds.length,
+        `Expected >=${restoreBlobIds.length} restored blobs when uncapped, got ${JSON.stringify(restored)}`,
+      );
+    }
+
+    // Optional fast old-object burn survival check when local walrus CLI owns the test account.
     let deletedOldObjectId: string | null = null;
-    if (ctx.deleteOldBlobCli && Array.isArray(report.records)) {
+    if (ctx.deleteOldBlobCli) {
       const shortRows = await ctx.db.fetchVectorChecksums(normOwner, [ns.short]);
       const shortBlobIds = new Set([...shortRows.values()].map((r) => r.blobId));
-      const sample = report.records.find((r: any) => shortBlobIds.has(r.blobId) && r.oldObjectId);
-      if (sample?.oldObjectId) {
-        await exec('walrus', ['delete', '--object-id', sample.oldObjectId, '--context', 'testnet', '--yes']);
-        deletedOldObjectId = String(sample.oldObjectId);
-        const postDeleteRecall = await ctx.client.recall(ns.short, `e2e-sentinel-${ctx.runTag}-short`, { limit: 5 });
-        assert.ok(postDeleteRecall.results.length > 0, 'Renewed blob unreadable after deleting oldObjectId');
-      }
+      const sample = migratedRecords.find((r: any) => shortBlobIds.has(r.blobId) && r.oldObjectId);
+      assert.ok(
+        sample?.oldObjectId,
+        `--delete-old-blob requested but no migrated record with oldObjectId found for ${ns.short}`,
+      );
+      await exec('walrus', ['delete', '--object-id', sample.oldObjectId, '--context', 'testnet', '--yes']);
+      deletedOldObjectId = String(sample.oldObjectId);
+      const postDeleteRecall = await ctx.client.sdk.recall({
+        query: `e2e-sentinel-${ctx.runTag}-short`,
+        namespace: ns.short,
+        limit: 10,
+      });
+      assert.equal(postDeleteRecall.dropped_count ?? 0, 0, 'Recall dropped hit after deleting oldObjectId');
+      assert.ok(
+        postDeleteRecall.results.some((r) => r.blob_id === sample.blobId),
+        `Renewed blob ${sample.blobId} missing from recall after deleting oldObjectId ${sample.oldObjectId}`,
+      );
     }
 
     await assertNoSecretOrPlaintextLeak(
@@ -208,6 +288,7 @@ export async function runConcurrencyPhase(
       incrementalUpdatedCount: incSigned.memories.length,
       incrementalDeletedCount: incSigned.deleted.length,
       bearerChecked,
+      restoreProvenanceVerified: restoreBlobIds.length,
       restored,
       deletedOldObjectId,
     };
@@ -216,7 +297,10 @@ export async function runConcurrencyPhase(
     if (!renewalDone && !phaseAbort.signal.aborted) {
       phaseAbort.abort(new Error('Concurrency phase teardown'));
     }
-    await Promise.allSettled(backgroundTasks);
     await mcp.close();
+    if (settledRenewal) {
+      await Promise.allSettled([settledRenewal]);
+    }
+    await Promise.allSettled(backgroundTasks);
   }
 }

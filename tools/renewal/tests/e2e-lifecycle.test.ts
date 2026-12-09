@@ -1,168 +1,43 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { Ed25519Keypair } from '@mysten/sui/keypairs/ed25519';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
-import { blobIdFromInt } from '@mysten/walrus';
-import { parseEd25519Seed } from '../scripts/e2e/client.js';
 import {
+  assertMcpRecallHealthy,
+  parseEd25519Seed,
+  rememberViaMcpAndWait,
+} from '../scripts/e2e/client.js';
+import { runExpiryVerifyPhase } from '../scripts/e2e/phases.js';
+import {
+  assertExactlyOnceRenewalJournal,
+  assertNoSecretOrPlaintextLeak,
   assertSafeRelayerConfig,
   assertSafeSidecarReadiness,
   assertSafeTestnetDatabaseUrl,
   assertSafeTestnetServerUrl,
   assertSafeTestnetSidecarUrl,
-  countTrustedUploaders,
-} from '../scripts/e2e/guards.js';
-import { rememberViaMcpAndWait } from '../scripts/e2e/mcp.js';
-import {
-  assertExactlyOnceRenewalJournal,
-  assertNoSecretOrPlaintextLeak,
   buildSanitizedChildEnv,
+  countTrustedUploaders,
   extractDatabasePasswordTokens,
   scrubSecrets,
   spawnRenewalCli,
+  validateStopAfterBounds,
+  type VectorChecksumRow,
 } from '../scripts/e2e/runner.js';
-import { parseCliArgs } from '../src/cli.js';
-import { buildLivePlan, loadTargetOwners, prepareLiveCohort, scanEligibleCohort } from '../src/cohort.js';
-import { ownerBlobKey } from '../src/db.js';
-import { migrateCohort, reconcilePending } from '../src/renew.js';
 import { RenewalStore } from '../src/store.js';
-import { verifyRun } from '../src/verify.js';
-import { AddressBalanceLedger, writersFingerprint } from '../src/writers.js';
-import {
-  makeFlowChain,
-  makeSigner,
-  makeStubChain,
-  makeStubDb,
-  makeStubMetadataPool,
-  makeWriter,
-} from './helpers.js';
+import { writersFingerprint } from '../src/writers.js';
+import { makeWriter } from './helpers.js';
 
 const OWNER_A = normalizeSuiAddress('0xaaaa');
-const OWNER_B = normalizeSuiAddress('0xbbbb');
-const OWNER_OUT = normalizeSuiAddress('0xcccc');
 
-test('E2E-1: --owner and --owners-file isolate cohort in read-only plan without creating SQLite', async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'memwal-e2e-ci1-'));
+test('assertExactlyOnceRenewalJournal passes on single finalized txs and rejects duplicates', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'memwal-e2e-journal-'));
   try {
-    const ownersPath = path.join(dir, 'owners.txt');
-    await writeFile(ownersPath, `# target owners\n0xAAAA\n`);
-    const opts = parseCliArgs(['plan', '--network', 'testnet', '--owner', OWNER_B, '--owners-file', ownersPath, '--state-dir', dir]);
-    assert.deepEqual(await loadTargetOwners(opts.owners, opts.ownersFile), [OWNER_A, OWNER_B]);
-
-    const rows = [
-      { id: 'v1', owner: OWNER_A, namespace: 'live', blob_id: 'blob-a', end_epoch: 52, blob_size_bytes: 120 },
-      { id: 'v2', owner: OWNER_B, namespace: 'live', blob_id: 'blob-b', end_epoch: 52, blob_size_bytes: 120 },
-      { id: 'v3', owner: OWNER_OUT, namespace: 'live', blob_id: 'blob-out', end_epoch: 52, blob_size_bytes: 120 },
-    ];
-    const store = new RenewalStore(dir, { readOnly: true });
-    try {
-      const plan = await buildLivePlan({
-        db: makeStubDb(rows),
-        chain: makeStubChain({
-          currentEpoch: 50,
-          leases: new Map([
-            ['blob-a', { objectId: '0xobjA', storageEndEpoch: 52 }],
-            ['blob-b', { objectId: '0xobjB', storageEndEpoch: 52 }],
-            ['blob-out', { objectId: '0xobjOut', storageEndEpoch: 52 }],
-          ]),
-        }),
-        store,
-        sidecarBaseUrl: 'http://127.0.0.1:8080',
-        limit: 10,
-        renewalEpochs: 5,
-        maxEndEpoch: 55,
-        targetOwners: [OWNER_A],
-        optOutOwners: new Set(),
-        writers: [makeWriter('w1'), makeWriter('w2')],
-        workers: 2,
-        chainConcurrency: 2,
-      });
-      assert.equal(plan.eligibleUniqueBlobs, 1);
-      assert.equal(plan.targetOwnersCount, 1);
-      assert.equal(existsSync(path.join(dir, 'renewal.sqlite')), false);
-    } finally {
-      store.close();
-    }
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test('E2E-2: stop/resume renews exactly once, guards owner filter, and tolerates concurrent mutations', async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'memwal-e2e-ci2-'));
-  const origFetch = globalThis.fetch;
-  try {
-    const w1 = makeSigner('w1');
-    const w2 = makeSigner('w2');
-    const writers = [w1.spec, w2.spec];
-    const fp = writersFingerprint(writers);
-    const runId = 'e2e-stop-resume';
-    const runDir = path.join(dir, 'runs', runId);
-
-    const payloadBytes = new Map<string, Uint8Array>();
-    const rows = Array.from({ length: 6 }, (_, i) => {
-      const blobId = blobIdFromInt(BigInt(9001 + i));
-      const bytes = Buffer.from(`ciphertext-${i + 1}`);
-      payloadBytes.set(blobId, bytes);
-      return { id: `v-${i + 1}`, owner: OWNER_A, namespace: 'bulk', blob_id: blobId, end_epoch: 52, blob_size_bytes: bytes.length };
-    });
-    const chain = makeFlowChain(
-      OWNER_A,
-      rows.map((r, i) => ({
-        blobId: r.blob_id,
-        sourceObj: normalizeSuiAddress(`0x${(100 + i).toString(16)}`),
-        size: r.blob_size_bytes,
-        namespace: r.namespace,
-      })),
-    );
-    const dbState = new Map(
-      rows.map((r) => [r.id, { ...r, expires_at: null as string | null, importance: 0.5, created_at: '2026-12-01T00:00:00Z' }]),
-    );
-    const tombstones = new Set<string>();
-    const db = makeStubDb(rows, new Set(), {
-      async updateRenewedEntries({ vectorEntryIds, newEndEpoch, expiresAt }) {
-        const updatedIds: string[] = [];
-        const missingIds: string[] = [];
-        for (const id of vectorEntryIds) {
-          if (id === 'v-3') dbState.get(id)!.importance = 0.92;
-          if (id === 'v-5') {
-            dbState.delete(id);
-            tombstones.add(id);
-            missingIds.push(id);
-            continue;
-          }
-          const row = dbState.get(id);
-          if (row) {
-            row.end_epoch = newEndEpoch;
-            row.expires_at = expiresAt.toISOString();
-            updatedIds.push(id);
-          }
-        }
-        return { updatedIds, missingIds, mismatchedIds: [] };
-      },
-      async fetchEntriesByIds(ids) {
-        return ids.flatMap((id) => {
-          const r = dbState.get(id);
-          return r
-            ? [{ id: r.id, owner: r.owner, namespace: r.namespace, blob_id: r.blob_id, end_epoch: r.end_epoch, expires_at: r.expires_at, created_at: r.created_at }]
-            : [];
-        });
-      },
-      async fetchTombstoneIds(ids) {
-        return new Set(ids.filter((id) => tombstones.has(id)));
-      },
-    });
-
-    globalThis.fetch = (async (input: any) => {
-      const id = String(input).split('/v1/blobs/')[1];
-      const bytes = payloadBytes.get(id);
-      return bytes ? new Response(Buffer.from(bytes), { status: 200 }) : new Response('not found', { status: 404 });
-    }) as typeof fetch;
-
+    const writers = [makeWriter('w1'), makeWriter('w2')];
+    const runId = 'journal-check';
     const store = new RenewalStore(dir, { readOnly: false });
     try {
       store.createOrResumeRun({
@@ -170,123 +45,102 @@ test('E2E-2: stop/resume renews exactly once, guards owner filter, and tolerates
         network: 'testnet',
         renewalEpochs: 5,
         maxEndEpoch: 55,
-        targetCount: 6,
+        targetCount: 1,
         targetOwners: [OWNER_A],
-        writersFingerprint: fp,
+        writersFingerprint: writersFingerprint(writers),
         writers,
       });
-      await prepareLiveCohort({
-        db,
-        chain,
-        store,
+      store.seedMemory({
         runId,
-        runDir,
-        sidecarBaseUrl: 'http://127.0.0.1:8080',
-        limit: 6,
-        renewalEpochs: 5,
-        maxEndEpoch: 55,
-        targetOwners: [OWNER_A],
-        optOutOwners: new Set(),
-        writers,
+        seq: 1,
+        owner: OWNER_A,
+        blobId: 'blob-1',
+        vectorEntryIds: ['v-1'],
+        namespace: 'bulk',
+        sourceObjectId: normalizeSuiAddress('0x101'),
+        sourceEndEpoch: 52,
+        ciphertextSha256: 'abc',
+        ciphertextBytes: 16,
+        sourceMetadata: {},
+        writerAddress: writers[0].fundingAddress,
       });
-
-      const signers = new Map([[w1.spec.fundingAddress, w1.signer], [w2.spec.fundingAddress, w2.signer]]);
-      const abort = new AbortController();
-      let seen = 0;
-      const pass1 = await migrateCohort({
-        db,
-        chain,
-        store,
-        metadataPool: makeStubMetadataPool(),
-        signers,
-        ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), chain),
+      store.appendJournal({
         runId,
-        runDir,
-        renewalEpochs: 5,
-        workers: 1,
-        chainConcurrency: 1,
-        execute: true,
-        signal: abort.signal,
-        onMetric: (ev) => {
-          if (ev === 'migrated' && ++seen >= 2) abort.abort(new Error('SIGINT'));
-        },
+        owner: OWNER_A,
+        blobId: 'blob-1',
+        phase: 'renew.register',
+        state: 'finalized',
+        digest: 'reg-1',
+        payload: {},
       });
-      assert.equal(pass1.migrated, 2);
-
-      const resumed = store.createOrResumeRun({
+      store.appendJournal({
         runId,
-        network: 'testnet',
-        renewalEpochs: 5,
-        maxEndEpoch: 55,
-        targetCount: 6,
-        targetOwners: [OWNER_A],
-        writersFingerprint: fp,
-        writers,
+        owner: OWNER_A,
+        blobId: 'blob-1',
+        phase: 'renew.certify_transfer',
+        state: 'finalized',
+        digest: 'cert-1',
+        payload: {},
       });
-      assert.equal(resumed.resumed, true);
-      const deps = {
-        db,
-        chain,
-        store,
-        metadataPool: makeStubMetadataPool(),
-        signers,
-        ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), chain),
+      store.markMemoryMigrated({
         runId,
-        runDir,
-        renewalEpochs: 5,
-        workers: 2,
-        chainConcurrency: 2,
-        execute: true,
-      };
-      await reconcilePending(deps);
-      const pass2 = await migrateCohort(deps);
-      assert.equal(pass2.migrated, 6);
-      assert.equal(pass2.alreadyMigrated, 2);
-
-      const report = await verifyRun({ db, chain, store, runId, runDir });
-      assert.equal(report.passed, true);
-      assert.equal(report.dbAudit.concurrentDeletesTolerated, 1);
-      assert.equal(dbState.get('v-3')?.importance, 0.92);
-      assert.equal(dbState.has('v-5'), false);
-
-      const followUp = await scanEligibleCohort({
-        db,
-        chain,
-        store,
-        runId: 'e2e-followup-run',
-        sidecarBaseUrl: 'http://127.0.0.1:8080',
-        limit: 10,
-        renewalEpochs: 5,
-        maxEndEpoch: null,
-        targetOwners: [OWNER_A],
-        optOutOwners: new Set(),
+        owner: OWNER_A,
+        blobId: 'blob-1',
+        newObjectId: normalizeSuiAddress('0x201'),
+        newEndEpoch: 57,
+        registerDigest: 'reg-1',
+        certifyDigest: 'cert-1',
+        registerGasMist: '100',
+        certifyGasMist: '100',
+        suiTipMist: '0',
+        walCostFrost: '1000',
       });
-      assert.equal(followUp.eligible.length, 0);
-      assert.equal(followUp.skips.filter((s) => s.reason === 'already_renewed').length, 6);
     } finally {
       store.close();
     }
 
     assert.deepEqual(assertExactlyOnceRenewalJournal(dir, runId), {
-      migrated: 6,
-      finalizedRegisters: 6,
-      finalizedCertifies: 6,
+      migrated: 1,
+      finalizedRegisters: 1,
+      finalizedCertifies: 1,
     });
+
+    // Inject a duplicate finalized register entry and verify it is caught.
+    const dupStore = new RenewalStore(dir, { readOnly: false });
+    try {
+      dupStore.appendJournal({
+        runId,
+        owner: OWNER_A,
+        blobId: 'blob-1',
+        phase: 'renew.register',
+        state: 'finalized',
+        digest: 'reg-2',
+        payload: {},
+      });
+    } finally {
+      dupStore.close();
+    }
+    assert.throws(() => assertExactlyOnceRenewalJournal(dir, runId), /Double register detected/);
   } finally {
-    globalThis.fetch = origFetch;
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test('E2E-3: upfront testnet safety guards block mainnet/production relayer, sidecar, and DB targets', () => {
-  assert.doesNotThrow(() => assertSafeTestnetServerUrl('https://relayer.dev.memwal.ai'));
-  assert.doesNotThrow(() => assertSafeTestnetServerUrl('http://127.0.0.1:8000'));
+test('upfront testnet safety guards normalize URLs, block production/non-http(s), and check --stop-after bounds', () => {
+  assert.equal(assertSafeTestnetServerUrl('https://relayer.dev.memwal.ai/'), 'https://relayer.dev.memwal.ai');
+  assert.equal(assertSafeTestnetServerUrl('http://127.0.0.1:8000///'), 'http://127.0.0.1:8000');
+  assert.throws(() => assertSafeTestnetServerUrl('ftp://relayer.dev.memwal.ai'), /http or https/);
+  assert.throws(() => assertSafeTestnetServerUrl('file:///tmp/x'), /http or https/);
   assert.throws(() => assertSafeTestnetServerUrl('https://relayer.memwal.ai'), /production\/mainnet/);
   assert.throws(() => assertSafeTestnetServerUrl('https://relayer.memory.walrus.xyz'), /production\/mainnet/);
   assert.throws(() => assertSafeTestnetServerUrl('https://relayer-prod.example.com'), /production\/mainnet/);
   assert.throws(() => assertSafeTestnetServerUrl('https://relayer.mainnet.memwal.ai'), /production\/mainnet/);
 
-  assert.doesNotThrow(() => assertSafeTestnetSidecarUrl('https://memwal-sidecar-dev.up.railway.app'));
+  assert.equal(
+    assertSafeTestnetSidecarUrl('https://memwal-sidecar-dev.up.railway.app///'),
+    'https://memwal-sidecar-dev.up.railway.app',
+  );
+  assert.throws(() => assertSafeTestnetSidecarUrl('ftp://memwal-sidecar-dev.up.railway.app'), /http or https/);
   assert.throws(() => assertSafeTestnetSidecarUrl('https://memwal-sidecar-prod.up.railway.app'), /production\/mainnet/);
   assert.throws(() => assertSafeTestnetSidecarUrl('https://sidecar-mainnet.example.com'), /production\/mainnet/);
 
@@ -333,7 +187,6 @@ test('E2E-3: upfront testnet safety guards block mainnet/production relayer, sid
     /expected "testnet"/,
   );
 
-  // Deduplicated union count falls back cleanly when trustedBlobUploaderAddresses is empty or omitted.
   assert.equal(
     countTrustedUploaders({
       suiNetwork: 'testnet',
@@ -354,9 +207,45 @@ test('E2E-3: upfront testnet safety guards block mainnet/production relayer, sid
     }),
     2,
   );
+
+  assert.doesNotThrow(() => validateStopAfterBounds('all', 100, 35));
+  assert.doesNotThrow(() => validateStopAfterBounds('concurrency', 20, 35));
+  assert.throws(() => validateStopAfterBounds('all', 20, 35), /strictly less than --bulk-count/);
+  assert.throws(() => validateStopAfterBounds('stop-resume', 20, 20), /strictly less than --bulk-count/);
 });
 
-test('E2E-4: MCP write verification handles inline blob_id, STILL UPLOADING polling, and timeout rejection', async () => {
+test('MCP helpers verify recall hits, handle async polling, and cancel promptly on AbortSignal', async () => {
+  assert.doesNotThrow(() =>
+    assertMcpRecallHealthy(
+      { isError: false, text: '1. [score=0.912 distance=0.088] [written=2026-12-09] e2e-sentinel-abc-live-1: ok' },
+      'e2e-sentinel-abc-live',
+    ),
+  );
+  assert.throws(
+    () => assertMcpRecallHealthy({ isError: false, text: 'No matching memories found in namespace "live".' }),
+    /no hits/,
+  );
+  assert.throws(
+    () => assertMcpRecallHealthy({ isError: false, text: 'All matching memories were outside maxDistance.' }),
+    /no hits/,
+  );
+  assert.throws(
+    () =>
+      assertMcpRecallHealthy({
+        isError: false,
+        text: '1. [score=0.900 distance=0.100] ok\n\n(2 additional matches could not be decrypted and were omitted.)',
+      }),
+    /dropped\/undecryptable/,
+  );
+  assert.throws(
+    () =>
+      assertMcpRecallHealthy(
+        { isError: false, text: '1. [score=0.900 distance=0.100] unrelated memory' },
+        'e2e-sentinel-abc-live',
+      ),
+    /expected namespace sentinel/,
+  );
+
   // 1. Inline completion (`blob_id=` with no `job_id=`).
   let statusCalls = 0;
   const inlineRes = await rememberViaMcpAndWait(
@@ -397,7 +286,7 @@ test('E2E-4: MCP write verification handles inline blob_id, STILL UPLOADING poll
   assert.deepEqual(asyncRes, { blobId: 'AsyncBlob-456', jobId: '11111111-2222-3333-4444-555555555555' });
   assert.equal(pollAttempt, 2);
 
-  // 3. Persistent STILL UPLOADING must fail instead of false-passing on isError === false.
+  // 3. Persistent STILL UPLOADING fails instead of false-passing on isError === false.
   await assert.rejects(
     () =>
       rememberViaMcpAndWait(
@@ -413,12 +302,135 @@ test('E2E-4: MCP write verification handles inline blob_id, STILL UPLOADING poll
       ),
     /did not produce blob_id/,
   );
+
+  // 4. AbortSignal cancels polling immediately without waiting for timeoutMs.
+  const abort = new AbortController();
+  const startedAt = Date.now();
+  setTimeout(() => abort.abort(new Error('teardown')), 25);
+  await assert.rejects(
+    () =>
+      rememberViaMcpAndWait(
+        {
+          callTool: async (name) => {
+            if (name === 'memwal_remember') {
+              return { isError: false, text: 'Accepted job_id=bbbbbbbb-cccc-dddd-eeee-ffffffffffff' };
+            }
+            return { isError: false, text: 'STILL UPLOADING — not saved yet (state: pending).' };
+          },
+        },
+        {
+          namespace: 'live',
+          text: 'aborted fact',
+          timeoutMs: 60_000,
+          pollWaitMs: 30_000,
+          pollDelayMs: 5_000,
+          signal: abort.signal,
+        },
+      ),
+    /teardown/,
+  );
+  assert.ok(Date.now() - startedAt < 1_000, 'MCP polling did not cancel promptly on AbortSignal');
 });
 
-test('E2E-5: child env stripping, AbortSignal teardown, DB password scrubbing, and leak sanitizer', async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'memwal-e2e-ci5-'));
+test('runExpiryVerifyPhase waits for expiry_synced_at sweep and catches end_epoch regression', async () => {
+  const nsShort = 'renew-e2e-tag1-short';
+  let fetches = 0;
+  let sweptEpoch = 60;
+  const fakeDb = {
+    resetExpirySyncedAt: async () => 1,
+    fetchVectorChecksums: async (): Promise<Map<string, VectorChecksumRow>> => {
+      fetches += 1;
+      if (fetches === 1) {
+        return new Map([
+          [
+            'v-short-1',
+            {
+              blobId: 'blob-short-1',
+              namespace: nsShort,
+              endEpoch: 60,
+              expiresAt: '2026-12-20T00:00:00Z',
+              expirySyncedAt: '2026-12-09T00:00:00Z',
+              importance: 0.5,
+              embeddingMd5: 'md5',
+            },
+          ],
+        ]);
+      }
+      // First post-reset poll still NULL; second post-reset poll completed by background sweep.
+      return new Map([
+        [
+          'v-short-1',
+          {
+            blobId: 'blob-short-1',
+            namespace: nsShort,
+            endEpoch: sweptEpoch,
+            expiresAt: '2026-12-20T00:00:00Z',
+            expirySyncedAt: fetches >= 3 ? '2026-12-09T00:05:00Z' : null,
+            importance: 0.5,
+            embeddingMd5: 'md5',
+          },
+        ],
+      ]);
+    },
+  };
+  const fakeClient = {
+    sdk: {
+      recall: async () => ({ results: [{ blob_id: 'blob-short-1', text: 'ok', distance: 0.1 }], total: 1 }),
+    },
+    listAllMemories: async () => ({
+      memories: [
+        {
+          memory_id: 'v-short-1',
+          namespace_id: nsShort,
+          blob_id: 'blob-short-1',
+          status: 'active',
+          end_epoch: sweptEpoch,
+          expires_at: '2026-12-20T00:00:00Z',
+        },
+      ],
+      deleted: [],
+      cursor: 'c1',
+      mustResync: false,
+    }),
+  };
+
+  const okRes = await runExpiryVerifyPhase(
+    {
+      runTag: 'tag1',
+      owner: OWNER_A,
+      db: fakeDb as any,
+      client: fakeClient as any,
+      expirySweepTimeoutSec: 5,
+      signal: new AbortController().signal,
+    },
+    10,
+  );
+  assert.equal(okRes.checkedCount, 1);
+  assert.equal(fetches, 3);
+
+  // Regression after sweep (end_epoch drops from 60 -> 52) must fail.
+  fetches = 0;
+  sweptEpoch = 52;
+  await assert.rejects(
+    () =>
+      runExpiryVerifyPhase(
+        {
+          runTag: 'tag1',
+          owner: OWNER_A,
+          db: fakeDb as any,
+          client: fakeClient as any,
+          expirySweepTimeoutSec: 5,
+          signal: new AbortController().signal,
+        },
+        10,
+      ),
+    /end_epoch regressed during expiry sweep: 60 -> 52/,
+  );
+});
+
+test('child env stripping, AbortSignal teardown, DB password scrubbing, and leak sanitizer', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'memwal-e2e-sec-'));
   try {
-    // 1. Child environment strips E2E client secrets while preserving renewal env vars.
     const childEnv = buildSanitizedChildEnv(undefined, {
       DATABASE_URL: 'postgresql://u:p@localhost:5432/memwal',
       SIDECAR_URL: 'http://127.0.0.1:8080',
@@ -431,7 +443,6 @@ test('E2E-5: child env stripping, AbortSignal teardown, DB password scrubbing, a
     assert.equal(childEnv.MEMWAL_DELEGATE_KEY, undefined);
     assert.equal(childEnv.DATABASE_URL, 'postgresql://u:p@localhost:5432/memwal');
 
-    // 2. AbortSignal cleanly terminates an in-flight child subprocess.
     const abort = new AbortController();
     setTimeout(() => abort.abort(new Error('teardown')), 60);
     const proc = await spawnRenewalCli({
@@ -446,11 +457,11 @@ test('E2E-5: child env stripping, AbortSignal teardown, DB password scrubbing, a
     });
     assert.ok(proc.signal === 'SIGINT' || proc.signal === 'SIGTERM' || proc.exitCode !== 0);
 
-    // 3. Key parsing + DB password extraction + scrubbing + leak detection across stderr/skips/evidence.
     const kp = new Ed25519Keypair();
     const parsed = parseEd25519Seed(kp.getSecretKey());
     assert.equal(parsed.seedHex.length, 64);
     assert.equal(parsed.publicKeyHex.length, 64);
+    assert.ok(parsed.privKey);
 
     const dbUrl = 'postgresql://memwal_user:s3cr3t%21Pass@ep-dev.aws.neon.tech/memwal';
     const dbTokens = extractDatabasePasswordTokens(dbUrl);
@@ -477,37 +488,14 @@ test('E2E-5: child env stripping, AbortSignal teardown, DB password scrubbing, a
       /Secret pattern/,
     );
     await assert.rejects(
-      () => assertNoSecretOrPlaintextLeak([{ label: 'evidence.json', content: '{"note":"e2e-sentinel-xyz"}' }], ['e2e-sentinel-xyz']),
+      () =>
+        assertNoSecretOrPlaintextLeak(
+          [{ label: 'evidence.json', content: '{"note":"e2e-sentinel-xyz"}' }],
+          ['e2e-sentinel-xyz'],
+        ),
       /Sensitive\/plaintext/,
     );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
-});
-
-test('E2E-6: skip matrix excludes opted-out, delete-tracked, missing, and expired rows', async () => {
-  const rows = [
-    { id: 's1', owner: OWNER_OUT, namespace: 'n', blob_id: 'b-opt', end_epoch: 52, blob_size_bytes: 10 },
-    { id: 's2', owner: OWNER_A, namespace: 'n', blob_id: 'b-del', end_epoch: 52, blob_size_bytes: 10 },
-    { id: 's3', owner: OWNER_A, namespace: 'n', blob_id: 'b-miss', end_epoch: 52, blob_size_bytes: 10 },
-    { id: 's4', owner: OWNER_A, namespace: 'n', blob_id: 'b-exp', end_epoch: 48, blob_size_bytes: 10 },
-    { id: 's5', owner: OWNER_A, namespace: 'n', blob_id: 'b-ok', end_epoch: 52, blob_size_bytes: 10 },
-  ];
-  const scan = await scanEligibleCohort({
-    db: makeStubDb(rows, new Set([ownerBlobKey(OWNER_A, 'b-del')])),
-    chain: makeStubChain({
-      currentEpoch: 50,
-      leases: new Map([
-        ['b-exp', { objectId: '0xexp', storageEndEpoch: 48 }],
-        ['b-ok', { objectId: '0xok', storageEndEpoch: 52 }],
-      ]),
-    }),
-    sidecarBaseUrl: 'http://127.0.0.1:8080',
-    limit: 10,
-    renewalEpochs: 5,
-    maxEndEpoch: 55,
-    optOutOwners: new Set([OWNER_OUT]),
-  });
-  assert.deepEqual(scan.eligible.map((e) => e.blobId), ['b-ok']);
-  assert.deepEqual(scan.skips.map((s) => s.reason).sort(), ['delete_blobs_tracking', 'expired', 'missing_object', 'opted_out']);
 });

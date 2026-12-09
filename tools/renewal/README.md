@@ -122,7 +122,7 @@ npm --prefix tools/renewal run e2e:live -- \
   --out ./e2e-evidence.json
 ```
 
-Individual phases: `preflight`, `seed`, `stop-resume`, `concurrency`, `expiry-verify`, `cleanup`. Use `--phase expiry-verify --run-tag <tag>` ~25 hours later (after 1 Walrus testnet epoch) to verify survival and expiry-sweep stability after pre-renewal `Blob` objects naturally expire.
+Individual phases: `preflight`, `seed`, `stop-resume`, `concurrency`, `expiry-verify`, `cleanup`. Use `--phase expiry-verify --run-tag <tag>` ~25 hours later (after 1 Walrus testnet epoch; waits up to `--expiry-sweep-timeout-sec`, default 420s, for the 5-minute relayer expiry sweep) to verify survival and monotonic `end_epoch` after pre-renewal `Blob` objects naturally expire.
 
 ## Offline checks
 
