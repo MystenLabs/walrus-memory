@@ -33,6 +33,23 @@ import { makeWriter } from './helpers.js';
 
 const OWNER_A = normalizeSuiAddress('0xaaaa');
 
+function makeReadiness(
+  overrides: Partial<{
+    suiNetwork: string;
+    serverKeyAddresses: string[];
+    trustedBlobUploaderAddresses: string[];
+    chainIdentifier: string;
+  }> = {},
+) {
+  return {
+    suiNetwork: overrides.suiNetwork ?? 'testnet',
+    serverKeyAddresses: overrides.serverKeyAddresses ?? [],
+    trustedBlobUploaderAddresses: overrides.trustedBlobUploaderAddresses ?? [],
+    chainIdentifier: overrides.chainIdentifier ?? '4c78adac',
+    walrusPackageId: '0x1',
+  };
+}
+
 test('assertExactlyOnceRenewalJournal passes on single finalized txs and rejects duplicates', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'memwal-e2e-journal-'));
   try {
@@ -137,11 +154,11 @@ test('upfront testnet safety guards normalize URLs, block production/non-http(s)
   assert.throws(() => assertSafeTestnetServerUrl('https://relayer.mainnet.memwal.ai'), /production\/mainnet/);
 
   assert.equal(
-    assertSafeTestnetSidecarUrl('https://memwal-sidecar-dev.up.railway.app///'),
-    'https://memwal-sidecar-dev.up.railway.app',
+    assertSafeTestnetSidecarUrl('https://sidecar-dev.example.com///'),
+    'https://sidecar-dev.example.com',
   );
-  assert.throws(() => assertSafeTestnetSidecarUrl('ftp://memwal-sidecar-dev.up.railway.app'), /http or https/);
-  assert.throws(() => assertSafeTestnetSidecarUrl('https://memwal-sidecar-prod.up.railway.app'), /production\/mainnet/);
+  assert.throws(() => assertSafeTestnetSidecarUrl('ftp://sidecar-dev.example.com'), /http or https/);
+  assert.throws(() => assertSafeTestnetSidecarUrl('https://sidecar-prod.example.com'), /production\/mainnet/);
   assert.throws(() => assertSafeTestnetSidecarUrl('https://sidecar-mainnet.example.com'), /production\/mainnet/);
 
   assert.doesNotThrow(() =>
@@ -166,45 +183,23 @@ test('upfront testnet safety guards normalize URLs, block production/non-http(s)
 
   const w1 = makeWriter('w1').fundingAddress;
   const w2 = makeWriter('w2').fundingAddress;
-  assert.doesNotThrow(() =>
-    assertSafeSidecarReadiness({
-      suiNetwork: 'testnet',
-      serverKeyAddresses: [w1],
-      trustedBlobUploaderAddresses: [],
-      chainIdentifier: '4c78adac',
-      walrusPackageId: '0x1',
-    }),
-  );
+  assert.doesNotThrow(() => assertSafeSidecarReadiness(makeReadiness({ serverKeyAddresses: [w1] })));
   assert.throws(
     () =>
-      assertSafeSidecarReadiness({
-        suiNetwork: 'mainnet',
-        serverKeyAddresses: [w1],
-        trustedBlobUploaderAddresses: [w2],
-        chainIdentifier: '35834a8a',
-        walrusPackageId: '0x1',
-      }),
+      assertSafeSidecarReadiness(
+        makeReadiness({
+          suiNetwork: 'mainnet',
+          serverKeyAddresses: [w1],
+          trustedBlobUploaderAddresses: [w2],
+          chainIdentifier: '35834a8a',
+        }),
+      ),
     /expected "testnet"/,
   );
 
+  assert.equal(countTrustedUploaders(makeReadiness({ serverKeyAddresses: [w1, w2] })), 2);
   assert.equal(
-    countTrustedUploaders({
-      suiNetwork: 'testnet',
-      serverKeyAddresses: [w1, w2],
-      trustedBlobUploaderAddresses: [],
-      chainIdentifier: '4c78adac',
-      walrusPackageId: '0x1',
-    }),
-    2,
-  );
-  assert.equal(
-    countTrustedUploaders({
-      suiNetwork: 'testnet',
-      serverKeyAddresses: [w1],
-      trustedBlobUploaderAddresses: [w1, w2],
-      chainIdentifier: '4c78adac',
-      walrusPackageId: '0x1',
-    }),
+    countTrustedUploaders(makeReadiness({ serverKeyAddresses: [w1], trustedBlobUploaderAddresses: [w1, w2] })),
     2,
   );
 
@@ -332,12 +327,13 @@ test('MCP helpers verify recall hits, handle async polling, and cancel promptly 
   assert.ok(Date.now() - startedAt < 1_000, 'MCP polling did not cancel promptly on AbortSignal');
 });
 
-test('runExpiryVerifyPhase waits for expiry_synced_at sweep and catches end_epoch regression', async () => {
+test('runExpiryVerifyPhase waits for sweep write-back (expiry_synced_at + expires_at) and catches regression', async () => {
   const nsShort = 'renew-e2e-tag1-short';
   let fetches = 0;
   let sweptEpoch = 60;
+  let repopulateExpiresAt = true;
   const fakeDb = {
-    resetExpirySyncedAt: async () => 1,
+    resetExpiryForSweep: async () => 1,
     fetchVectorChecksums: async (): Promise<Map<string, VectorChecksumRow>> => {
       fetches += 1;
       if (fetches === 1) {
@@ -356,7 +352,8 @@ test('runExpiryVerifyPhase waits for expiry_synced_at sweep and catches end_epoc
           ],
         ]);
       }
-      // First post-reset poll still NULL; second post-reset poll completed by background sweep.
+      // Poll 2 simulates mark_expiry_scheduled (expirySyncedAt stamped, expiresAt still NULL);
+      // poll 3 simulates set_memory_expiry write-back completing (both non-null).
       return new Map([
         [
           'v-short-1',
@@ -364,8 +361,8 @@ test('runExpiryVerifyPhase waits for expiry_synced_at sweep and catches end_epoc
             blobId: 'blob-short-1',
             namespace: nsShort,
             endEpoch: sweptEpoch,
-            expiresAt: '2026-12-20T00:00:00Z',
-            expirySyncedAt: fetches >= 3 ? '2026-12-09T00:05:00Z' : null,
+            expiresAt: fetches >= 3 && repopulateExpiresAt ? '2026-12-20T00:00:00Z' : null,
+            expirySyncedAt: '2026-12-09T00:05:00Z',
             importance: 0.5,
             embeddingMd5: 'md5',
           },
@@ -408,8 +405,28 @@ test('runExpiryVerifyPhase waits for expiry_synced_at sweep and catches end_epoc
   assert.equal(okRes.checkedCount, 1);
   assert.equal(fetches, 3);
 
+  // If sweep schedules (expirySyncedAt != NULL) but query_blob_storage_leases fails (expiresAt stays NULL), must timeout.
+  fetches = 0;
+  repopulateExpiresAt = false;
+  await assert.rejects(
+    () =>
+      runExpiryVerifyPhase(
+        {
+          runTag: 'tag1',
+          owner: OWNER_A,
+          db: fakeDb as any,
+          client: fakeClient as any,
+          expirySweepTimeoutSec: 0.04,
+          signal: new AbortController().signal,
+        },
+        10,
+      ),
+    /waiting for relayer expiry sweep write-back/,
+  );
+
   // Regression after sweep (end_epoch drops from 60 -> 52) must fail.
   fetches = 0;
+  repopulateExpiresAt = true;
   sweptEpoch = 52;
   await assert.rejects(
     () =>

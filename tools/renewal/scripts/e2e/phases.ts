@@ -34,7 +34,7 @@ export interface E2eLiveContext {
   signal: AbortSignal;
 }
 
-export interface E2eNamespaces {
+interface E2eNamespaces {
   bulk: string;
   live: string;
   forget: string;
@@ -216,19 +216,27 @@ export async function runExpiryVerifyPhase(
   const ids = [...beforeRows.keys()];
   assert.ok(ids.length > 0, `No rows found in ${ns.short} for expiry-verify`);
 
-  // Clear expiry_synced_at and wait for the relayer's 5-minute background sweep to re-sync all rows.
-  await ctx.db.resetExpirySyncedAt(ids);
+  // Clear expiry_synced_at + expires_at and wait for the relayer's 5-minute sweep to complete
+  // query_blob_storage_leases + set_memory_expiry (which repopulates expires_at only when
+  // end_epoch <= storage_end_epoch, proving write-back completed without provenance failure).
+  await ctx.db.resetExpiryForSweep(ids);
   const timeoutMs = ctx.expirySweepTimeoutSec * 1_000;
   const deadline = Date.now() + timeoutMs;
   const waitStartedAt = Date.now();
   let afterRows = await ctx.db.fetchVectorChecksums(normOwner, [ns.short]);
 
-  while (!ids.every((id) => Boolean(afterRows.get(id)?.expirySyncedAt))) {
+  while (!ids.every((id) => {
+    const row = afterRows.get(id);
+    return Boolean(row?.expirySyncedAt && row?.expiresAt);
+  })) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
-      const pendingCount = ids.filter((id) => !afterRows.get(id)?.expirySyncedAt).length;
+      const pendingCount = ids.filter((id) => {
+        const row = afterRows.get(id);
+        return !row?.expirySyncedAt || !row?.expiresAt;
+      }).length;
       throw new Error(
-        `Timed out after ${ctx.expirySweepTimeoutSec}s waiting for relayer expiry sweep (${pendingCount}/${ids.length} rows still unsynced in ${ns.short})`,
+        `Timed out after ${ctx.expirySweepTimeoutSec}s waiting for relayer expiry sweep write-back (${pendingCount}/${ids.length} rows still pending in ${ns.short})`,
       );
     }
     await sleepWithSignal(Math.min(pollIntervalMs, remaining), ctx.signal);
@@ -240,6 +248,7 @@ export async function runExpiryVerifyPhase(
     const after = afterRows.get(id);
     assert.ok(after, `Short-lease vector ${id} missing after expiry sweep`);
     assert.ok(after.expirySyncedAt !== null, `Vector ${id} still has NULL expiry_synced_at`);
+    assert.ok(after.expiresAt !== null, `Vector ${id} still has NULL expires_at after expiry sweep`);
     assert.ok(after.endEpoch !== null, `Vector ${id} has NULL end_epoch after expiry sweep`);
     if (before.endEpoch !== null) {
       assert.ok(

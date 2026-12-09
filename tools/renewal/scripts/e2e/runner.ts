@@ -262,7 +262,7 @@ export interface CliRunResult {
   events: Array<Record<string, unknown>>;
 }
 
-export interface SpawnRenewalOptions {
+interface SpawnRenewalOptions {
   args: string[];
   env?: NodeJS.ProcessEnv;
   stopAfterMigrated?: number;
@@ -432,10 +432,11 @@ export class E2eDb {
     return rows.length;
   }
 
-  async resetExpirySyncedAt(ids: string[]): Promise<number> {
+  async resetExpiryForSweep(ids: string[]): Promise<number> {
     const rows = await this.sql`
       UPDATE vector_entries
-      SET expiry_synced_at = NULL
+      SET expiry_synced_at = NULL,
+          expires_at = NULL
       WHERE id = ANY(${ids})
       RETURNING id
     `;

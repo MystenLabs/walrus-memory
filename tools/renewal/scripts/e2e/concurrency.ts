@@ -14,6 +14,7 @@ import {
 } from './phases.js';
 import {
   assertNoSecretOrPlaintextLeak,
+  buildSanitizedChildEnv,
   spawnRenewalCli,
   type CliRunResult,
   type TestnetGuardResult,
@@ -39,10 +40,11 @@ export async function runConcurrencyPhase(
   // Seed concurrency namespaces right before the run (idempotent if already present).
   const existing = await ctx.db.fetchVectorChecksums(normOwner, [ns.live, ns.forget, ns.restore, ns.short]);
   const countIn = (name: string) => [...existing.values()].filter((r) => r.namespace === name).length;
+  const restoreSeededHere = countIn(ns.restore) < 5;
   const seeded = {
     live: countIn(ns.live) >= 15 ? countIn(ns.live) : await seedNamespace(ctx, ns.live, 15, 'live'),
     forget: countIn(ns.forget) >= 5 ? countIn(ns.forget) : await seedNamespace(ctx, ns.forget, 5, 'forget'),
-    restore: countIn(ns.restore) >= 5 ? countIn(ns.restore) : await seedNamespace(ctx, ns.restore, 5, 'restore'),
+    restore: restoreSeededHere ? await seedNamespace(ctx, ns.restore, 5, 'restore') : countIn(ns.restore),
     short: countIn(ns.short) >= 3 ? countIn(ns.short) : await seedNamespace(ctx, ns.short, 3, 'short'),
   };
 
@@ -218,6 +220,16 @@ export async function runConcurrencyPhase(
       assert.ok(lease, `Sidecar provenance check rejected renewed blob ${blobId}`);
       const row = [...restoreRows.values()].find((r) => r.blobId === blobId);
       const rec = migratedByBlob.get(blobId);
+      if (restoreSeededHere) {
+        assert.ok(
+          rec?.newObjectId && typeof rec?.newEndEpoch === 'number',
+          `Freshly seeded restore blob ${blobId} was not migrated in concurrency run`,
+        );
+        assert.ok(
+          rec.newEndEpoch > rec.oldEndEpoch,
+          `Renewed restore blob ${blobId} did not advance endEpoch (${rec.oldEndEpoch} -> ${rec.newEndEpoch})`,
+        );
+      }
       const minExpectedEpoch = Math.max(row?.endEpoch ?? 0, Number(rec?.newEndEpoch ?? 0));
       if (minExpectedEpoch > 0) {
         assert.ok(
@@ -237,6 +249,14 @@ export async function runConcurrencyPhase(
     await ctx.client.forget(ns.restore);
     const restored = await ctx.client.sdk.restore(ns.restore, 20);
     assert.equal(restored.failed, 0, `Restore reported permanent failures: ${JSON.stringify(restored)}`);
+    assert.equal(
+      restored.restored,
+      Math.min(restored.total, 20),
+      `Restore dropped or transiently failed discovered blobs: ${JSON.stringify(restored)}`,
+    );
+    if (restored.total < 20) {
+      assert.equal(restored.truncated, false, `Restore reported unexpected truncation: ${JSON.stringify(restored)}`);
+    }
     if (!restored.source_capped) {
       assert.ok(
         restored.restored >= restoreBlobIds.length,
@@ -254,7 +274,11 @@ export async function runConcurrencyPhase(
         sample?.oldObjectId,
         `--delete-old-blob requested but no migrated record with oldObjectId found for ${ns.short}`,
       );
-      await exec('walrus', ['delete', '--object-id', sample.oldObjectId, '--context', 'testnet', '--yes']);
+      await exec(
+        'walrus',
+        ['delete', '--object-id', sample.oldObjectId, '--context', 'testnet', '--yes'],
+        { env: buildSanitizedChildEnv(), signal: ctx.signal, timeout: 120_000 },
+      );
       deletedOldObjectId = String(sample.oldObjectId);
       const postDeleteRecall = await ctx.client.sdk.recall({
         query: `e2e-sentinel-${ctx.runTag}-short`,
@@ -294,7 +318,7 @@ export async function runConcurrencyPhase(
     };
   } finally {
     ctx.signal.removeEventListener('abort', forwardAbort);
-    if (!renewalDone && !phaseAbort.signal.aborted) {
+    if (!phaseAbort.signal.aborted) {
       phaseAbort.abort(new Error('Concurrency phase teardown'));
     }
     await mcp.close();

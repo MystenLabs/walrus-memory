@@ -29,7 +29,7 @@ const MCP_RECALL_EMPTY_RE = /No matching memories|outside maxDistance/i;
 const MCP_RECALL_DEGRADED_RE = /could not be decrypted|failed to download or decrypt|were omitted/i;
 const MCP_RECALL_HIT_LINE_RE = /^\s*1\.\s+\[score=/m;
 
-export interface MemWalClientConfig {
+interface MemWalClientConfig {
   serverUrl: string;
   delegatePrivateKey: string;
   accountId: string;
@@ -42,12 +42,12 @@ export interface RelayerConfig {
   registryId?: string;
 }
 
-export interface McpToolCallResult {
+interface McpToolCallResult {
   isError: boolean;
   text: string;
 }
 
-export interface McpSession {
+interface McpSession {
   callTool: (
     name: string,
     args: Record<string, unknown>,
@@ -313,7 +313,7 @@ function extractToolText(result: Record<string, unknown>): string {
 }
 
 /** Drive the live relayer Streamable HTTP MCP endpoint (`POST /api/mcp`) via `@modelcontextprotocol/sdk`. */
-export async function openMcpSession(
+async function openMcpSession(
   serverUrl: string,
   seedHex: string,
   accountId: string,
@@ -344,7 +344,18 @@ export async function openMcpSession(
       };
     },
     close: async () => {
-      await transport.terminateSession().catch(() => {});
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          transport.terminateSession().catch(() => {}),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 3_000);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
       await client.close().catch(() => {});
     },
   };
