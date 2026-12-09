@@ -1,3 +1,4 @@
+import { bcs } from '@mysten/sui/bcs';
 import { Ed25519Keypair } from '@mysten/sui/keypairs/ed25519';
 import { normalizeStructTag, normalizeSuiAddress } from '@mysten/sui/utils';
 import type { ChainClient } from '../src/chain.js';
@@ -221,6 +222,71 @@ export function makeOfflineResolveSuiClient(
           await next();
         };
       },
+    },
+  };
+}
+
+/**
+ * Build a valid Sui GraphQL v2 `GetTransactionBlockDocument` payload with real BCS-encoded
+ * `TransactionEffects` so `SuiGraphQLClient.getTransaction` parses sender + Created objects end-to-end.
+ */
+export function makeGraphqlTransactionPayload(params: {
+  digest: string;
+  sender: string;
+  createdObjectId?: string;
+  owner?: string;
+  success?: boolean;
+}) {
+  const normSender = normalizeSuiAddress(params.sender);
+  const normOwner = normalizeSuiAddress(params.owner ?? params.sender);
+  const changedObjects: any[] = params.createdObjectId
+    ? [
+        [
+          normalizeSuiAddress(params.createdObjectId),
+          {
+            inputState: { NotExist: null },
+            outputState: {
+              ObjectWrite: ['11111111111111111111111111111111', { AddressOwner: normOwner }],
+            },
+            idOperation: { Created: null },
+          },
+        ],
+      ]
+    : [];
+  const effectsBcs = bcs.TransactionEffects.serialize({
+    V2: {
+      status: params.success === false ? { Failure: { error: { InsufficientGas: null }, command: 0 } } : { Success: null },
+      executedEpoch: 50n,
+      gasUsed: {
+        computationCost: 1n,
+        storageCost: 1n,
+        storageRebate: 0n,
+        nonRefundableStorageFee: 0n,
+      },
+      transactionDigest: '11111111111111111111111111111111',
+      gasObjectIndex: null,
+      eventsDigest: null,
+      dependencies: [],
+      lamportVersion: 1n,
+      changedObjects,
+      unchangedConsensusObjects: [],
+      auxDataDigest: null,
+    },
+  }).toBase64();
+
+  return {
+    digest: params.digest,
+    transactionJson: {
+      sender: normSender,
+      gasPayment: { owner: normSender, price: '1000', budget: '10000000', objects: [] },
+      kind: { programmableTransaction: { inputs: [], commands: [] } },
+    },
+    signatures: [],
+    effects: {
+      status: params.success === false ? 'FAILURE' : 'SUCCESS',
+      executionError: null,
+      epoch: { epochId: 50 },
+      effectsBcs,
     },
   };
 }
