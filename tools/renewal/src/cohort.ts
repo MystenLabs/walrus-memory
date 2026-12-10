@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
-import type { ChainClient, SidecarLease } from './chain.js';
+import type { ChainClient, OwnerLease } from './chain.js';
 import type { RenewalDb, VectorCandidateRow } from './db.js';
 import { normalizeOwnerKey, ownerBlobKey } from './db.js';
 import { MAX_WALRUS_EPOCHS } from './network.js';
@@ -37,8 +37,6 @@ export interface CohortSkipItem {
   reason: SkipReason;
   detail: Record<string, unknown>;
 }
-
-export type LeaseSource = 'grpc' | 'sidecar';
 
 export interface CohortScanResult {
   eligible: EligibleBlobCandidate[];
@@ -172,17 +170,15 @@ export function computeRequestedEpochs(
  * Shared read-only cohort scanner used by BOTH `plan` and `prepare`.
  * Uses keyset pagination (`v.id > afterId`), deduplicates by `(owner, blob_id)`,
  * bounds `delete_blobs_tracking` queries to the current batch, applies opt-out filtering,
- * queries the sidecar with max(storageEndEpoch) reduction, trusts authoritative on-chain
- * `chainEnd`, and enforces `--max-end-epoch` + cross-run dedup.
+ * queries owner leases directly over Sui gRPC + archival GraphQL provenance with
+ * max(storageEndEpoch) reduction, trusts authoritative on-chain `chainEnd`, and enforces
+ * `--max-end-epoch` + cross-run dedup.
  */
 export async function scanEligibleCohort(params: {
   db: RenewalDb;
   chain: ChainClient;
   store?: RenewalStore;
   runId?: string;
-  sidecarBaseUrl: string;
-  sidecarAuthToken?: string;
-  leaseSource?: LeaseSource;
   trustedUploaders?: ReadonlySet<string>;
   limit: number;
   renewalEpochs: number;
@@ -201,8 +197,6 @@ export async function scanEligibleCohort(params: {
       ? new Set(params.targetOwners.map((o) => normalizeOwnerKey(o)))
       : null;
 
-  const useGrpcLeases =
-    params.leaseSource === 'grpc' && typeof params.chain.listOwnerLeases === 'function';
   const scanConcurrency = 4;
   const pageSize = params.pageSize ?? Math.max(200, Math.min(2_000, params.limit * 2));
   const alreadyInRun = params.existingCount ?? 0;
@@ -211,8 +205,7 @@ export async function scanEligibleCohort(params: {
   const eligibleByKey = new Map<string, EligibleBlobCandidate>();
   const skips: CohortSkipItem[] = [];
   // Per-owner lease cache prevents quadratic re-scans when an owner's rows span many DB pages.
-  const ownerFullLeases = new Map<string, Map<string, SidecarLease>>();
-  const sidecarLeaseCache = new Map<string, SidecarLease | null>();
+  const ownerFullLeases = new Map<string, Map<string, OwnerLease>>();
   const scannedOwners = new Set<string>();
   let scannedRows = 0;
   let afterId: string | null = null;
@@ -232,7 +225,7 @@ export async function scanEligibleCohort(params: {
       batch.map((r) => ({ owner: r.owner, blobId: r.blob_id })),
     );
 
-    const toQueryByOwner = new Map<string, Set<string>>();
+    const ownersToQuery = new Set<string>();
     const preFiltered: VectorCandidateRow[] = [];
 
     for (const row of batch) {
@@ -305,20 +298,12 @@ export async function scanEligibleCohort(params: {
       }
 
       preFiltered.push(row);
-      if (useGrpcLeases) {
-        if (!ownerFullLeases.has(normOwner)) {
-          const ownerSet = toQueryByOwner.get(normOwner) ?? new Set<string>();
-          ownerSet.add(row.blob_id);
-          toQueryByOwner.set(normOwner, ownerSet);
-        }
-      } else if (!sidecarLeaseCache.has(obKey)) {
-        const ownerSet = toQueryByOwner.get(normOwner) ?? new Set<string>();
-        ownerSet.add(row.blob_id);
-        toQueryByOwner.set(normOwner, ownerSet);
+      if (!ownerFullLeases.has(normOwner)) {
+        ownersToQuery.add(normOwner);
       }
     }
 
-    const ownerTasks = [...toQueryByOwner.entries()];
+    const ownerTasks = [...ownersToQuery];
     if (ownerTasks.length > 0 && !params.signal?.aborted) {
       const scanAbort = new AbortController();
       const onOuterAbort = () => {
@@ -334,36 +319,18 @@ export async function scanEligibleCohort(params: {
             while (!scanAbort.signal.aborted && !firstScanError) {
               const idx = ownerIdx++;
               if (idx >= ownerTasks.length) break;
-              const [owner, blobIds] = ownerTasks[idx];
+              const owner = ownerTasks[idx];
               scannedOwners.add(owner);
               try {
-                if (useGrpcLeases) {
-                  const response = await params.chain.listOwnerLeases!({
-                    owner,
-                    trustedUploaders: params.trustedUploaders,
-                    signal: scanAbort.signal,
-                  });
-                  if (response.currentEpoch !== null) {
-                    currentEpoch = Math.max(currentEpoch, response.currentEpoch);
-                  }
-                  ownerFullLeases.set(owner, response.leasesByBlobId);
-                } else {
-                  const requested = [...blobIds];
-                  const response = await params.chain.querySidecarLeases({
-                    sidecarBaseUrl: params.sidecarBaseUrl,
-                    sidecarAuthToken: params.sidecarAuthToken,
-                    owner,
-                    blobIds: requested,
-                    signal: scanAbort.signal,
-                  });
-                  if (response.currentEpoch !== null) {
-                    currentEpoch = Math.max(currentEpoch, response.currentEpoch);
-                  }
-                  for (const bid of requested) {
-                    const lease = response.leasesByBlobId.get(bid) ?? null;
-                    sidecarLeaseCache.set(ownerBlobKey(owner, bid), lease);
-                  }
+                const response = await params.chain.listOwnerLeases({
+                  owner,
+                  trustedUploaders: params.trustedUploaders,
+                  signal: scanAbort.signal,
+                });
+                if (response.currentEpoch !== null) {
+                  currentEpoch = Math.max(currentEpoch, response.currentEpoch);
                 }
+                ownerFullLeases.set(owner, response.leasesByBlobId);
               } catch (error) {
                 if (!firstScanError) {
                   firstScanError = error;
@@ -396,9 +363,7 @@ export async function scanEligibleCohort(params: {
 
       if (eligibleByKey.size >= remainingNeeded) break;
 
-      const lease = useGrpcLeases
-        ? ownerFullLeases.get(normOwner)?.get(row.blob_id)
-        : (sidecarLeaseCache.get(obKey) ?? undefined);
+      const lease = ownerFullLeases.get(normOwner)?.get(row.blob_id);
       if (!lease || !lease.objectId) {
         skips.push({
           vectorEntryId: row.id,
@@ -462,7 +427,6 @@ export async function scanEligibleCohort(params: {
   }
 
   params.onMetric?.('scan_complete', {
-    leaseSource: useGrpcLeases ? 'grpc' : 'sidecar',
     scannedRows,
     uniqueOwnersScanned: scannedOwners.size,
     eligible: eligibleByKey.size,
@@ -488,9 +452,6 @@ export async function buildLivePlan(params: {
   db: RenewalDb;
   chain: ChainClient;
   store?: RenewalStore;
-  sidecarBaseUrl: string;
-  sidecarAuthToken?: string;
-  leaseSource?: LeaseSource;
   trustedUploaders?: ReadonlySet<string>;
   limit: number;
   renewalEpochs: number;
@@ -507,9 +468,6 @@ export async function buildLivePlan(params: {
       db: params.db,
       chain: params.chain,
       store: params.store,
-      sidecarBaseUrl: params.sidecarBaseUrl,
-      sidecarAuthToken: params.sidecarAuthToken,
-      leaseSource: params.leaseSource,
       trustedUploaders: params.trustedUploaders,
       limit: params.limit,
       renewalEpochs: params.renewalEpochs,
@@ -594,9 +552,6 @@ export async function prepareLiveCohort(params: {
   store: RenewalStore;
   runId: string;
   runDir: string;
-  sidecarBaseUrl: string;
-  sidecarAuthToken?: string;
-  leaseSource?: LeaseSource;
   trustedUploaders?: ReadonlySet<string>;
   limit: number;
   renewalEpochs: number;
@@ -644,9 +599,6 @@ export async function prepareLiveCohort(params: {
       chain: params.chain,
       store: params.store,
       runId: params.runId,
-      sidecarBaseUrl: params.sidecarBaseUrl,
-      sidecarAuthToken: params.sidecarAuthToken,
-      leaseSource: params.leaseSource,
       trustedUploaders: params.trustedUploaders,
       limit: params.limit,
       renewalEpochs: params.renewalEpochs,

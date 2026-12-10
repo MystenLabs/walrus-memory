@@ -149,7 +149,8 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
       }),
     };
 
-    let graphqlErrorMode: 'none' | 'permanent' = 'none';
+    let graphqlErrorMode: 'none' | 'permanent' | 'missing_tx_once' | 'missing_tx_always' = 'none';
+    let missingTxCount = 0;
     let graphqlTxCalls = 0;
     const mockFetch: typeof fetch = async (input, init) => {
       assert.equal(String(input), net.suiGraphqlUrl);
@@ -186,6 +187,21 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
       if (query.includes('transaction(digest:')) {
         graphqlTxCalls += 1;
         const digest = String(body.variables.digest);
+        if (digest === 'tx-create-new') {
+          if (graphqlErrorMode === 'missing_tx_always') {
+            return new Response(
+              JSON.stringify({ data: { transaction: null } }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          if (graphqlErrorMode === 'missing_tx_once' && missingTxCount === 0) {
+            missingTxCount += 1;
+            return new Response(
+              JSON.stringify({ data: { transaction: null } }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+        }
         return new Response(
           JSON.stringify({ data: { transaction: txPayloadByDigest[digest] ?? null } }),
           { status: 200, headers: { 'content-type': 'application/json' } },
@@ -314,6 +330,36 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
     assert.equal(res.leasesByBlobId.get(blobA)?.storageEndEpoch, 60);
     assert.equal(res.leasesByBlobId.get(blobB)?.objectId, objB);
 
+    // Passing blobIds narrows candidates before archival GraphQL provenance checks.
+    const graphqlBeforeFiltered = graphqlTxCalls;
+    const filteredRes = await client.listOwnerLeases({
+      owner,
+      blobIds: [blobB],
+      trustedUploaders: new Set([trustedSender]),
+    });
+    assert.equal(graphqlTxCalls - graphqlBeforeFiltered, 1, 'blobIds filter must limit GraphQL calls');
+    assert.equal(filteredRes.leasesByBlobId.size, 1);
+    assert.equal(filteredRes.leasesByBlobId.get(blobB)?.objectId, objB);
+
+    // Transient archival transaction-index lag ({ data: { transaction: null } } -> Missing response data) retries and recovers the newer lease.
+    graphqlErrorMode = 'missing_tx_once';
+    missingTxCount = 0;
+    const recoveredLagRes = await client.listOwnerLeases({
+      owner,
+      blobIds: [blobA],
+      trustedUploaders: new Set([trustedSender]),
+    });
+    assert.equal(missingTxCount, 1);
+    assert.equal(recoveredLagRes.leasesByBlobId.get(blobA)?.objectId, objNew);
+    assert.equal(recoveredLagRes.leasesByBlobId.get(blobA)?.storageEndEpoch, 60);
+
+    // Persistent missing transaction data for an already-resolved creation digest fails closed (never falls back to older endEpoch).
+    graphqlErrorMode = 'missing_tx_always';
+    await assert.rejects(
+      () => client.listOwnerLeases({ owner, blobIds: [blobA], trustedUploaders: new Set([trustedSender]) }),
+      TransientExhaustedError,
+    );
+
     // HTTP 200 GraphQL errors[] must fail closed (never silently return null / drop blobs).
     graphqlErrorMode = 'permanent';
     await assert.rejects(
@@ -379,8 +425,6 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
     const scan = await scanEligibleCohort({
       db: makeStubDb(rows),
       chain,
-      sidecarBaseUrl: 'https://sidecar.example.com',
-      leaseSource: 'grpc',
       trustedUploaders: trusted,
       limit: 10,
       renewalEpochs: 5,
@@ -437,7 +481,6 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
         store,
         runId: 'scale-1',
         runDir: path.join(dir, 'runs', 'scale-1'),
-        sidecarBaseUrl: 'https://sidecar.example.com',
         limit: 12,
         renewalEpochs: 5,
         maxEndEpoch: 60,
@@ -477,7 +520,6 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
             store,
             runId: 'scale-abort-sibling',
             runDir: path.join(dir, 'runs', 'scale-abort-sibling'),
-            sidecarBaseUrl: 'https://sidecar.example.com',
             limit: 4,
             renewalEpochs: 5,
             maxEndEpoch: 60,
@@ -524,7 +566,6 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
         store,
         runId: 'scale-sigint',
         runDir: path.join(dir, 'runs', 'scale-sigint'),
-        sidecarBaseUrl: 'https://sidecar.example.com',
         limit: 4,
         renewalEpochs: 5,
         maxEndEpoch: 60,
@@ -713,10 +754,7 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
     }
   });
 
-  it('supports CLI scale concurrency flags, sidecar default --lease-source, and --sui-graphql-url', () => {
-    const defaultParsed = parseCliArgs(['plan']);
-    assert.equal(defaultParsed.leaseSource, 'sidecar', 'default --lease-source must be sidecar');
-
+  it('supports CLI scale concurrency flags, --relayer-url, and --sui-graphql-url without sidecar flags', () => {
     const parsed = parseCliArgs([
       'run',
       '--network',
@@ -731,8 +769,8 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
       '12',
       '--verify-concurrency',
       '16',
-      '--lease-source',
-      'grpc',
+      '--relayer-url',
+      'https://relayer.dev.memwal.ai',
       '--sui-graphql-url',
       'https://graphql.testnet.sui.io/graphql',
       '--execute',
@@ -741,12 +779,12 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
     assert.equal(parsed.chainConcurrency, 16);
     assert.equal(parsed.metadataThreads, 12);
     assert.equal(parsed.verifyConcurrency, 16);
-    assert.equal(parsed.leaseSource, 'grpc');
+    assert.equal(parsed.relayerUrl, 'https://relayer.dev.memwal.ai');
     assert.equal(parsed.suiGraphqlUrl, 'https://graphql.testnet.sui.io/graphql');
 
     assert.throws(
-      () => parseCliArgs(['plan', '--lease-source', 'invalid']),
-      /--lease-source must be grpc or sidecar/,
+      () => parseCliArgs(['plan', '--lease-source', 'sidecar']),
+      /Unknown option '--lease-source'/,
     );
 
     // MetadataWorkerPool cap parity with CLI --metadata-threads 1..16.
@@ -758,21 +796,30 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
     const fromEnv = resolveNetworkOverridesFromEnv(
       {},
       {
+        MEMWAL_SERVER_URL: 'https://relayer.dev.memwal.ai',
         SUI_GRPC_URL: 'https://grpc.testnet.example.com',
         SUI_GRAPHQL_URL: 'https://gql.testnet.example.com',
         WALRUS_RELAY_URL: 'https://relay.testnet.example.com',
         WALRUS_AGGREGATOR_URL: 'https://agg.testnet.example.com',
       },
     );
+    assert.equal(fromEnv.relayerUrl, 'https://relayer.dev.memwal.ai');
     assert.equal(fromEnv.suiGrpcUrl, 'https://grpc.testnet.example.com');
     assert.equal(fromEnv.suiGraphqlUrl, 'https://gql.testnet.example.com');
     assert.equal(fromEnv.relayUrl, 'https://relay.testnet.example.com');
     assert.equal(fromEnv.walrusAggregatorUrl, 'https://agg.testnet.example.com');
 
     const cliWins = resolveNetworkOverridesFromEnv(
-      { suiGrpcUrl: 'https://cli-grpc.testnet.example.com' },
-      { SUI_GRPC_URL: 'https://env-grpc.testnet.example.com' },
+      {
+        relayerUrl: 'http://127.0.0.1:8000',
+        suiGrpcUrl: 'https://cli-grpc.testnet.example.com',
+      },
+      {
+        MEMWAL_SERVER_URL: 'https://relayer.dev.memwal.ai',
+        SUI_GRPC_URL: 'https://env-grpc.testnet.example.com',
+      },
     );
+    assert.equal(cliWins.relayerUrl, 'http://127.0.0.1:8000');
     assert.equal(cliWins.suiGrpcUrl, 'https://cli-grpc.testnet.example.com');
   });
 

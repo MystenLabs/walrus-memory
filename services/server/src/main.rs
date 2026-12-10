@@ -664,6 +664,7 @@ mod mcp_rate_limit_tests {
             walrus_aggregator_race_after_ms: types::DEFAULT_WALRUS_AGGREGATOR_RACE_AFTER_MS,
             sui_private_key: None,
             sui_private_keys: vec![],
+            trusted_blob_uploader_addresses: vec![],
             package_id: "0xpackage".to_string(),
             seal_policy_package_id: "0xpackage".to_string(),
             registry_id: "0xregistry".to_string(),

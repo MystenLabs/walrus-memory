@@ -11,7 +11,6 @@ import {
   loadOptOutOwners,
   loadTargetOwners,
   prepareLiveCohort,
-  type LeaseSource,
 } from './cohort.js';
 import { PostgresAdvisoryLock, PostgresRenewalDb } from './db.js';
 import { MetadataWorkerPool } from './metadata.js';
@@ -20,8 +19,8 @@ import {
   assertChainIdentity,
   assertDatabaseHostAllowed,
   isForbiddenFetchUrl,
-  parseSidecarUrl,
   resolveNetworkConfig,
+  type NetworkConfig,
 } from './network.js';
 import { migrateCohort, reconcilePending } from './renew.js';
 import { cleanError } from './retry.js';
@@ -54,7 +53,6 @@ export interface CliOptions {
   chainConcurrency: number;
   metadataThreads: number;
   verifyConcurrency: number;
-  leaseSource: LeaseSource;
   maxPerMinute?: number;
   runId?: string;
   newRun: boolean;
@@ -70,6 +68,7 @@ export interface CliOptions {
   owners: string[];
   ownersFile?: string;
   optOutFile?: string;
+  relayerUrl?: string;
   suiGrpcUrl?: string;
   suiGraphqlUrl?: string;
   walrusPackageId?: string;
@@ -122,7 +121,6 @@ export function parseCliArgs(argv: string[]): CliOptions {
       'chain-concurrency': { type: 'string' },
       'metadata-threads': { type: 'string' },
       'verify-concurrency': { type: 'string' },
-      'lease-source': { type: 'string', default: 'sidecar' },
       'max-per-minute': { type: 'string' },
       'run-id': { type: 'string' },
       'new-run': { type: 'boolean', default: false },
@@ -138,6 +136,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
       owner: { type: 'string', multiple: true },
       'owners-file': { type: 'string' },
       'opt-out-file': { type: 'string' },
+      'relayer-url': { type: 'string' },
       'sui-grpc-url': { type: 'string' },
       'sui-graphql-url': { type: 'string' },
       'walrus-package-id': { type: 'string' },
@@ -175,10 +174,6 @@ export function parseCliArgs(argv: string[]): CliOptions {
   }
 
   const defaultEpochs = network === 'mainnet' ? 15 : 5;
-  const leaseSource = values['lease-source'];
-  if (leaseSource !== 'grpc' && leaseSource !== 'sidecar') {
-    throw new Error(`--lease-source must be grpc or sidecar, got ${JSON.stringify(leaseSource)}`);
-  }
   const workers = parsePositiveInt(values.workers, 8, '--workers', 64);
   const chainConcurrency = parsePositiveInt(values['chain-concurrency'], 4, '--chain-concurrency', 32);
   const metadataThreads = parsePositiveInt(values['metadata-threads'], 4, '--metadata-threads', 16);
@@ -216,7 +211,6 @@ export function parseCliArgs(argv: string[]): CliOptions {
     chainConcurrency,
     metadataThreads,
     verifyConcurrency,
-    leaseSource,
     maxPerMinute,
     runId,
     newRun: Boolean(values['new-run']),
@@ -232,6 +226,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
     owners: values.owner ?? [],
     ownersFile,
     optOutFile: values['opt-out-file']?.trim() || undefined,
+    relayerUrl: values['relayer-url']?.trim() || undefined,
     suiGrpcUrl: values['sui-grpc-url']?.trim() || undefined,
     suiGraphqlUrl: values['sui-graphql-url']?.trim() || undefined,
     walrusPackageId: values['walrus-package-id']?.trim() || undefined,
@@ -252,10 +247,9 @@ Commands:
 
 Required env:
   DATABASE_URL        Direct Postgres URL (plan/run/verify; secrets stay in env, never written to disk)
-  SIDECAR_URL         MemWal sidecar base URL (plan/run only)
-  SIDECAR_AUTH_TOKEN  Optional bearer token for sidecar /walrus/query-blobs (plan/run)
 
 Optional env overrides:
+  MEMWAL_SERVER_URL         Override MemWal relayer URL for /config provenance checks (same as --relayer-url)
   MEMWAL_RENEWAL_STATE_DIR  Local SQLite & scratch directory (default: .memwal-renewal)
   SUI_GRPC_URL              Override Sui gRPC fullnode URL (same as --sui-grpc-url)
   SUI_GRAPHQL_URL           Override Sui archival GraphQL URL (same as --sui-graphql-url)
@@ -273,7 +267,7 @@ Key options:
   --owner <0x...>                 Repeatable Sui owner address filter (only renew listed owners)
   --owners-file <path>            JSON array or newline-delimited list of target Sui owner addresses
   --opt-out-file <path>           JSON array or newline-delimited list of opted-out Sui owner addresses
-  --lease-source <sidecar|grpc>   Source lease lookup backend (default: sidecar; grpc verifies creation provenance)
+  --relayer-url <url>             Override MemWal relayer base URL (default per --network)
   --workers <1..64>               Concurrent memory & prepare workers (default: 8)
   --chain-concurrency <1..32>     Concurrent Sui transactions (default: 4)
   --metadata-threads <1..16>      WASM metadata worker threads (default: 4)
@@ -313,12 +307,11 @@ export const DEFAULT_FETCH_TIMEOUT_MS = 60_000;
 export function createGuardedFetch(
   nativeFetch: typeof fetch,
   network: 'mainnet' | 'testnet',
-  sidecarOrigin?: string,
   defaultTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
 ): typeof fetch {
   return (async (input: any, init?: any) => {
     const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-    if (isForbiddenFetchUrl(rawUrl, network, sidecarOrigin)) {
+    if (isForbiddenFetchUrl(rawUrl, network)) {
       throw new Error(`Forbidden service or cross-network request blocked: ${rawUrl}`);
     }
     if (init?.signal != null) {
@@ -335,18 +328,25 @@ export function createGuardedFetch(
   }) as typeof fetch;
 }
 
-function installFetchGuard(network: 'mainnet' | 'testnet', sidecarOrigin?: string): void {
-  globalThis.fetch = createGuardedFetch(globalThis.fetch, network, sidecarOrigin);
+function installFetchGuard(network: 'mainnet' | 'testnet'): void {
+  globalThis.fetch = createGuardedFetch(globalThis.fetch, network);
 }
 
 export function resolveNetworkOverridesFromEnv(
   opts: Pick<
     CliOptions,
-    'suiGrpcUrl' | 'suiGraphqlUrl' | 'walrusPackageId' | 'walCoinType' | 'relayUrl' | 'walrusAggregatorUrl'
+    | 'relayerUrl'
+    | 'suiGrpcUrl'
+    | 'suiGraphqlUrl'
+    | 'walrusPackageId'
+    | 'walCoinType'
+    | 'relayUrl'
+    | 'walrusAggregatorUrl'
   >,
   env: NodeJS.ProcessEnv = process.env,
 ) {
   return {
+    relayerUrl: opts.relayerUrl ?? (env.MEMWAL_SERVER_URL?.trim() || undefined),
     suiGrpcUrl: opts.suiGrpcUrl ?? (env.SUI_GRPC_URL?.trim() || undefined),
     suiGraphqlUrl: opts.suiGraphqlUrl ?? (env.SUI_GRAPHQL_URL?.trim() || undefined),
     walrusPackageId: opts.walrusPackageId,
@@ -359,6 +359,32 @@ export function resolveNetworkOverridesFromEnv(
 
 function logEvent(event: string, data: Record<string, unknown> = {}): void {
   console.log(jsonStable({ at: new Date().toISOString(), event, ...data }));
+}
+
+async function verifyRelayerAndGraphqlProvenance(
+  chain: LiveChainClient,
+  networkConfig: NetworkConfig,
+  writers: WriterSpec[],
+  skipProvenanceCheck: boolean,
+): Promise<Set<string> | undefined> {
+  if (skipProvenanceCheck) return undefined;
+  const relayerConfig = await chain.checkRelayerConfig(
+    networkConfig.relayerUrl,
+    writers.map((w) => w.fundingAddress),
+  );
+  const trustedUploaders = new Set(
+    relayerConfig.trustedBlobUploaderAddresses.map((addr) => normalizeSuiAddress(addr.trim())),
+  );
+  logEvent('relayer_provenance_verified', {
+    relayerUrl: networkConfig.relayerUrl,
+    network: relayerConfig.network,
+    trustedUploaderCount: trustedUploaders.size,
+    writerCount: writers.length,
+  });
+  const graphqlChainId = await chain.getGraphqlChainIdentifier();
+  const gqlCheck = assertChainIdentity(graphqlChainId, networkConfig);
+  logEvent('graphql_network_verified', { network: networkConfig.network, ...gqlCheck });
+  return trustedUploaders;
 }
 
 async function main(): Promise<void> {
@@ -405,8 +431,8 @@ async function main(): Promise<void> {
   if (opts.command === 'run' && !opts.execute) {
     throw new Error('Mutating `run` requires --execute (use `plan` for read-only estimation)');
   }
-  if (opts.network === 'mainnet' && opts.leaseSource === 'grpc' && opts.skipProvenanceCheck) {
-    throw new Error('--lease-source grpc cannot be combined with --skip-provenance-check on mainnet');
+  if (opts.network === 'mainnet' && opts.skipProvenanceCheck) {
+    throw new Error('--skip-provenance-check is not allowed on mainnet');
   }
 
   const databaseUrl = process.env.DATABASE_URL?.trim();
@@ -414,15 +440,7 @@ async function main(): Promise<void> {
 
   const networkConfig = resolveNetworkConfig(opts.network, resolveNetworkOverridesFromEnv(opts));
 
-  let sidecar: { baseUrl: string; origin: string } | undefined;
-  const sidecarAuthToken = process.env.SIDECAR_AUTH_TOKEN?.trim() || undefined;
-  if (opts.command === 'plan' || opts.command === 'run') {
-    const rawSidecarUrl = process.env.SIDECAR_URL?.trim();
-    if (!rawSidecarUrl) throw new Error('SIDECAR_URL environment variable is required');
-    sidecar = parseSidecarUrl(rawSidecarUrl);
-  }
-
-  installFetchGuard(networkConfig.network, sidecar?.origin);
+  installFetchGuard(networkConfig.network);
 
   const requireDirectLock = opts.command === 'run' && opts.useAdvisoryLock;
   assertDatabaseHostAllowed(databaseUrl, opts.allowProduction, requireDirectLock);
@@ -451,30 +469,16 @@ async function main(): Promise<void> {
           loadTargetOwners(opts.owners, opts.ownersFile),
           loadOptOutOwners(opts.optOutFile),
         ]);
-        let trustedUploaders: Set<string> | undefined;
-        if (!opts.skipProvenanceCheck) {
-          const ready = await chain.checkSidecarReadiness(
-            sidecar!.baseUrl,
-            writers.map((w) => w.fundingAddress),
-          );
-          trustedUploaders = new Set(
-            [...ready.serverKeyAddresses, ...(ready.trustedBlobUploaderAddresses ?? [])].map((addr) =>
-              normalizeSuiAddress(addr),
-            ),
-          );
-          if (opts.leaseSource === 'grpc') {
-            const graphqlChainId = await chain.getGraphqlChainIdentifier();
-            const gqlCheck = assertChainIdentity(graphqlChainId, networkConfig);
-            logEvent('graphql_network_verified', { network: networkConfig.network, ...gqlCheck });
-          }
-        }
+        const trustedUploaders = await verifyRelayerAndGraphqlProvenance(
+          chain,
+          networkConfig,
+          writers,
+          opts.skipProvenanceCheck,
+        );
         const plan = await buildLivePlan({
           db,
           chain,
           store,
-          sidecarBaseUrl: sidecar!.baseUrl,
-          sidecarAuthToken,
-          leaseSource: opts.leaseSource,
           trustedUploaders,
           limit: opts.count,
           renewalEpochs: opts.renewalEpochs,
@@ -525,23 +529,12 @@ async function main(): Promise<void> {
         `Sui CLI active-env is ${JSON.stringify(activeEnv)}, expected ${JSON.stringify(networkConfig.network)}`,
       );
     }
-    let trustedUploaders: Set<string> | undefined;
-    if (!opts.skipProvenanceCheck) {
-      const ready = await chain.checkSidecarReadiness(
-        sidecar!.baseUrl,
-        writers.map((w) => w.fundingAddress),
-      );
-      trustedUploaders = new Set(
-        [...ready.serverKeyAddresses, ...(ready.trustedBlobUploaderAddresses ?? [])].map((addr) =>
-          normalizeSuiAddress(addr),
-        ),
-      );
-      if (opts.leaseSource === 'grpc') {
-        const graphqlChainId = await chain.getGraphqlChainIdentifier();
-        const gqlCheck = assertChainIdentity(graphqlChainId, networkConfig);
-        logEvent('graphql_network_verified', { network: networkConfig.network, ...gqlCheck });
-      }
-    }
+    const trustedUploaders = await verifyRelayerAndGraphqlProvenance(
+      chain,
+      networkConfig,
+      writers,
+      opts.skipProvenanceCheck,
+    );
 
     // Construct worker pool before acquiring local run.lock so invalid config never leaks a lock.
     const metadataPool = new MetadataWorkerPool(opts.metadataThreads);
@@ -613,7 +606,7 @@ async function main(): Promise<void> {
         endedAt: new Date().toISOString(),
         durationMs: Date.now() - preflightStartMs,
         itemsProcessed: writers.length,
-        detail: { resumed, leaseSource: opts.leaseSource },
+        detail: { resumed },
       });
       logEvent('preflight_complete', {
         runId: activeRunId,
@@ -674,9 +667,6 @@ async function main(): Promise<void> {
           store,
           runId: activeRunId,
           runDir,
-          sidecarBaseUrl: sidecar!.baseUrl,
-          sidecarAuthToken,
-          leaseSource: opts.leaseSource,
           trustedUploaders,
           limit: opts.count,
           renewalEpochs: opts.renewalEpochs,
@@ -698,7 +688,7 @@ async function main(): Promise<void> {
           endedAt: new Date().toISOString(),
           durationMs: Date.now() - prepareStartMs,
           itemsProcessed: prepareItems,
-          detail: { resumed, leaseSource: opts.leaseSource },
+          detail: { resumed },
         });
       }
 

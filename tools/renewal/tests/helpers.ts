@@ -114,19 +114,19 @@ export function makeStubChain(params: {
     async waitForTransaction() {
       return null;
     },
-    async checkSidecarReadiness() {
+    async checkRelayerConfig() {
       return {
-        suiNetwork: net.network,
-        serverKeyAddresses: [],
-        chainIdentifier: net.chainId,
-        walrusPackageId: net.walrusPackageId,
+        network: net.network,
+        trustedBlobUploaderAddresses: [],
       };
     },
-    async querySidecarLeases({ blobIds }) {
+    async listOwnerLeases({ blobIds }) {
       const map = new Map();
-      for (const bid of blobIds) {
-        const lease = leases.get(bid);
-        if (lease) map.set(bid, { blobId: bid, ...lease });
+      const filter = blobIds ? new Set(blobIds) : null;
+      for (const [bid, lease] of leases.entries()) {
+        if (!filter || filter.has(bid)) {
+          map.set(bid, { blobId: bid, ...lease });
+        }
       }
       return { leasesByBlobId: map, currentEpoch };
     },

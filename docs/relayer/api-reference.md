@@ -140,7 +140,8 @@ Public deployment parameters that the SDK reads to build a Seal SessionKey clien
   "suiRpcUrl": "https://fullnode.testnet.sui.io",
   "suiGrpcUrl": "https://fullnode.testnet.sui.io",
   "suiTransport": "grpc",
-  "rateLimitDisabled": false
+  "rateLimitDisabled": false,
+  "trustedBlobUploaderAddresses": ["0x..."]
 }
 ```
 
@@ -149,6 +150,8 @@ This example shows the fields a client needs to select a transport and build a s
 `registryId` is the `AccountRegistry` shared object for `packageId`, the first argument to `account::create_account`.
 
 `suiGrpcUrl` is the preferred gRPC endpoint, and `suiTransport` names the transport the relayer prefers for Sui reads. Newer SDKs read both; a client might fall back to `suiRpcUrl` while a deployment migrates. `rateLimitDisabled` mirrors the server's benchmark-bypass setting so benchmark scripts can pre-flight the configuration.
+
+`trustedBlobUploaderAddresses` lists the canonical Sui addresses accepted for Walrus `Blob` creation provenance (the relayer's own upload wallet addresses unioned with `TRUSTED_BLOB_UPLOADER_ADDRESSES`).
 
 ### `GET /metrics`
 

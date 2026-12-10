@@ -7,6 +7,7 @@ export interface NetworkConfig {
   readonly network: NetworkName;
   readonly chainId: string;
   readonly shortChainId: string;
+  readonly relayerUrl: string;
   readonly suiGrpcUrl: string;
   readonly suiGraphqlUrl: string;
   readonly walrusPackageId: string;
@@ -23,6 +24,7 @@ export const NETWORK_DEFAULTS: Readonly<Record<NetworkName, NetworkConfig>> = {
     network: 'mainnet',
     chainId: '4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S',
     shortChainId: '35834a8a',
+    relayerUrl: 'https://relayer.memory.walrus.xyz',
     suiGrpcUrl: 'https://fullnode.mainnet.sui.io:443',
     suiGraphqlUrl: 'https://graphql.mainnet.sui.io/graphql',
     walrusPackageId: '0xfdc88f7d7cf30afab2f82e8380d11ee8f70efb90e863d1de8616fae1bb09ea77',
@@ -36,6 +38,7 @@ export const NETWORK_DEFAULTS: Readonly<Record<NetworkName, NetworkConfig>> = {
     network: 'testnet',
     chainId: '69WiPg3DAQiwdxfncX6wYQ2siKwAe6L9BZthQea3JNMD',
     shortChainId: '4c78adac',
+    relayerUrl: 'https://relayer.dev.memwal.ai',
     suiGrpcUrl: 'https://fullnode.testnet.sui.io:443',
     suiGraphqlUrl: 'https://graphql.testnet.sui.io/graphql',
     walrusPackageId: '0xd84704c17fc870b8764832c535aa6b11f21a95cd6f5bb38a9b07d2cf42220c66',
@@ -48,6 +51,7 @@ export const NETWORK_DEFAULTS: Readonly<Record<NetworkName, NetworkConfig>> = {
 };
 
 export interface NetworkOverrides {
+  relayerUrl?: string;
   suiGrpcUrl?: string;
   suiGraphqlUrl?: string;
   walrusPackageId?: string;
@@ -63,11 +67,31 @@ const OTHER_NETWORK_HOST_PATTERNS: Readonly<Record<NetworkName, RegExp>> = {
 
 const FORBIDDEN_SERVICE_HOST_PATTERN = /enoki|openai|openrouter/i;
 
+const OPPOSITE_DEFAULT_RELAYER_HOSTS: Readonly<Record<NetworkName, string>> = {
+  mainnet: new URL(NETWORK_DEFAULTS.testnet.relayerUrl).hostname.toLowerCase(),
+  testnet: new URL(NETWORK_DEFAULTS.mainnet.relayerUrl).hostname.toLowerCase(),
+};
+
+function isOppositeDefaultRelayerHost(hostname: string, network: NetworkName): boolean {
+  return hostname.toLowerCase().replace(/\.+$/, '') === OPPOSITE_DEFAULT_RELAYER_HOSTS[network];
+}
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+function isLoopbackHost(hostname: string): boolean {
+  return LOOPBACK_HOSTS.has(hostname.trim().toLowerCase());
+}
+
 function stripTrailingSlash(url: string): string {
   return url.replace(/\/+$/, '');
 }
 
-function validateEndpointUrl(label: string, raw: string, network: NetworkName): string {
+function validateEndpointUrl(
+  label: string,
+  raw: string,
+  network: NetworkName,
+  options: { requireHttpsOnMainnet?: boolean } = {},
+): string {
   let parsed: URL;
   try {
     parsed = new URL(raw);
@@ -78,8 +102,19 @@ function validateEndpointUrl(label: string, raw: string, network: NetworkName): 
     parsed.protocol === 'https:' || parsed.protocol === 'http:',
     `${label} must use http or https protocol`,
   );
-  if (OTHER_NETWORK_HOST_PATTERNS[network].test(parsed.hostname)) {
+  if (
+    OTHER_NETWORK_HOST_PATTERNS[network].test(parsed.hostname) ||
+    isOppositeDefaultRelayerHost(parsed.hostname, network)
+  ) {
     throw new Error(`${label} (${parsed.origin}) conflicts with --network ${network}`);
+  }
+  if (
+    options.requireHttpsOnMainnet &&
+    network === 'mainnet' &&
+    parsed.protocol !== 'https:' &&
+    !isLoopbackHost(parsed.hostname)
+  ) {
+    throw new Error(`${label} must use https on --network mainnet (got ${parsed.origin})`);
   }
   return stripTrailingSlash(parsed.href);
 }
@@ -115,8 +150,16 @@ export function resolveNetworkConfig(
     throw new Error(`walrusPackageId conflicts with --network ${network}`);
   }
 
+  const relayerUrl = validateEndpointUrl(
+    'relayerUrl',
+    overrides.relayerUrl || base.relayerUrl,
+    network,
+    { requireHttpsOnMainnet: true },
+  );
+
   return {
     ...base,
+    relayerUrl,
     suiGrpcUrl: validateEndpointUrl('suiGrpcUrl', overrides.suiGrpcUrl || base.suiGrpcUrl, network),
     suiGraphqlUrl: validateEndpointUrl(
       'suiGraphqlUrl',
@@ -151,23 +194,19 @@ export function assertChainIdentity(
   return { chainIdentifier: actualChainId, shortChainId };
 }
 
-export function isForbiddenFetchUrl(
-  rawUrl: string,
-  network: NetworkName,
-  allowedSidecarOrigin?: string | null,
-): boolean {
+export function isForbiddenFetchUrl(rawUrl: string, network: NetworkName): boolean {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
   } catch {
     return true;
   }
-  if (FORBIDDEN_SERVICE_HOST_PATTERN.test(parsed.hostname)) return true;
-  if (allowedSidecarOrigin && parsed.origin === allowedSidecarOrigin) return false;
-  return OTHER_NETWORK_HOST_PATTERNS[network].test(parsed.hostname);
+  return (
+    FORBIDDEN_SERVICE_HOST_PATTERN.test(parsed.hostname) ||
+    isOppositeDefaultRelayerHost(parsed.hostname, network) ||
+    OTHER_NETWORK_HOST_PATTERNS[network].test(parsed.hostname)
+  );
 }
-
-const LOCAL_DB_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 
 export function parseDatabaseUrl(databaseUrl: string): URL {
   let parsed: URL;
@@ -184,7 +223,7 @@ export function parseDatabaseUrl(databaseUrl: string): URL {
 
 export function isLocalDatabaseHost(hostname: string): boolean {
   const host = hostname.trim().toLowerCase();
-  return host === '' || LOCAL_DB_HOSTS.has(host);
+  return host === '' || LOOPBACK_HOSTS.has(host);
 }
 
 export function isPooledDatabaseHost(hostname: string): boolean {
@@ -211,18 +250,4 @@ export function assertDatabaseHostAllowed(
     );
   }
   return { hostname, isLocal, isPooled };
-}
-
-export function parseSidecarUrl(rawUrl: string): { baseUrl: string; origin: string } {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw new Error('SIDECAR_URL must be a valid http(s) URL');
-  }
-  assert.ok(
-    parsed.protocol === 'https:' || parsed.protocol === 'http:',
-    'SIDECAR_URL must use http or https protocol',
-  );
-  return { baseUrl: stripTrailingSlash(parsed.href), origin: parsed.origin };
 }
