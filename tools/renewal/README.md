@@ -67,6 +67,7 @@ Scans the real cohort, prints skip counts, live Walrus WAL cost (`walrus.storage
 ```sh
 npm --prefix tools/renewal run renewal -- plan \
   --network testnet \
+  --mode blob \
   --count 100 \
   --renewal-epochs 5 \
   --max-end-epoch 55 \
@@ -76,6 +77,8 @@ npm --prefix tools/renewal run renewal -- plan \
   --allow-production
 ```
 
+Pass `--mode blob` (default: pipeline each unique blob concurrently up to `--workers`, capping at `--count` unique blobs) or `--mode account` (complete all eligible blobs of one owner account before starting the next account, with `--count` capping the number of eligible accounts).
+
 Pass repeatable `--owner <0x...>` or `--owners-file <path>` to scope a run to specific accounts (required when targeting a single test account or pilot cohort on a shared database; repeat the exact owner filter when resuming).
 
 ### 2. Execute / resume a run
@@ -83,6 +86,8 @@ Pass repeatable `--owner <0x...>` or `--owners-file <path>` to scope a run to sp
 ```sh
 npm --prefix tools/renewal run renewal -- run \
   --network testnet \
+  --mode blob \
+  --output auto \
   --count 100 \
   --renewal-epochs 5 \
   --max-end-epoch 55 \
@@ -96,7 +101,9 @@ npm --prefix tools/renewal run renewal -- run \
   --execute
 ```
 
-Interrupting with `SIGINT`/`SIGTERM` stops scheduling new work and waits for in-flight transactions to journal before releasing locks. Re-running with the original `--count`, `--renewal-epochs`, `--max-end-epoch`, and writers resumes the latest incomplete run, reconciles any pending prepared transactions before sending new ones, and skips already-renewed memories.
+`--output auto` (default) renders animated step spinners, step/blob/account separators, and summary tables on interactive TTYs while emitting compact JSONL (ending with `run_summary`) when piped or redirected. Use `--output pretty` or `--output json` to force either format explicitly; the summary table (or `run_summary` event) is always printed even if interrupted midway.
+
+Interrupting with `SIGINT`/`SIGTERM` stops scheduling new work and waits for in-flight transactions to journal before releasing locks. Re-running with the original `--mode`, `--count`, `--renewal-epochs`, `--max-end-epoch`, and writers resumes the latest incomplete run, reconciles any pending prepared transactions before sending new ones, and skips already-renewed memories.
 
 Pass `--new-run` to start a new run ID (cross-run deduplication still skips `(owner, blob_id)` pairs already renewed in local SQLite).
 

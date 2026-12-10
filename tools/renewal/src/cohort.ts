@@ -7,7 +7,7 @@ import type { RenewalDb, VectorCandidateRow } from './db.js';
 import { normalizeOwnerKey, ownerBlobKey } from './db.js';
 import { MAX_WALRUS_EPOCHS } from './network.js';
 import { fetchBlobWithRetry, type RetryOptions } from './retry.js';
-import type { RenewalStore } from './store.js';
+import type { MemoryRecord, RenewalStore, RunMode } from './store.js';
 import type { WriterSpec } from './writers.js';
 
 export type SkipReason =
@@ -47,6 +47,7 @@ export interface CohortScanResult {
 }
 
 export interface PlanSummary {
+  mode: RunMode;
   network: string;
   currentEpoch: number;
   epochDurationMs: number;
@@ -55,6 +56,7 @@ export interface PlanSummary {
   targetCount: number;
   targetOwnersCount: number;
   scannedRows: number;
+  eligibleAccounts: number;
   eligibleUniqueBlobs: number;
   eligibleVectorEntries: number;
   totalCiphertextBytes: number;
@@ -444,6 +446,130 @@ export async function scanEligibleCohort(params: {
 }
 
 /**
+ * Enumerate distinct candidate owners from Postgres (with keyset pagination and fallback
+ * for custom test stubs without `fetchCandidateOwners`), deduplicated canonically.
+ */
+export async function listCandidateOwners(params: {
+  db: RenewalDb;
+  maxEndEpoch: number | null;
+  targetOwners?: string[];
+  signal?: AbortSignal;
+}): Promise<Array<{ owner: string; rawOwners: string[] }>> {
+  const byNorm = new Map<string, Set<string>>();
+  const addOwner = (raw: string) => {
+    const norm = normalizeOwnerKey(raw);
+    let variants = byNorm.get(norm);
+    if (!variants) {
+      variants = new Set<string>();
+      byNorm.set(norm, variants);
+    }
+    variants.add(raw);
+    variants.add(norm);
+  };
+
+  if (typeof params.db.fetchCandidateOwners === 'function') {
+    const pageSize = 500;
+    let afterOwner: string | null = null;
+    while (!params.signal?.aborted) {
+      const batch = await params.db.fetchCandidateOwners({
+        afterOwner,
+        limit: pageSize,
+        maxEndEpoch: params.maxEndEpoch,
+        owners: params.targetOwners && params.targetOwners.length > 0 ? params.targetOwners : undefined,
+      });
+      if (batch.length === 0) break;
+      afterOwner = batch[batch.length - 1];
+      for (const raw of batch) addOwner(raw);
+      if (batch.length < pageSize) break;
+    }
+  } else {
+    const pageSize = 1_000;
+    let afterId: string | null = null;
+    while (!params.signal?.aborted) {
+      const batch = await params.db.fetchCandidateBatch({
+        afterId,
+        limit: pageSize,
+        maxEndEpoch: params.maxEndEpoch,
+        owners: params.targetOwners && params.targetOwners.length > 0 ? params.targetOwners : undefined,
+      });
+      if (batch.length === 0) break;
+      afterId = batch[batch.length - 1].id;
+      for (const row of batch) addOwner(row.owner);
+      if (batch.length < pageSize) break;
+    }
+  }
+
+  return [...byNorm.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([owner, variants]) => ({ owner, rawOwners: [...variants] }));
+}
+
+export async function scanEligibleAccounts(params: {
+  db: RenewalDb;
+  chain: ChainClient;
+  store?: RenewalStore;
+  runId?: string;
+  trustedUploaders?: ReadonlySet<string>;
+  accountLimit: number;
+  renewalEpochs: number;
+  maxEndEpoch: number | null;
+  targetOwners?: string[];
+  optOutOwners: ReadonlySet<string>;
+  signal?: AbortSignal;
+  onMetric?: (event: string, data: Record<string, unknown>) => void;
+}): Promise<CohortScanResult & { accountCohorts: Array<{ owner: string; rawOwners: string[]; scan: CohortScanResult }> }> {
+  const candidateOwners = await listCandidateOwners({
+    db: params.db,
+    maxEndEpoch: params.maxEndEpoch,
+    targetOwners: params.targetOwners,
+    signal: params.signal,
+  });
+
+  const eligible: EligibleBlobCandidate[] = [];
+  const skips: CohortSkipItem[] = [];
+  const accountCohorts: Array<{ owner: string; rawOwners: string[]; scan: CohortScanResult }> = [];
+  let scannedRows = 0;
+  let uniqueOwnersScanned = 0;
+  let currentEpoch = (await params.chain.getSystemState()).epoch;
+
+  for (const entry of candidateOwners) {
+    if (accountCohorts.length >= params.accountLimit || params.signal?.aborted) break;
+    const scan = await scanEligibleCohort({
+      db: params.db,
+      chain: params.chain,
+      store: params.store,
+      runId: params.runId,
+      trustedUploaders: params.trustedUploaders,
+      limit: Number.POSITIVE_INFINITY,
+      renewalEpochs: params.renewalEpochs,
+      maxEndEpoch: params.maxEndEpoch,
+      targetOwners: entry.rawOwners,
+      optOutOwners: params.optOutOwners,
+      existingCount: 0,
+      signal: params.signal,
+      onMetric: params.onMetric,
+    });
+    scannedRows += scan.scannedRows;
+    uniqueOwnersScanned += scan.uniqueOwnersScanned;
+    currentEpoch = Math.max(currentEpoch, scan.currentEpoch);
+    skips.push(...scan.skips);
+    if (scan.eligible.length > 0) {
+      eligible.push(...scan.eligible);
+      accountCohorts.push({ owner: entry.owner, rawOwners: entry.rawOwners, scan });
+    }
+  }
+
+  return {
+    eligible,
+    skips,
+    scannedRows,
+    uniqueOwnersScanned,
+    currentEpoch,
+    accountCohorts,
+  };
+}
+
+/**
  * Read-only live plan: reads the actual cohort, prices every eligible unique blob
  * against current Walrus system state (`walrus.storageCost`), and estimates ETA
  * from the resolved writer set. Never mutates Postgres or SQLite.
@@ -453,6 +579,7 @@ export async function buildLivePlan(params: {
   chain: ChainClient;
   store?: RenewalStore;
   trustedUploaders?: ReadonlySet<string>;
+  mode?: RunMode;
   limit: number;
   renewalEpochs: number;
   maxEndEpoch: number | null;
@@ -462,19 +589,32 @@ export async function buildLivePlan(params: {
   workers: number;
   chainConcurrency: number;
 }): Promise<PlanSummary> {
+  const mode: RunMode = params.mode ?? 'blob';
   const [schedule, scan] = await Promise.all([
     params.chain.getEpochSchedule(),
-    scanEligibleCohort({
-      db: params.db,
-      chain: params.chain,
-      store: params.store,
-      trustedUploaders: params.trustedUploaders,
-      limit: params.limit,
-      renewalEpochs: params.renewalEpochs,
-      maxEndEpoch: params.maxEndEpoch,
-      targetOwners: params.targetOwners,
-      optOutOwners: params.optOutOwners,
-    }),
+    mode === 'account'
+      ? scanEligibleAccounts({
+          db: params.db,
+          chain: params.chain,
+          store: params.store,
+          trustedUploaders: params.trustedUploaders,
+          accountLimit: params.limit,
+          renewalEpochs: params.renewalEpochs,
+          maxEndEpoch: params.maxEndEpoch,
+          targetOwners: params.targetOwners,
+          optOutOwners: params.optOutOwners,
+        })
+      : scanEligibleCohort({
+          db: params.db,
+          chain: params.chain,
+          store: params.store,
+          trustedUploaders: params.trustedUploaders,
+          limit: params.limit,
+          renewalEpochs: params.renewalEpochs,
+          maxEndEpoch: params.maxEndEpoch,
+          targetOwners: params.targetOwners,
+          optOutOwners: params.optOutOwners,
+        }),
   ]);
 
   const priceCache = new Map<string, bigint>();
@@ -500,6 +640,10 @@ export async function buildLivePlan(params: {
     skipsByReason[s.reason] = (skipsByReason[s.reason] ?? 0) + 1;
   }
 
+  const eligibleAccounts =
+    'accountCohorts' in scan && Array.isArray(scan.accountCohorts)
+      ? scan.accountCohorts.length
+      : new Set(scan.eligible.map((e) => normalizeOwnerKey(e.owner))).size;
   const eligibleUniqueBlobs = scan.eligible.length;
   const avgBytes = eligibleUniqueBlobs > 0 ? Math.round(totalBytes / eligibleUniqueBlobs) : 0;
   const totalSuiMist = DEFAULT_SUI_MIST_PER_RENEW * BigInt(eligibleUniqueBlobs);
@@ -510,6 +654,7 @@ export async function buildLivePlan(params: {
     eligibleUniqueBlobs > 0 ? Math.round((eligibleUniqueBlobs / itemsPerMinute) * 10) / 10 : 0;
 
   return {
+    mode,
     network: params.chain.network.network,
     currentEpoch: schedule.epoch,
     epochDurationMs: schedule.durationMs,
@@ -518,6 +663,7 @@ export async function buildLivePlan(params: {
     targetCount: params.limit,
     targetOwnersCount: params.targetOwners?.length ?? 0,
     scannedRows: scan.scannedRows,
+    eligibleAccounts,
     eligibleUniqueBlobs,
     eligibleVectorEntries,
     totalCiphertextBytes: totalBytes,
@@ -540,6 +686,100 @@ async function atomicWriteFile(filePath: string, bytes: Uint8Array): Promise<voi
   const tmpPath = `${filePath}.${randomUUID()}.tmp`;
   await writeFile(tmpPath, bytes, { mode: 0o600 });
   await rename(tmpPath, filePath);
+}
+
+export function recordScanSkips(
+  store: RenewalStore,
+  runId: string,
+  skips: readonly CohortSkipItem[],
+): void {
+  for (const skip of skips) {
+    store.recordSkip({
+      runId,
+      vectorEntryId: skip.vectorEntryId,
+      owner: skip.owner,
+      blobId: skip.blobId,
+      reason: skip.reason,
+      detail: skip.detail,
+    });
+  }
+}
+
+export type StageCandidateResult =
+  | { status: 'staged'; memory: MemoryRecord; inserted: boolean }
+  | { status: 'unavailable'; httpStatus: number };
+
+/**
+ * Shared per-blob staging helper used by BOTH `prepareLiveCohort` (batch prepare)
+ * and the blob-by-blob / account-by-account execution pipelines: fetches ciphertext
+ * with retry/backoff, records `'unavailable'` skip on verified 404/410, reads source
+ * metadata, writes local scratch ciphertext atomically, and seeds SQLite.
+ */
+export async function stageCandidateForBlob(params: {
+  chain: ChainClient;
+  store: RenewalStore;
+  runId: string;
+  cipherDir: string;
+  candidate: EligibleBlobCandidate;
+  writers: WriterSpec[];
+  allocateSeq: () => number;
+  retryOptions?: RetryOptions;
+  signal?: AbortSignal;
+}): Promise<StageCandidateResult> {
+  const { candidate } = params;
+  const fetched = await fetchBlobWithRetry(
+    `${params.chain.network.walrusAggregatorUrl}/v1/blobs/${candidate.blobId}`,
+    {
+      ...params.retryOptions,
+      signal: params.signal,
+    },
+  );
+  if (fetched.status === 'not_found') {
+    for (const vid of candidate.vectorEntryIds) {
+      params.store.recordSkip({
+        runId: params.runId,
+        vectorEntryId: vid,
+        owner: candidate.owner,
+        blobId: candidate.blobId,
+        reason: 'unavailable',
+        detail: { httpStatus: fetched.httpStatus },
+      });
+    }
+    return { status: 'unavailable', httpStatus: fetched.httpStatus };
+  }
+
+  const bytes = fetched.bytes;
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const sourceMetadata = await params.chain.fetchBlobMetadata(candidate.sourceObjectId, {
+    signal: params.signal,
+  });
+
+  const seq = params.allocateSeq();
+  const writer = params.writers[seq % params.writers.length];
+
+  // Write ciphertext atomically BEFORE recording the seeded row in SQLite.
+  await atomicWriteFile(path.join(params.cipherDir, `${seq}.bin`), bytes);
+
+  const inserted = params.store.seedMemory({
+    runId: params.runId,
+    seq,
+    owner: candidate.owner,
+    blobId: candidate.blobId,
+    vectorEntryIds: candidate.vectorEntryIds,
+    namespace: candidate.namespace,
+    sourceObjectId: candidate.sourceObjectId,
+    sourceEndEpoch: candidate.sourceEndEpoch,
+    ciphertextSha256: sha256,
+    ciphertextBytes: bytes.length,
+    sourceMetadata,
+    writerAddress: writer.fundingAddress,
+  });
+
+  const memory = params.store.getMemory(params.runId, candidate.owner, candidate.blobId);
+  if (!memory) {
+    throw new Error(`Seeded memory ${candidate.owner}/${candidate.blobId} missing from SQLite store`);
+  }
+  return { status: 'staged', memory, inserted };
 }
 
 /**
@@ -630,18 +870,8 @@ export async function prepareLiveCohort(params: {
     throw error;
   }
 
-  for (const skip of scan.skips) {
-    params.store.recordSkip({
-      runId: params.runId,
-      vectorEntryId: skip.vectorEntryId,
-      owner: skip.owner,
-      blobId: skip.blobId,
-      reason: skip.reason,
-      detail: skip.detail,
-    });
-  }
+  recordScanSkips(params.store, params.runId, scan.skips);
 
-  const aggregator = params.chain.network.walrusAggregatorUrl;
   const concurrency = Math.max(1, Math.min(64, params.prepareConcurrency ?? 8));
   const startedAtMs = Date.now();
   const progressEvery = scan.eligible.length >= 1_000 ? 500 : 100;
@@ -671,55 +901,24 @@ export async function prepareLiveCohort(params: {
           if (idx >= scan.eligible.length) break;
           const candidate = scan.eligible[idx];
           try {
-            const fetched = await fetchBlobWithRetry(`${aggregator}/v1/blobs/${candidate.blobId}`, {
-              ...params.retryOptions,
+            const staged = await stageCandidateForBlob({
+              chain: params.chain,
+              store: params.store,
+              runId: params.runId,
+              cipherDir,
+              candidate,
+              writers: params.writers,
+              allocateSeq: () => nextSeq++,
+              retryOptions: params.retryOptions,
               signal: prepAbort.signal,
             });
             if (prepAbort.signal.aborted || firstError) break;
-            if (fetched.status === 'not_found') {
-              for (const vid of candidate.vectorEntryIds) {
-                params.store.recordSkip({
-                  runId: params.runId,
-                  vectorEntryId: vid,
-                  owner: candidate.owner,
-                  blobId: candidate.blobId,
-                  reason: 'unavailable',
-                  detail: { httpStatus: fetched.httpStatus },
-                });
-              }
+            if (staged.status === 'unavailable') {
               unavailableNow += 1;
               continue;
             }
 
-            const bytes = fetched.bytes;
-            const sha256 = createHash('sha256').update(bytes).digest('hex');
-            const sourceMetadata = await params.chain.fetchBlobMetadata(candidate.sourceObjectId, {
-              signal: prepAbort.signal,
-            });
-            if (prepAbort.signal.aborted || firstError) break;
-
-            const seq = nextSeq++;
-            const writer = params.writers[seq % params.writers.length];
-
-            // Write ciphertext atomically BEFORE recording the seeded row in SQLite.
-            await atomicWriteFile(path.join(cipherDir, `${seq}.bin`), bytes);
-
-            const inserted = params.store.seedMemory({
-              runId: params.runId,
-              seq,
-              owner: candidate.owner,
-              blobId: candidate.blobId,
-              vectorEntryIds: candidate.vectorEntryIds,
-              namespace: candidate.namespace,
-              sourceObjectId: candidate.sourceObjectId,
-              sourceEndEpoch: candidate.sourceEndEpoch,
-              ciphertextSha256: sha256,
-              ciphertextBytes: bytes.length,
-              sourceMetadata,
-              writerAddress: writer.fundingAddress,
-            });
-
-            if (inserted) {
+            if (staged.inserted) {
               newlySeeded += 1;
               if (newlySeeded % progressEvery === 0) {
                 const elapsedMs = Math.max(1, Date.now() - startedAtMs);

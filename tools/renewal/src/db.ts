@@ -39,6 +39,12 @@ export interface RenewalDb {
     maxEndEpoch: number | null;
     owners?: string[];
   }): Promise<VectorCandidateRow[]>;
+  fetchCandidateOwners?(params: {
+    afterOwner: string | null;
+    limit: number;
+    maxEndEpoch: number | null;
+    owners?: string[];
+  }): Promise<string[]>;
   updateRenewedEntries(params: {
     vectorEntryIds: string[];
     owner: string;
@@ -362,6 +368,41 @@ export class PostgresRenewalDb implements RenewalDb {
       end_epoch: r.end_epoch === null || r.end_epoch === undefined ? null : Number(r.end_epoch),
       blob_size_bytes: Number(r.blob_size_bytes ?? 0),
     }));
+  }
+
+  async fetchCandidateOwners(params: {
+    afterOwner: string | null;
+    limit: number;
+    maxEndEpoch: number | null;
+    owners?: string[];
+  }): Promise<string[]> {
+    const ownerFilter =
+      params.owners && params.owners.length > 0
+        ? [...new Set(params.owners.flatMap((o) => [o, normalizeOwnerKey(o)]))]
+        : null;
+    const rows = ownerFilter
+      ? await this.sql`
+          SELECT DISTINCT v.owner
+          FROM vector_entries v
+          LEFT JOIN memory_tombstones t ON t.memory_id = v.id
+          WHERE t.memory_id IS NULL
+            AND v.owner = ANY(${ownerFilter})
+            AND (${params.afterOwner}::text IS NULL OR v.owner > ${params.afterOwner})
+            AND (${params.maxEndEpoch}::int IS NULL OR v.end_epoch IS NULL OR v.end_epoch <= ${params.maxEndEpoch})
+          ORDER BY v.owner ASC
+          LIMIT ${params.limit}
+        `
+      : await this.sql`
+          SELECT DISTINCT v.owner
+          FROM vector_entries v
+          LEFT JOIN memory_tombstones t ON t.memory_id = v.id
+          WHERE t.memory_id IS NULL
+            AND (${params.afterOwner}::text IS NULL OR v.owner > ${params.afterOwner})
+            AND (${params.maxEndEpoch}::int IS NULL OR v.end_epoch IS NULL OR v.end_epoch <= ${params.maxEndEpoch})
+          ORDER BY v.owner ASC
+          LIMIT ${params.limit}
+        `;
+    return rows.map((r: any) => String(r.owner));
   }
 
   /**

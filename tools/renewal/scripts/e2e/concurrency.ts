@@ -111,7 +111,7 @@ export async function runConcurrencyPhase(
         signal: phaseAbort.signal,
         onEvent: (ev) => {
           if (phaseAbort.signal.aborted) return;
-          if (ev.event === 'prepare_complete' && !forgotDuringRun) {
+          if ((ev.event === 'prepare_complete' || ev.event === 'cohort_scanned') && !forgotDuringRun) {
             forgotDuringRun = true;
             const op = observeBackground(ctx.client.forget(ns.forget, phaseAbort.signal));
             concurrentOps.push(op);
