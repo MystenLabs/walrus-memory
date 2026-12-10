@@ -45,7 +45,7 @@ and access steps are in the Notion technical design document, section
 
 **Routing.** Mainnet `critical` pages at high urgency. Testnet pages, at low
 urgency, only when an uploader wallet is critically low. Everything else posts
-to Slack `#walrus-memory-wallet-alert` only.
+to Slack `#walrus-console-devs` only.
 
 ## The six paging scenarios
 
@@ -107,7 +107,7 @@ fail anyway and retries make it worse.
 
 Silence it in Grafana Alerting with the exact `alertname` and `namespace`,
 for the time the fix needs and no longer than 24 hours. Say in
-`#walrus-memory-wallet-alert` who silenced what and why.
+`#walrus-console-devs` who silenced what and why.
 
 ### Escalate
 
