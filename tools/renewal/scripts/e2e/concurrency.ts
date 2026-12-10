@@ -5,10 +5,9 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
 import { sleepWithSignal } from '../../src/retry.js';
-import { assertMcpRecallHealthy, rememberViaMcpAndWait } from './client.js';
+import { assertMcpRecallHealthy, rememberViaMcpAndWait, withRateLimitRetry } from './client.js';
 import {
   e2eNamespaces,
-  seedNamespace,
   sharedRenewalStateDir,
   type E2eLiveContext,
 } from './phases.js';
@@ -37,18 +36,41 @@ export async function runConcurrencyPhase(
   const normOwner = normalizeSuiAddress(ctx.owner);
   const runStateDir = sharedRenewalStateDir(ctx.stateDir);
 
-  // Seed concurrency namespaces right before the run (idempotent if already present).
+  // Seed concurrency namespaces right before the run (idempotent if already present),
+  // batching across namespaces into <=20-item `/api/remember/bulk` calls to stay within
+  // per-delegate-key weighted rate limits.
   const existing = await ctx.db.fetchVectorChecksums(normOwner, [ns.live, ns.forget, ns.restore, ns.short]);
   const countIn = (name: string) => [...existing.values()].filter((r) => r.namespace === name).length;
+  const targets = [
+    { key: 'live', namespace: ns.live, target: 15 },
+    { key: 'forget', namespace: ns.forget, target: 5 },
+    { key: 'restore', namespace: ns.restore, target: 5 },
+    { key: 'short', namespace: ns.short, target: 3 },
+  ] as const;
   const restoreSeededHere = countIn(ns.restore) < 5;
-  const seeded = {
-    live: countIn(ns.live) >= 15 ? countIn(ns.live) : await seedNamespace(ctx, ns.live, 15, 'live'),
-    forget: countIn(ns.forget) >= 5 ? countIn(ns.forget) : await seedNamespace(ctx, ns.forget, 5, 'forget'),
-    restore: restoreSeededHere ? await seedNamespace(ctx, ns.restore, 5, 'restore') : countIn(ns.restore),
-    short: countIn(ns.short) >= 3 ? countIn(ns.short) : await seedNamespace(ctx, ns.short, 3, 'short'),
+  const seedItems: Array<{ namespace: string; text: string }> = [];
+  const seeded: Record<'live' | 'forget' | 'restore' | 'short', number> = {
+    live: countIn(ns.live),
+    forget: countIn(ns.forget),
+    restore: countIn(ns.restore),
+    short: countIn(ns.short),
   };
+  for (const spec of targets) {
+    if (seeded[spec.key] < spec.target) {
+      for (let i = 1; i <= spec.target; i++) {
+        seedItems.push({
+          namespace: spec.namespace,
+          text: `e2e-sentinel-${ctx.runTag}-${spec.key}-${i}: verified memory payload #${i}`,
+        });
+      }
+      seeded[spec.key] = spec.target;
+    }
+  }
+  if (seedItems.length > 0) {
+    await ctx.client.rememberBulkItemsAndWait(seedItems, { signal: ctx.signal });
+  }
 
-  const baseline = await ctx.client.listAllMemories(normOwner);
+  const baseline = await ctx.client.listAllMemories(normOwner, { signal: ctx.signal });
   assert.ok(baseline.cursor, 'Expected non-null baseline Read API cursor');
 
   const liveRows = await ctx.db.fetchVectorChecksums(normOwner, [ns.live]);
@@ -133,26 +155,34 @@ export async function runConcurrencyPhase(
       if (phaseAbort.signal.aborted) {
         throw new Error('Concurrency phase aborted');
       }
-      const sdkRecall = await ctx.client.sdk.recall({
-        query: liveSentinelPrefix,
-        namespace: ns.live,
-        limit: 15,
-      });
+      const sdkRecall = await withRateLimitRetry(
+        () =>
+          ctx.client.sdk.recall({
+            query: liveSentinelPrefix,
+            namespace: ns.live,
+            limit: 15,
+          }),
+        { signal: phaseAbort.signal },
+      );
       assert.ok(sdkRecall.results.length > 0, 'SDK recall returned 0 results during renewal');
       assert.equal(sdkRecall.dropped_count ?? 0, 0, 'SDK recall dropped hits during renewal');
       recallSamples += 1;
 
-      const mcpRecall = await mcp.callTool(
-        'memwal_recall',
-        { namespace: ns.live, query: liveSentinelPrefix, limit: 5 },
-        phaseAbort.signal,
+      const mcpRecall = await withRateLimitRetry(
+        () =>
+          mcp.callTool(
+            'memwal_recall',
+            { namespace: ns.live, query: liveSentinelPrefix, limit: 5 },
+            phaseAbort.signal,
+          ),
+        { signal: phaseAbort.signal },
       );
       assertMcpRecallHealthy(mcpRecall, liveSentinelPrefix);
       mcpRecallSamples += 1;
 
       if (!renewalDone) {
         await Promise.race([
-          sleepWithSignal(3_000, phaseAbort.signal),
+          sleepWithSignal(6_000, phaseAbort.signal),
           settledRenewal.then(() => undefined, () => undefined),
         ]);
       }
@@ -172,21 +202,32 @@ export async function runConcurrencyPhase(
     }
 
     // Verify forgotten namespace stays deleted (0 hits) and surfaces tombstones in Read API.
-    const forgetRecall = await ctx.client.sdk.recall({
-      query: `e2e-sentinel-${ctx.runTag}-forget`,
-      namespace: ns.forget,
-      limit: 10,
-    });
+    const forgetRecall = await withRateLimitRetry(
+      () =>
+        ctx.client.sdk.recall({
+          query: `e2e-sentinel-${ctx.runTag}-forget`,
+          namespace: ns.forget,
+          limit: 10,
+        }),
+      { signal: ctx.signal },
+    );
     assert.equal(forgetRecall.results.length, 0, 'Forgotten namespace still recalled after renewal');
 
     // Console incremental Read API check (Ed25519 + optional owner bearer token).
-    const incSigned = await ctx.client.listAllMemories(normOwner, { cursor: baseline.cursor });
+    const incSigned = await ctx.client.listAllMemories(normOwner, {
+      cursor: baseline.cursor,
+      signal: ctx.signal,
+    });
     assert.equal(incSigned.mustResync, false, 'Read API forced must_resync unexpectedly');
     assert.ok(incSigned.memories.some((m) => m.namespace_id === ns.live && m.status === 'active' && m.end_epoch !== null));
     assert.ok(incSigned.deleted.some((d) => d.namespace_id === ns.forget), 'Forgotten tombstones missing from deleted[]');
     let bearerChecked = false;
     if (ctx.client.ownerBearerToken) {
-      const incBearer = await ctx.client.listAllMemories(normOwner, { cursor: baseline.cursor, useBearerToken: true });
+      const incBearer = await ctx.client.listAllMemories(normOwner, {
+        cursor: baseline.cursor,
+        useBearerToken: true,
+        signal: ctx.signal,
+      });
       assert.ok(incBearer.memories.some((m) => m.namespace_id === ns.live && m.status === 'active'));
       bearerChecked = true;
     }
@@ -246,8 +287,11 @@ export async function runConcurrencyPhase(
       }
     }
 
-    await ctx.client.forget(ns.restore);
-    const restored = await ctx.client.sdk.restore(ns.restore, 20);
+    await ctx.client.forget(ns.restore, ctx.signal);
+    const restored = await withRateLimitRetry(
+      () => ctx.client.sdk.restore(ns.restore, 20),
+      { signal: ctx.signal },
+    );
     assert.equal(restored.failed, 0, `Restore reported permanent failures: ${JSON.stringify(restored)}`);
     assert.equal(
       restored.restored,
@@ -280,11 +324,15 @@ export async function runConcurrencyPhase(
         { env: buildSanitizedChildEnv(), signal: ctx.signal, timeout: 120_000 },
       );
       deletedOldObjectId = String(sample.oldObjectId);
-      const postDeleteRecall = await ctx.client.sdk.recall({
-        query: `e2e-sentinel-${ctx.runTag}-short`,
-        namespace: ns.short,
-        limit: 10,
-      });
+      const postDeleteRecall = await withRateLimitRetry(
+        () =>
+          ctx.client.sdk.recall({
+            query: `e2e-sentinel-${ctx.runTag}-short`,
+            namespace: ns.short,
+            limit: 10,
+          }),
+        { signal: ctx.signal },
+      );
       assert.equal(postDeleteRecall.dropped_count ?? 0, 0, 'Recall dropped hit after deleting oldObjectId');
       assert.ok(
         postDeleteRecall.results.some((r) => r.blob_id === sample.blobId),

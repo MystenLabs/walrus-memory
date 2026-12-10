@@ -21,6 +21,66 @@ import { sleepWithSignal } from '../../src/retry.js';
 
 const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
 const MAX_BULK_BATCH = 20;
+const RATE_LIMIT_RE = /Rate limit exceeded|\(429\)|\[status=429\]/i;
+const RETRY_AFTER_SECS_RE = /"retry_after_seconds"\s*:\s*(\d+)/i;
+
+function isRelayerRateLimitError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const e = error as { status?: unknown; code?: unknown; message?: unknown };
+  if (e.status === 429 || e.code === 429) return true;
+  return typeof e.message === 'string' && RATE_LIMIT_RE.test(e.message);
+}
+
+function parseRateLimitWaitMs(
+  error: unknown,
+  attempt: number,
+  defaultWaitMs: number,
+  maxWaitMs: number,
+): number {
+  const e = error as { retryAfterSeconds?: unknown; message?: unknown } | null;
+  if (typeof e?.retryAfterSeconds === 'number' && Number.isFinite(e.retryAfterSeconds) && e.retryAfterSeconds > 0) {
+    return Math.min(maxWaitMs, Math.max(1_000, Math.ceil(e.retryAfterSeconds + 1) * 1_000));
+  }
+  const msg = typeof e?.message === 'string' ? e.message : '';
+  const match = RETRY_AFTER_SECS_RE.exec(msg);
+  if (match) {
+    const secs = Number(match[1]);
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.min(maxWaitMs, Math.max(1_000, (secs + 1) * 1_000));
+    }
+  }
+  return Math.min(maxWaitMs, defaultWaitMs * attempt);
+}
+
+/**
+ * Retry relayer HTTP 429 rate-limit responses (honoring `retry_after_seconds` and `AbortSignal`).
+ * Non-429 errors propagate immediately without retry.
+ */
+export async function withRateLimitRetry<T>(
+  fn: () => Promise<T>,
+  opts: {
+    signal?: AbortSignal;
+    maxAttempts?: number;
+    defaultWaitMs?: number;
+    maxWaitMs?: number;
+  } = {},
+): Promise<T> {
+  const maxAttempts = opts.maxAttempts ?? 3;
+  const defaultWaitMs = opts.defaultWaitMs ?? 15_000;
+  const maxWaitMs = opts.maxWaitMs ?? 65_000;
+  for (let attempt = 1; ; attempt++) {
+    if (opts.signal?.aborted) throw makeAbortError('Relayer request', opts.signal);
+    try {
+      return await fn();
+    } catch (error) {
+      if (opts.signal?.aborted || attempt >= maxAttempts || !isRelayerRateLimitError(error)) {
+        throw error;
+      }
+      const waitMs = parseRateLimitWaitMs(error, attempt, defaultWaitMs, maxWaitMs);
+      await sleepWithSignal(waitMs, opts.signal);
+    }
+  }
+}
 
 const BLOB_ID_RE = /\bblob_id=([A-Za-z0-9_-]+)/;
 const JOB_ID_RE = /\bjob_id=([0-9a-f-]+)/i;
@@ -141,33 +201,40 @@ export class E2eMemWalClient {
     body: Record<string, unknown>,
     opts: { timeoutMs?: number; signal?: AbortSignal } = {},
   ): Promise<T> {
-    const bodyStr = JSON.stringify(body);
-    const bodyHash = createHash('sha256').update(bodyStr).digest('hex');
-    const timestamp = Math.floor(Date.now() / 1000).toString();
-    const nonce = randomUUID();
-    const canonical = `${timestamp}.POST.${pathAndQuery}.${bodyHash}.${nonce}.${this.accountId}`;
-    const sigHex = sign(null, Buffer.from(canonical, 'utf8'), this.privKey).toString('hex');
+    return withRateLimitRetry(
+      async () => {
+        const bodyStr = JSON.stringify(body);
+        const bodyHash = createHash('sha256').update(bodyStr).digest('hex');
+        const timestamp = Math.floor(Date.now() / 1000).toString();
+        const nonce = randomUUID();
+        const canonical = `${timestamp}.POST.${pathAndQuery}.${bodyHash}.${nonce}.${this.accountId}`;
+        const sigHex = sign(null, Buffer.from(canonical, 'utf8'), this.privKey).toString('hex');
 
-    const timeoutSignal = AbortSignal.timeout(opts.timeoutMs ?? 60_000);
-    const reqSignal = opts.signal ? AbortSignal.any([timeoutSignal, opts.signal]) : timeoutSignal;
-    const res = await fetch(`${this.serverUrl}${pathAndQuery}`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-public-key': this.publicKeyHex,
-        'x-signature': sigHex,
-        'x-timestamp': timestamp,
-        'x-nonce': nonce,
-        'x-account-id': this.accountId,
+        const timeoutSignal = AbortSignal.timeout(opts.timeoutMs ?? 60_000);
+        const reqSignal = opts.signal ? AbortSignal.any([timeoutSignal, opts.signal]) : timeoutSignal;
+        const res = await fetch(`${this.serverUrl}${pathAndQuery}`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-public-key': this.publicKeyHex,
+            'x-signature': sigHex,
+            'x-timestamp': timestamp,
+            'x-nonce': nonce,
+            'x-account-id': this.accountId,
+          },
+          body: bodyStr,
+          signal: reqSignal,
+        });
+        const text = await res.text();
+        if (!res.ok) {
+          throw Object.assign(new Error(`POST ${pathAndQuery} failed (${res.status}): ${text.slice(0, 300)}`), {
+            status: res.status,
+          });
+        }
+        return JSON.parse(text) as T;
       },
-      body: bodyStr,
-      signal: reqSignal,
-    });
-    const text = await res.text();
-    if (!res.ok) {
-      throw new Error(`POST ${pathAndQuery} failed (${res.status}): ${text.slice(0, 300)}`);
-    }
-    return JSON.parse(text) as T;
+      { signal: opts.signal },
+    );
   }
 
   async stats(namespace: string): Promise<{ owner: string; namespace: string; memory_count: number; storage_bytes: number }> {
@@ -181,18 +248,31 @@ export class E2eMemWalClient {
     return this.signedPost('/api/forget', { namespace }, { signal });
   }
 
-  async rememberBulkAndWait(
-    namespace: string,
-    items: Array<{ text: string }>,
-    timeoutMs = 180_000,
+  async rememberBulkItemsAndWait(
+    items: Array<{ namespace: string; text: string }>,
+    opts: { timeoutMs?: number; signal?: AbortSignal } = {},
   ): Promise<string[]> {
+    const timeoutMs = opts.timeoutMs ?? 180_000;
     const blobIds: string[] = [];
     for (let offset = 0; offset < items.length; offset += MAX_BULK_BATCH) {
-      const batch = items.slice(offset, offset + MAX_BULK_BATCH).map((item) => ({
-        text: item.text,
-        namespace,
-      }));
-      const result = await this.sdk.rememberBulkAndWait(batch, { timeoutMs, pollIntervalMs: 2_000 });
+      const batch = items.slice(offset, offset + MAX_BULK_BATCH);
+      const accepted = await withRateLimitRetry(
+        () => raceWithAbort('SDK rememberBulkAsync', this.sdk.rememberBulkAsync(batch), opts.signal),
+        { signal: opts.signal },
+      );
+      const result = await withRateLimitRetry(
+        () =>
+          raceWithAbort(
+            'SDK waitForRememberJobs',
+            this.sdk.waitForRememberJobs(
+              accepted.job_ids,
+              batch.map((item) => item.namespace),
+              { timeoutMs, pollIntervalMs: 3_000 },
+            ),
+            opts.signal,
+          ),
+        { signal: opts.signal },
+      );
       if (result.failed > 0) {
         const failed = result.results.filter((r) => r.status !== 'done');
         throw new Error(
@@ -210,6 +290,18 @@ export class E2eMemWalClient {
     return blobIds;
   }
 
+  async rememberBulkAndWait(
+    namespace: string,
+    items: Array<{ text: string }>,
+    timeoutMs = 180_000,
+    signal?: AbortSignal,
+  ): Promise<string[]> {
+    return this.rememberBulkItemsAndWait(
+      items.map((item) => ({ namespace, text: item.text })),
+      { timeoutMs, signal },
+    );
+  }
+
   /** Abort-aware single remember + poll wrapper so teardown never blocks on a 120s SDK wait. */
   async rememberAndWait(
     namespace: string,
@@ -217,18 +309,20 @@ export class E2eMemWalClient {
     opts: { timeoutMs?: number; pollIntervalMs?: number; signal?: AbortSignal } = {},
   ): Promise<{ jobId: string; blobId: string }> {
     const timeoutMs = opts.timeoutMs ?? 120_000;
-    const pollIntervalMs = opts.pollIntervalMs ?? 2_000;
+    const pollIntervalMs = opts.pollIntervalMs ?? 3_000;
     const signal = opts.signal;
     if (signal?.aborted) throw makeAbortError('SDK remember', signal);
 
-    const accepted = await raceWithAbort('SDK rememberAsync', this.sdk.rememberAsync(text, namespace), signal);
+    const accepted = await withRateLimitRetry(
+      () => raceWithAbort('SDK rememberAsync', this.sdk.rememberAsync(text, namespace), signal),
+      { signal },
+    );
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       if (signal?.aborted) throw makeAbortError('SDK remember poll', signal);
-      const status = await raceWithAbort(
-        'SDK getRememberStatus',
-        this.sdk.getRememberStatus(accepted.job_id),
-        signal,
+      const status = await withRateLimitRetry(
+        () => raceWithAbort('SDK getRememberStatus', this.sdk.getRememberStatus(accepted.job_id), signal),
+        { signal },
       );
       if (status.status === 'done') {
         assert.ok(status.blob_id, `Remember job ${accepted.job_id} completed without blob_id`);
@@ -246,7 +340,7 @@ export class E2eMemWalClient {
 
   async listAllMemories(
     owner: string,
-    opts: { cursor?: string; useBearerToken?: boolean } = {},
+    opts: { cursor?: string; useBearerToken?: boolean; signal?: AbortSignal } = {},
   ): Promise<{
     memories: MemorySummary[];
     deleted: DeletedMemorySummary[];
@@ -261,21 +355,37 @@ export class E2eMemWalClient {
     const deleted: DeletedMemorySummary[] = [];
 
     while (hasMore) {
-      let page: MemoriesResult;
-      if (opts.useBearerToken) {
-        assert.ok(this.ownerBearerToken, 'MEMWAL_OWNER_BEARER_TOKEN is required for bearer Read API check');
-        const qs = new URLSearchParams({ limit: '500' });
-        if (cursor) qs.set('updated_after', cursor);
-        const pathAndQuery = `/v1/owners/${normOwner}/memories?${qs.toString()}`;
-        const res = await fetch(`${this.serverUrl}${pathAndQuery}`, {
-          headers: { authorization: `Bearer ${this.ownerBearerToken}` },
-          signal: AbortSignal.timeout(30_000),
-        });
-        if (!res.ok) throw new Error(`Bearer GET ${pathAndQuery} failed (${res.status})`);
-        page = (await res.json()) as MemoriesResult;
-      } else {
-        page = await this.sdk.listMemories({ cursor, limit: 500 });
-      }
+      const currentCursor = cursor;
+      const page: MemoriesResult = await withRateLimitRetry(
+        async () => {
+          if (opts.useBearerToken) {
+            assert.ok(this.ownerBearerToken, 'MEMWAL_OWNER_BEARER_TOKEN is required for bearer Read API check');
+            const qs = new URLSearchParams({ limit: '500' });
+            if (currentCursor) qs.set('updated_after', currentCursor);
+            const pathAndQuery = `/v1/owners/${normOwner}/memories?${qs.toString()}`;
+            const timeoutSignal = AbortSignal.timeout(30_000);
+            const reqSignal = opts.signal ? AbortSignal.any([timeoutSignal, opts.signal]) : timeoutSignal;
+            const res = await fetch(`${this.serverUrl}${pathAndQuery}`, {
+              headers: { authorization: `Bearer ${this.ownerBearerToken}` },
+              signal: reqSignal,
+            });
+            if (!res.ok) {
+              const body = await res.text().catch(() => '');
+              throw Object.assign(
+                new Error(`Bearer GET ${pathAndQuery} failed (${res.status}): ${body.slice(0, 300)}`),
+                { status: res.status },
+              );
+            }
+            return (await res.json()) as MemoriesResult;
+          }
+          return raceWithAbort(
+            'SDK listMemories',
+            this.sdk.listMemories({ cursor: currentCursor, limit: 500 }),
+            opts.signal,
+          );
+        },
+        { signal: opts.signal },
+      );
       memories.push(...page.memories);
       deleted.push(...(page.deleted ?? []));
       if (page.must_resync) mustResync = true;
@@ -390,10 +500,14 @@ export async function rememberViaMcpAndWait(
   if (params.signal?.aborted) {
     throw makeAbortError('MCP remember', params.signal);
   }
-  const initial = await session.callTool(
-    'memwal_remember',
-    { namespace: params.namespace, text: params.text },
-    params.signal,
+  const initial = await withRateLimitRetry(
+    () =>
+      session.callTool(
+        'memwal_remember',
+        { namespace: params.namespace, text: params.text },
+        params.signal,
+      ),
+    { signal: params.signal },
   );
   assert.equal(initial.isError, false, `MCP remember failed: ${initial.text}`);
 
@@ -415,10 +529,14 @@ export async function rememberViaMcpAndWait(
       throw makeAbortError('MCP remember poll', params.signal);
     }
     const remainingMs = Math.max(1_000, deadline - Date.now());
-    const status = await session.callTool(
-      'memwal_remember_status',
-      { job_id: jobId, waitMs: Math.min(pollWaitMs, remainingMs) },
-      params.signal,
+    const status: McpToolCallResult = await withRateLimitRetry(
+      () =>
+        session.callTool(
+          'memwal_remember_status',
+          { job_id: jobId, waitMs: Math.min(pollWaitMs, remainingMs) },
+          params.signal,
+        ),
+      { signal: params.signal },
     );
     assert.equal(status.isError, false, `MCP remember_status error for ${jobId}: ${status.text}`);
 

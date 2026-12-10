@@ -9,6 +9,7 @@ import {
   assertMcpRecallHealthy,
   parseEd25519Seed,
   rememberViaMcpAndWait,
+  withRateLimitRetry,
 } from '../scripts/e2e/client.js';
 import { runExpiryVerifyPhase } from '../scripts/e2e/phases.js';
 import {
@@ -275,6 +276,54 @@ test('MCP helpers verify recall hits, handle async polling, and cancel promptly 
     /teardown/,
   );
   assert.ok(Date.now() - startedAt < 1_000, 'MCP polling did not cancel promptly on AbortSignal');
+});
+
+test('withRateLimitRetry retries HTTP 429, propagates non-429 immediately, and cancels on AbortSignal', async () => {
+  let attempts = 0;
+  const ok = await withRateLimitRetry(
+    async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw Object.assign(
+          new Error('Walrus Memory server error (429): {"error":"Rate limit exceeded","retry_after_seconds":1} [status=429]'),
+          { status: 429 },
+        );
+      }
+      return 'recovered';
+    },
+    { maxAttempts: 3, defaultWaitMs: 10, maxWaitMs: 25 },
+  );
+  assert.equal(ok, 'recovered');
+  assert.equal(attempts, 2);
+
+  let non429Attempts = 0;
+  await assert.rejects(
+    () =>
+      withRateLimitRetry(
+        async () => {
+          non429Attempts += 1;
+          throw Object.assign(new Error('HTTP 500 internal error'), { status: 500 });
+        },
+        { maxAttempts: 3, defaultWaitMs: 10, maxWaitMs: 25 },
+      ),
+    /HTTP 500/,
+  );
+  assert.equal(non429Attempts, 1);
+
+  const abort = new AbortController();
+  const startedAt = Date.now();
+  setTimeout(() => abort.abort(new Error('rate-limit-abort')), 25);
+  await assert.rejects(
+    () =>
+      withRateLimitRetry(
+        async () => {
+          throw Object.assign(new Error('Rate limit exceeded'), { status: 429, retryAfterSeconds: 60 });
+        },
+        { signal: abort.signal, maxAttempts: 3, defaultWaitMs: 60_000, maxWaitMs: 65_000 },
+      ),
+    /rate-limit-abort/,
+  );
+  assert.ok(Date.now() - startedAt < 1_000, 'Rate-limit retry did not abort promptly');
 });
 
 test('runExpiryVerifyPhase waits for sweep write-back (expiry_synced_at + expires_at) and catches regression', async () => {

@@ -4,7 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
 import { sleepWithSignal } from '../../src/retry.js';
-import type { E2eMemWalClient } from './client.js';
+import { withRateLimitRetry, type E2eMemWalClient } from './client.js';
 import {
   assertExactlyOnceRenewalJournal,
   assertNoSecretOrPlaintextLeak,
@@ -56,7 +56,7 @@ export function sharedRenewalStateDir(stateDir: string): string {
   return path.join(stateDir, 'renewal-state');
 }
 
-export async function seedNamespace(
+async function seedNamespace(
   ctx: E2eLiveContext,
   namespace: string,
   count: number,
@@ -68,7 +68,7 @@ export async function seedNamespace(
       text: `e2e-sentinel-${ctx.runTag}-${label}-${idx}: verified memory payload #${idx}`,
     };
   });
-  const blobIds = await ctx.client.rememberBulkAndWait(namespace, items);
+  const blobIds = await ctx.client.rememberBulkAndWait(namespace, items, 180_000, ctx.signal);
   return blobIds.length;
 }
 
@@ -258,11 +258,15 @@ export async function runExpiryVerifyPhase(
     }
   }
 
-  const recall = await ctx.client.sdk.recall({
-    query: `e2e-sentinel-${ctx.runTag}-short`,
-    namespace: ns.short,
-    limit: 10,
-  });
+  const recall = await withRateLimitRetry(
+    () =>
+      ctx.client.sdk.recall({
+        query: `e2e-sentinel-${ctx.runTag}-short`,
+        namespace: ns.short,
+        limit: 10,
+      }),
+    { signal: ctx.signal },
+  );
   assert.ok(recall.results.length > 0, 'Renewed memory missing from recall after old object expiry');
   assert.equal(recall.dropped_count ?? 0, 0, 'Recall dropped expired-old-object memory');
 
