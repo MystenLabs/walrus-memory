@@ -463,6 +463,31 @@ export function buildRunSummarySnapshot(params: {
   };
 }
 
+export interface VerifyProgressUpdate {
+  step: 'db_audit' | 'chain_audit';
+  phase:
+    | 'fetch_rows'
+    | 'fetch_tombstones'
+    | 'validate_rows'
+    | 'fetch_epoch'
+    | 'batch_objects'
+    | 'batch_metadata'
+    | 'batch_done'
+    | 'item_done';
+  checked: number;
+  total: number;
+  failures: number;
+  deletedTolerated: number;
+  batchIndex?: number;
+  totalBatches?: number;
+  batchSize?: number;
+  activeBatches?: string[];
+  latestOwner?: string;
+  latestBlobId?: string;
+  latestObjectId?: string;
+  missingIds?: number;
+}
+
 /**
  * Live-capable verification across Postgres, Sui on-chain Blob objects + metadata,
  * and multi-writer SUI (gas + upload-relay tips + failed txs) / WAL cost accounting.
@@ -479,6 +504,7 @@ export async function verifyRun(params: {
   recordTiming?: boolean;
   signal?: AbortSignal;
   onStep?: (step: 'db_audit' | 'chain_audit' | 'write_report', status: 'started' | 'completed', detail?: Record<string, unknown>) => void;
+  onProgress?: (update: VerifyProgressUpdate) => void;
 }): Promise<VerificationReport> {
   const verifyStartedAt = new Date().toISOString();
   const verifyStartMs = Date.now();
@@ -508,18 +534,39 @@ export async function verifyRun(params: {
   // 1. Live Postgres verification.
   params.onStep?.('db_audit', 'started', { memories: migrated.length });
   const allMigratedVectorIds = migrated.flatMap((m) => m.vectorEntryIds);
+  params.onProgress?.({
+    step: 'db_audit',
+    phase: 'fetch_rows',
+    checked: 0,
+    total: allMigratedVectorIds.length,
+    failures: 0,
+    deletedTolerated: 0,
+  });
   const dbRows = await params.db.fetchEntriesByIds(allMigratedVectorIds);
   const dbById = new Map(dbRows.map((r) => [r.id, r]));
 
   const missingVectorIds = allMigratedVectorIds.filter((id) => !dbById.has(id));
+  if (missingVectorIds.length > 0) {
+    params.onProgress?.({
+      step: 'db_audit',
+      phase: 'fetch_tombstones',
+      checked: 0,
+      total: allMigratedVectorIds.length,
+      failures: 0,
+      deletedTolerated: 0,
+      missingIds: missingVectorIds.length,
+    });
+  }
   const tombstoneIds =
     missingVectorIds.length > 0 ? await params.db.fetchTombstoneIds(missingVectorIds) : new Set<string>();
 
   const dbFailures: VerificationReport['dbAudit']['failures'] = [];
   let concurrentDeletesTolerated = 0;
+  let checkedVectorCount = 0;
   const fullyDeletedMemories = new Set<string>();
 
-  for (const m of migrated) {
+  for (let mIdx = 0; mIdx < migrated.length; mIdx++) {
+    const m = migrated[mIdx];
     if (m.newEndEpoch === null || m.newEndEpoch <= m.sourceEndEpoch) {
       dbFailures.push({
         vectorEntryId: m.vectorEntryIds[0] ?? '',
@@ -546,6 +593,7 @@ export async function verifyRun(params: {
 
     let confirmedDeletedForMemory = 0;
     for (const vid of m.vectorEntryIds) {
+      checkedVectorCount += 1;
       const row = dbById.get(vid);
       if (!row) {
         if (knownDeleted.has(vid) || tombstoneIds.has(vid)) {
@@ -598,6 +646,19 @@ export async function verifyRun(params: {
     if (m.vectorEntryIds.length > 0 && confirmedDeletedForMemory === m.vectorEntryIds.length) {
       fullyDeletedMemories.add(`${m.owner}\0${m.blobId}`);
     }
+
+    if ((mIdx + 1) % 200 === 0 || mIdx === migrated.length - 1) {
+      params.onProgress?.({
+        step: 'db_audit',
+        phase: 'validate_rows',
+        checked: checkedVectorCount,
+        total: allMigratedVectorIds.length,
+        failures: dbFailures.length,
+        deletedTolerated: concurrentDeletesTolerated,
+        latestOwner: m.owner,
+        latestBlobId: m.blobId,
+      });
+    }
   }
   params.onStep?.('db_audit', 'completed', {
     checked: allMigratedVectorIds.length,
@@ -629,6 +690,14 @@ export async function verifyRun(params: {
   };
 
   if (migrated.length > 0 && !params.signal?.aborted) {
+    params.onProgress?.({
+      step: 'chain_audit',
+      phase: 'fetch_epoch',
+      checked: 0,
+      total: migrated.length,
+      failures: 0,
+      deletedTolerated: 0,
+    });
     const schedule = await params.chain.getEpochSchedule();
     const walrusPackageId = params.chain.network.walrusPackageId;
 
@@ -654,19 +723,39 @@ export async function verifyRun(params: {
       }
       let chunkIdx = 0;
       const batchWorkers = Math.max(1, Math.min(auditConcurrency, chunks.length));
+      const activeBatches = new Map<number, string>();
 
       await Promise.all(
         Array.from({ length: batchWorkers }, async () => {
           while (!params.signal?.aborted) {
             const myIdx = chunkIdx++;
             if (myIdx >= chunks.length) break;
+            const batchNum = myIdx + 1;
             const batch = chunks[myIdx];
             const objIds = batch.map((m) => m.newObjectId!);
+
+            activeBatches.set(
+              batchNum,
+              `batch ${batchNum}/${chunks.length} (${batch.length} objs) · fetching Sui Blob objects`,
+            );
+            params.onProgress?.({
+              step: 'chain_audit',
+              phase: 'batch_objects',
+              checked: checkedBlobs,
+              total: migrated.length,
+              failures: chainFailures.length,
+              deletedTolerated: deletedBlobsTolerated,
+              batchIndex: batchNum,
+              totalBatches: chunks.length,
+              batchSize: batch.length,
+              activeBatches: [...activeBatches.values()],
+            });
 
             let objectsById: Map<string, any | Error>;
             try {
               objectsById = await params.chain.getObjectsBatch!(objIds, { signal: params.signal });
             } catch (error) {
+              activeBatches.delete(batchNum);
               if (params.signal?.aborted) break;
               for (const m of batch) {
                 checkedBlobs += 1;
@@ -677,6 +766,18 @@ export async function verifyRun(params: {
                   error: cleanError(error),
                 });
               }
+              params.onProgress?.({
+                step: 'chain_audit',
+                phase: 'batch_done',
+                checked: checkedBlobs,
+                total: migrated.length,
+                failures: chainFailures.length,
+                deletedTolerated: deletedBlobsTolerated,
+                batchIndex: batchNum,
+                totalBatches: chunks.length,
+                batchSize: batch.length,
+                activeBatches: [...activeBatches.values()],
+              });
               continue;
             }
 
@@ -696,7 +797,43 @@ export async function verifyRun(params: {
               }
             }
 
-            if (validForMetadata.length === 0 || params.signal?.aborted) continue;
+            if (validForMetadata.length === 0 || params.signal?.aborted) {
+              activeBatches.delete(batchNum);
+              const last = batch.at(-1);
+              params.onProgress?.({
+                step: 'chain_audit',
+                phase: 'batch_done',
+                checked: checkedBlobs,
+                total: migrated.length,
+                failures: chainFailures.length,
+                deletedTolerated: deletedBlobsTolerated,
+                batchIndex: batchNum,
+                totalBatches: chunks.length,
+                batchSize: batch.length,
+                activeBatches: [...activeBatches.values()],
+                latestOwner: last?.owner,
+                latestBlobId: last?.blobId,
+                latestObjectId: last?.newObjectId ?? undefined,
+              });
+              continue;
+            }
+
+            activeBatches.set(
+              batchNum,
+              `batch ${batchNum}/${chunks.length} (${validForMetadata.length} objs) · fetching dynamic-field metadata`,
+            );
+            params.onProgress?.({
+              step: 'chain_audit',
+              phase: 'batch_metadata',
+              checked: checkedBlobs,
+              total: migrated.length,
+              failures: chainFailures.length,
+              deletedTolerated: deletedBlobsTolerated,
+              batchIndex: batchNum,
+              totalBatches: chunks.length,
+              batchSize: validForMetadata.length,
+              activeBatches: [...activeBatches.values()],
+            });
 
             let metaById: Map<string, Record<string, string> | Error>;
             try {
@@ -705,6 +842,7 @@ export async function verifyRun(params: {
                 { signal: params.signal },
               );
             } catch (error) {
+              activeBatches.delete(batchNum);
               if (params.signal?.aborted) break;
               for (const m of validForMetadata) {
                 chainFailures.push({
@@ -714,6 +852,18 @@ export async function verifyRun(params: {
                   error: cleanError(error),
                 });
               }
+              params.onProgress?.({
+                step: 'chain_audit',
+                phase: 'batch_done',
+                checked: checkedBlobs,
+                total: migrated.length,
+                failures: chainFailures.length,
+                deletedTolerated: deletedBlobsTolerated,
+                batchIndex: batchNum,
+                totalBatches: chunks.length,
+                batchSize: batch.length,
+                activeBatches: [...activeBatches.values()],
+              });
               continue;
             }
 
@@ -730,6 +880,23 @@ export async function verifyRun(params: {
                 });
               }
             }
+            activeBatches.delete(batchNum);
+            const last = validForMetadata.at(-1) ?? batch.at(-1);
+            params.onProgress?.({
+              step: 'chain_audit',
+              phase: 'batch_done',
+              checked: checkedBlobs,
+              total: migrated.length,
+              failures: chainFailures.length,
+              deletedTolerated: deletedBlobsTolerated,
+              batchIndex: batchNum,
+              totalBatches: chunks.length,
+              batchSize: batch.length,
+              activeBatches: [...activeBatches.values()],
+              latestOwner: last?.owner,
+              latestBlobId: last?.blobId,
+              latestObjectId: last?.newObjectId ?? undefined,
+            });
           }
         }),
       );
@@ -759,6 +926,19 @@ export async function verifyRun(params: {
               validateRenewedBlobMetadata(liveMetadata, expectedMetadata);
             } catch (error) {
               handleBlobError(m, error);
+            }
+            if (checkedBlobs % 5 === 0 || checkedBlobs === migrated.length) {
+              params.onProgress?.({
+                step: 'chain_audit',
+                phase: 'item_done',
+                checked: checkedBlobs,
+                total: migrated.length,
+                failures: chainFailures.length,
+                deletedTolerated: deletedBlobsTolerated,
+                latestOwner: m.owner,
+                latestBlobId: m.blobId,
+                latestObjectId: m.newObjectId,
+              });
             }
           }
         }),

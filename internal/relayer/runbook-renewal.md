@@ -136,14 +136,13 @@ Confirm before proceeding:
 
 ### Step 2: Execute the batch (`~2–4h` per 10k batch)
 
-Launch in a persistent `tmux` / `screen` session with `set -o pipefail` so any runner error propagates out of the `tee` pipeline (`--output auto`, the default, writes JSONL automatically when piped through `tee`, while interactive TTY runs render spinners, separators, and summary tables; pass `--mode account` instead of `--mode blob` to finish all eligible blobs of each owner account before moving to the next, with `--count` capping accounts rather than blobs):
+Launch in a persistent `tmux` / `screen` session with `set -o pipefail` so any runner error propagates out of the `tee` pipeline (piping through `tee` emits JSONL automatically, while interactive TTY runs render spinners, separators, and summary tables; pass `--mode account` instead of `--mode blob` to finish all eligible blobs of each owner account before moving to the next, with `--count` capping accounts rather than blobs):
 
 ```sh
 set -o pipefail
 npm --prefix tools/renewal start -- run \
   --network mainnet \
   --mode blob \
-  --output auto \
   --count 10000 \
   --renewal-epochs 15 \
   --max-end-epoch <EARLIEST_EXPIRING_EPOCH> \
@@ -158,7 +157,7 @@ npm --prefix tools/renewal start -- run \
   --execute 2>&1 | tee -a "$MEMWAL_RENEWAL_STATE_DIR/run-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
 ```
 
-Pass `--new-run` only when starting the **next** batch after the previous batch reaches `status: "complete"`. Once `<EARLIEST_EXPIRING_EPOCH>` is exhausted (`plan` returns `eligibleUniqueBlobs: 0`, or a batch with `eligibleUniqueBlobs < --count` completes with `migrated: 0` and all remaining eligible blobs match previously audited `unavailable` skips), increment `--max-end-epoch` and repeat. In pretty TTY mode (or `--output pretty`), `run` prints a full summary table even when stopped midway (`SIGINT`/`SIGTERM`, lock loss, or systemic stop).
+Pass `--new-run` only when starting the **next** batch after the previous batch reaches `status: "complete"`. Once `<EARLIEST_EXPIRING_EPOCH>` is exhausted (`plan` returns `eligibleUniqueBlobs: 0`, or a batch with `eligibleUniqueBlobs < --count` completes with `migrated: 0` and all remaining eligible blobs match previously audited `unavailable` skips), increment `--max-end-epoch` and repeat. On an interactive TTY, `run` prints a full summary table even when stopped midway (`SIGINT`/`SIGTERM`, lock loss, or systemic stop).
 
 ### Step 3: Monitor while running
 

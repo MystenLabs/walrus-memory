@@ -290,7 +290,25 @@ class RateLimiter {
  * - Confirmed NOT_FOUND & expired -> journals `expired_unsubmitted`.
  * - Confirmed NOT_FOUND & still valid -> exact-byte replay when `--execute` is set.
  */
-export async function reconcilePending(deps: RenewEngineDeps): Promise<ReconcileSummary> {
+export interface ReconcileProgressUpdate {
+  index: number;
+  total: number;
+  stage: 'checking_chain' | 'checking_expiry' | 'replaying' | 'waiting_finality' | 'resolved';
+  outcome?: 'finalized' | 'replayed' | 'expired_unsubmitted' | 'failed_on_chain';
+  owner: string;
+  blobId: string;
+  phase: string;
+  digest: string;
+  finalized: number;
+  replayed: number;
+  expiredUnsubmitted: number;
+  failedOnChain: number;
+}
+
+export async function reconcilePending(
+  deps: RenewEngineDeps,
+  options: { onProgress?: (update: ReconcileProgressUpdate) => void } = {},
+): Promise<ReconcileSummary> {
   const pending = deps.store.listPendingPrepared(deps.runId);
   const summary: ReconcileSummary = {
     checked: pending.length,
@@ -300,14 +318,35 @@ export async function reconcilePending(deps: RenewEngineDeps): Promise<Reconcile
     expiredUnsubmitted: 0,
   };
 
-  for (const entry of pending) {
+  for (let i = 0; i < pending.length; i++) {
+    const entry = pending[i];
     if (deps.signal?.aborted) {
       throw new SystemicRunError('Reconciliation interrupted by shutdown signal');
     }
 
     const digest = entry.digest ?? String(entry.payload.digest ?? '');
     assert.ok(digest, `Prepared journal entry #${entry.id} is missing digest`);
+    const emitReconcile = (
+      stage: ReconcileProgressUpdate['stage'],
+      outcome?: ReconcileProgressUpdate['outcome'],
+    ) => {
+      options.onProgress?.({
+        index: i + 1,
+        total: pending.length,
+        stage,
+        outcome,
+        owner: entry.owner,
+        blobId: entry.blobId,
+        phase: entry.phase,
+        digest,
+        finalized: summary.finalized,
+        replayed: summary.replayed,
+        expiredUnsubmitted: summary.expiredUnsubmitted,
+        failedOnChain: summary.failedOnChain,
+      });
+    };
 
+    emitReconcile('checking_chain');
     // Throws SystemicRunError on transient/non-NOT_FOUND RPC errors; returns null ONLY on confirmed NOT_FOUND.
     const result = await deps.chain.getTransactionOrNull(digest, { signal: deps.signal });
 
@@ -337,11 +376,13 @@ export async function reconcilePending(deps: RenewEngineDeps): Promise<Reconcile
           phase: entry.phase,
           digest,
         });
+        emitReconcile('resolved', 'failed_on_chain');
         continue;
       }
 
       recordFinalizedFromChain(deps, entry, digest, parsed.tx);
       summary.finalized += 1;
+      emitReconcile('resolved', 'finalized');
       continue;
     }
 
@@ -357,6 +398,7 @@ export async function reconcilePending(deps: RenewEngineDeps): Promise<Reconcile
     const data = savedTx.getData();
     assert.equal(await savedTx.getDigest(), digest, `Saved BCS bytes/digest mismatch for ${digest}`);
 
+    emitReconcile('checking_expiry');
     if (await isPreparedExpired(data, deps.chain)) {
       deps.store.appendJournal({
         runId: deps.runId,
@@ -374,6 +416,7 @@ export async function reconcilePending(deps: RenewEngineDeps): Promise<Reconcile
         phase: entry.phase,
         digest,
       });
+      emitReconcile('resolved', 'expired_unsubmitted');
       continue;
     }
 
@@ -393,6 +436,7 @@ export async function reconcilePending(deps: RenewEngineDeps): Promise<Reconcile
 
     const release = await deps.ledger.reserveForTransaction(data);
     try {
+      emitReconcile('replaying');
       const signed = await signer.signTransaction(bytes);
       deps.onMetric?.('reconcile_exact_replay', {
         owner: entry.owner,
@@ -414,8 +458,10 @@ export async function reconcilePending(deps: RenewEngineDeps): Promise<Reconcile
           reconciled: true,
         });
         summary.failedOnChain += 1;
+        emitReconcile('resolved', 'failed_on_chain');
         continue;
       }
+      emitReconcile('waiting_finality');
       const waited = await deps.chain.waitForTransaction(digest);
       const parsedFinal = transactionOf(waited);
       if (parsedFinal.kind === 'failed') {
@@ -430,10 +476,12 @@ export async function reconcilePending(deps: RenewEngineDeps): Promise<Reconcile
           reconciled: true,
         });
         summary.failedOnChain += 1;
+        emitReconcile('resolved', 'failed_on_chain');
         continue;
       }
       recordFinalizedFromChain(deps, entry, digest, parsedFinal.tx);
       summary.replayed += 1;
+      emitReconcile('resolved', 'replayed');
     } finally {
       deps.chain.invalidateBalanceCache?.(sender);
       release();
@@ -771,8 +819,31 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
     }, { isCancelled: shouldStop, makeCancelError: () => new RunAbortedError() });
   };
 
+  const shortAddr = (value: string, head = 6, tail = 4): string =>
+    value.length <= head + tail + 2 ? value : `${value.slice(0, head)}..${value.slice(-tail)}`;
+  const fmtDelay = (ms: number): string => (ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`);
+  const relayHost = (() => {
+    try {
+      return new URL(deps.chain.network.relayUrl).host;
+    } catch {
+      return deps.chain.network.relayUrl;
+    }
+  })();
+
   const runStep = async <T>(
-    info: { owner: string; blobId: string; namespace?: string; seq: number; index: number; total: number; step: BlobStepName },
+    info: {
+      owner: string;
+      blobId: string;
+      namespace?: string;
+      bytes?: number;
+      detail?: string;
+      objectId?: string;
+      relay?: string;
+      seq: number;
+      index: number;
+      total: number;
+      step: BlobStepName;
+    },
     fn: () => Promise<T>,
   ): Promise<T> => {
     const startedMs = Date.now();
@@ -805,6 +876,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
       owner: row.owner,
       blobId: row.blobId,
       namespace: row.namespace,
+      bytes: preloadedBytes?.length ?? (row.ciphertextBytes > 0 ? row.ciphertextBytes : undefined),
       seq: row.seq,
       index: meta.index,
       total: meta.total,
@@ -951,7 +1023,14 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
     });
 
     // Step 3: Encode metadata + generate durable nonce.
-    const encoded = await runStep({ ...baseInfo, step: 'encode' }, async () => {
+    const encoded = await runStep(
+      {
+        ...baseInfo,
+        bytes: bytes.length,
+        step: 'encode',
+        detail: `RS2 (${plan.numShards} shards)`,
+      },
+      async () => {
       let current = getFlowStep(row, 'encoded') as
         | {
             blobId: string;
@@ -1001,7 +1080,14 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
     // Step 4: Register new Blob (owned temporarily by writer until certification + transfer).
     let regReceipt = existingReg;
     let justRegistered = false;
-    const registered = await runStep({ ...baseInfo, step: 'register' }, async () => {
+    const registered = await runStep(
+      {
+        ...baseInfo,
+        bytes: bytes.length,
+        step: 'register',
+        detail: `writer ${shortAddr(row.writerAddress)} · +${plan.requestedEpochs} ep`,
+      },
+      async () => {
       let current = getFlowStep(row, 'registered') as
         | { blobId: string; blobObjectId: string; txDigest: string; nonce: string }
         | undefined;
@@ -1177,7 +1263,15 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
       }
 
       if (!isAlreadyTransferredAndCertified) {
-        const uploaded = await runStep({ ...baseInfo, step: 'upload' }, async () => {
+        const uploadStepInfo = {
+          ...baseInfo,
+          bytes: bytes.length,
+          objectId: registered.blobObjectId,
+          relay: relayHost,
+          step: 'upload' as const,
+          detail: `obj ${shortAddr(registered.blobObjectId)} -> ${relayHost}`,
+        };
+        const uploaded = await runStep(uploadStepInfo, async () => {
           let current = getFlowStep(row, 'uploaded') as
             | { blobId: string; blobObjectId: string; txDigest: string; certificate: string; nonce: string }
             | undefined;
@@ -1199,6 +1293,13 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
                 shouldRetry: (error) =>
                   isDefaultRetryableError(error) ||
                   /not found|indexing|transaction.*unknown|tip/i.test(cleanError(error)),
+                onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
+                  deps.onMetric?.('blob_step', {
+                    ...uploadStepInfo,
+                    status: 'progress',
+                    detail: `retry ${attempt + 1}/${maxAttempts} in ${fmtDelay(delayMs)} · obj ${shortAddr(registered.blobObjectId)} (${error.slice(0, 32)})`,
+                  });
+                },
               },
             );
             assert.equal(relayResp.blobId, encoded.blobId);
@@ -1222,7 +1323,15 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
           return current;
         });
 
-        certified = await runStep({ ...baseInfo, step: 'certify' }, async () => {
+        certified = await runStep(
+          {
+            ...baseInfo,
+            bytes: bytes.length,
+            objectId: registered.blobObjectId,
+            step: 'certify',
+            detail: `obj ${shortAddr(registered.blobObjectId)} · writer ${shortAddr(row.writerAddress)}`,
+          },
+          async () => {
           const res = await submitTx(row, 'renew.certify_transfer', () => {
             const tx = deps.chain.getWalrusClient().certifyBlobTransaction({
               blobId: encoded.blobId,
@@ -1256,7 +1365,15 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
     assert.ok(certified, 'Certified checkpoint missing after certification');
 
     // Step 7: Post-certify on-chain + aggregator readback verification and monotonic Postgres commit.
-    const migratedMetric = await runStep({ ...baseInfo, step: 'verify_db' }, async () => {
+    const migratedMetric = await runStep(
+      {
+        ...baseInfo,
+        bytes: bytes.length,
+        objectId: certified.blobObjectId,
+        step: 'verify_db',
+        detail: `obj ${shortAddr(certified.blobObjectId)} · ${row.vectorEntryIds.length} row(s)`,
+      },
+      async () => {
       const [newObject, newMetadata, schedule, readback] = await Promise.all([
         deps.chain.getObject(certified!.blobObjectId, { retryNotFound: true, signal: deps.signal }),
         deps.chain.fetchBlobMetadata(certified!.blobObjectId, {
@@ -1702,6 +1819,13 @@ export async function runBlobPipeline(
           existingCount: existingTotal,
           signal: deps.signal,
           onMetric: deps.onMetric,
+          onProgress: (update) => {
+            deps.onMetric?.('scan_progress', {
+              mode: 'blob',
+              targetCount: params.limit,
+              ...update,
+            });
+          },
         });
         if (execCtx.shouldStop()) {
           scanAborted = true;
@@ -1920,6 +2044,14 @@ export async function runAccountPipeline(
         existingCount: 0,
         signal: deps.signal,
         onMetric: deps.onMetric,
+        onProgress: (update) => {
+          deps.onMetric?.('scan_progress', {
+            mode: 'account',
+            targetCount: params.limit,
+            eligibleAccounts: startedOrDoneOwners.size,
+            ...update,
+          });
+        },
       });
     } catch (error) {
       scanDurationMs += Date.now() - ownerScanStartMs;

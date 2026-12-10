@@ -190,13 +190,22 @@ export async function runPreflightPhase(
   ctx: E2eLiveContext,
   guard: TestnetGuardResult,
 ): Promise<Record<string, unknown>> {
+  ctx.onProgress?.('preflight_step', { step: 'health', detail: 'checking relayer /health & write_ready...' });
   const health = await ctx.client.sdk.health();
   assert.equal(health.status, 'ok', `Relayer /health not ok: ${JSON.stringify(health)}`);
   assert.equal(health.write_ready, true, `Relayer write_ready is false: ${JSON.stringify(health)}`);
 
+  ctx.onProgress?.('preflight_step', { step: 'advisory_lock', detail: 'checking Postgres renewal advisory lock...' });
   const lockHeld = await ctx.db.isRenewalAdvisoryLockHeld();
   assert.equal(lockHeld, false, 'Postgres renewal advisory lock is already held');
+
+  ctx.onProgress?.('preflight_step', { step: 'stale_sessions', detail: 'checking Postgres for stale renew-e2e-* sessions...' });
   await assertNoStaleE2eSessions(ctx.db, ctx.owner, ctx.runTag);
+
+  ctx.onProgress?.('preflight_step', {
+    step: 'writer_balances',
+    detail: `fetching Sui/WAL balances for ${guard.writers.length} testnet writer(s)...`,
+  });
   const balances = await guard.chain.getWriterBalances(guard.writers.map((w) => w.fundingAddress));
   const result = {
     relayerVersion: health.version ?? null,
@@ -269,7 +278,13 @@ export async function runStopResumePhase(
   assert.equal(existsSync(path.join(planStateDir, 'renewal.sqlite')), false, 'plan created renewal.sqlite');
   const planSummary = planRes.events.find((e) => typeof e.eligibleUniqueBlobs === 'number');
   assert.ok(planSummary, 'plan did not emit summary JSON');
-  ctx.onProgress?.('stop_resume_step', { step: 'plan', status: 'completed' });
+  ctx.onProgress?.('stop_resume_step', {
+    step: 'plan',
+    status: 'completed',
+    eligibleUniqueBlobs: planSummary.eligibleUniqueBlobs,
+    estimatedWal: planSummary.estimatedWal,
+    skipsTotal: planSummary.skipsTotal,
+  });
 
   // 2. Intentional stop mid-run via SIGINT.
   ctx.onProgress?.('stop_resume_step', { step: 'stop', status: 'started', stopAfter: ctx.stopAfter });
@@ -313,6 +328,7 @@ export async function runStopResumePhase(
   assert.equal(preflight?.resumed, true, 'Second run did not resume incomplete run');
   ctx.onProgress?.('stop_resume_step', { step: 'resume', status: 'completed', runId: midJson.runId });
 
+  ctx.onProgress?.('stop_resume_step', { step: 'verify_checksums', status: 'started' });
   const runId = String(midJson.runId);
   const exactlyOnce = assertExactlyOnceRenewalJournal(runStateDir, runId);
   const reportPath = path.join(runStateDir, 'runs', runId, 'report.json');
@@ -370,6 +386,11 @@ export async function runExpiryVerifyPhase(
   // Clear expiry_synced_at + expires_at and wait for the relayer's 5-minute sweep to complete
   // query_blob_storage_leases + set_memory_expiry (which repopulates expires_at only when
   // end_epoch <= storage_end_epoch, proving write-back completed without provenance failure).
+  ctx.onProgress?.('expiry_step', {
+    step: 'reset_expiry',
+    namespace: ns.short,
+    detail: `resetting expiry_synced_at & expires_at on ${ids.length} row(s) in ${ns.short}...`,
+  });
   await ctx.db.resetExpiryForSweep(ids);
   const timeoutMs = ctx.expirySweepTimeoutSec * 1_000;
   const deadline = Date.now() + timeoutMs;
@@ -380,14 +401,29 @@ export async function runExpiryVerifyPhase(
     const row = afterRows.get(id);
     return Boolean(row?.expirySyncedAt && row?.expiresAt);
   })) {
-    const pendingCount = ids.filter((id) => {
+    let syncedCount = 0;
+    let expiresAtCount = 0;
+    let pendingCount = 0;
+    let minEndEpoch: number | null = null;
+    let maxEndEpoch: number | null = null;
+    for (const id of ids) {
       const row = afterRows.get(id);
-      return !row?.expirySyncedAt || !row?.expiresAt;
-    }).length;
+      if (row?.expirySyncedAt) syncedCount += 1;
+      if (row?.expiresAt) expiresAtCount += 1;
+      if (!row?.expirySyncedAt || !row?.expiresAt) pendingCount += 1;
+      if (row?.endEpoch !== null && row?.endEpoch !== undefined) {
+        minEndEpoch = minEndEpoch === null ? row.endEpoch : Math.min(minEndEpoch, row.endEpoch);
+        maxEndEpoch = maxEndEpoch === null ? row.endEpoch : Math.max(maxEndEpoch, row.endEpoch);
+      }
+    }
     ctx.onProgress?.('expiry_poll', {
       namespace: ns.short,
       total: ids.length,
       pending: pendingCount,
+      syncedCount,
+      expiresAtCount,
+      minEndEpoch,
+      maxEndEpoch,
       elapsedMs: Date.now() - waitStartedAt,
     });
     const remaining = deadline - Date.now();
@@ -401,6 +437,11 @@ export async function runExpiryVerifyPhase(
   }
   const sweepWaitMs = Date.now() - waitStartedAt;
 
+  ctx.onProgress?.('expiry_step', {
+    step: 'recall_check',
+    namespace: ns.short,
+    detail: `sweep complete (${ids.length} rows synced) · verifying SDK recall on ${ns.short}...`,
+  });
   for (const [id, before] of beforeRows) {
     const after = afterRows.get(id);
     assert.ok(after, `Short-lease vector ${id} missing after expiry sweep`);
@@ -426,6 +467,12 @@ export async function runExpiryVerifyPhase(
   );
   assert.ok(recall.results.length > 0, 'Renewed memory missing from recall after old object expiry');
   assert.equal(recall.dropped_count ?? 0, 0, 'Recall dropped expired-old-object memory');
+
+  ctx.onProgress?.('expiry_step', {
+    step: 'read_api_check',
+    namespace: ns.short,
+    detail: `recall ok (${recall.results.length} hits) · verifying Read API statuses for ${ns.short}...`,
+  });
 
   const listing = await ctx.client.listAllMemories(normOwner);
   const shortItems = listing.memories.filter((m) => m.namespace_id === ns.short);

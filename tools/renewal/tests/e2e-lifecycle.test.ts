@@ -8,6 +8,7 @@ import { normalizeSuiAddress } from '@mysten/sui/utils';
 import {
   assertMcpRecallHealthy,
   parseEd25519Seed,
+  pollRememberJobsWithProgress,
   rememberViaMcpAndWait,
   withRateLimitRetry,
 } from '../scripts/e2e/client.js';
@@ -639,4 +640,71 @@ test('stale E2E session guard excludes current runTag, flags stale tags, and fai
   );
   assert.equal(balanceCalls, 1);
   assert.equal(okResult.relayerNetwork, 'testnet');
+});
+
+test('pollRememberJobsWithProgress streams live per-job statuses and aborts promptly on signal', async () => {
+  let pollNum = 0;
+  const snapshots: Array<{ done: number; uploaded: number; running: number; pending: number; newly: number }> = [];
+  const res = await pollRememberJobsWithProgress(
+    {
+      getRememberBulkStatus: async (ids) => {
+        pollNum += 1;
+        if (pollNum === 1) {
+          return {
+            results: [
+              { job_id: ids[0], status: 'done', blob_id: 'BlobLive1', namespace: 'renew-e2e-t-bulk' },
+              { job_id: ids[1], status: 'uploaded', namespace: 'renew-e2e-t-bulk' },
+              { job_id: ids[2], status: 'running', namespace: 'renew-e2e-t-bulk' },
+            ],
+          };
+        }
+        return {
+          results: ids.map((id, i) => ({
+            job_id: id,
+            status: 'done' as const,
+            blob_id: `BlobLive${i + 2}`,
+            namespace: 'renew-e2e-t-bulk',
+          })),
+        };
+      },
+    },
+    ['job-1', 'job-2', 'job-3'],
+    ['renew-e2e-t-bulk', 'renew-e2e-t-bulk', 'renew-e2e-t-bulk'],
+    {
+      timeoutMs: 2_000,
+      pollIntervalMs: 5,
+      onPoll: (info) => {
+        snapshots.push({
+          done: info.done,
+          uploaded: info.uploaded,
+          running: info.running,
+          pending: info.pending,
+          newly: info.newlyCompleted.length,
+        });
+      },
+    },
+  );
+  assert.equal(res.succeeded, 3);
+  assert.equal(res.failed, 0);
+  assert.deepEqual(snapshots[0], { done: 1, uploaded: 1, running: 1, pending: 0, newly: 1 });
+  assert.deepEqual(snapshots[1], { done: 3, uploaded: 0, running: 0, pending: 0, newly: 2 });
+
+  const abort = new AbortController();
+  const startedAt = Date.now();
+  setTimeout(() => abort.abort(new Error('cancel-poll')), 25);
+  await assert.rejects(
+    () =>
+      pollRememberJobsWithProgress(
+        {
+          getRememberBulkStatus: async (ids) => ({
+            results: ids.map((id) => ({ job_id: id, status: 'pending' as const })),
+          }),
+        },
+        ['job-slow'],
+        ['renew-e2e-t-bulk'],
+        { timeoutMs: 30_000, pollIntervalMs: 10_000, signal: abort.signal },
+      ),
+    /cancel-poll/,
+  );
+  assert.ok(Date.now() - startedAt < 1_000, 'Bulk job polling must cancel immediately on AbortSignal');
 });

@@ -1081,7 +1081,9 @@ export async function runE2eCleanupMode(
 
     if (cfg.ci && cfg.all) {
       activePhaseLabel = 'Discover E2E sessions';
-      ui.startPhase('🔍', activePhaseLabel, 'scanning Postgres and local state');
+      ui.startPhase('🔍', activePhaseLabel, 'scanning Postgres vector_entries & local .local/e2e-renewal/ state', [
+        `owner ${shortIdentifier(cfg.owner, 8, 6)} · state ${cfg.defaultStateBaseDir}`,
+      ]);
       discoveredSessions = await discoverE2eSessions({
         db,
         owner: cfg.owner,
@@ -1089,7 +1091,12 @@ export async function runE2eCleanupMode(
         defaultStateBaseDir: cfg.defaultStateBaseDir,
       });
       targetTags = discoveredSessions.map((s) => s.runTag);
-      ui.completePhase('🔍', activePhaseLabel, `${targetTags.length} session(s) discovered`);
+      const totalRows = discoveredSessions.reduce((acc, s) => acc + s.dbRowCount, 0);
+      ui.completePhase(
+        '🔍',
+        activePhaseLabel,
+        `${targetTags.length} session(s) discovered (${totalRows} active Postgres rows)`,
+      );
       if (targetTags.length === 0) {
         ui.info('No E2E sessions found to clean up.');
         ui.renderSummary({
@@ -1159,6 +1166,11 @@ export async function runE2eCleanupMode(
         if (cfg.removeLocalState) {
           const targetDir = path.join(cfg.defaultStateBaseDir, tag);
           if (isSafeChildPath(cfg.defaultStateBaseDir, targetDir) && existsSync(targetDir)) {
+            ui.updateSpinner(`removing local state for ${tag}...`, [
+              ownerLine,
+              `rm: ${targetDir}`,
+              ...recentForgot.slice(0, 3),
+            ]);
             await rm(targetDir, { recursive: true, force: true });
             ui.appendLogLines(`CLEANUP_LOCAL_STATE: tag=${tag} removed=${targetDir}`);
             localNote = ' · local state removed';

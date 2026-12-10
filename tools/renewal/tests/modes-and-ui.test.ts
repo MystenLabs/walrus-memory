@@ -38,6 +38,7 @@ import {
 import type { ChainClient } from '../src/chain.js';
 import { parseCliArgs } from '../src/cli.js';
 import {
+  promptInteractivePlanOrRun,
   promptInteractiveRehearsalSeed,
   promptInteractiveStatus,
   promptInteractiveVerify,
@@ -61,6 +62,9 @@ import {
   E2eTerminalUi,
   RenewalUi,
   classifyStderrLine,
+  createReconcileProgressFormatter,
+  createScanProgressFormatter,
+  createVerifyProgressFormatter,
   displayWidth,
   renderTable,
   resolveOutputFormat,
@@ -368,23 +372,23 @@ function makePipelineTestHarness(params: {
   return { db, chain, fetchImpl, dbState };
 }
 
-describe('CLI --mode and --output flags & format resolution', () => {
-  it('parses defaults and validates --mode and --output values', () => {
+describe('CLI --mode flag & automatic TTY/pipe output format resolution', () => {
+  it('parses defaults, validates --mode, rejects removed --output, and auto-detects TTY vs pipe', () => {
     const def = parseCliArgs(['plan', '--network', 'testnet']);
     assert.equal(def.mode, 'blob');
-    assert.equal(def.output, 'auto');
 
-    const acc = parseCliArgs(['run', '--network', 'mainnet', '--mode', 'account', '--output', 'pretty', '--count', '5']);
+    const acc = parseCliArgs(['run', '--network', 'mainnet', '--mode', 'account', '--count', '5']);
     assert.equal(acc.mode, 'account');
-    assert.equal(acc.output, 'pretty');
     assert.equal(acc.count, 5);
 
-    const jsonOut = parseCliArgs(['status', '--output', 'json', '--no-env-files']);
-    assert.equal(jsonOut.output, 'json');
-    assert.equal(jsonOut.noEnvFiles, true);
+    const statusOut = parseCliArgs(['status', '--no-env-files']);
+    assert.equal(statusOut.noEnvFiles, true);
 
     assert.throws(() => parseCliArgs(['run', '--mode', 'invalid']), /--mode must be blob or account/);
-    assert.throws(() => parseCliArgs(['run', '--output', 'xml']), /--output must be auto, pretty, or json/);
+    assert.throws(() => parseCliArgs(['plan', '--output', 'json']), /Unknown option '--output'/);
+    assert.throws(() => parseCliArgs(['run', '--output', 'pretty']), /Unknown option '--output'/);
+    assert.throws(() => parseCliArgs(['status', '--output', 'json']), /Unknown option '--output'/);
+    assert.throws(() => parseSeedArgs(['--output', 'json']), /Unknown option '--output'/);
 
     assert.equal(resolveOutputFormat('auto', true), 'pretty');
     assert.equal(resolveOutputFormat('auto', false), 'json');
@@ -1819,7 +1823,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
     }
     assert.match(formatModeUsage('run'), /Execution & Resume:/);
     assert.match(formatModeUsage('run'), /Target & Cohort:/);
-    assert.match(formatModeUsage('run'), /Performance & Output:/);
+    assert.match(formatModeUsage('run'), /Performance:/);
     assert.match(formatModeUsage('e2e'), /E2E Target:/);
     assert.match(formatModeUsage('e2e'), /Phase Tuning:/);
     assert.match(formatModeUsage('e2e-cleanup'), /Cleanup Target:/);
@@ -1917,10 +1921,10 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
     assert.match(pickerOut, /e2e-cleanup/);
     assert.match(pickerOut, /e2e/);
 
-    // 2. Status interactive wizard only prompts status-relevant fields (network, state-dir, run-id, output).
+    // 2. Status interactive wizard only prompts status-relevant fields (network, run-id) and uses default stateDir & auto output.
     const statusIo = makeMockIo();
     const driveStatus = (async () => {
-      for (let i = 0; i < 4; i++) {
+      for (let i = 0; i < 2; i++) {
         await statusIo.send('\r');
       }
     })();
@@ -1935,9 +1939,15 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
     statusIo.input.end();
     assert.ok(statusRes);
     assert.equal(statusRes.command, 'status');
+    assert.equal(statusRes.stateDir, statusInitial.stateDir);
     const statusOut = statusIo.chunks.join('');
     assert.match(statusOut, /Network to inspect/);
-    assert.match(statusOut, /Local SQLite state directory/);
+    assert.equal(
+      statusOut.includes('Local SQLite state directory'),
+      false,
+      'Status wizard must use default stateDir instead of prompting upfront',
+    );
+    assert.equal(statusOut.includes('Output format'), false, 'Status wizard must not prompt for Output format');
     assert.equal(statusOut.includes('--writers-file'), false, 'Status wizard must not ask for writers file');
     assert.equal(statusOut.includes('DATABASE_URL'), false, 'Status wizard must not ask for DATABASE_URL');
 
@@ -1971,7 +1981,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
     assert.match(seedOut, /Review REHEARSAL-SEED Configuration/);
     assert.equal(seedOut.includes('DATABASE_URL'), false, 'Dry-run rehearsal-seed must not ask for DATABASE_URL');
 
-    // 4. Verify wizard skips .env DATABASE_URL upfront and lets the user override it when selecting No at Review.
+    // 4. Verify wizard skips stateDir + .env DATABASE_URL upfront and lets the user override them when selecting No at Review.
     const verifyWs = await mkdtemp(path.join(os.tmpdir(), 'renewal-verify-wiz-'));
     try {
       await writeFile(path.join(verifyWs, 'pnpm-workspace.yaml'), 'packages:\n  - tools/*\n');
@@ -1981,18 +1991,18 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       );
       const verifyIo = makeMockIo();
       const driveVerify = (async () => {
-        // 1: network (testnet), 2: stateDir, 3: runId (from initial), 4: verifyConcurrency, 5: output
-        for (let i = 0; i < 5; i++) {
+        // 1: network (testnet), 2: runId (from initial), 3: verifyConcurrency
+        for (let i = 0; i < 3; i++) {
           await verifyIo.send('\r');
         }
-        // 6: Review VERIFY Configuration -> select No (Right arrow + Enter)
+        // 4: Review VERIFY Configuration -> select No (Right arrow + Enter)
         await verifyIo.send('\x1b[C');
         await verifyIo.send('\r');
-        // 7: Edit menu -> Database URL (first item, Enter)
+        // 5: Edit menu -> Database URL (first item, Enter)
         await verifyIo.send('\r');
-        // 8: Enter new localhost DB URL
+        // 6: Enter new localhost DB URL
         await verifyIo.send('postgres://dev:newpass@127.0.0.1:5433/memwal_alt\r');
-        // 9: Confirm Proceed (Yes) on updated Review table
+        // 7: Confirm Proceed (Yes) on updated Review table
         await verifyIo.send('\r');
       })();
       const verifyInitial = parseCliArgs(['verify', '--run-id', 'renew-test-42']);
@@ -2008,13 +2018,61 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       verifyIo.input.end();
       assert.ok(verifyRes, 'Verify wizard should return config after deferred DB edit');
       assert.equal(verifyRes.databaseUrl, 'postgres://dev:newpass@127.0.0.1:5433/memwal_alt');
+      assert.equal(verifyRes.opts.stateDir, verifyInitial.stateDir);
       const verifyOut = verifyIo.chunks.join('');
       assert.match(verifyOut, /Review VERIFY Configuration/);
       assert.match(verifyOut, /Database Host\s+│\s+127\.0\.0\.1\s+│\s+interactive input/);
+      assert.equal(verifyOut.includes('Local SQLite state directory'), false, 'Verify wizard must use default stateDir upfront');
+      assert.equal(verifyOut.includes('Output format'), false, 'Verify wizard must not prompt for Output format');
       assert.equal(verifyOut.includes('Use Postgres host'), false, '.env DATABASE_URL must be skipped upfront');
       assert.equal(verifyOut.includes('newpass'), false, 'Edited DB password must never be echoed');
     } finally {
       await rm(verifyWs, { recursive: true, force: true });
+    }
+
+    // 5. Plan wizard skips Local SQLite state directory, Output format, and .env/writers upfront.
+    const planWs = await mkdtemp(path.join(os.tmpdir(), 'renewal-plan-wiz-'));
+    try {
+      await mkdir(path.join(planWs, '.local', 'e2e-renewal'), { recursive: true });
+      await writeFile(path.join(planWs, 'pnpm-workspace.yaml'), 'packages:\n  - tools/*\n');
+      await writeFile(
+        path.join(planWs, '.env'),
+        'DATABASE_URL=postgres://dev:pass@localhost:5432/memwal\n',
+      );
+      await writeFile(path.join(planWs, '.local', 'e2e-renewal', 'writers.testnet.json'), '[]\n');
+
+      const planIo = makeMockIo();
+      const drivePlan = (async () => {
+        // 1: network, 2: strategy, 3: count, 4: renewalEpochs, 5: maxEndEpoch, 6: owners,
+        // 7: workers, 8: chainConcurrency, 9: Review confirm (Yes)
+        for (let i = 0; i < 9; i++) {
+          await planIo.send('\r');
+        }
+      })();
+      const planInitial = parseCliArgs(['plan']);
+      const planRes = await promptInteractivePlanOrRun('plan', planInitial, {
+        input: planIo.input,
+        output: planIo.output,
+        interceptStderr: false,
+        skipIntro: true,
+        env: {},
+        startDirs: [planWs],
+      });
+      await drivePlan;
+      planIo.input.end();
+      assert.ok(planRes, 'Plan wizard should complete using default stateDir');
+      assert.equal(planRes.opts.stateDir, planInitial.stateDir);
+      const planOut = stripVTControlCharacters(planIo.chunks.join(''));
+      assert.match(planOut, /Review PLAN Configuration/);
+      assert.match(planOut, /State Dir\s+│.+│\s+default/);
+      assert.equal(
+        planOut.includes('Local SQLite state directory'),
+        false,
+        'Plan wizard must not prompt for Local SQLite state directory upfront',
+      );
+      assert.equal(planOut.includes('Output format'), false, 'Plan wizard must not prompt for Output format');
+    } finally {
+      await rm(planWs, { recursive: true, force: true });
     }
   });
 
@@ -2280,7 +2338,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       const chunks: string[] = [];
       const ui = new RenewalUi({
         format: 'pretty',
-        stream: { isTTY: true, columns: 100, write: (c) => { chunks.push(c); return true; } },
+        stream: { isTTY: true, columns: 115, write: (c) => { chunks.push(c); return true; } },
         animate: true,
         color: false,
         logPath: seedLogPath,
@@ -2307,10 +2365,40 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
         owner: ownerA,
         blobId: blobA,
         namespace: 'work',
+        bytes: 49_152,
+        objectId: normalizeSuiAddress('0x7a129f03'),
+        relay: 'upload-relay.testnet.walrus.space',
+        detail: 'obj 0x7a12..9f03 -> upload-relay.testnet.walrus.space',
         index: 1,
         total: 4,
         step: 'upload',
         status: 'started',
+      });
+      ui.emitEvent('blob_step', {
+        owner: ownerA,
+        blobId: blobA,
+        namespace: 'work',
+        bytes: 49_152,
+        objectId: normalizeSuiAddress('0x7a129f03'),
+        relay: 'upload-relay.testnet.walrus.space',
+        detail: 'retry 2/4 in 400ms · obj 0x7a12..9f03',
+        index: 1,
+        total: 4,
+        step: 'upload',
+        status: 'progress',
+      });
+      ui.emitEvent('blob_step', {
+        owner: ownerA,
+        blobId: blobA,
+        namespace: 'work',
+        bytes: 49_152,
+        objectId: normalizeSuiAddress('0x7a129f03'),
+        relay: 'upload-relay.testnet.walrus.space',
+        index: 1,
+        total: 4,
+        step: 'upload',
+        status: 'completed',
+        durationMs: 1234,
       });
       ui.close();
 
@@ -2319,11 +2407,19 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       assert.match(termOut, /active:\s+#3 acct 0x1111\.\.aaaa · mem rehearsal-demo-000003/, 'Active account/memory row must render');
       assert.match(termOut, /created: #2 acct 0x2222\.\.bbbb \[new acct\]/, 'Created account/memory row must render');
       assert.match(termOut, /\x1b\[2A\r\x1b\[J/, 'Multi-row spinner (3 lines) must clear cleanly before next log line');
-      assert.match(termOut, /#1\/4 acct .* · blob .* \(work\) · upload/, 'Active blob spinner row must include account, blob, namespace, and step');
+      assert.match(
+        termOut,
+        /#1\/4 acct .* · blob .* \(work\) \[48\.0 KiB\] · upload: obj 0x7a12\.\.9f03 -> upload-relay\./,
+        'Active blob upload spinner row must include account, blob, namespace, size, object, and relay detail',
+      );
+      assert.match(termOut, /retry 2\/4 in 400ms · obj 0x7a12\.\.9f03/, 'Upload retry progress must update active blob row');
 
       const diskLog = await readFile(seedLogPath, 'utf8');
       assert.match(diskLog, /ACCOUNT_CREATED: account #2\/5 owner=0x2222/);
       assert.match(diskLog, /MEMORY_CREATED: seq=2 id=rehearsal-demo-000002.*blobId=BlobFullId0000002/);
+      assert.match(diskLog, /BLOB_UPLOAD_STARTED:.*bytes=49152.*relay=upload-relay\.testnet\.walrus\.space/);
+      assert.match(diskLog, /BLOB_UPLOAD_PROGRESS:.*retry 2\/4 in 400ms/);
+      assert.match(diskLog, /BLOB_UPLOAD_COMPLETED:.*bytes=49152.*durationMs=1234/);
       assert.equal(diskLog.includes('topsecretpw'), false, 'Full log file must scrub secrets');
 
       // E2eTerminalUi multi-row spinner clears cleanly before warnings and saves full log lines.
@@ -2359,5 +2455,193 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('streams detailed multi-row scan progress during buildLivePlan and RenewalUi run scans without polluting JSONL', async () => {
+    const ownerA = normalizeSuiAddress('0x2f404b3b');
+    const blob1 = blobIdFromInt(7001n);
+    const blobMissing = blobIdFromInt(7002n);
+    const dbRows: VectorCandidateRow[] = [
+      { id: 'v-1', owner: ownerA, namespace: 'renew-e2e-demo-bulk', blob_id: blob1, end_epoch: 612, blob_size_bytes: 2048 },
+      { id: 'v-2', owner: ownerA, namespace: 'renew-e2e-demo-bulk', blob_id: blobMissing, end_epoch: 612, blob_size_bytes: 1024 },
+    ];
+    const fakeDb: RenewalDb = {
+      serverVersion: async () => '16.0',
+      fetchCandidateBatch: async ({ afterId }) => (afterId ? [] : dbRows),
+      fetchDeleteTrackedKeys: async () => new Set(),
+      updateRenewedEntries: async () => ({ updatedIds: [], missingIds: [], mismatchedIds: [] }),
+      fetchEntriesByIds: async () => [],
+      fetchTombstoneIds: async () => new Set(),
+      close: async () => {},
+    };
+    const fakeChain = {
+      network: resolveNetworkConfig('testnet'),
+      getSystemState: async () => ({ epoch: 610, numShards: 1000 }),
+      getEpochSchedule: async () => ({ epoch: 610, durationMs: 86_400_000 }),
+      estimateStorageCost: async () => ({ storageCost: 1_000_000n, writeCost: 500_000n, totalCost: 1_500_000n }),
+      listOwnerLeases: async ({ owner, onProgress }: any) => {
+        onProgress?.({ owner, stage: 'objects_page', pages: 1, objectsSeen: 42, provenanceChecked: 0 });
+        onProgress?.({ owner, stage: 'provenance', pages: 1, objectsSeen: 42, provenanceChecked: 18 });
+        return {
+          currentEpoch: 610,
+          leasesByBlobId: new Map([
+            [blob1, { objectId: normalizeSuiAddress('0x999'), storageEndEpoch: 612, deletable: true }],
+          ]),
+        };
+      },
+    } as unknown as ChainClient;
+
+    const stages: string[] = [];
+    const prettyChunks: string[] = [];
+    const prettyUi = new RenewalUi({
+      format: 'pretty',
+      stream: { isTTY: true, columns: 110, write: (c) => { prettyChunks.push(c); return true; } },
+      animate: true,
+      color: false,
+    });
+    const formatScan = createScanProgressFormatter('blob', 10);
+    prettyUi.startStep('Scan eligible cohort & estimate cost', 'starting...');
+    const plan = await buildLivePlan({
+      db: fakeDb,
+      chain: fakeChain,
+      mode: 'blob',
+      limit: 10,
+      renewalEpochs: 5,
+      maxEndEpoch: null,
+      optOutOwners: new Set(),
+      writers: [makeWriter('w1'), makeWriter('w2')],
+      workers: 4,
+      chainConcurrency: 2,
+      onProgress: (u) => {
+        stages.push(u.stage);
+        const f = formatScan(u);
+        prettyUi.updateStep(f.detail, f.detailLines);
+      },
+    });
+    prettyUi.completeStep('Scan eligible cohort & estimate cost', `${plan.eligibleUniqueBlobs} blobs`);
+    prettyUi.close();
+
+    assert.equal(plan.eligibleUniqueBlobs, 1);
+    assert.equal(plan.skipsTotal, 1);
+    assert.ok(stages.includes('db_page'));
+    assert.ok(stages.includes('owner_leases_start'));
+    assert.ok(stages.includes('owner_leases_progress'));
+    assert.ok(stages.includes('owner_leases_done'));
+    assert.ok(stages.includes('page_done'));
+    assert.ok(stages.includes('pricing'));
+
+    const prettyOut = stripVTControlCharacters(prettyChunks.join(''));
+    assert.match(prettyOut, /gRPC p1 \(42 objs\)/);
+    assert.match(prettyOut, /GraphQL provenance 18/);
+    assert.match(prettyOut, /1 trusted lease\(s\)/);
+    assert.match(prettyOut, /skips:\s+missing_object=1/);
+    assert.match(prettyOut, /matched: blob .* \(renew-e2e-demo-bulk\) · endEpoch 612/);
+    assert.match(prettyOut, /pricing 1\/1 blobs · est WAL 0\.001500/);
+
+    // Verify RenewalUi emits zero scan_progress noise in piped JSONL mode.
+    const jsonChunks: string[] = [];
+    const jsonUi = new RenewalUi({
+      format: 'auto',
+      stream: { isTTY: false, write: (c) => { jsonChunks.push(c); return true; } },
+    });
+    jsonUi.emitEvent('scan_progress', {
+      mode: 'blob',
+      stage: 'owner_leases_progress',
+      owner: ownerA,
+      scannedRows: 2,
+      uniqueOwnersScanned: 1,
+      eligibleBlobs: 1,
+      skipsTotal: 0,
+    });
+    jsonUi.emitEvent('cohort_scanned', { mode: 'blob', totalWork: 1, newlyEligible: 1, resumedPending: 0 });
+    jsonUi.close();
+    const jsonOut = jsonChunks.join('');
+    assert.equal(jsonOut.includes('scan_progress'), false, 'Piped JSONL must not emit scan_progress ticks');
+    assert.match(jsonOut, /"event":"cohort_scanned"/);
+  });
+
+  it('formats live multi-row progress for verifyRun audits and reconcilePending transactions', () => {
+    const ownerA = normalizeSuiAddress('0x2f404b3b');
+    const blob1 = blobIdFromInt(8001n);
+    const obj1 = normalizeSuiAddress('0x9999');
+
+    const fmtVerify = createVerifyProgressFormatter();
+    const dbFetch = fmtVerify({
+      step: 'db_audit',
+      phase: 'fetch_rows',
+      checked: 0,
+      total: 100,
+      failures: 0,
+      deletedTolerated: 0,
+    });
+    assert.match(dbFetch.detail, /fetching 100 vector_entries/);
+
+    const chainBatch = fmtVerify({
+      step: 'chain_audit',
+      phase: 'batch_metadata',
+      checked: 50,
+      total: 100,
+      failures: 0,
+      deletedTolerated: 1,
+      batchIndex: 1,
+      totalBatches: 2,
+      batchSize: 50,
+      activeBatches: ['batch 1/2 (50 objs) · fetching dynamic-field metadata'],
+    });
+    assert.match(chainBatch.detail, /50\/100 blobs audited · batch 1\/2 · deleted 1/);
+    assert.match(chainBatch.detailLines[0], /fetching dynamic-field metadata/);
+
+    const chainDone = fmtVerify({
+      step: 'chain_audit',
+      phase: 'batch_done',
+      checked: 100,
+      total: 100,
+      failures: 0,
+      deletedTolerated: 1,
+      batchIndex: 2,
+      totalBatches: 2,
+      batchSize: 50,
+      activeBatches: [],
+      latestOwner: ownerA,
+      latestBlobId: blob1,
+      latestObjectId: obj1,
+    });
+    assert.match(chainDone.detailLines[0], /done:\s+batch 2\/2 \(50 objs\)/);
+    assert.match(chainDone.logLine ?? '', /VERIFY \[chain_audit\]: batch=2\/2 checked=100\/100/);
+
+    const fmtReconcile = createReconcileProgressFormatter();
+    const recChecking = fmtReconcile({
+      index: 1,
+      total: 3,
+      stage: 'checking_chain',
+      owner: ownerA,
+      blobId: blob1,
+      phase: 'renew.register',
+      digest: 'Digest1234567890abcdef',
+      finalized: 0,
+      replayed: 0,
+      expiredUnsubmitted: 0,
+      failedOnChain: 0,
+    });
+    assert.match(recChecking.detail, /1\/3 pending TXs · finalized=0/);
+    assert.match(recChecking.detailLines[0], /checking tx digest on Sui/);
+
+    const recDone = fmtReconcile({
+      index: 1,
+      total: 3,
+      stage: 'resolved',
+      outcome: 'replayed',
+      owner: ownerA,
+      blobId: blob1,
+      phase: 'renew.register',
+      digest: 'Digest1234567890abcdef',
+      finalized: 0,
+      replayed: 1,
+      expiredUnsubmitted: 0,
+      failedOnChain: 0,
+    });
+    assert.match(recDone.detail, /replayed=1/);
+    assert.match(recDone.detailLines[0], /done:\s+\[replayed\] renew\.register/);
+    assert.match(recDone.logLine ?? '', /RECONCILE \[replayed\]:/);
   });
 });

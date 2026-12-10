@@ -61,7 +61,7 @@ npm --prefix tools/renewal start -- --help
 npm --prefix tools/renewal start -- <plan|run|verify|status|e2e|e2e-cleanup|rehearsal-seed> --help
 ```
 
-While running on an interactive TTY, each mode displays a **Safe to Interrupt Anytime** banner with the exact copy-pasteable command to resume or retry (suppressed in `--output json` / piped stdout so JSONL stays clean).
+While running on an interactive TTY, each mode displays a **Safe to Interrupt Anytime** banner with the exact copy-pasteable command to resume or retry (suppressed when stdout is piped so JSONL stays clean).
 
 Secrets are read strictly from environment variables and are never written to disk (mainnet never auto-loads implicit `.env` files):
 
@@ -102,7 +102,6 @@ Pass repeatable `--owner <0x...>` or `--owners-file <path>` to scope a run to sp
 npm --prefix tools/renewal start -- run \
   --network testnet \
   --mode blob \
-  --output auto \
   --count 100 \
   --renewal-epochs 5 \
   --max-end-epoch 55 \
@@ -116,7 +115,7 @@ npm --prefix tools/renewal start -- run \
   --execute
 ```
 
-`--output auto` (default) renders animated multi-row step spinners (showing active accounts, blob IDs, namespaces, and steps), step/blob/account separators, and summary tables on interactive TTYs while emitting compact JSONL (ending with `run_summary`) when piped or redirected. Use `--output pretty` or `--output json` to force either format explicitly; the summary table (or `run_summary` event) is always printed even if interrupted midway, and a full scrubbed run log is written to `<state-dir>/runs/<run-id>/output.log`.
+On interactive TTYs, all modes render animated multi-row step spinners (showing active cohort scan progress across Postgres pages, Sui gRPC/GraphQL lease checks, pricing, accounts, blob IDs, namespaces, and steps), step/blob/account separators, and summary tables; when piped or redirected, compact JSONL (ending with `run_summary`) is emitted automatically. The summary table (or `run_summary` event) is always printed even if interrupted midway, and a full scrubbed run log is written to `<state-dir>/runs/<run-id>/output.log`.
 
 Interrupting with `SIGINT`/`SIGTERM` stops scheduling new work and waits for in-flight transactions to journal before releasing locks. Re-running with the original `--mode`, `--count`, `--renewal-epochs`, `--max-end-epoch`, and writers resumes the latest incomplete run, reconciles any pending prepared transactions before sending new ones, and skips already-renewed memories.
 

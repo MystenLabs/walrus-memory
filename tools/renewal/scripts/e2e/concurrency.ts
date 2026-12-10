@@ -243,6 +243,10 @@ export async function runConcurrencyPhase(
       }
     }
 
+    ctx.onProgress?.('concurrency_step', {
+      step: 'wait_background',
+      detail: 'waiting for renewal, SDK/MCP writes, and concurrent ops to settle...',
+    });
     const [renewRes, wroteSdk, wroteMcp] = await Promise.all([settledRenewal, concurrentWrite, mcpWrite]);
     await Promise.all(concurrentOps);
     assert.equal(renewRes.exitCode, 0, `Concurrency renewal failed: ${renewRes.stderr}`);
@@ -251,6 +255,10 @@ export async function runConcurrencyPhase(
     assert.ok(wroteMcp.blobId, 'MCP remember did not confirm blob_id');
 
     // Verify concurrent importance update survived renewal commit.
+    ctx.onProgress?.('concurrency_step', {
+      step: 'verify_post_ops',
+      detail: `verifying importance survival (${importanceTargetIds.length} rows) & forgotten ${ns.forget}...`,
+    });
     const postLiveRows = await ctx.db.fetchVectorChecksums(normOwner, [ns.live]);
     for (const id of importanceTargetIds) {
       assert.equal(postLiveRows.get(id)?.importance, 0.92, `importance update lost on ${id}`);
@@ -269,6 +277,10 @@ export async function runConcurrencyPhase(
     assert.equal(forgetRecall.results.length, 0, 'Forgotten namespace still recalled after renewal');
 
     // Console incremental Read API check (Ed25519 + optional owner bearer token).
+    ctx.onProgress?.('concurrency_step', {
+      step: 'read_api_incremental',
+      detail: 'verifying Read API incremental cursor & deleted tombstones...',
+    });
     const incSigned = await ctx.client.listAllMemories(normOwner, {
       cursor: baseline.cursor,
       signal: ctx.signal,
@@ -278,6 +290,10 @@ export async function runConcurrencyPhase(
     assert.ok(incSigned.deleted.some((d) => d.namespace_id === ns.forget), 'Forgotten tombstones missing from deleted[]');
     let bearerChecked = false;
     if (ctx.client.ownerBearerToken) {
+      ctx.onProgress?.('concurrency_step', {
+        step: 'read_api_bearer',
+        detail: 'verifying Read API incremental cursor with owner bearer token...',
+      });
       const incBearer = await ctx.client.listAllMemories(normOwner, {
         cursor: baseline.cursor,
         useBearerToken: true,
@@ -305,11 +321,22 @@ export async function runConcurrencyPhase(
     const restoreBlobIds = [...new Set([...restoreRows.values()].map((r) => r.blobId))];
     assert.ok(restoreBlobIds.length >= 5, `Expected >=5 rows in ${ns.restore}, got ${restoreBlobIds.length}`);
 
+    ctx.onProgress?.('concurrency_step', {
+      step: 'restore_provenance',
+      detail: `checking on-chain provenance for ${restoreBlobIds.length} restore blob(s) via Sui gRPC & GraphQL...`,
+    });
     const ownerLeases = await guard.chain.listOwnerLeases({
       owner: normOwner,
       blobIds: restoreBlobIds,
       trustedUploaders: guard.trustedUploaders,
       signal: ctx.signal,
+      onProgress: (lp) => {
+        ctx.onProgress?.('concurrency_step', {
+          step: 'restore_provenance',
+          detail: `restore provenance (${restoreBlobIds.length} blobs): gRPC p${lp.pages} (${lp.objectsSeen} objs) · GraphQL prov ${lp.provenanceChecked}`,
+          quietLog: true,
+        });
+      },
     });
     for (const blobId of restoreBlobIds) {
       const lease = ownerLeases.leasesByBlobId.get(blobId);
@@ -342,6 +369,10 @@ export async function runConcurrencyPhase(
       }
     }
 
+    ctx.onProgress?.('concurrency_step', {
+      step: 'restore_api',
+      detail: `forgetting & restoring ${ns.restore} via /api/restore (${restoreBlobIds.length} blobs)...`,
+    });
     await ctx.client.forget(ns.restore, ctx.signal);
     const restored = await withRateLimitRetry(
       () => ctx.client.sdk.restore(ns.restore, 20),
@@ -373,6 +404,10 @@ export async function runConcurrencyPhase(
         sample?.oldObjectId,
         `--delete-old-blob requested but no migrated record with oldObjectId found for ${ns.short}`,
       );
+      ctx.onProgress?.('concurrency_step', {
+        step: 'delete_old_blob_cli',
+        detail: `deleting pre-renewal Blob object ${String(sample.oldObjectId).slice(0, 12)}... via walrus CLI`,
+      });
       await exec(
         'walrus',
         ['delete', '--object-id', sample.oldObjectId, '--context', 'testnet', '--yes'],
@@ -394,6 +429,11 @@ export async function runConcurrencyPhase(
         `Renewed blob ${sample.blobId} missing from recall after deleting oldObjectId ${sample.oldObjectId}`,
       );
     }
+
+    ctx.onProgress?.('concurrency_step', {
+      step: 'leak_audit',
+      detail: 'scanning logs, report.json, and skips.json for secret/plaintext leaks...',
+    });
 
     await assertNoSecretOrPlaintextLeak(
       [

@@ -16,7 +16,7 @@ import { MAX_WALRUS_EPOCHS, isLocalDatabaseHost } from './network.js';
 import type { SeedCliOptions } from './rehearsal-seed.js';
 import { cleanError } from './retry.js';
 import { RenewalStore, resolveStateDir, validateRunId, type RunMode } from './store.js';
-import { attachStderrInterceptor, renderTable, wrapDisplayText, type OutputFormat } from './ui.js';
+import { attachStderrInterceptor, renderTable, wrapDisplayText } from './ui.js';
 import { extractDatabasePasswordTokens, scrubSecrets } from '../scripts/e2e/runner.js';
 
 export interface InteractiveIo {
@@ -107,6 +107,24 @@ function isNonLocalDb(rawUrl: string): boolean {
   } catch {
     return true;
   }
+}
+
+function resolveStateDirSource(
+  stateDir: string,
+  env: NodeJS.ProcessEnv,
+  defaultRelDir = '.memwal-renewal',
+  usesEnvOverride = true,
+): string {
+  if (usesEnvOverride) {
+    const envDir = env.MEMWAL_RENEWAL_STATE_DIR?.trim();
+    if (envDir && resolveStateDir(envDir) === stateDir) {
+      return 'MEMWAL_RENEWAL_STATE_DIR';
+    }
+  }
+  if (path.resolve(process.cwd(), defaultRelDir) === stateDir) {
+    return 'default';
+  }
+  return 'CLI --state-dir';
 }
 
 async function promptDatabaseUrlInput(params: {
@@ -267,22 +285,24 @@ export async function promptInteractivePlanOrRun(
         ? path.basename(envDefaults.loadedEnvFiles[0])
         : 'missing';
 
-    // 2. State dir
+    // 2. State dir (uses default / MEMWAL_RENEWAL_STATE_DIR / --state-dir upfront; editable via Review -> No)
     let stateDir = resolveStateDir(initial.stateDir);
+    let stateDirSource = resolveStateDirSource(stateDir, env);
     const promptStateDir = async (): Promise<boolean> => {
       const stateDirInput = await session.runPrompt(() =>
         clack.text({
           ...session.common,
-          message: 'Local SQLite state directory:',
+          message: `Local SQLite state directory [${stateDirSource}]:`,
           initialValue: stateDir,
           validate: (v) => (!(v ?? '').trim() ? 'State directory is required' : undefined),
         }),
       );
       if (stateDirInput === null) return false;
-      stateDir = resolveStateDir(stateDirInput.trim());
+      const next = resolveStateDir(stateDirInput.trim());
+      if (next !== stateDir) stateDirSource = 'interactive input';
+      stateDir = next;
       return true;
     };
-    if (!(await promptStateDir())) return null;
 
     // 3. For `run`, detect any resumable incomplete run in local SQLite first.
     let runId = initial.runId;
@@ -606,26 +626,6 @@ export async function promptInteractivePlanOrRun(
       execute = true;
     }
 
-    let output: OutputFormat = initial.output;
-    const promptOutput = async (): Promise<boolean> => {
-      const choice = await session.runPrompt(() =>
-        clack.select<OutputFormat>({
-          ...session.common,
-          message: 'Output format (--output):',
-          initialValue: output,
-          options: [
-            { value: 'auto', label: 'auto', hint: 'Pretty spinners & tables on TTY, JSONL when piped' },
-            { value: 'pretty', label: 'pretty', hint: 'Force pretty terminal UI' },
-            { value: 'json', label: 'json', hint: 'Force compact NDJSON event stream' },
-          ],
-        }),
-      );
-      if (choice === null) return false;
-      output = choice;
-      return true;
-    };
-    if (!(await promptOutput())) return null;
-
     type PlanRunEditField =
       | 'databaseUrl'
       | 'writersFile'
@@ -637,7 +637,6 @@ export async function promptInteractivePlanOrRun(
       | 'owners'
       | 'workers'
       | 'chainConcurrency'
-      | 'output'
       | 'cancel';
 
     while (true) {
@@ -650,9 +649,8 @@ export async function promptInteractivePlanOrRun(
         ['Owners Filter', owners.length > 0 ? owners.join(', ') : '(all eligible owners)', resumingSavedRun ? 'saved run' : 'interactive'],
         ['Writers File', writersFile, writersSource],
         ['Database Host', maskDatabaseUrl(databaseUrl), dbSource],
-        ['State Dir', stateDir, 'interactive'],
+        ['State Dir', stateDir, stateDirSource],
         ['Workers / Chain', `${workers} / ${chainConcurrency}`, 'interactive'],
-        ['Output', output, 'interactive'],
       ];
       if (mode === 'run') {
         rows.push(['Run ID', runId ?? (newRun ? '(fresh --new-run)' : '(auto)'), resumingSavedRun ? 'saved run' : 'interactive']);
@@ -678,7 +676,6 @@ export async function promptInteractivePlanOrRun(
             command: mode,
             network,
             mode: runStrategy,
-            output,
             count,
             renewalEpochs,
             maxEndEpoch,
@@ -699,7 +696,7 @@ export async function promptInteractivePlanOrRun(
       const editOptions: Array<{ value: PlanRunEditField; label: string; hint?: string }> = [
         { value: 'databaseUrl', label: 'Database URL', hint: `${maskDatabaseUrl(databaseUrl)} [${dbSource}]` },
         { value: 'writersFile', label: 'Writers file', hint: `${writersFile} [${writersSource}]` },
-        { value: 'stateDir', label: 'State Dir', hint: stateDir },
+        { value: 'stateDir', label: 'State Dir', hint: `${stateDir} [${stateDirSource}]` },
       ];
       if (!resumingSavedRun) {
         editOptions.push(
@@ -713,7 +710,6 @@ export async function promptInteractivePlanOrRun(
       editOptions.push(
         { value: 'workers', label: 'Workers', hint: String(workers) },
         { value: 'chainConcurrency', label: 'Chain concurrency', hint: String(chainConcurrency) },
-        { value: 'output', label: 'Output format', hint: output },
         { value: 'cancel', label: 'Cancel run', hint: 'Exit without running' },
       );
 
@@ -740,7 +736,6 @@ export async function promptInteractivePlanOrRun(
         owners: promptOwners,
         workers: promptWorkers,
         chainConcurrency: promptChainConcurrency,
-        output: promptOutput,
       };
       if (!(await handlers[field]())) return null;
     }
@@ -796,21 +791,24 @@ export async function promptInteractiveVerify(
         ? path.basename(envDefaults.loadedEnvFiles[0])
         : 'missing';
 
+    // Uses default / MEMWAL_RENEWAL_STATE_DIR / --state-dir upfront; editable via Review -> No.
     let stateDir = resolveStateDir(initial.stateDir);
+    let stateDirSource = resolveStateDirSource(stateDir, env);
     const promptStateDir = async (): Promise<boolean> => {
       const stateDirInput = await session.runPrompt(() =>
         clack.text({
           ...session.common,
-          message: 'Local SQLite state directory:',
+          message: `Local SQLite state directory [${stateDirSource}]:`,
           initialValue: stateDir,
           validate: (v) => (!(v ?? '').trim() ? 'State directory is required' : undefined),
         }),
       );
       if (stateDirInput === null) return false;
-      stateDir = resolveStateDir(stateDirInput.trim());
+      const next = resolveStateDir(stateDirInput.trim());
+      if (next !== stateDir) stateDirSource = 'interactive input';
+      stateDir = next;
       return true;
     };
-    if (!(await promptStateDir())) return null;
 
     let runId = initial.runId ?? '';
     let runIdSource = initial.runId ? 'CLI --run-id' : 'required';
@@ -917,36 +915,15 @@ export async function promptInteractiveVerify(
     };
     if (!(await promptVerifyConcurrency())) return null;
 
-    let output: OutputFormat = initial.output;
-    const promptOutput = async (): Promise<boolean> => {
-      const choice = await session.runPrompt(() =>
-        clack.select<OutputFormat>({
-          ...session.common,
-          message: 'Output format (--output):',
-          initialValue: output,
-          options: [
-            { value: 'auto', label: 'auto' },
-            { value: 'pretty', label: 'pretty' },
-            { value: 'json', label: 'json' },
-          ],
-        }),
-      );
-      if (choice === null) return false;
-      output = choice;
-      return true;
-    };
-    if (!(await promptOutput())) return null;
-
-    type VerifyEditField = 'databaseUrl' | 'runId' | 'stateDir' | 'verifyConcurrency' | 'output' | 'cancel';
+    type VerifyEditField = 'databaseUrl' | 'runId' | 'stateDir' | 'verifyConcurrency' | 'cancel';
     while (true) {
       clack.log.message(
         renderTable('Review VERIFY Configuration', ['Parameter', 'Value', 'Source'], [
           ['Network', network, 'interactive'],
           ['Run ID', runId, runIdSource],
-          ['State Dir', stateDir, 'interactive'],
+          ['State Dir', stateDir, stateDirSource],
           ['Database Host', maskDatabaseUrl(databaseUrl), dbSource],
           ['Verify Concurrency', String(verifyConcurrency), 'interactive'],
-          ['Output', output, 'interactive'],
         ]),
         { ...session.common, spacing: 1 },
       );
@@ -969,7 +946,6 @@ export async function promptInteractiveVerify(
             stateDir,
             verifyConcurrency,
             allowProduction,
-            output,
           },
           databaseUrl,
         };
@@ -982,9 +958,8 @@ export async function promptInteractiveVerify(
           options: [
             { value: 'databaseUrl', label: 'Database URL', hint: `${maskDatabaseUrl(databaseUrl)} [${dbSource}]` },
             { value: 'runId', label: 'Run ID', hint: runId },
-            { value: 'stateDir', label: 'State Dir', hint: stateDir },
+            { value: 'stateDir', label: 'State Dir', hint: `${stateDir} [${stateDirSource}]` },
             { value: 'verifyConcurrency', label: 'Audit concurrency', hint: String(verifyConcurrency) },
-            { value: 'output', label: 'Output format', hint: output },
             { value: 'cancel', label: 'Cancel run', hint: 'Exit without running' },
           ],
         }),
@@ -999,7 +974,6 @@ export async function promptInteractiveVerify(
         runId: promptRunId,
         stateDir: promptStateDir,
         verifyConcurrency: promptVerifyConcurrency,
-        output: promptOutput,
       };
       if (!(await handlers[field]())) return null;
     }
@@ -1034,16 +1008,7 @@ export async function promptInteractiveStatus(
     );
     if (network === null) return null;
 
-    const stateDirInput = await session.runPrompt(() =>
-      clack.text({
-        ...session.common,
-        message: 'Local SQLite state directory:',
-        initialValue: initial.stateDir,
-        validate: (v) => (!(v ?? '').trim() ? 'State directory is required' : undefined),
-      }),
-    );
-    if (stateDirInput === null) return null;
-    const stateDir = resolveStateDir(stateDirInput.trim());
+    const stateDir = resolveStateDir(initial.stateDir);
 
     const runIdInput = await session.runPrompt(() =>
       clack.text({
@@ -1065,27 +1030,12 @@ export async function promptInteractiveStatus(
     );
     if (runIdInput === null) return null;
 
-    const output = await session.runPrompt(() =>
-      clack.select<OutputFormat>({
-        ...session.common,
-        message: 'Output format (--output):',
-        initialValue: initial.output,
-        options: [
-          { value: 'auto', label: 'auto' },
-          { value: 'pretty', label: 'pretty' },
-          { value: 'json', label: 'json' },
-        ],
-      }),
-    );
-    if (output === null) return null;
-
     return {
       ...initial,
       command: 'status',
       network,
       stateDir,
       runId: runIdInput.trim() ? validateRunId(runIdInput) : undefined,
-      output,
     };
   } finally {
     session.close();
@@ -1139,7 +1089,8 @@ export async function promptInteractiveRehearsalSeed(
       : envDefaults.defaultTestnetWritersFile
         ? 'auto-discovered testnet writers'
         : 'missing';
-    let stateDir = initial.stateDir;
+    let stateDir = resolveStateDir(initial.stateDir);
+    let stateDirSource = resolveStateDirSource(stateDir, env, '.memwal-renewal-seed', false);
     let allowRehearsalDb = initial.allowRehearsalDb;
     let truncateExisting = initial.truncateExisting;
     let workers = initial.workers;
@@ -1292,13 +1243,15 @@ export async function promptInteractiveRehearsalSeed(
       const stateDirInput = await session.runPrompt(() =>
         clack.text({
           ...session.common,
-          message: 'Seed SQLite state directory (--state-dir):',
+          message: `Seed SQLite state directory (--state-dir) [${stateDirSource}]:`,
           initialValue: stateDir,
           validate: (v) => (!(v ?? '').trim() ? 'State directory is required' : undefined),
         }),
       );
       if (stateDirInput === null) return false;
-      stateDir = resolveStateDir(stateDirInput.trim());
+      const next = resolveStateDir(stateDirInput.trim());
+      if (next !== stateDir) stateDirSource = 'interactive input';
+      stateDir = next;
       return true;
     };
 
@@ -1378,7 +1331,6 @@ export async function promptInteractiveRehearsalSeed(
 
     if (!dryRun) {
       if (!(await ensureLiveDefaults())) return null;
-      if (!(await promptStateDir())) return null;
       if (!(await promptTruncate())) return null;
       if (!(await promptWorkers())) return null;
       if (!(await promptChainConc())) return null;
@@ -1408,7 +1360,7 @@ export async function promptInteractiveRehearsalSeed(
       if (!dryRun) {
         reviewRows.push(['Writers File', writersFile ?? '(missing)', writersSource]);
         reviewRows.push(['Database Host', databaseUrlOverride ? maskDatabaseUrl(databaseUrlOverride) : '(missing)', dbSource]);
-        reviewRows.push(['State Dir', stateDir, 'interactive']);
+        reviewRows.push(['State Dir', stateDir, stateDirSource]);
         reviewRows.push(['Truncate Existing', truncateExisting ? 'YES' : 'NO', 'interactive']);
         reviewRows.push(['Workers / Chain', `${workers} / ${chainConcurrency}`, 'interactive']);
       }
@@ -1458,7 +1410,7 @@ export async function promptInteractiveRehearsalSeed(
             label: 'Database URL',
             hint: `${databaseUrlOverride ? maskDatabaseUrl(databaseUrlOverride) : '(missing)'} [${dbSource}]`,
           },
-          { value: 'stateDir', label: 'State Dir', hint: stateDir },
+          { value: 'stateDir', label: 'State Dir', hint: `${stateDir} [${stateDirSource}]` },
           { value: 'truncateExisting', label: 'Truncate existing', hint: truncateExisting ? 'YES' : 'NO' },
           { value: 'workers', label: 'Workers', hint: String(workers) },
           { value: 'chainConcurrency', label: 'Chain concurrency', hint: String(chainConcurrency) },

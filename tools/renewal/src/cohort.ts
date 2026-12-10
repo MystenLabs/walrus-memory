@@ -46,6 +46,40 @@ export interface CohortScanResult {
   currentEpoch: number;
 }
 
+export interface ScanProgressUpdate {
+  stage:
+    | 'db_page'
+    | 'owner_leases_start'
+    | 'owner_leases_progress'
+    | 'owner_leases_done'
+    | 'page_done'
+    | 'account_done'
+    | 'pricing';
+  page?: number;
+  scannedRows: number;
+  uniqueOwnersScanned: number;
+  eligibleBlobs: number;
+  eligibleAccounts?: number;
+  targetCount?: number;
+  skipsTotal: number;
+  skipsByReason?: Record<string, number>;
+  currentEpoch?: number;
+  owner?: string;
+  leasesFound?: number;
+  leasePages?: number;
+  leaseObjectsSeen?: number;
+  provenanceChecked?: number;
+  ownersInFlight?: string[];
+  ownersCompletedInPage?: number;
+  ownersTotalInPage?: number;
+  latestBlobId?: string;
+  latestNamespace?: string;
+  latestEndEpoch?: number;
+  pricedBlobs?: number;
+  totalToPrice?: number;
+  estimatedWal?: string;
+}
+
 export interface PlanSummary {
   mode: RunMode;
   network: string;
@@ -191,6 +225,7 @@ export async function scanEligibleCohort(params: {
   pageSize?: number;
   signal?: AbortSignal;
   onMetric?: (event: string, data: Record<string, unknown>) => void;
+  onProgress?: (update: ScanProgressUpdate) => void;
 }): Promise<CohortScanResult> {
   const systemState = await params.chain.getSystemState();
   let currentEpoch = systemState.epoch;
@@ -203,14 +238,23 @@ export async function scanEligibleCohort(params: {
   const pageSize = params.pageSize ?? Math.max(200, Math.min(2_000, params.limit * 2));
   const alreadyInRun = params.existingCount ?? 0;
   const remainingNeeded = Math.max(0, params.limit - alreadyInRun);
+  const finiteTarget = Number.isFinite(params.limit) ? params.limit : undefined;
 
   const eligibleByKey = new Map<string, EligibleBlobCandidate>();
+  const eligibleOwners = new Set<string>();
   const skips: CohortSkipItem[] = [];
+  const skipsByReason: Record<string, number> = {};
+  const recordSkip = (item: CohortSkipItem) => {
+    skips.push(item);
+    skipsByReason[item.reason] = (skipsByReason[item.reason] ?? 0) + 1;
+  };
   // Per-owner lease cache prevents quadratic re-scans when an owner's rows span many DB pages.
   const ownerFullLeases = new Map<string, Map<string, OwnerLease>>();
   const scannedOwners = new Set<string>();
   let scannedRows = 0;
+  let page = 0;
   let afterId: string | null = null;
+  let latestMatched: { blobId: string; namespace: string; endEpoch: number } | null = null;
 
   while (eligibleByKey.size < remainingNeeded && !params.signal?.aborted) {
     const batch = await params.db.fetchCandidateBatch({
@@ -220,6 +264,7 @@ export async function scanEligibleCohort(params: {
       owners: params.targetOwners && params.targetOwners.length > 0 ? params.targetOwners : undefined,
     });
     if (batch.length === 0) break;
+    page += 1;
     afterId = batch[batch.length - 1].id;
     scannedRows += batch.length;
 
@@ -256,7 +301,7 @@ export async function scanEligibleCohort(params: {
       }
 
       if (params.optOutOwners.has(normOwner)) {
-        skips.push({
+        recordSkip({
           vectorEntryId: row.id,
           owner: normOwner,
           blobId: row.blob_id,
@@ -267,7 +312,7 @@ export async function scanEligibleCohort(params: {
       }
 
       if (deleteSet.has(obKey)) {
-        skips.push({
+        recordSkip({
           vectorEntryId: row.id,
           owner: normOwner,
           blobId: row.blob_id,
@@ -288,7 +333,7 @@ export async function scanEligibleCohort(params: {
           ((params.maxEndEpoch !== null && priorEnd > params.maxEndEpoch) ||
             priorEnd >= currentEpoch + params.renewalEpochs);
         if (alreadyCovered) {
-          skips.push({
+          recordSkip({
             vectorEntryId: row.id,
             owner: normOwner,
             blobId: row.blob_id,
@@ -306,6 +351,21 @@ export async function scanEligibleCohort(params: {
     }
 
     const ownerTasks = [...ownersToQuery];
+    params.onProgress?.({
+      stage: 'db_page',
+      page,
+      scannedRows,
+      uniqueOwnersScanned: scannedOwners.size,
+      eligibleBlobs: eligibleByKey.size,
+      eligibleAccounts: eligibleOwners.size,
+      targetCount: finiteTarget,
+      skipsTotal: skips.length,
+      skipsByReason: { ...skipsByReason },
+      currentEpoch,
+      ownersCompletedInPage: 0,
+      ownersTotalInPage: ownerTasks.length,
+    });
+
     if (ownerTasks.length > 0 && !params.signal?.aborted) {
       const scanAbort = new AbortController();
       const onOuterAbort = () => {
@@ -315,6 +375,8 @@ export async function scanEligibleCohort(params: {
 
       let ownerIdx = 0;
       let firstScanError: unknown = null;
+      const ownersInFlight = new Set<string>();
+      let ownersCompletedInPage = 0;
       try {
         await Promise.all(
           Array.from({ length: Math.min(scanConcurrency, ownerTasks.length) }, async () => {
@@ -323,17 +385,84 @@ export async function scanEligibleCohort(params: {
               if (idx >= ownerTasks.length) break;
               const owner = ownerTasks[idx];
               scannedOwners.add(owner);
+              ownersInFlight.add(owner);
+              let lastLeasePages = 0;
+              let lastLeaseObjects = 0;
+              let lastProvenanceChecked = 0;
+              params.onProgress?.({
+                stage: 'owner_leases_start',
+                page,
+                owner,
+                scannedRows,
+                uniqueOwnersScanned: scannedOwners.size,
+                eligibleBlobs: eligibleByKey.size,
+                eligibleAccounts: eligibleOwners.size,
+                targetCount: finiteTarget,
+                skipsTotal: skips.length,
+                skipsByReason: { ...skipsByReason },
+                currentEpoch,
+                ownersInFlight: [...ownersInFlight],
+                ownersCompletedInPage,
+                ownersTotalInPage: ownerTasks.length,
+              });
               try {
                 const response = await params.chain.listOwnerLeases({
                   owner,
                   trustedUploaders: params.trustedUploaders,
                   signal: scanAbort.signal,
+                  onProgress: (lp) => {
+                    lastLeasePages = lp.pages;
+                    lastLeaseObjects = lp.objectsSeen;
+                    lastProvenanceChecked = lp.provenanceChecked;
+                    params.onProgress?.({
+                      stage: 'owner_leases_progress',
+                      page,
+                      owner,
+                      scannedRows,
+                      uniqueOwnersScanned: scannedOwners.size,
+                      eligibleBlobs: eligibleByKey.size,
+                      eligibleAccounts: eligibleOwners.size,
+                      targetCount: finiteTarget,
+                      skipsTotal: skips.length,
+                      skipsByReason: { ...skipsByReason },
+                      currentEpoch,
+                      leasePages: lp.pages,
+                      leaseObjectsSeen: lp.objectsSeen,
+                      provenanceChecked: lp.provenanceChecked,
+                      ownersInFlight: [...ownersInFlight],
+                      ownersCompletedInPage,
+                      ownersTotalInPage: ownerTasks.length,
+                    });
+                  },
                 });
                 if (response.currentEpoch !== null) {
                   currentEpoch = Math.max(currentEpoch, response.currentEpoch);
                 }
                 ownerFullLeases.set(owner, response.leasesByBlobId);
+                ownersInFlight.delete(owner);
+                ownersCompletedInPage += 1;
+                params.onProgress?.({
+                  stage: 'owner_leases_done',
+                  page,
+                  owner,
+                  leasesFound: response.leasesByBlobId.size,
+                  leasePages: lastLeasePages,
+                  leaseObjectsSeen: lastLeaseObjects,
+                  provenanceChecked: lastProvenanceChecked,
+                  scannedRows,
+                  uniqueOwnersScanned: scannedOwners.size,
+                  eligibleBlobs: eligibleByKey.size,
+                  eligibleAccounts: eligibleOwners.size,
+                  targetCount: finiteTarget,
+                  skipsTotal: skips.length,
+                  skipsByReason: { ...skipsByReason },
+                  currentEpoch,
+                  ownersInFlight: [...ownersInFlight],
+                  ownersCompletedInPage,
+                  ownersTotalInPage: ownerTasks.length,
+                });
               } catch (error) {
+                ownersInFlight.delete(owner);
                 if (!firstScanError) {
                   firstScanError = error;
                   if (!scanAbort.signal.aborted) scanAbort.abort(error);
@@ -367,7 +496,7 @@ export async function scanEligibleCohort(params: {
 
       const lease = ownerFullLeases.get(normOwner)?.get(row.blob_id);
       if (!lease || !lease.objectId) {
-        skips.push({
+        recordSkip({
           vectorEntryId: row.id,
           owner: normOwner,
           blobId: row.blob_id,
@@ -380,7 +509,7 @@ export async function scanEligibleCohort(params: {
       // Authoritative on-chain storage end epoch (DB end_epoch may lag behind chain).
       const chainEnd = lease.storageEndEpoch;
       if (currentEpoch >= chainEnd) {
-        skips.push({
+        recordSkip({
           vectorEntryId: row.id,
           owner: normOwner,
           blobId: row.blob_id,
@@ -391,7 +520,7 @@ export async function scanEligibleCohort(params: {
       }
 
       if (params.maxEndEpoch !== null && chainEnd > params.maxEndEpoch) {
-        skips.push({
+        recordSkip({
           vectorEntryId: row.id,
           owner: normOwner,
           blobId: row.blob_id,
@@ -403,7 +532,7 @@ export async function scanEligibleCohort(params: {
 
       const requestedEpochs = computeRequestedEpochs(params.renewalEpochs, chainEnd, currentEpoch);
       if (requestedEpochs > MAX_WALRUS_EPOCHS) {
-        skips.push({
+        recordSkip({
           vectorEntryId: row.id,
           owner: normOwner,
           blobId: row.blob_id,
@@ -413,6 +542,7 @@ export async function scanEligibleCohort(params: {
         continue;
       }
 
+      eligibleOwners.add(normOwner);
       eligibleByKey.set(obKey, {
         owner: normOwner,
         blobId: row.blob_id,
@@ -423,7 +553,28 @@ export async function scanEligibleCohort(params: {
         requestedEpochs,
         estimatedBytes: row.blob_size_bytes > 0 ? row.blob_size_bytes : FALLBACK_BYTES_IF_UNINDEXED,
       });
+      latestMatched = { blobId: row.blob_id, namespace: row.namespace, endEpoch: chainEnd };
     }
+
+    params.onProgress?.({
+      stage: 'page_done',
+      page,
+      scannedRows,
+      uniqueOwnersScanned: scannedOwners.size,
+      eligibleBlobs: eligibleByKey.size,
+      eligibleAccounts: eligibleOwners.size,
+      targetCount: finiteTarget,
+      skipsTotal: skips.length,
+      skipsByReason: { ...skipsByReason },
+      currentEpoch,
+      ...(latestMatched
+        ? {
+            latestBlobId: latestMatched.blobId,
+            latestNamespace: latestMatched.namespace,
+            latestEndEpoch: latestMatched.endEpoch,
+          }
+        : {}),
+    });
 
     if (batch.length < pageSize) break;
   }
@@ -570,13 +721,25 @@ export async function scanEligibleAccounts(params: {
   optOutOwners: ReadonlySet<string>;
   signal?: AbortSignal;
   onMetric?: (event: string, data: Record<string, unknown>) => void;
+  onProgress?: (update: ScanProgressUpdate) => void;
 }): Promise<CohortScanResult & { accountCohorts: Array<{ owner: string; rawOwners: string[]; scan: CohortScanResult }> }> {
   const eligible: EligibleBlobCandidate[] = [];
   const skips: CohortSkipItem[] = [];
+  const skipsByReason: Record<string, number> = {};
   const accountCohorts: Array<{ owner: string; rawOwners: string[]; scan: CohortScanResult }> = [];
   let scannedRows = 0;
   let uniqueOwnersScanned = 0;
   let currentEpoch = (await params.chain.getSystemState()).epoch;
+
+  const mergeSkips = (extra?: Record<string, number>): Record<string, number> => {
+    const merged: Record<string, number> = { ...skipsByReason };
+    if (extra) {
+      for (const [k, v] of Object.entries(extra)) {
+        merged[k] = (merged[k] ?? 0) + v;
+      }
+    }
+    return merged;
+  };
 
   for await (const entry of iterateCandidateOwners({
     db: params.db,
@@ -599,15 +762,53 @@ export async function scanEligibleAccounts(params: {
       existingCount: 0,
       signal: params.signal,
       onMetric: params.onMetric,
+      onProgress: params.onProgress
+        ? (u) => {
+            params.onProgress?.({
+              ...u,
+              owner: u.owner ?? entry.owner,
+              scannedRows: scannedRows + u.scannedRows,
+              uniqueOwnersScanned: uniqueOwnersScanned + u.uniqueOwnersScanned,
+              eligibleBlobs: eligible.length + u.eligibleBlobs,
+              eligibleAccounts: accountCohorts.length,
+              targetCount: params.accountLimit,
+              skipsTotal: skips.length + u.skipsTotal,
+              skipsByReason: mergeSkips(u.skipsByReason),
+            });
+          }
+        : undefined,
     });
     scannedRows += scan.scannedRows;
     uniqueOwnersScanned += scan.uniqueOwnersScanned;
     currentEpoch = Math.max(currentEpoch, scan.currentEpoch);
-    skips.push(...scan.skips);
+    for (const s of scan.skips) {
+      skips.push(s);
+      skipsByReason[s.reason] = (skipsByReason[s.reason] ?? 0) + 1;
+    }
     if (scan.eligible.length > 0) {
       eligible.push(...scan.eligible);
       accountCohorts.push({ owner: entry.owner, rawOwners: entry.rawOwners, scan });
     }
+    const lastBlob = scan.eligible.at(-1);
+    params.onProgress?.({
+      stage: 'account_done',
+      owner: entry.owner,
+      scannedRows,
+      uniqueOwnersScanned,
+      eligibleBlobs: eligible.length,
+      eligibleAccounts: accountCohorts.length,
+      targetCount: params.accountLimit,
+      skipsTotal: skips.length,
+      skipsByReason: { ...skipsByReason },
+      currentEpoch,
+      ...(lastBlob
+        ? {
+            latestBlobId: lastBlob.blobId,
+            latestNamespace: lastBlob.namespace,
+            latestEndEpoch: lastBlob.sourceEndEpoch,
+          }
+        : {}),
+    });
     if (accountCohorts.length >= params.accountLimit) break;
   }
 
@@ -640,6 +841,8 @@ export async function buildLivePlan(params: {
   writers: WriterSpec[];
   workers: number;
   chainConcurrency: number;
+  signal?: AbortSignal;
+  onProgress?: (update: ScanProgressUpdate) => void;
 }): Promise<PlanSummary> {
   const mode: RunMode = params.mode ?? 'blob';
   const [schedule, scan] = await Promise.all([
@@ -655,6 +858,8 @@ export async function buildLivePlan(params: {
           maxEndEpoch: params.maxEndEpoch,
           targetOwners: params.targetOwners,
           optOutOwners: params.optOutOwners,
+          signal: params.signal,
+          onProgress: params.onProgress,
         })
       : scanEligibleCohort({
           db: params.db,
@@ -666,26 +871,11 @@ export async function buildLivePlan(params: {
           maxEndEpoch: params.maxEndEpoch,
           targetOwners: params.targetOwners,
           optOutOwners: params.optOutOwners,
+          signal: params.signal,
+          onProgress: params.onProgress,
         }),
   ]);
-
-  const priceCache = new Map<string, bigint>();
-  let totalWalFrost = 0n;
-  let totalBytes = 0;
-  let eligibleVectorEntries = 0;
-
-  for (const item of scan.eligible) {
-    totalBytes += item.estimatedBytes;
-    eligibleVectorEntries += item.vectorEntryIds.length;
-    const key = `${item.estimatedBytes}:${item.requestedEpochs}`;
-    let cost = priceCache.get(key);
-    if (cost === undefined) {
-      const quote = await params.chain.estimateStorageCost(item.estimatedBytes, item.requestedEpochs);
-      cost = quote.totalCost;
-      priceCache.set(key, cost);
-    }
-    totalWalFrost += cost;
-  }
+  params.signal?.throwIfAborted();
 
   const skipsByReason: Record<string, number> = {};
   for (const s of scan.skips) {
@@ -696,6 +886,47 @@ export async function buildLivePlan(params: {
     'accountCohorts' in scan && Array.isArray(scan.accountCohorts)
       ? scan.accountCohorts.length
       : new Set(scan.eligible.map((e) => normalizeOwnerKey(e.owner))).size;
+
+  const priceCache = new Map<string, bigint>();
+  let totalWalFrost = 0n;
+  let totalBytes = 0;
+  let eligibleVectorEntries = 0;
+
+  for (let idx = 0; idx < scan.eligible.length; idx++) {
+    params.signal?.throwIfAborted();
+    const item = scan.eligible[idx];
+    totalBytes += item.estimatedBytes;
+    eligibleVectorEntries += item.vectorEntryIds.length;
+    const key = `${item.estimatedBytes}:${item.requestedEpochs}`;
+    let cost = priceCache.get(key);
+    let quotedOnChain = false;
+    if (cost === undefined) {
+      const quote = await params.chain.estimateStorageCost(item.estimatedBytes, item.requestedEpochs);
+      cost = quote.totalCost;
+      priceCache.set(key, cost);
+      quotedOnChain = true;
+    }
+    totalWalFrost += cost;
+    if (quotedOnChain || (idx + 1) % 25 === 0 || idx === scan.eligible.length - 1) {
+      params.onProgress?.({
+        stage: 'pricing',
+        scannedRows: scan.scannedRows,
+        uniqueOwnersScanned: scan.uniqueOwnersScanned,
+        eligibleBlobs: scan.eligible.length,
+        eligibleAccounts,
+        targetCount: params.limit,
+        skipsTotal: scan.skips.length,
+        skipsByReason,
+        currentEpoch: schedule.epoch,
+        pricedBlobs: idx + 1,
+        totalToPrice: scan.eligible.length,
+        estimatedWal: (Number(totalWalFrost) / 1e9).toFixed(6),
+        latestBlobId: item.blobId,
+        latestNamespace: item.namespace,
+        latestEndEpoch: item.sourceEndEpoch,
+      });
+    }
+  }
   const eligibleUniqueBlobs = scan.eligible.length;
   const avgBytes = eligibleUniqueBlobs > 0 ? Math.round(totalBytes / eligibleUniqueBlobs) : 0;
   const totalSuiMist = DEFAULT_SUI_MIST_PER_RENEW * BigInt(eligibleUniqueBlobs);

@@ -3,10 +3,10 @@ import path from 'node:path';
 import { Writable } from 'node:stream';
 import { stripVTControlCharacters, styleText } from 'node:util';
 import * as clack from '@clack/prompts';
-import type { PlanSummary } from './cohort.js';
-import type { BlobStepName } from './renew.js';
-import { jsonStable } from './store.js';
-import type { RunSummarySnapshot } from './verify.js';
+import type { PlanSummary, ScanProgressUpdate } from './cohort.js';
+import type { BlobStepName, ReconcileProgressUpdate } from './renew.js';
+import { jsonStable, type RunMode } from './store.js';
+import type { RunSummarySnapshot, VerifyProgressUpdate } from './verify.js';
 
 export type OutputFormat = 'auto' | 'pretty' | 'json';
 export type ResolvedOutputFormat = 'pretty' | 'json';
@@ -389,17 +389,287 @@ export function renderTable(
   return lines.join('\n');
 }
 
+export function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${Math.round(bytes)} B`;
+}
+
 interface ActiveBlobTracker {
   owner: string;
   blobId: string;
   namespace?: string;
+  bytes?: number;
   index: number;
   total: number;
   currentStep?: BlobStepName;
+  currentDetail?: string;
+  stepStartedAtMs?: number;
   steps: Partial<Record<BlobStepName, { status: 'started' | 'completed' | 'skipped' | 'failed'; durationMs?: number }>>;
 }
 
 const MAX_SPINNER_DETAIL_ROWS = 6;
+
+export interface FormattedScanProgress {
+  detail: string;
+  detailLines: string[];
+  logLine?: string;
+}
+
+/**
+ * Stateful formatter translating `ScanProgressUpdate` events from `scanEligibleCohort` /
+ * `scanEligibleAccounts` / `buildLivePlan` into a live headline + multi-row detail lines
+ * (showing active Sui gRPC / GraphQL lease lookups, skip counts, and recent matches).
+ */
+export function createScanProgressFormatter(
+  mode: RunMode,
+  defaultTargetCount?: number,
+): (update: ScanProgressUpdate) => FormattedScanProgress {
+  const inFlightOwners = new Map<string, string>();
+  const recentLines: string[] = [];
+  const pushRecent = (line: string) => {
+    recentLines.unshift(line);
+    if (recentLines.length > 3) recentLines.pop();
+  };
+  let lastLoggedKey = '';
+
+  return (u: ScanProgressUpdate): FormattedScanProgress => {
+    const target = u.targetCount ?? defaultTargetCount;
+    const targetLabel =
+      mode === 'account'
+        ? `${u.eligibleAccounts ?? 0}${target ? `/${target}` : ''} accts (${u.eligibleBlobs} blobs)`
+        : `${u.eligibleBlobs}${target ? `/${target}` : ''} blobs`;
+    const epochPart = u.currentEpoch !== undefined ? `epoch ${u.currentEpoch} · ` : '';
+    const skipPart = u.skipsTotal > 0 ? ` · skips ${u.skipsTotal}` : '';
+
+    if (u.stage === 'owner_leases_start' && u.owner) {
+      inFlightOwners.set(
+        u.owner,
+        `acct ${shortIdentifier(u.owner, 6, 4)} · querying Sui gRPC & GraphQL leases...`,
+      );
+    } else if (u.stage === 'owner_leases_progress' && u.owner) {
+      const parts = [`acct ${shortIdentifier(u.owner, 6, 4)}`];
+      if ((u.leasePages ?? 0) > 0 || (u.leaseObjectsSeen ?? 0) > 0) {
+        parts.push(`gRPC p${u.leasePages ?? 0} (${u.leaseObjectsSeen ?? 0} objs)`);
+      }
+      if ((u.provenanceChecked ?? 0) > 0) {
+        parts.push(`GraphQL provenance ${u.provenanceChecked}`);
+      }
+      inFlightOwners.set(u.owner, parts.join(' · '));
+    } else if (u.stage === 'owner_leases_done' && u.owner) {
+      inFlightOwners.delete(u.owner);
+      const extraParts: string[] = [];
+      if ((u.leaseObjectsSeen ?? 0) > 0) extraParts.push(`${u.leaseObjectsSeen} objs`);
+      if ((u.provenanceChecked ?? 0) > 0) extraParts.push(`${u.provenanceChecked} prov`);
+      const extra = extraParts.length > 0 ? ` (${extraParts.join(', ')})` : '';
+      pushRecent(
+        `leases:  acct ${shortIdentifier(u.owner, 6, 4)} -> ${u.leasesFound ?? 0} trusted lease(s)${extra}`,
+      );
+    } else if (u.stage === 'page_done' && u.latestBlobId) {
+      const nsPart = u.latestNamespace ? ` (${u.latestNamespace})` : '';
+      const epPart = u.latestEndEpoch !== undefined ? ` · endEpoch ${u.latestEndEpoch}` : '';
+      pushRecent(`matched: blob ${shortIdentifier(u.latestBlobId, 8, 6)}${nsPart}${epPart}`);
+    } else if (u.stage === 'account_done' && u.owner) {
+      inFlightOwners.delete(u.owner);
+      pushRecent(
+        `account: ${shortIdentifier(u.owner, 6, 4)} done · total ${u.eligibleAccounts ?? 0} acct(s), ${u.eligibleBlobs} blobs`,
+      );
+    }
+
+    // Keep map aligned with authoritative ownersInFlight when provided.
+    if (u.ownersInFlight) {
+      const activeSet = new Set(u.ownersInFlight);
+      for (const k of inFlightOwners.keys()) {
+        if (!activeSet.has(k)) inFlightOwners.delete(k);
+      }
+    }
+
+    let detail = '';
+    const detailLines: string[] = [];
+    let logLine: string | undefined;
+
+    if (u.stage === 'pricing') {
+      detail = `pricing ${u.pricedBlobs ?? 0}/${u.totalToPrice ?? u.eligibleBlobs} blobs · est WAL ${u.estimatedWal ?? '0.000000'}`;
+      detailLines.push(
+        `cohort:  ${u.eligibleBlobs} eligible blobs across ${u.eligibleAccounts ?? u.uniqueOwnersScanned} acct(s) · rows ${u.scannedRows}${skipPart}`,
+      );
+      if (u.latestBlobId) {
+        const nsPart = u.latestNamespace ? ` (${u.latestNamespace})` : '';
+        detailLines.push(
+          `pricing: blob ${shortIdentifier(u.latestBlobId, 8, 6)}${nsPart} · endEpoch ${u.latestEndEpoch ?? '?'}`,
+        );
+      }
+      logLine = `SCAN_PRICING: ${detail} · rows=${u.scannedRows} · skips=${u.skipsTotal}`;
+    } else {
+      const pagePart = u.page ? `p${u.page} · ` : '';
+      detail = `${epochPart}${pagePart}rows ${u.scannedRows} · owners ${u.uniqueOwnersScanned} · eligible ${targetLabel}${skipPart}`;
+
+      if (inFlightOwners.size > 0) {
+        const progressTag =
+          u.ownersTotalInPage && u.ownersTotalInPage > 0
+            ? ` [${(u.ownersCompletedInPage ?? 0) + 1}/${u.ownersTotalInPage}]`
+            : '';
+        const activeList = [...inFlightOwners.values()];
+        for (const line of activeList.slice(0, 2)) {
+          detailLines.push(`active${progressTag}: ${line}`);
+        }
+        if (activeList.length > 2) {
+          detailLines.push(`active:  +${activeList.length - 2} more owner(s) checking leases`);
+        }
+      } else if (u.stage === 'db_page') {
+        detailLines.push(
+          `db page ${u.page ?? 1}: ${u.scannedRows} rows fetched · ${u.ownersTotalInPage ?? 0} new owner(s) to check on-chain`,
+        );
+      }
+
+      if (u.skipsTotal > 0 && u.skipsByReason) {
+        const skipBreakdown = Object.entries(u.skipsByReason)
+          .filter(([, n]) => n > 0)
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 4)
+          .map(([r, n]) => `${r}=${n}`)
+          .join(', ');
+        if (skipBreakdown) {
+          detailLines.push(`skips:   ${skipBreakdown}`);
+        }
+      }
+
+      for (const line of recentLines.slice(0, 3)) {
+        detailLines.push(line);
+      }
+
+      if (
+        u.stage === 'db_page' ||
+        u.stage === 'owner_leases_done' ||
+        u.stage === 'page_done' ||
+        u.stage === 'account_done'
+      ) {
+        const key = `${u.stage}:${u.page ?? 0}:${u.owner ?? ''}:${u.scannedRows}:${u.eligibleBlobs}:${u.skipsTotal}`;
+        if (key !== lastLoggedKey) {
+          lastLoggedKey = key;
+          const ownerPart = u.owner ? ` owner=${u.owner}` : '';
+          const leasePart = u.leasesFound !== undefined ? ` leases=${u.leasesFound}` : '';
+          logLine = `SCAN [${u.stage}]:${ownerPart}${leasePart} rows=${u.scannedRows} owners=${u.uniqueOwnersScanned} eligible=${u.eligibleBlobs} skips=${u.skipsTotal}`;
+        }
+      }
+    }
+
+    return { detail, detailLines, logLine };
+  };
+}
+
+/**
+ * Stateful formatter translating `VerifyProgressUpdate` events from `verifyRun`
+ * into live multi-row spinner details for both standalone `verify` and post-run audits.
+ */
+export function createVerifyProgressFormatter(): (update: VerifyProgressUpdate) => FormattedScanProgress {
+  const recentLines: string[] = [];
+  const pushRecent = (line: string) => {
+    recentLines.unshift(line);
+    if (recentLines.length > 3) recentLines.pop();
+  };
+
+  return (u: VerifyProgressUpdate): FormattedScanProgress => {
+    const delPart = u.deletedTolerated > 0 ? ` · deleted ${u.deletedTolerated}` : '';
+    const failPart = u.failures > 0 ? ` · failures ${u.failures}` : '';
+    const detailLines: string[] = [];
+    let detail = '';
+    let logLine: string | undefined;
+
+    if (u.step === 'db_audit') {
+      if (u.phase === 'fetch_rows') {
+        detail = `fetching ${u.total} vector_entries from Postgres...`;
+      } else if (u.phase === 'fetch_tombstones') {
+        detail = `checking ${u.missingIds ?? 0} missing row(s) against memory_tombstones...`;
+      } else {
+        detail = `${u.checked}/${u.total} vector rows validated${delPart}${failPart}`;
+        if (u.latestBlobId) {
+          const acctPart = u.latestOwner ? `acct ${shortIdentifier(u.latestOwner, 6, 4)} · ` : '';
+          detailLines.push(`latest: ${acctPart}blob ${shortIdentifier(u.latestBlobId, 8, 6)}`);
+        }
+        logLine = `VERIFY [db_audit]: ${detail}`;
+      }
+      return { detail, detailLines, logLine };
+    }
+
+    if (u.phase === 'fetch_epoch') {
+      detail = `fetching Walrus epoch schedule for ${u.total} migrated blob(s)...`;
+      return { detail, detailLines };
+    }
+
+    const batchPart =
+      u.batchIndex && u.totalBatches ? ` · batch ${u.batchIndex}/${u.totalBatches}` : '';
+    detail = `${u.checked}/${u.total} blobs audited${batchPart}${delPart}${failPart}`;
+
+    if (u.phase === 'batch_done' && u.batchIndex && u.totalBatches) {
+      const latestPart = u.latestBlobId
+        ? ` · blob ${shortIdentifier(u.latestBlobId, 8, 6)}${u.latestObjectId ? ` -> obj ${shortIdentifier(u.latestObjectId, 6, 4)}` : ''}`
+        : '';
+      pushRecent(`done:   batch ${u.batchIndex}/${u.totalBatches} (${u.batchSize ?? 0} objs)${latestPart}`);
+      logLine = `VERIFY [chain_audit]: batch=${u.batchIndex}/${u.totalBatches} checked=${u.checked}/${u.total} deleted=${u.deletedTolerated} failures=${u.failures}`;
+    } else if (u.phase === 'item_done' && u.latestBlobId) {
+      const acctPart = u.latestOwner ? `acct ${shortIdentifier(u.latestOwner, 6, 4)} · ` : '';
+      const objPart = u.latestObjectId ? ` -> obj ${shortIdentifier(u.latestObjectId, 6, 4)}` : '';
+      pushRecent(`done:   ${acctPart}blob ${shortIdentifier(u.latestBlobId, 8, 6)}${objPart}`);
+      logLine = `VERIFY [chain_audit]: checked=${u.checked}/${u.total} blob=${u.latestBlobId} failures=${u.failures}`;
+    }
+
+    for (const active of (u.activeBatches ?? []).slice(0, 3)) {
+      detailLines.push(`active: ${active}`);
+    }
+    if ((u.activeBatches?.length ?? 0) > 3) {
+      detailLines.push(`active: +${(u.activeBatches?.length ?? 0) - 3} more audit batch(es) in flight`);
+    }
+    for (const line of recentLines.slice(0, 3)) {
+      detailLines.push(line);
+    }
+    return { detail, detailLines, logLine };
+  };
+}
+
+/**
+ * Stateful formatter translating `ReconcileProgressUpdate` events from `reconcilePending`
+ * into live multi-row spinner details while verifying/replaying prepared Sui transactions.
+ */
+export function createReconcileProgressFormatter(): (update: ReconcileProgressUpdate) => FormattedScanProgress {
+  const recentLines: string[] = [];
+  const pushRecent = (line: string) => {
+    recentLines.unshift(line);
+    if (recentLines.length > 3) recentLines.pop();
+  };
+  const stageLabels: Record<ReconcileProgressUpdate['stage'], string> = {
+    checking_chain: 'checking tx digest on Sui',
+    checking_expiry: 'inspecting ValidDuring expiration',
+    replaying: 'replaying exact saved BCS bytes',
+    waiting_finality: 'waiting for Sui tx finality',
+    resolved: 'resolved',
+  };
+
+  return (u: ReconcileProgressUpdate): FormattedScanProgress => {
+    const counts = [
+      `${u.index}/${u.total} pending TXs`,
+      `finalized=${u.finalized}`,
+      ...(u.replayed > 0 ? [`replayed=${u.replayed}`] : []),
+      ...(u.expiredUnsubmitted > 0 ? [`expired=${u.expiredUnsubmitted}`] : []),
+      ...(u.failedOnChain > 0 ? [`failed=${u.failedOnChain}`] : []),
+    ].join(' · ');
+    const txLabel = `${u.phase} · digest ${shortIdentifier(u.digest, 8, 6)} · acct ${shortIdentifier(u.owner, 6, 4)} · blob ${shortIdentifier(u.blobId, 8, 6)}`;
+    const detailLines: string[] = [];
+    let logLine: string | undefined;
+
+    if (u.stage === 'resolved') {
+      pushRecent(`done:   [${u.outcome ?? 'resolved'}] ${txLabel}`);
+      logLine = `RECONCILE [${u.outcome ?? 'resolved'}]: ${u.index}/${u.total} phase=${u.phase} digest=${u.digest} owner=${u.owner} blobId=${u.blobId}`;
+    } else {
+      detailLines.push(`active: #${u.index}/${u.total} ${txLabel} · ${stageLabels[u.stage]}`);
+    }
+    for (const line of recentLines.slice(0, 3)) {
+      detailLines.push(line);
+    }
+    return { detail: counts, detailLines, logLine };
+  };
+}
 
 function formatClippedSpinnerLine(
   rawFrame: string,
@@ -453,6 +723,7 @@ export class RenewalUi {
   private spinnerRenderedLines = 0;
   private introShown = false;
   private activeStep: { label: string; detail: string; detailLines: string[]; startedAtMs: number } | null = null;
+  private scanFormatter: ((update: ScanProgressUpdate) => FormattedScanProgress) | null = null;
   private readonly activeBlobs = new Map<string, ActiveBlobTracker>();
   private runMigrated = 0;
   private runSkipped = 0;
@@ -638,9 +909,13 @@ export class RenewalUi {
       const shown = activeList.slice(0, 4);
       for (const b of shown) {
         const nsPart = b.namespace ? ` (${b.namespace})` : '';
-        const stepPart = b.currentStep ? STEP_LABELS[b.currentStep] : 'init';
+        const sizePart = b.bytes !== undefined && b.bytes > 0 ? ` [${formatByteSize(b.bytes)}]` : '';
+        const stepBase = b.currentStep ? STEP_LABELS[b.currentStep] : 'init';
+        const stepPart = b.currentDetail ? `${stepBase}: ${b.currentDetail}` : stepBase;
+        const elapsedMs = b.stepStartedAtMs !== undefined ? Date.now() - b.stepStartedAtMs : 0;
+        const elapsedPart = elapsedMs >= 1_000 ? ` (${formatDurationMs(elapsedMs)})` : '';
         detailLines.push(
-          `#${b.index}/${b.total || '?'} acct ${shortIdentifier(b.owner, 6, 4)} · blob ${shortIdentifier(b.blobId, 8, 6)}${nsPart} · ${stepPart}`,
+          `#${b.index}/${b.total || '?'} acct ${shortIdentifier(b.owner, 6, 4)} · blob ${shortIdentifier(b.blobId, 6, 4)}${nsPart}${sizePart} · ${stepPart}${elapsedPart}`,
         );
       }
       if (activeList.length > shown.length) {
@@ -673,6 +948,7 @@ export class RenewalUi {
     this.detachStderr?.();
     this.detachStderr = null;
     this.activeStep = null;
+    this.scanFormatter = null;
     this.activeBlobs.clear();
     this.currentAccountLabel = null;
     if (this.spinnerTimer) {
@@ -791,18 +1067,44 @@ export class RenewalUi {
   }
 
   emitEvent(event: string, data: Record<string, unknown> = {}): void {
-    if (event !== 'blob_step') {
+    if (event !== 'blob_step' && event !== 'scan_progress') {
       this.appendLogLines(`EVENT ${event}: ${jsonStable(data)}`);
     }
     if (this.format === 'json') {
-      if (event === 'blob_step') return;
+      if (event === 'blob_step' || event === 'scan_progress') return;
       this.stream.write(`${jsonStable({ at: new Date().toISOString(), event, ...data })}\n`);
       return;
     }
 
     this.ensureIntro();
     switch (event) {
+      case 'scan_progress': {
+        const mode: RunMode = data.mode === 'account' ? 'account' : 'blob';
+        const targetCount = typeof data.targetCount === 'number' ? data.targetCount : undefined;
+        if (!this.scanFormatter) {
+          this.scanFormatter = createScanProgressFormatter(mode, targetCount);
+        }
+        const formatted = this.scanFormatter(data as unknown as ScanProgressUpdate);
+        if (formatted.logLine) {
+          this.appendLogLines(formatted.logLine);
+        }
+        if (this.activeBlobs.size === 0) {
+          const stepLabel = 'Scan eligible cohort';
+          if (this.activeStep?.label !== stepLabel) {
+            this.startStep(stepLabel, formatted.detail, formatted.detailLines);
+          } else {
+            this.updateStep(formatted.detail, formatted.detailLines);
+          }
+        }
+        break;
+      }
+
       case 'cohort_scanned': {
+        if (this.activeStep?.label === 'Scan eligible cohort') {
+          this.activeStep = null;
+          this.maybeStopSpinnerTimer();
+        }
+        this.scanFormatter = null;
         this.runTarget = Number(data.totalWork ?? 0) + Number(data.alreadyMigrated ?? 0);
         this.runMigrated = Number(data.alreadyMigrated ?? 0);
         this.withPausedSpinner(() => {
@@ -820,6 +1122,11 @@ export class RenewalUi {
       }
 
       case 'account_started': {
+        if (this.activeStep?.label === 'Scan eligible cohort') {
+          this.activeStep = null;
+          this.maybeStopSpinnerTimer();
+        }
+        this.scanFormatter = null;
         const idx = Number(data.accountIndex ?? 1);
         const total = Number(data.accountTotal ?? 1);
         const owner = String(data.owner ?? '');
@@ -870,37 +1177,62 @@ export class RenewalUi {
         const owner = String(data.owner ?? '');
         const blobId = String(data.blobId ?? '');
         const namespace = typeof data.namespace === 'string' && data.namespace ? data.namespace : undefined;
+        const bytes = typeof data.bytes === 'number' && data.bytes > 0 ? data.bytes : undefined;
+        const detail = typeof data.detail === 'string' && data.detail ? data.detail : undefined;
         const key = `${owner}\0${blobId}`;
         const step = data.step as BlobStepName;
-        const status = data.status as 'started' | 'completed' | 'skipped' | 'failed';
+        const status = data.status as 'started' | 'progress' | 'completed' | 'skipped' | 'failed';
+        if (step === 'upload') {
+          const objPart = data.objectId ? ` objectId=${String(data.objectId)}` : '';
+          const relayPart = data.relay ? ` relay=${String(data.relay)}` : '';
+          const bytesPart = bytes !== undefined ? ` bytes=${bytes}` : '';
+          const durPart = typeof data.durationMs === 'number' ? ` durationMs=${data.durationMs}` : '';
+          const detailPart = detail ? ` detail=${detail}` : '';
+          this.appendLogLines(
+            `BLOB_UPLOAD_${status.toUpperCase()}: owner=${owner} blobId=${blobId} ns=${namespace ?? ''}${bytesPart}${objPart}${relayPart}${durPart}${detailPart}`,
+          );
+        }
         let tracker = this.activeBlobs.get(key);
         if (!tracker) {
-          if (status !== 'started') break;
+          if (status !== 'started' && status !== 'progress') break;
           tracker = {
             owner,
             blobId,
             namespace,
+            bytes,
             index: Number(data.index ?? 0),
             total: Number(data.total ?? 0),
             steps: {},
           };
           this.activeBlobs.set(key, tracker);
-        } else if (namespace && !tracker.namespace) {
-          tracker.namespace = namespace;
+        } else {
+          if (namespace && !tracker.namespace) tracker.namespace = namespace;
+          if (bytes !== undefined) tracker.bytes = bytes;
         }
         tracker.currentStep = step;
-        tracker.steps[step] = {
-          status,
-          durationMs: typeof data.durationMs === 'number' ? data.durationMs : undefined,
-        };
         if (status === 'started') {
+          tracker.currentDetail = detail;
+          tracker.stepStartedAtMs = Date.now();
+          tracker.steps[step] = { status: 'started' };
+        } else if (status === 'progress') {
+          if (detail) tracker.currentDetail = detail;
+        } else {
+          tracker.currentDetail = undefined;
+          tracker.steps[step] = {
+            status,
+            durationMs: typeof data.durationMs === 'number' ? data.durationMs : undefined,
+          };
+        }
+        if (status === 'started' || status === 'progress') {
           this.ensureSpinnerTimer();
           if (this.animateSpinner) {
             this.redrawSpinner();
-          } else {
+          } else if (status === 'started') {
             const nsPart = tracker.namespace ? ` (${tracker.namespace})` : '';
+            const sizePart = tracker.bytes ? ` [${formatByteSize(tracker.bytes)}]` : '';
+            const detailSuffix = detail ? `: ${detail}` : '...';
             clack.log.info(
-              `[..] Blob [${tracker.index}/${tracker.total}] acct ${shortIdentifier(owner, 6, 4)} · ${shortIdentifier(blobId)}${nsPart} · ${STEP_LABELS[step]}...`,
+              `[..] Blob [${tracker.index}/${tracker.total}] acct ${shortIdentifier(owner, 6, 4)} · ${shortIdentifier(blobId)}${nsPart}${sizePart} · ${STEP_LABELS[step]}${detailSuffix}`,
               { output: this.clackOutput, spacing: 0 },
             );
           }

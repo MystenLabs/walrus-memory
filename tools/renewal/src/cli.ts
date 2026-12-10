@@ -50,7 +50,12 @@ import {
   validateRunId,
   type RunMode,
 } from './store.js';
-import { RenewalUi, type OutputFormat } from './ui.js';
+import {
+  RenewalUi,
+  createReconcileProgressFormatter,
+  createScanProgressFormatter,
+  createVerifyProgressFormatter,
+} from './ui.js';
 import { extractDatabasePasswordTokens, scrubSecrets } from '../scripts/e2e/runner.js';
 import { buildRunSummarySnapshot, verifyRun } from './verify.js';
 import {
@@ -72,7 +77,6 @@ export interface CliOptions {
   ci: boolean;
   network: 'mainnet' | 'testnet';
   mode: RunMode;
-  output: OutputFormat;
   count: number;
   renewalEpochs: number;
   maxEndEpoch: number | null;
@@ -147,11 +151,6 @@ export function parseCliArgs(argv: string[]): CliOptions {
     throw new Error(`--mode must be blob or account, got ${JSON.stringify(mode)}`);
   }
 
-  const output = (values.output as string | undefined) ?? 'auto';
-  if (output !== 'auto' && output !== 'pretty' && output !== 'json') {
-    throw new Error(`--output must be auto, pretty, or json, got ${JSON.stringify(output)}`);
-  }
-
   const rawRunId = values['run-id'] as string | undefined;
   const runId = rawRunId !== undefined ? validateRunId(rawRunId) : undefined;
   if (values['new-run'] && runId) {
@@ -197,7 +196,6 @@ export function parseCliArgs(argv: string[]): CliOptions {
     ci: Boolean(values.ci),
     network,
     mode,
-    output,
     count: parsePositiveInt(values.count as string | undefined, 100, '--count', 500_000),
     renewalEpochs: parsePositiveInt(
       values['renewal-epochs'] as string | undefined,
@@ -324,8 +322,12 @@ async function verifyRelayerAndGraphqlProvenance(
   writers: WriterSpec[],
   skipProvenanceCheck: boolean,
   emit: (event: string, data?: Record<string, unknown>) => void,
+  onDetail?: (detail: string, detailLines?: string[]) => void,
 ): Promise<Set<string> | undefined> {
   if (skipProvenanceCheck) return undefined;
+  onDetail?.(`checking relayer /config (${networkConfig.relayerUrl})...`, [
+    `verifying ${writers.length} writer address(es) against trustedBlobUploaderAddresses`,
+  ]);
   const relayerConfig = await chain.checkRelayerConfig(
     networkConfig.relayerUrl,
     writers.map((w) => w.fundingAddress),
@@ -339,6 +341,9 @@ async function verifyRelayerAndGraphqlProvenance(
     trustedUploaderCount: trustedUploaders.size,
     writerCount: writers.length,
   });
+  onDetail?.('verifying archival GraphQL chain identity...', [
+    `relayer ok (${trustedUploaders.size} trusted uploader(s)) · checking ${networkConfig.suiGraphqlUrl}`,
+  ]);
   const graphqlChainId = await chain.getGraphqlChainIdentifier();
   const gqlCheck = assertChainIdentity(graphqlChainId, networkConfig);
   emit('graphql_network_verified', { network: networkConfig.network, ...gqlCheck });
@@ -368,7 +373,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
   registerDbSecrets(opts.databaseUrlOverride);
   registerDbSecrets(process.env.DATABASE_URL);
   const ui = new RenewalUi({
-    format: opts.output,
+    format: 'auto',
     scrub: (text) => scrubSecrets(text, secretTokens),
   });
   const emit = (event: string, data: Record<string, unknown> = {}) => ui.emitEvent(event, data);
@@ -486,8 +491,12 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
             writers,
             opts.skipProvenanceCheck,
             emit,
+            (detail, detailLines) => ui.updateStep(detail, detailLines),
           );
-          ui.completeStep(provStep);
+          ui.completeStep(
+            provStep,
+            trustedUploaders ? `${trustedUploaders.size} trusted uploader(s)` : 'skipped (testnet)',
+          );
           ui.stepSeparator();
 
           ui.section(`Plan (${opts.mode} mode)`);
@@ -496,25 +505,49 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
               'Read-only scan: press Ctrl-C anytime to cancel (no Postgres or SQLite writes). Re-run the same command to retry.',
           });
           const scanStep = 'Scan eligible cohort & estimate cost';
-          ui.startStep(scanStep);
-          const plan = await buildLivePlan({
-            db,
-            chain,
-            store,
-            trustedUploaders,
-            mode: opts.mode,
-            limit: opts.count,
-            renewalEpochs: opts.renewalEpochs,
-            maxEndEpoch: opts.maxEndEpoch,
-            targetOwners,
-            optOutOwners,
-            writers,
-            workers: opts.workers,
-            chainConcurrency: opts.chainConcurrency,
-          });
+          const planAbort = new AbortController();
+          const onPlanSignal = (sig: NodeJS.Signals) => {
+            if (!planAbort.signal.aborted) {
+              planAbort.abort(new Error(`Interrupted by ${sig}`));
+            }
+          };
+          process.on('SIGINT', onPlanSignal);
+          process.on('SIGTERM', onPlanSignal);
+          const formatScan = createScanProgressFormatter(opts.mode, opts.count);
+          const scopeLine =
+            targetOwners.length > 0
+              ? `scope: ${targetOwners.length} target owner(s) · limit ${opts.count} ${opts.mode === 'account' ? 'accounts' : 'blobs'}`
+              : `scope: all eligible owners · limit ${opts.count} ${opts.mode === 'account' ? 'accounts' : 'blobs'}`;
+          ui.startStep(scanStep, 'fetching Postgres candidates & chain epoch...', [scopeLine]);
+          let plan;
+          try {
+            plan = await buildLivePlan({
+              db,
+              chain,
+              store,
+              trustedUploaders,
+              mode: opts.mode,
+              limit: opts.count,
+              renewalEpochs: opts.renewalEpochs,
+              maxEndEpoch: opts.maxEndEpoch,
+              targetOwners,
+              optOutOwners,
+              writers,
+              workers: opts.workers,
+              chainConcurrency: opts.chainConcurrency,
+              signal: planAbort.signal,
+              onProgress: (update) => {
+                const formatted = formatScan(update);
+                ui.updateStep(formatted.detail, formatted.detailLines);
+              },
+            });
+          } finally {
+            process.off('SIGINT', onPlanSignal);
+            process.off('SIGTERM', onPlanSignal);
+          }
           ui.completeStep(
             scanStep,
-            `${plan.eligibleUniqueBlobs} blobs across ${plan.eligibleAccounts} accounts`,
+            `${plan.eligibleUniqueBlobs} blobs across ${plan.eligibleAccounts} accounts · rows=${plan.scannedRows} · skips=${plan.skipsTotal} · est ${plan.estimatedWal} WAL`,
           );
           ui.renderPlanSummary(plan);
           return;
@@ -526,6 +559,14 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
       if (opts.command === 'verify') {
         if (!opts.runId) throw new Error('verify requires --run-id <id>');
         const store = new RenewalStore(opts.stateDir, { readOnly: true });
+        const verifyAbort = new AbortController();
+        const onVerifySignal = (sig: NodeJS.Signals) => {
+          if (!verifyAbort.signal.aborted) {
+            verifyAbort.abort(new Error(`Interrupted by ${sig}`));
+          }
+        };
+        process.on('SIGINT', onVerifySignal);
+        process.on('SIGTERM', onVerifySignal);
         try {
           ui.stepSeparator();
           ui.section('Verify Run');
@@ -535,6 +576,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           });
           const runDir = path.join(opts.stateDir, 'runs', opts.runId);
           const reportPath = path.join(runDir, 'report.json');
+          const formatVerify = createVerifyProgressFormatter();
           const report = await verifyRun({
             db,
             chain,
@@ -542,10 +584,16 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
             runId: opts.runId,
             runDir,
             chainAuditConcurrency: opts.verifyConcurrency,
+            signal: verifyAbort.signal,
             onStep: (step, status, detail) => {
               const label = VERIFY_STEP_LABELS[step];
               if (status === 'started') ui.startStep(label);
               else ui.completeStep(label, formatVerifyStepDetail(detail));
+            },
+            onProgress: (update) => {
+              const f = formatVerify(update);
+              if (f.logLine) ui.appendLogLines(f.logLine);
+              ui.updateStep(f.detail, f.detailLines);
             },
           });
           if (ui.format === 'pretty') {
@@ -563,6 +611,8 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           if (!report.passed) process.exitCode = 1;
           return;
         } finally {
+          process.off('SIGINT', onVerifySignal);
+          process.off('SIGTERM', onVerifySignal);
           store.close();
         }
       }
@@ -577,7 +627,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
       ui.completeStep(writersStep, `${writers.length} writers`);
 
       const envStep = 'Verify Sui CLI env & relayer provenance';
-      ui.startStep(envStep);
+      ui.startStep(envStep, 'checking sui client active-env...');
       const activeEnv = (await exec('sui', ['client', 'active-env'])).stdout.trim();
       if (activeEnv !== networkConfig.network) {
         throw new Error(
@@ -590,8 +640,12 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
         writers,
         opts.skipProvenanceCheck,
         emit,
+        (detail, detailLines) => ui.updateStep(detail, detailLines),
       );
-      ui.completeStep(envStep);
+      ui.completeStep(
+        envStep,
+        `active-env=${activeEnv}${trustedUploaders ? ` · ${trustedUploaders.size} trusted uploader(s)` : ''}`,
+      );
 
       // Construct worker pool before acquiring local run.lock so invalid config never leaks a lock.
       const metadataPool = new MetadataWorkerPool(opts.metadataThreads);
@@ -634,11 +688,15 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
       const preflightStartedAt = new Date().toISOString();
       const preflightStartMs = Date.now();
       const lockStep = 'Acquire locks & open run state';
-      ui.startStep(lockStep);
+      ui.startStep(lockStep, 'acquiring local run.lock...');
       try {
         localLock.acquire();
         localLockAcquired = true;
-        if (advisoryLock) await advisoryLock.acquire();
+        if (advisoryLock) {
+          ui.updateStep('acquiring Postgres session advisory lock...');
+          await advisoryLock.acquire();
+        }
+        ui.updateStep('opening local renewal.sqlite state...');
         store = new RenewalStore(opts.stateDir, { readOnly: false });
 
         if (!activeRunId && !opts.newRun) {
@@ -667,6 +725,9 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           path.join(runDir, 'output.log'),
           `=== renewal run runId=${activeRunId} network=${networkConfig.network} mode=${opts.mode} count=${opts.count} epochs=${opts.renewalEpochs} ===`,
         );
+        ui.updateStep(`checking Postgres version & balances for ${writers.length} writer(s)...`, [
+          `run: ${activeRunId} (${resumed ? 'resuming' : 'new'})`,
+        ]);
         const dbVersion = await db.serverVersion();
         balancesBefore = await chain.getWriterBalances(writers.map((w) => w.fundingAddress));
         store.recordPhaseTiming({
@@ -738,10 +799,17 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
 
         ui.section('Reconcile Pending Transactions');
         const reconcileStep = 'Reconcile pending prepared TXs';
-        ui.startStep(reconcileStep);
+        ui.startStep(reconcileStep, 'scanning journal for prepared TXs...');
         const reconcileStartedAt = new Date().toISOString();
         const reconcileStartMs = Date.now();
-        const reconcileSummary = await reconcilePending(engineDeps);
+        const formatReconcile = createReconcileProgressFormatter();
+        const reconcileSummary = await reconcilePending(engineDeps, {
+          onProgress: (update) => {
+            const f = formatReconcile(update);
+            if (f.logLine) ui.appendLogLines(f.logLine);
+            ui.updateStep(f.detail, f.detailLines);
+          },
+        });
         store.recordPhaseTiming({
           runId: activeRunId,
           phase: 'reconcile',
@@ -751,7 +819,16 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           itemsProcessed: reconcileSummary.checked,
           detail: { ...reconcileSummary },
         });
-        ui.completeStep(reconcileStep, `${reconcileSummary.checked} checked`);
+        const reconcileParts = [`${reconcileSummary.checked} checked`];
+        if (reconcileSummary.checked > 0) {
+          reconcileParts.push(
+            `finalized=${reconcileSummary.finalized}`,
+            `replayed=${reconcileSummary.replayed}`,
+            `expired=${reconcileSummary.expiredUnsubmitted}`,
+            `failed=${reconcileSummary.failedOnChain}`,
+          );
+        }
+        ui.completeStep(reconcileStep, reconcileParts.join(' · '));
         ui.stepSeparator();
 
         const stoppedEarly = () =>
@@ -862,7 +939,10 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
             pipelineRes.stoppedBySystemicError,
           );
         } else {
+          const balStep = 'Snapshot post-run writer balances';
+          ui.startStep(balStep, `fetching balances for ${writers.length} writer(s)...`);
           balancesAfter = await chain.getWriterBalances(writers.map((w) => w.fundingAddress));
+          ui.completeStep(balStep, `${writers.length} writers`);
           if (stoppedEarly()) {
             handleStoppedEarly(
               'Interrupted by signal; re-run to resume cleanly',
@@ -870,6 +950,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
             );
           } else {
             ui.section('Verify Run');
+            const formatVerify = createVerifyProgressFormatter();
             const report = await verifyRun({
               db,
               chain,
@@ -885,6 +966,11 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
                 const label = VERIFY_STEP_LABELS[step];
                 if (status === 'started') ui.startStep(label);
                 else ui.completeStep(label, formatVerifyStepDetail(detail));
+              },
+              onProgress: (update) => {
+                const f = formatVerify(update);
+                if (f.logLine) ui.appendLogLines(f.logLine);
+                ui.updateStep(f.detail, f.detailLines);
               },
             });
             reportPath = path.join(runDir, 'report.json');

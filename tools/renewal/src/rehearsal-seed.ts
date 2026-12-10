@@ -42,7 +42,7 @@ import {
   withBackoffRetry,
 } from './retry.js';
 import { jsonStable, resolveStateDir } from './store.js';
-import { RenewalUi, formatDurationMs, shortIdentifier, type OutputFormat } from './ui.js';
+import { RenewalUi, formatDurationMs, shortIdentifier } from './ui.js';
 import { extractDatabasePasswordTokens, scrubSecrets } from '../scripts/e2e/runner.js';
 import {
   AddressBalanceLedger,
@@ -248,7 +248,6 @@ export interface SeedCliOptions {
   help: boolean;
   interactive: boolean;
   ci: boolean;
-  output: OutputFormat;
   count: number;
   ownerCount: number;
   seedTag: string;
@@ -279,11 +278,6 @@ export function parseSeedArgs(argv: string[]): SeedCliOptions {
     return { help: true } as SeedCliOptions;
   }
 
-  const output = ((values.output as string | undefined) ?? 'auto') as OutputFormat;
-  if (output !== 'auto' && output !== 'pretty' && output !== 'json') {
-    throw new Error(`--output must be auto, pretty, or json, got ${JSON.stringify(output)}`);
-  }
-
   const seedTag = ((values['seed-tag'] as string | undefined) ?? 'rehearsal').trim();
   if (!/^[A-Za-z0-9-]{1,40}$/.test(seedTag)) {
     throw new Error(`--seed-tag must match /^[A-Za-z0-9-]{1,40}$/, got ${JSON.stringify(seedTag)}`);
@@ -302,7 +296,6 @@ export function parseSeedArgs(argv: string[]): SeedCliOptions {
     help: false,
     interactive: Boolean(values.interactive),
     ci: Boolean(values.ci),
-    output,
     count: parsePositiveInt(values.count as string | undefined, 10_000, '--count', 100_000),
     ownerCount: parsePositiveInt(values['owner-count'] as string | undefined, 100, '--owner-count', 5_000),
     seedTag,
@@ -587,7 +580,7 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
     `output-seed-${opts.seedTag.replace(/[^a-zA-Z0-9_-]/g, '_')}.log`,
   );
   const ui = new RenewalUi({
-    format: opts.output,
+    format: 'auto',
     logPath: seedLogPath,
     scrub: (text) => scrubSecrets(text, dbSecretTokens),
     runHeader: `=== rehearsal-seed tag=${opts.seedTag} count=${opts.count} owners=${opts.ownerCount} epochs=${opts.seedEpochs} ===`,
@@ -618,7 +611,7 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
   try {
     ui.section(`Rehearsal Seed (${opts.seedTag})`);
     const preflightStep = 'Verify Sui testnet env & rehearsal DB safety';
-    ui.startStep(preflightStep);
+    ui.startStep(preflightStep, 'checking sui client active-env...');
 
     const activeEnv = (await exec('sui', ['client', 'active-env'])).stdout.trim();
     if (activeEnv !== 'testnet') {
@@ -634,6 +627,7 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
       undefined,
       rpcReadConcurrency,
     );
+    ui.updateStep('verifying Sui testnet chain identity...');
     const actualChainId = await chain.getChainIdentifier();
     assertChainIdentity(actualChainId, networkConfig);
 
@@ -658,7 +652,9 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
     process.on('SIGTERM', onSignal);
 
     try {
+      ui.updateStep('verifying rehearsal-only testnet DB watermarks & row safety...');
       await assertNotMainnetDatabase(sql);
+      ui.updateStep('opening seed.sqlite & probing Postgres schema...');
       seedStore = openSeedStore(opts.stateDir);
       const [updatedXidProbe] = (await sql`
         SELECT EXISTS (
@@ -681,6 +677,7 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
             `Refusing --truncate-existing when local seed.sqlite already has ${doneBefore} completed items for tag ${opts.seedTag}`,
           );
         }
+        ui.updateStep(`truncating prior rehearsal-${opts.seedTag}-* rows in Postgres...`);
         const pattern = await truncateRehearsalCohort(sql, opts.seedTag);
         emitSeedEvent('seed_truncated_existing', { seedTag: opts.seedTag, pattern });
       }
@@ -694,6 +691,9 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
       );
 
       const pending = cohort.items.filter((item) => !doneSeqs.has(item.seq));
+      ui.updateStep(`fetching SUI/WAL balances for ${writers.length} testnet writer(s)...`, [
+        `checkpoints: ${doneSeqs.size} done · ${pending.length} pending`,
+      ]);
       const balancesBefore = await chain.getWriterBalances(writers.map((w) => w.fundingAddress));
       ui.completeStep(
         preflightStep,
@@ -733,7 +733,18 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
       const recentCreated: string[] = [];
 
       const formatByteSize = (b: number): string =>
-        b >= 1024 ? `${(b / 1024).toFixed(1)} KiB` : `${b} B`;
+        b >= 1024 * 1024
+          ? `${(b / (1024 * 1024)).toFixed(2)} MiB`
+          : b >= 1024
+            ? `${(b / 1024).toFixed(1)} KiB`
+            : `${b} B`;
+      const relayHost = (() => {
+        try {
+          return new URL(networkConfig.relayUrl).host;
+        } catch {
+          return networkConfig.relayUrl;
+        }
+      })();
 
       const refreshSeedSpinner = () => {
         const totalDone = doneSeqs.size + newlySeeded;
@@ -936,7 +947,10 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
           );
           const createdObjectId = extractCreatedBlobObjectId(reg.transaction, networkConfig.walrusPackageId);
 
-          setWorkerStage('upload');
+          const uploadStartedMs = Date.now();
+          setWorkerStage(
+            `upload -> ${relayHost} · blob ${shortIdentifier(computed.blobId, 8, 6)} · obj ${shortIdentifier(createdObjectId, 6, 4)}`,
+          );
           const relayResp = await withBackoffRetry(
             `seed.uploadRelay(${computed.blobId})`,
             () =>
@@ -953,11 +967,22 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
               signal: abortController.signal,
               shouldRetry: (err) =>
                 isDefaultRetryableError(err) || /not found|indexing|transaction.*unknown|tip/i.test(cleanError(err)),
+              onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
+                setWorkerStage(
+                  `upload retry ${attempt + 1}/${maxAttempts} in ${formatDurationMs(delayMs)} · blob ${shortIdentifier(computed.blobId, 8, 6)}`,
+                );
+                ui.appendLogLines(
+                  `BLOB_UPLOAD_RETRY: seq=${item.seq} id=${item.vectorEntryId} owner=${item.owner} blobId=${computed.blobId} objectId=${createdObjectId} bytes=${bytes.length} attempt=${attempt + 1}/${maxAttempts} delayMs=${delayMs} error=${error}`,
+                );
+              },
             },
+          );
+          ui.appendLogLines(
+            `BLOB_UPLOADED: seq=${item.seq} id=${item.vectorEntryId} owner=${item.owner} blobId=${computed.blobId} objectId=${createdObjectId} bytes=${bytes.length} relay=${relayHost} durationMs=${Date.now() - uploadStartedMs}`,
           );
           const certificate = RelayCertificate.serialize(relayResp.certificate).toBase64();
 
-          setWorkerStage('certify');
+          setWorkerStage(`certify · obj ${shortIdentifier(createdObjectId, 6, 4)}`);
           const cert = await submitTx(
             writer.fundingAddress,
             () => {
@@ -973,7 +998,7 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
             `seed-cert:${item.seq}`,
           );
 
-          setWorkerStage('upsert db');
+          setWorkerStage(`upsert db · blob ${shortIdentifier(computed.blobId, 8, 6)}`);
           const [obj, schedule] = await Promise.all([
             chain.getObject(createdObjectId, { retryNotFound: true, signal: abortController.signal }),
             chain.getEpochSchedule(),
@@ -1110,9 +1135,13 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
         }),
       );
 
-      const balancesAfter = abortController.signal.aborted
-        ? undefined
-        : await chain.getWriterBalances(writers.map((w) => w.fundingAddress));
+      let balancesAfter: Record<string, { suiMist: string; walFrost: string }> | undefined;
+      if (!abortController.signal.aborted) {
+        ui.updateStep(`snapshot post-seed balances for ${writers.length} writer(s)...`, [
+          `seeded ${doneSeqs.size + newlySeeded}/${cohort.count} memories · ${seenAccounts.size}/${cohort.ownerCount} accounts`,
+        ]);
+        balancesAfter = await chain.getWriterBalances(writers.map((w) => w.fundingAddress));
+      }
       const elapsedMs = Date.now() - startMs;
       const stopped = abortController.signal.aborted;
       emitSeedEvent(stopped ? 'seed_stopped' : 'seed_complete', {

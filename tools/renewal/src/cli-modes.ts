@@ -136,11 +136,10 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
       { title: 'Target & Cohort', options: COHORT_OPTIONS },
       { title: 'Writers', options: WRITER_OPTIONS },
       {
-        title: 'Concurrency & Output',
+        title: 'Concurrency',
         options: [
           { name: 'workers', type: 'string', valueHint: '<1..64>', description: 'Concurrent scan workers (default: 8)' },
           { name: 'chain-concurrency', type: 'string', valueHint: '<1..32>', description: 'Concurrent Sui RPC reads (default: 4)' },
-          { name: 'output', type: 'string', default: 'auto', valueHint: '<auto|pretty|json>', description: 'Progress format: pretty on TTY, json when piped (default: auto)' },
         ],
       },
       {
@@ -188,14 +187,13 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
       { title: 'Target & Cohort', options: COHORT_OPTIONS },
       { title: 'Writers', options: WRITER_OPTIONS },
       {
-        title: 'Performance & Output',
+        title: 'Performance',
         options: [
           { name: 'workers', type: 'string', valueHint: '<1..64>', description: 'Concurrent memory & staging workers (default: 8)' },
           { name: 'chain-concurrency', type: 'string', valueHint: '<1..32>', description: 'Concurrent Sui transactions (default: 4)' },
           { name: 'metadata-threads', type: 'string', valueHint: '<1..16>', description: 'WASM metadata worker threads (default: 4)' },
           { name: 'verify-concurrency', type: 'string', valueHint: '<1..32>', description: 'Post-run on-chain audit workers (default: min(16, max(4, workers)))' },
           { name: 'max-per-minute', type: 'string', valueHint: '<N>', description: 'Optional rate limit on chain transactions per minute' },
-          { name: 'output', type: 'string', default: 'auto', valueHint: '<auto|pretty|json>', description: 'Progress format: pretty on TTY, json when piped (default: auto)' },
         ],
       },
       {
@@ -235,10 +233,9 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
         ],
       },
       {
-        title: 'Audit & Output',
+        title: 'Audit',
         options: [
           { name: 'verify-concurrency', type: 'string', valueHint: '<1..32>', description: 'Concurrent on-chain audit workers (default: 8)' },
-          { name: 'output', type: 'string', default: 'auto', valueHint: '<auto|pretty|json>', description: 'Output format: pretty on TTY, json when piped (default: auto)' },
         ],
       },
       {
@@ -269,12 +266,11 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
     interruptNote: 'Offline read-only inspection.',
     optionGroups: [
       {
-        title: 'Target & Output',
+        title: 'Target',
         options: [
           { name: 'network', type: 'string', default: 'testnet', valueHint: '<testnet|mainnet>', description: 'Target network (default: testnet)' },
           { name: 'run-id', type: 'string', valueHint: '<id>', description: 'Specific run ID (defaults to latest run for --network)' },
           { name: 'state-dir', type: 'string', valueHint: '<dir>', description: 'Local SQLite directory (default: .memwal-renewal)' },
-          { name: 'output', type: 'string', default: 'auto', valueHint: '<auto|pretty|json>', description: 'Output format: pretty on TTY, json when piped (default: auto)' },
           { name: 'no-env-files', type: 'boolean', default: false, description: 'Accepted for child-process compatibility (status never loads .env)' },
         ],
       },
@@ -411,7 +407,6 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
           { name: 'workers', type: 'string', valueHint: '<1..64>', description: 'Concurrent seeding workers (default: 16)' },
           { name: 'chain-concurrency', type: 'string', valueHint: '<1..32>', description: 'Concurrent Sui transactions (default: 16)' },
           { name: 'metadata-threads', type: 'string', valueHint: '<1..16>', description: 'WASM metadata encoding threads (default: 8)' },
-          { name: 'output', type: 'string', default: 'auto', valueHint: '<auto|pretty|json>', description: 'Progress format: pretty on TTY, json when piped (default: auto)' },
         ],
       },
       {

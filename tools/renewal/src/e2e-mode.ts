@@ -1109,6 +1109,7 @@ export async function runE2eMode(
     recentPhaseLines.unshift(line);
     if (recentPhaseLines.length > 4) recentPhaseLines.pop();
   };
+  const loggedCreatedJobIds = new Set<string>();
   const ownerSummaryLine = `account ${shortIdentifier(accountId, 8, 6)} · owner ${shortIdentifier(owner, 8, 6)}`;
 
   const ticker = setInterval(() => {
@@ -1171,6 +1172,12 @@ export async function runE2eMode(
       signal: runAbort.signal,
       onProgress: (event, data = {}) => {
         switch (event) {
+          case 'preflight_step': {
+            const detail = String(data.detail ?? '');
+            ui.appendLogLines(`PREFLIGHT_STEP: step=${String(data.step ?? '')} ${detail}`);
+            ui.updateSpinner(detail, [ownerSummaryLine]);
+            break;
+          }
           case 'seed_started': {
             const count = String(data.count ?? 0);
             const ns = String(data.namespace ?? '');
@@ -1186,6 +1193,7 @@ export async function runE2eMode(
             const status = String(data.status ?? '');
             const completedCount = Number(data.completedCount ?? 0);
             const totalCount = Number(data.totalCount ?? 0);
+            const batchSize = Number(data.batchSize ?? 0);
             const namespaces = Array.isArray(data.namespaces) ? data.namespaces.map(String) : [];
             const nsLabel = namespaces.join(', ');
             if (status === 'submitted') {
@@ -1201,19 +1209,58 @@ export async function runE2eMode(
                   ...recentPhaseLines,
                 ],
               );
+            } else if (status === 'polling') {
+              const bDone = Number(data.batchDone ?? 0);
+              const bUploaded = Number(data.batchUploaded ?? 0);
+              const bRunning = Number(data.batchRunning ?? 0);
+              const bPending = Number(data.batchPending ?? 0);
+              const bFailed = Number(data.batchFailed ?? 0);
+              const newlyCompleted = Array.isArray(data.newlyCompleted)
+                ? (data.newlyCompleted as Array<{ jobId?: string; namespace?: string; blobId?: string }>)
+                : [];
+              for (const m of newlyCompleted) {
+                const jid = String(m.jobId ?? '');
+                if (jid) loggedCreatedJobIds.add(jid);
+                ui.appendLogLines(
+                  `MEMORY_CREATED [${event}]: accountId=${accountId} owner=${owner} ns=${String(m.namespace ?? '')} jobId=${jid} blobId=${String(m.blobId ?? '')}`,
+                );
+                pushRecentPhaseLine(
+                  `created: blob ${shortIdentifier(String(m.blobId ?? ''), 8, 6)} · ns ${String(m.namespace ?? '')}`,
+                );
+              }
+              const parts = [`${bDone}/${batchSize} done`];
+              if (bUploaded > 0) parts.push(`${bUploaded} uploaded`);
+              if (bRunning > 0) parts.push(`${bRunning} running`);
+              if (bPending > 0) parts.push(`${bPending} pending`);
+              if (bFailed > 0) parts.push(`${bFailed} failed`);
+              const batchSummary = parts.join(' · ');
+              ui.updateSpinner(
+                `batch ${batchIndex}/${totalBatches} · ${completedCount}/${totalCount} memories (${batchSummary})`,
+                [
+                  ownerSummaryLine,
+                  `batch ${batchIndex}/${totalBatches}: ${batchSummary} -> ${nsLabel}`,
+                  ...recentPhaseLines,
+                ],
+              );
             } else if (status === 'completed') {
               const memories = Array.isArray(data.memories)
                 ? (data.memories as Array<{ jobId?: string; namespace?: string; blobId?: string }>)
                 : [];
               for (const m of memories) {
-                ui.appendLogLines(
-                  `MEMORY_CREATED [${event}]: accountId=${accountId} owner=${owner} ns=${String(m.namespace ?? '')} jobId=${String(m.jobId ?? '')} blobId=${String(m.blobId ?? '')}`,
-                );
+                const jid = String(m.jobId ?? '');
+                if (!jid || !loggedCreatedJobIds.has(jid)) {
+                  if (jid) loggedCreatedJobIds.add(jid);
+                  ui.appendLogLines(
+                    `MEMORY_CREATED [${event}]: accountId=${accountId} owner=${owner} ns=${String(m.namespace ?? '')} jobId=${jid} blobId=${String(m.blobId ?? '')}`,
+                  );
+                }
               }
-              for (const m of memories.slice(-3)) {
-                pushRecentPhaseLine(
-                  `created: blob ${shortIdentifier(String(m.blobId ?? ''), 8, 6)} · ns ${String(m.namespace ?? '')}`,
-                );
+              if (recentPhaseLines.length === 0) {
+                for (const m of memories.slice(-3)) {
+                  pushRecentPhaseLine(
+                    `created: blob ${shortIdentifier(String(m.blobId ?? ''), 8, 6)} · ns ${String(m.namespace ?? '')}`,
+                  );
+                }
               }
               ui.updateSpinner(
                 `batch ${batchIndex}/${totalBatches} · ${completedCount}/${totalCount} memories created`,
@@ -1230,11 +1277,20 @@ export async function runE2eMode(
                 plan: 'Running read-only plan check...',
                 stop: `Running renewal (will SIGINT stop after ${String(data.stopAfter ?? stopAfter)} migrations)...`,
                 resume: `Resuming renewal run ${shortIdentifier(String(data.runId ?? ''), 10, 6)}...`,
+                verify_checksums: 'Verifying exact-once SQLite journal, DB checksums & secret-leak audit...',
               };
               const msg = labelMap[step] ?? `Step ${step}`;
               ui.appendLogLines(`STOP_RESUME_STEP: step=${step} status=started`);
               ui.updateSpinner(msg, [ownerSummaryLine, ...recentPhaseLines]);
               ui.info(msg);
+            } else if (status === 'completed' && step === 'plan') {
+              const eligible = String(data.eligibleUniqueBlobs ?? '?');
+              const estWal = String(data.estimatedWal ?? '?');
+              const skips = String(data.skipsTotal ?? 0);
+              const line = `Read-only plan complete: eligible=${eligible} blobs · skips=${skips} · est WAL=${estWal}`;
+              ui.appendLogLines(`STOP_RESUME_PLAN: ${line}`);
+              pushRecentPhaseLine(`plan: ${eligible} eligible blobs · skips=${skips} · est ${estWal} WAL`);
+              ui.info(line);
             } else if (status === 'completed' && step === 'status') {
               const counts = data.counts as Record<string, unknown> | undefined;
               const line = `Mid-run SQLite status: migrated=${String(counts?.migrated ?? '?')} · seeded=${String(counts?.seeded ?? '?')} · skipped=${String(counts?.skipped ?? 0)}`;
@@ -1317,11 +1373,39 @@ export async function runE2eMode(
             ui.updateSpinner(detail, [ownerSummaryLine, ...recentPhaseLines]);
             break;
           }
+          case 'concurrency_step': {
+            const step = String(data.step ?? '');
+            const detail = String(data.detail ?? step);
+            const quietLog = Boolean(data.quietLog);
+            if (!quietLog) {
+              ui.appendLogLines(`CONCURRENCY_STEP [${step}]: ${detail}`);
+              pushRecentPhaseLine(`step: ${detail}`);
+            }
+            ui.updateSpinner(detail, [ownerSummaryLine, ...recentPhaseLines]);
+            break;
+          }
+          case 'expiry_step': {
+            const ns = String(data.namespace ?? '');
+            const detail = String(data.detail ?? '');
+            ui.appendLogLines(`EXPIRY_STEP [${String(data.step ?? '')}]: ns=${ns} ${detail}`);
+            pushRecentPhaseLine(detail);
+            ui.updateSpinner(detail, [ownerSummaryLine, `namespace: ${ns}`, ...recentPhaseLines.slice(0, 2)]);
+            break;
+          }
           case 'expiry_poll': {
             const ns = String(data.namespace ?? '');
-            const detail = `waiting for sweep: ${String(data.pending ?? 0)}/${String(data.total ?? 0)} pending (${formatDurationMs(Number(data.elapsedMs ?? 0))})`;
-            ui.appendLogLines(`EXPIRY_POLL: owner=${owner} ns=${ns} ${detail}`);
-            ui.updateSpinner(detail, [ownerSummaryLine, `namespace: ${ns}`]);
+            const total = Number(data.total ?? 0);
+            const pending = Number(data.pending ?? 0);
+            const syncedCount = Number(data.syncedCount ?? 0);
+            const expiresAtCount = Number(data.expiresAtCount ?? 0);
+            const epochRange =
+              data.minEndEpoch !== null && data.minEndEpoch !== undefined
+                ? ` · endEpoch ${String(data.minEndEpoch)}..${String(data.maxEndEpoch ?? data.minEndEpoch)}`
+                : '';
+            const detail = `waiting for sweep: ${pending}/${total} pending (${formatDurationMs(Number(data.elapsedMs ?? 0))})`;
+            const statusLine = `rows: synced=${syncedCount}/${total} · expires_at=${expiresAtCount}/${total}${epochRange}`;
+            ui.appendLogLines(`EXPIRY_POLL: owner=${owner} ns=${ns} ${detail} · ${statusLine}`);
+            ui.updateSpinner(detail, [ownerSummaryLine, `namespace: ${ns}`, statusLine]);
             break;
           }
           default:
