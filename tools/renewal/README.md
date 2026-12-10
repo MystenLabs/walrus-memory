@@ -126,12 +126,10 @@ npm --prefix tools/renewal run rehearsal:seed -- \
 
 ## Live E2E Orchestrator (dev/testnet)
 
-Runs the full stop/resume (100-memory intentional `SIGINT` interrupt and resume) and live concurrency (SDK recall/remember/forget/restore, Streamable HTTP MCP, Console incremental Read API, and post-expiry survival) flow against a non-production dev/testnet relayer. Every phase checks up front that the relayer (`GET /config`), sidecar (`GET /ready`), and `DATABASE_URL` target testnet/non-production before mutating anything:
+Runs the full stop/resume (100-memory intentional `SIGINT` interrupt and resume) and live concurrency (SDK recall/remember/forget/restore, Streamable HTTP MCP, Console incremental Read API, and post-expiry survival) flow against a non-production dev/testnet relayer. Every phase checks up front that the relayer (`GET /config` with `trustedBlobUploaderAddresses`), Sui GraphQL chain identity, and `DATABASE_URL` target testnet/non-production before mutating anything:
 
 ```sh
 export DATABASE_URL='postgresql://user:pass@ep-direct-host.aws.neon.tech/memwal?sslmode=require'
-export SIDECAR_URL='https://sidecar.example.com'
-export SIDECAR_AUTH_TOKEN='...'
 export MEMWAL_SERVER_URL='https://relayer.dev.memwal.ai'
 export MEMWAL_PRIVATE_KEY='...'
 export MEMWAL_ACCOUNT_ID='0x...'

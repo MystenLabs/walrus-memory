@@ -21,8 +21,7 @@ export interface E2eLiveContext {
   writersFile: string;
   stateDir: string;
   databaseUrl: string;
-  sidecarUrl: string;
-  sidecarAuthToken?: string;
+  serverUrl: string;
   client: E2eMemWalClient;
   db: E2eDb;
   bulkCount: number;
@@ -88,7 +87,7 @@ export async function runPreflightPhase(
   return {
     relayerVersion: health.version ?? null,
     relayerNetwork: guard.relayerConfig.network,
-    sidecarNetwork: guard.sidecarReadiness.suiNetwork,
+    graphqlShortChainId: guard.graphqlShortChainId,
     writerCount: guard.writers.length,
     trustedUploaderCount: guard.trustedUploaderCount,
     balances,
@@ -116,6 +115,7 @@ export async function runStopResumePhase(
   const ownerFlags = owners.flatMap((o) => ['--owner', o]);
   const common = [
     '--network', ctx.network,
+    '--relayer-url', ctx.serverUrl,
     '--count', String(ctx.bulkCount),
     '--renewal-epochs', String(ctx.renewalEpochs),
     '--writers-file', ctx.writersFile,

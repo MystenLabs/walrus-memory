@@ -36,12 +36,6 @@ interface MemWalClientConfig {
   ownerBearerToken?: string;
 }
 
-export interface RelayerConfig {
-  network: string;
-  packageId?: string;
-  registryId?: string;
-}
-
 interface McpToolCallResult {
   isError: boolean;
   text: string;
@@ -174,12 +168,6 @@ export class E2eMemWalClient {
       throw new Error(`POST ${pathAndQuery} failed (${res.status}): ${text.slice(0, 300)}`);
     }
     return JSON.parse(text) as T;
-  }
-
-  async config(): Promise<RelayerConfig> {
-    const res = await fetch(`${this.serverUrl}/config`, { signal: AbortSignal.timeout(15_000) });
-    if (!res.ok) throw new Error(`GET /config failed (${res.status})`);
-    return (await res.json()) as RelayerConfig;
   }
 
   async stats(namespace: string): Promise<{ owner: string; namespace: string; memory_count: number; storage_bytes: number }> {

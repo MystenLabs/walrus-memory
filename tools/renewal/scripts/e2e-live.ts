@@ -56,10 +56,10 @@ Options:
   --out <path>                       Write sanitized JSON evidence artifact
 
 Required env (never written to disk or artifacts):
-  DATABASE_URL, SIDECAR_URL, MEMWAL_PRIVATE_KEY, MEMWAL_ACCOUNT_ID
+  DATABASE_URL, MEMWAL_PRIVATE_KEY, MEMWAL_ACCOUNT_ID
 Optional env:
   MEMWAL_SERVER_URL (default: https://relayer.dev.memwal.ai)
-  SIDECAR_AUTH_TOKEN, MEMWAL_OWNER_BEARER_TOKEN
+  MEMWAL_OWNER_BEARER_TOKEN
 `);
 }
 
@@ -121,21 +121,19 @@ async function main(): Promise<void> {
   validateStopAfterBounds(phase, bulkCount, stopAfter);
 
   const databaseUrl = process.env.DATABASE_URL?.trim();
-  const sidecarUrl = process.env.SIDECAR_URL?.trim();
   const delegatePrivateKey = process.env.MEMWAL_PRIVATE_KEY?.trim();
   const accountId = process.env.MEMWAL_ACCOUNT_ID?.trim();
   const serverUrl = process.env.MEMWAL_SERVER_URL?.trim() || 'https://relayer.dev.memwal.ai';
   if (!databaseUrl) throw new Error('DATABASE_URL env var is required');
-  if (!sidecarUrl) throw new Error('SIDECAR_URL env var is required');
   if (!delegatePrivateKey) throw new Error('MEMWAL_PRIVATE_KEY env var is required');
   if (!accountId) throw new Error('MEMWAL_ACCOUNT_ID env var is required');
 
   const runTag = values['run-tag']?.trim() || randomUUID().replaceAll('-', '').slice(0, 8);
+  const ownerBearerToken = process.env.MEMWAL_OWNER_BEARER_TOKEN?.trim() || '';
   activeForbiddenTokens.push(
     delegatePrivateKey,
     ...extractDatabasePasswordTokens(databaseUrl),
-    process.env.SIDECAR_AUTH_TOKEN ?? '',
-    process.env.MEMWAL_OWNER_BEARER_TOKEN ?? '',
+    ownerBearerToken,
     `e2e-sentinel-${runTag}`,
   );
 
@@ -143,7 +141,7 @@ async function main(): Promise<void> {
     serverUrl,
     delegatePrivateKey,
     accountId,
-    ownerBearerToken: process.env.MEMWAL_OWNER_BEARER_TOKEN,
+    ownerBearerToken,
   });
   activeForbiddenTokens.push(client.seedHex);
 
@@ -157,15 +155,15 @@ async function main(): Promise<void> {
     const owner = normalizeSuiAddress(values.owner.trim());
     const writersFile = path.resolve(values['writers-file']);
 
-    // Guard every phase up front against mainnet/production relayer, sidecar, or DB targets.
+    // Guard every phase up front against mainnet/production relayer, GraphQL, or DB targets.
     const guard = await assertSafeTestnetTarget({
       serverUrl,
-      sidecarUrl,
       databaseUrl,
       writersFile,
       owner,
       statsNamespace: e2eNamespaces(runTag).live,
       client,
+      signal: runAbort.signal,
     });
 
     const stateDir = path.resolve(values['state-dir']!, runTag);
@@ -179,8 +177,7 @@ async function main(): Promise<void> {
       writersFile,
       stateDir,
       databaseUrl,
-      sidecarUrl: guard.sidecarBaseUrl,
-      sidecarAuthToken: process.env.SIDECAR_AUTH_TOKEN?.trim() || undefined,
+      serverUrl: guard.serverBaseUrl,
       client,
       db,
       bulkCount,

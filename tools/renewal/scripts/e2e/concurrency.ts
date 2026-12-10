@@ -79,7 +79,7 @@ export async function runConcurrencyPhase(
     const renewalPromise = observeBackground(
       spawnRenewalCli({
         args: [
-          'run', '--network', ctx.network, '--owner', normOwner,
+          'run', '--network', ctx.network, '--relayer-url', ctx.serverUrl, '--owner', normOwner,
           '--count', '50', '--renewal-epochs', String(ctx.renewalEpochs),
           '--writers-file', ctx.writersFile, '--state-dir', runStateDir,
           '--workers', '4', '--chain-concurrency', '2',
@@ -201,23 +201,23 @@ export async function runConcurrencyPhase(
       : [];
     const migratedByBlob = new Map<string, any>(migratedRecords.map((r: any) => [String(r.blobId), r]));
 
-    // Restore provenance check: query sidecar leases by exact blobIds (unbounded by /api/restore's
-    // 100-object owner-wide scan cap) to prove renewed objects pass trusted-uploader provenance,
-    // then exercise /api/restore end-to-end and assert full count when uncapped.
+    // Restore provenance check: query on-chain leases by exact blobIds via Sui gRPC +
+    // archival GraphQL (unbounded by /api/restore's 100-object owner-wide scan cap) to
+    // prove renewed objects pass trusted-uploader provenance, then exercise /api/restore
+    // end-to-end and assert full count when uncapped.
     const restoreRows = await ctx.db.fetchVectorChecksums(normOwner, [ns.restore]);
     const restoreBlobIds = [...new Set([...restoreRows.values()].map((r) => r.blobId))];
     assert.ok(restoreBlobIds.length >= 5, `Expected >=5 rows in ${ns.restore}, got ${restoreBlobIds.length}`);
 
-    const sidecarLeases = await guard.chain.querySidecarLeases({
-      sidecarBaseUrl: ctx.sidecarUrl,
-      sidecarAuthToken: ctx.sidecarAuthToken,
+    const ownerLeases = await guard.chain.listOwnerLeases({
       owner: normOwner,
       blobIds: restoreBlobIds,
+      trustedUploaders: guard.trustedUploaders,
       signal: ctx.signal,
     });
     for (const blobId of restoreBlobIds) {
-      const lease = sidecarLeases.leasesByBlobId.get(blobId);
-      assert.ok(lease, `Sidecar provenance check rejected renewed blob ${blobId}`);
+      const lease = ownerLeases.leasesByBlobId.get(blobId);
+      assert.ok(lease, `Provenance lease check rejected renewed blob ${blobId}`);
       const row = [...restoreRows.values()].find((r) => r.blobId === blobId);
       const rec = migratedByBlob.get(blobId);
       if (restoreSeededHere) {
@@ -234,14 +234,14 @@ export async function runConcurrencyPhase(
       if (minExpectedEpoch > 0) {
         assert.ok(
           lease.storageEndEpoch >= minExpectedEpoch,
-          `Sidecar lease for ${blobId} regressed: got ${lease.storageEndEpoch}, expected >= ${minExpectedEpoch}`,
+          `On-chain lease for ${blobId} regressed: got ${lease.storageEndEpoch}, expected >= ${minExpectedEpoch}`,
         );
       }
       if (rec?.newObjectId && Number(rec.newEndEpoch) === lease.storageEndEpoch) {
         assert.equal(
-          lease.objectId,
-          rec.newObjectId,
-          `Sidecar did not surface renewed objectId ${rec.newObjectId} for ${blobId} (got ${lease.objectId})`,
+          normalizeSuiAddress(lease.objectId),
+          normalizeSuiAddress(rec.newObjectId),
+          `On-chain lease query did not surface renewed objectId ${rec.newObjectId} for ${blobId} (got ${lease.objectId})`,
         );
       }
     }

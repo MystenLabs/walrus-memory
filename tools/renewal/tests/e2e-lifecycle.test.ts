@@ -15,12 +15,9 @@ import {
   assertExactlyOnceRenewalJournal,
   assertNoSecretOrPlaintextLeak,
   assertSafeRelayerConfig,
-  assertSafeSidecarReadiness,
   assertSafeTestnetDatabaseUrl,
   assertSafeTestnetServerUrl,
-  assertSafeTestnetSidecarUrl,
   buildSanitizedChildEnv,
-  countTrustedUploaders,
   extractDatabasePasswordTokens,
   scrubSecrets,
   spawnRenewalCli,
@@ -32,23 +29,6 @@ import { writersFingerprint } from '../src/writers.js';
 import { makeWriter } from './helpers.js';
 
 const OWNER_A = normalizeSuiAddress('0xaaaa');
-
-function makeReadiness(
-  overrides: Partial<{
-    suiNetwork: string;
-    serverKeyAddresses: string[];
-    trustedBlobUploaderAddresses: string[];
-    chainIdentifier: string;
-  }> = {},
-) {
-  return {
-    suiNetwork: overrides.suiNetwork ?? 'testnet',
-    serverKeyAddresses: overrides.serverKeyAddresses ?? [],
-    trustedBlobUploaderAddresses: overrides.trustedBlobUploaderAddresses ?? [],
-    chainIdentifier: overrides.chainIdentifier ?? '4c78adac',
-    walrusPackageId: '0x1',
-  };
-}
 
 test('assertExactlyOnceRenewalJournal passes on single finalized txs and rejects duplicates', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'memwal-e2e-journal-'));
@@ -153,14 +133,6 @@ test('upfront testnet safety guards normalize URLs, block production/non-http(s)
   assert.throws(() => assertSafeTestnetServerUrl('https://relayer-prod.example.com'), /production\/mainnet/);
   assert.throws(() => assertSafeTestnetServerUrl('https://relayer.mainnet.memwal.ai'), /production\/mainnet/);
 
-  assert.equal(
-    assertSafeTestnetSidecarUrl('https://sidecar-dev.example.com///'),
-    'https://sidecar-dev.example.com',
-  );
-  assert.throws(() => assertSafeTestnetSidecarUrl('ftp://sidecar-dev.example.com'), /http or https/);
-  assert.throws(() => assertSafeTestnetSidecarUrl('https://sidecar-prod.example.com'), /production\/mainnet/);
-  assert.throws(() => assertSafeTestnetSidecarUrl('https://sidecar-mainnet.example.com'), /production\/mainnet/);
-
   assert.doesNotThrow(() =>
     assertSafeTestnetDatabaseUrl('postgresql://user:pass@ep-cool-dev-123.us-east-2.aws.neon.tech/memwal?sslmode=require'),
   );
@@ -180,28 +152,6 @@ test('upfront testnet safety guards normalize URLs, block production/non-http(s)
   assert.doesNotThrow(() => assertSafeRelayerConfig({ network: 'testnet' }));
   assert.throws(() => assertSafeRelayerConfig({ network: 'mainnet' }), /expected "testnet"/);
   assert.throws(() => assertSafeRelayerConfig({ network: '' }), /expected "testnet"/);
-
-  const w1 = makeWriter('w1').fundingAddress;
-  const w2 = makeWriter('w2').fundingAddress;
-  assert.doesNotThrow(() => assertSafeSidecarReadiness(makeReadiness({ serverKeyAddresses: [w1] })));
-  assert.throws(
-    () =>
-      assertSafeSidecarReadiness(
-        makeReadiness({
-          suiNetwork: 'mainnet',
-          serverKeyAddresses: [w1],
-          trustedBlobUploaderAddresses: [w2],
-          chainIdentifier: '35834a8a',
-        }),
-      ),
-    /expected "testnet"/,
-  );
-
-  assert.equal(countTrustedUploaders(makeReadiness({ serverKeyAddresses: [w1, w2] })), 2);
-  assert.equal(
-    countTrustedUploaders(makeReadiness({ serverKeyAddresses: [w1], trustedBlobUploaderAddresses: [w1, w2] })),
-    2,
-  );
 
   assert.doesNotThrow(() => validateStopAfterBounds('all', 100, 35));
   assert.doesNotThrow(() => validateStopAfterBounds('concurrency', 20, 35));
@@ -450,7 +400,7 @@ test('child env stripping, AbortSignal teardown, DB password scrubbing, and leak
   try {
     const childEnv = buildSanitizedChildEnv(undefined, {
       DATABASE_URL: 'postgresql://u:p@localhost:5432/memwal',
-      SIDECAR_URL: 'http://127.0.0.1:8080',
+      MEMWAL_SERVER_URL: 'https://relayer.dev.memwal.ai',
       MEMWAL_PRIVATE_KEY: 'super-secret-delegate-key',
       MEMWAL_OWNER_BEARER_TOKEN: 'super-secret-owner-bearer',
       MEMWAL_DELEGATE_KEY: 'legacy-secret',
@@ -459,6 +409,7 @@ test('child env stripping, AbortSignal teardown, DB password scrubbing, and leak
     assert.equal(childEnv.MEMWAL_OWNER_BEARER_TOKEN, undefined);
     assert.equal(childEnv.MEMWAL_DELEGATE_KEY, undefined);
     assert.equal(childEnv.DATABASE_URL, 'postgresql://u:p@localhost:5432/memwal');
+    assert.equal(childEnv.MEMWAL_SERVER_URL, 'https://relayer.dev.memwal.ai');
 
     const abort = new AbortController();
     setTimeout(() => abort.abort(new Error('teardown')), 60);

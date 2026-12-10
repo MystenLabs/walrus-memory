@@ -6,16 +6,16 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
 import postgres from 'postgres';
-import { LiveChainClient, type SidecarReadiness } from '../../src/chain.js';
+import { LiveChainClient, type RelayerConfig } from '../../src/chain.js';
 import { RENEWAL_ADVISORY_LOCK_KEY } from '../../src/db.js';
 import {
+  assertChainIdentity,
   assertDatabaseHostAllowed,
-  parseSidecarUrl,
   resolveNetworkConfig,
 } from '../../src/network.js';
 import { RenewalStore } from '../../src/store.js';
 import { loadWritersFromFile, type WriterSpec } from '../../src/writers.js';
-import type { E2eMemWalClient, RelayerConfig } from './client.js';
+import type { E2eMemWalClient } from './client.js';
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CLI_ENTRY = path.join(PACKAGE_ROOT, 'src', 'cli.ts');
@@ -139,17 +139,6 @@ export function assertSafeTestnetServerUrl(serverUrl: string): string {
   return parsed.href.replace(/\/+$/, '');
 }
 
-export function assertSafeTestnetSidecarUrl(sidecarUrl: string): string {
-  const { baseUrl } = parseSidecarUrl(sidecarUrl);
-  const host = new URL(baseUrl).hostname.toLowerCase();
-  if (PROD_TOKEN_RE.test(host)) {
-    throw new Error(
-      `Refusing to run live E2E harness against production/mainnet sidecar host ${JSON.stringify(host)}`,
-    );
-  }
-  return baseUrl;
-}
-
 export function assertSafeTestnetDatabaseUrl(databaseUrl: string): void {
   // Enforce direct (non-pooler) Postgres URL upfront, matching PostgresAdvisoryLock.
   assertDatabaseHostAllowed(databaseUrl, true, true);
@@ -163,31 +152,13 @@ export function assertSafeTestnetDatabaseUrl(databaseUrl: string): void {
   }
 }
 
-export function assertSafeRelayerConfig(config: RelayerConfig): void {
+export function assertSafeRelayerConfig(config: Pick<RelayerConfig, 'network'>): void {
   const network = String(config.network ?? '').trim().toLowerCase();
   if (network !== 'testnet') {
     throw new Error(
       `Refusing to run live E2E harness: relayer GET /config reported network=${JSON.stringify(config.network)}, expected "testnet"`,
     );
   }
-}
-
-export function assertSafeSidecarReadiness(ready: SidecarReadiness): void {
-  const network = String(ready.suiNetwork ?? '').trim().toLowerCase();
-  if (network !== 'testnet') {
-    throw new Error(
-      `Refusing to run live E2E harness: sidecar reported suiNetwork=${JSON.stringify(ready.suiNetwork)}, expected "testnet"`,
-    );
-  }
-}
-
-export function countTrustedUploaders(ready: SidecarReadiness): number {
-  const union = new Set(
-    [...ready.serverKeyAddresses, ...(ready.trustedBlobUploaderAddresses ?? [])].map((addr) =>
-      normalizeSuiAddress(addr),
-    ),
-  );
-  return union.size;
 }
 
 export function validateStopAfterBounds(phase: string, bulkCount: number, stopAfter: number): void {
@@ -200,11 +171,11 @@ export function validateStopAfterBounds(phase: string, bulkCount: number, stopAf
 
 export interface TestnetGuardResult {
   serverBaseUrl: string;
-  sidecarBaseUrl: string;
   relayerConfig: RelayerConfig;
-  sidecarReadiness: SidecarReadiness;
   writers: WriterSpec[];
+  trustedUploaders: Set<string>;
   trustedUploaderCount: number;
+  graphqlShortChainId: string;
   chain: LiveChainClient;
 }
 
@@ -214,27 +185,37 @@ export interface TestnetGuardResult {
  */
 export async function assertSafeTestnetTarget(params: {
   serverUrl: string;
-  sidecarUrl: string;
   databaseUrl: string;
   writersFile: string;
   owner: string;
   statsNamespace: string;
   client: E2eMemWalClient;
+  signal?: AbortSignal;
 }): Promise<TestnetGuardResult> {
   const serverBaseUrl = assertSafeTestnetServerUrl(params.serverUrl);
-  const sidecarBaseUrl = assertSafeTestnetSidecarUrl(params.sidecarUrl);
   assertSafeTestnetDatabaseUrl(params.databaseUrl);
 
-  const relayerConfig = await params.client.config();
-  assertSafeRelayerConfig(relayerConfig);
-
   const writers = await loadWritersFromFile(params.writersFile, { requireMultiple: true });
-  const chain = new LiveChainClient(resolveNetworkConfig('testnet'));
-  const sidecarReadiness = await chain.checkSidecarReadiness(
-    sidecarBaseUrl,
+  const networkConfig = resolveNetworkConfig('testnet', {
+    relayerUrl: serverBaseUrl,
+    suiGrpcUrl: process.env.SUI_GRPC_URL?.trim() || undefined,
+    suiGraphqlUrl: process.env.SUI_GRAPHQL_URL?.trim() || undefined,
+    relayUrl: process.env.WALRUS_RELAY_URL?.trim() || undefined,
+    walrusAggregatorUrl: process.env.WALRUS_AGGREGATOR_URL?.trim() || undefined,
+  });
+  const chain = new LiveChainClient(networkConfig);
+
+  const relayerConfig = await chain.checkRelayerConfig(
+    serverBaseUrl,
     writers.map((w) => w.fundingAddress),
   );
-  assertSafeSidecarReadiness(sidecarReadiness);
+  assertSafeRelayerConfig(relayerConfig);
+  const trustedUploaders = new Set(
+    relayerConfig.trustedBlobUploaderAddresses.map((addr) => normalizeSuiAddress(addr)),
+  );
+
+  const graphqlChainId = await chain.getGraphqlChainIdentifier(params.signal);
+  const graphqlChain = assertChainIdentity(graphqlChainId, networkConfig);
 
   const stats = await params.client.stats(params.statsNamespace);
   assert.equal(
@@ -245,11 +226,11 @@ export async function assertSafeTestnetTarget(params: {
 
   return {
     serverBaseUrl,
-    sidecarBaseUrl,
     relayerConfig,
-    sidecarReadiness,
     writers,
-    trustedUploaderCount: countTrustedUploaders(sidecarReadiness),
+    trustedUploaders,
+    trustedUploaderCount: trustedUploaders.size,
+    graphqlShortChainId: graphqlChain.shortChainId,
     chain,
   };
 }
@@ -343,23 +324,25 @@ export async function spawnRenewalCli(opts: SpawnRenewalOptions): Promise<CliRun
     const handleLine = (line: string) => {
       const trimmed = line.trim();
       if (!trimmed.startsWith('{')) return;
+      let parsed: Record<string, unknown>;
       try {
-        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-        events.push(parsed);
-        opts.onEvent?.(parsed);
-        if (parsed.event === 'migrated') {
-          migratedCount += 1;
-          if (
-            opts.stopAfterMigrated !== undefined &&
-            !signalSent &&
-            migratedCount >= opts.stopAfterMigrated
-          ) {
-            signalSent = true;
-            requestShutdown(opts.stopSignal ?? 'SIGINT');
-          }
-        }
+        parsed = JSON.parse(trimmed) as Record<string, unknown>;
       } catch {
         // Ignore non-JSON stdout lines.
+        return;
+      }
+      events.push(parsed);
+      opts.onEvent?.(parsed);
+      if (parsed.event === 'migrated') {
+        migratedCount += 1;
+        if (
+          opts.stopAfterMigrated !== undefined &&
+          !signalSent &&
+          migratedCount >= opts.stopAfterMigrated
+        ) {
+          signalSent = true;
+          requestShutdown(opts.stopSignal ?? 'SIGINT');
+        }
       }
     };
 
