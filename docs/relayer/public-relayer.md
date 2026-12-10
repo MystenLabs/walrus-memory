@@ -63,9 +63,9 @@ const memwal = MemWal.create({
 ## Service level
 
 Walrus Memory is in beta, and the managed relayer has no SLA: there is no
-uptime commitment, no service credit and no support response time. Mysten
-Labs monitors it and an on-call rotation responds to outages, but plan for
-interruptions. If you need guarantees, run a
+uptime commitment, no service credit and no support response time. The
+Walrus Foundation monitors it and an on-call rotation responds to outages,
+but plan for interruptions. If you need guarantees, run a
 [self-hosted relayer](/relayer/self-hosting).
 
 ## Storage costs
