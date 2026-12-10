@@ -266,7 +266,13 @@ use it.
 **Recovery.** Top up the address in the alert's `address` label. The monitor
 reads its **address balance**, which is also what the sponsor spends, so send
 the SUI as an address balance (`0x2::coin::send_funds`), not as a plain coin
-transfer. Security deletes fail at zero; writes do not depend on it.
+transfer:
+
+```bash
+sui client send-funds --to <ADDRESS> --amount <MIST>
+```
+
+Security deletes fail at zero; writes do not depend on it.
 
 The freshness alert below covers only the uploader read: if the sponsor read
 fails, the relayer logs it and this gauge keeps its last value.

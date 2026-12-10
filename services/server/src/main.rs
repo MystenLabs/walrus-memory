@@ -1975,10 +1975,6 @@ fn parse_env_u32(name: &str, fallback: u32, min: u32, max: u32) -> u32 {
     parse_env_u64(name, fallback as u64, min as u64, max as u64) as u32
 }
 
-/// Background task that periodically monitors wallet balances and alerts Slack
-/// when balances fall below configured thresholds. Fetches uploader pool balances
-/// from the sidecar and sponsor wallet balance from the RPC.
-#[tracing::instrument(name = "balance_monitor", skip_all)]
 /// True when the sidecar returned at least one uploader wallet and every entry
 /// has an address and parseable WAL and SUI address balances, so every
 /// `memwal_wallet_balance{role="uploader"}` gauge was just refreshed.
@@ -2039,6 +2035,10 @@ mod balance_read_tests {
     }
 }
 
+/// Background task that periodically monitors wallet balances and alerts Slack
+/// when balances fall below configured thresholds. Fetches uploader pool balances
+/// from the sidecar and sponsor wallet balance from the RPC.
+#[tracing::instrument(name = "balance_monitor", skip_all)]
 async fn balance_monitor_task(state: Arc<AppState>, interval_secs: u64) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

@@ -98,7 +98,7 @@ Core relayer metrics:
 | `memwal_sidecar_failures_total` | `operation`, `reason` | Sidecar transport and HTTP failures |
 | `memwal_db_query_duration_seconds` | `operation`, `status` | PostgreSQL and pgvector query latency |
 | `memwal_db_pool_connections` | `state` | PostgreSQL pool `open` and `idle` gauges |
-| `memwal_wallet_job_failures_total` | `operation`, `classification`, `retryable` | Failed upload and set-metadata attempts; `retryable="false"` means the job was aborted |
+| `memwal_wallet_job_failures_total` | `operation`, `classification`, `retryable` | Failed wallet job attempts by `operation` (`upload`, `set_metadata`, `finalize`); `retryable="false"` means the job was aborted |
 | `memwal_wallet_balance` | `role`, `address`, `coin` | Uploader and sponsor spendable balance in whole SUI or WAL, refreshed every `BALANCE_MONITOR_INTERVAL_SECS` |
 | `memwal_balance_monitor_last_success_timestamp_seconds` | none | Last time the balance monitor read the uploader balances; alert when it is older than a few intervals |
 
