@@ -15,6 +15,7 @@ import {
     clearBlobProvenanceCache,
     CREATION_TRANSACTION_QUERY,
     filterTrustedBlobCandidates,
+    findBlobCreationProvenance,
     findBlobCreationSender,
     isSourceCapped,
     isWalrusBlobObjectType,
@@ -1679,4 +1680,56 @@ test("queryTrustedOwnerBlobLeases default strict mode validates blob_id and norm
         }),
         /storage end epoch must be a u32/,
     );
+});
+
+test("filterTrustedBlobCandidates invokes creationProvenance with 1 argument so defaulted 2nd params are never overwritten by AbortSignal", async () => {
+    const owner = `0x${"2".repeat(64)}`;
+    const trusted = `0x${"3".repeat(64)}`;
+    const objectId = `0x${"4".repeat(64)}`;
+    const blob = {
+        objectId,
+        owner: { AddressOwner: owner },
+        previousTransaction: "tx-latest",
+    };
+
+    const fallbackClient = {
+        async getCreationTransaction() {
+            return { digest: "tx-create", createdAt: "2026-10-01T00:00:00.000Z" };
+        },
+        async getTransaction() {
+            return {
+                $kind: "Transaction",
+                Transaction: {
+                    status: { success: true },
+                    transaction: { sender: trusted },
+                    effects: {
+                        changedObjects: [{ objectId, idOperation: "Created" }],
+                    },
+                },
+            };
+        },
+    };
+
+    let observedArgCount = -1;
+    // Mirrors cachedBlobCreationProvenance(blob, client = blobHistoryClient).
+    async function provenanceWithDefaultClient(
+        candidate: typeof blob,
+        client = fallbackClient,
+    ) {
+        observedArgCount = arguments.length;
+        return findBlobCreationProvenance(candidate, client);
+    }
+
+    const filtered = await filterTrustedBlobCandidates(
+        [blob],
+        owner,
+        "req-arity",
+        provenanceWithDefaultClient,
+        new Set([trusted]),
+    );
+
+    assert.equal(observedArgCount, 1);
+    assert.equal(filtered.length, 1);
+    assert.equal(filtered[0].objectId, objectId);
+    assert.equal(filtered[0].createdAt, "2026-10-01T00:00:00.000Z");
 });
