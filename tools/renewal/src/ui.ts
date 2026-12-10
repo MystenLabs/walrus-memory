@@ -427,6 +427,7 @@ export function createScanProgressFormatter(
   defaultTargetCount?: number,
 ): (update: ScanProgressUpdate) => FormattedScanProgress {
   const inFlightOwners = new Map<string, string>();
+  const lastLoggedLeaseProgress = new Map<string, { pages: number; prov: number }>();
   const recentLines: string[] = [];
   const pushRecent = (line: string) => {
     recentLines.unshift(line);
@@ -442,14 +443,19 @@ export function createScanProgressFormatter(
         : `${u.eligibleBlobs}${target ? `/${target}` : ''} blobs`;
     const epochPart = u.currentEpoch !== undefined ? `epoch ${u.currentEpoch} · ` : '';
     const skipPart = u.skipsTotal > 0 ? ` · skips ${u.skipsTotal}` : '';
+    const targetBlobsSuffix =
+      u.ownerTargetBlobs !== undefined
+        ? ` (${u.ownerTargetBlobs} db ${u.ownerTargetBlobs === 1 ? 'blob' : 'blobs'})`
+        : '';
 
     if (u.stage === 'owner_leases_start' && u.owner) {
+      lastLoggedLeaseProgress.delete(u.owner);
       inFlightOwners.set(
         u.owner,
-        `acct ${shortIdentifier(u.owner, 6, 4)} · querying Sui gRPC & GraphQL leases...`,
+        `acct ${shortIdentifier(u.owner, 6, 4)}${targetBlobsSuffix} · querying Sui gRPC & GraphQL leases...`,
       );
     } else if (u.stage === 'owner_leases_progress' && u.owner) {
-      const parts = [`acct ${shortIdentifier(u.owner, 6, 4)}`];
+      const parts = [`acct ${shortIdentifier(u.owner, 6, 4)}${targetBlobsSuffix}`];
       if ((u.leasePages ?? 0) > 0 || (u.leaseObjectsSeen ?? 0) > 0) {
         parts.push(`gRPC p${u.leasePages ?? 0} (${u.leaseObjectsSeen ?? 0} objs)`);
       }
@@ -459,6 +465,7 @@ export function createScanProgressFormatter(
       inFlightOwners.set(u.owner, parts.join(' · '));
     } else if (u.stage === 'owner_leases_done' && u.owner) {
       inFlightOwners.delete(u.owner);
+      lastLoggedLeaseProgress.delete(u.owner);
       const extraParts: string[] = [];
       if ((u.leaseObjectsSeen ?? 0) > 0) extraParts.push(`${u.leaseObjectsSeen} objs`);
       if ((u.provenanceChecked ?? 0) > 0) extraParts.push(`${u.provenanceChecked} prov`);
@@ -472,6 +479,7 @@ export function createScanProgressFormatter(
       pushRecent(`matched: blob ${shortIdentifier(u.latestBlobId, 8, 6)}${nsPart}${epPart}`);
     } else if (u.stage === 'account_done' && u.owner) {
       inFlightOwners.delete(u.owner);
+      lastLoggedLeaseProgress.delete(u.owner);
       pushRecent(
         `account: ${shortIdentifier(u.owner, 6, 4)} done · total ${u.eligibleAccounts ?? 0} acct(s), ${u.eligibleBlobs} blobs`,
       );
@@ -539,7 +547,19 @@ export function createScanProgressFormatter(
         detailLines.push(line);
       }
 
-      if (
+      if (u.stage === 'owner_leases_progress' && u.owner) {
+        const pages = u.leasePages ?? 0;
+        const prov = u.provenanceChecked ?? 0;
+        const prev = lastLoggedLeaseProgress.get(u.owner);
+        const shouldLog =
+          (!prev && (pages >= 5 || prov >= 10)) ||
+          (prev !== undefined && (pages >= prev.pages + 10 || prov >= prev.prov + 25));
+        if (shouldLog) {
+          lastLoggedLeaseProgress.set(u.owner, { pages, prov });
+          const targetPart = u.ownerTargetBlobs !== undefined ? ` dbBlobs=${u.ownerTargetBlobs}` : '';
+          logLine = `SCAN [owner_leases_progress]: owner=${u.owner}${targetPart} pages=${pages} objs=${u.leaseObjectsSeen ?? 0} prov=${prov}`;
+        }
+      } else if (
         u.stage === 'db_page' ||
         u.stage === 'owner_leases_done' ||
         u.stage === 'page_done' ||
@@ -549,8 +569,16 @@ export function createScanProgressFormatter(
         if (key !== lastLoggedKey) {
           lastLoggedKey = key;
           const ownerPart = u.owner ? ` owner=${u.owner}` : '';
+          const targetPart =
+            u.stage === 'owner_leases_done' && u.ownerTargetBlobs !== undefined
+              ? ` dbBlobs=${u.ownerTargetBlobs}`
+              : '';
           const leasePart = u.leasesFound !== undefined ? ` leases=${u.leasesFound}` : '';
-          logLine = `SCAN [${u.stage}]:${ownerPart}${leasePart} rows=${u.scannedRows} owners=${u.uniqueOwnersScanned} eligible=${u.eligibleBlobs} skips=${u.skipsTotal}`;
+          const statsPart =
+            u.stage === 'owner_leases_done'
+              ? ` pages=${u.leasePages ?? 0} objs=${u.leaseObjectsSeen ?? 0} prov=${u.provenanceChecked ?? 0}`
+              : '';
+          logLine = `SCAN [${u.stage}]:${ownerPart}${targetPart}${leasePart}${statsPart} rows=${u.scannedRows} owners=${u.uniqueOwnersScanned} eligible=${u.eligibleBlobs} skips=${u.skipsTotal}`;
         }
       }
     }
@@ -976,7 +1004,7 @@ export class RenewalUi {
     this.withPausedSpinner(() => {
       clack.note(
         formatInterruptBannerBody(options),
-        options.title ?? '⏸️ Safe to Interrupt Anytime',
+        options.title ?? '🛡️ Safe to Interrupt Anytime',
         { output: this.clackOutput },
       );
     });
@@ -1435,6 +1463,8 @@ export class RenewalUi {
     title: string;
     reason: string;
     summaryLines?: string[];
+    retryLabel?: string;
+    retryCommand?: string;
   }): void {
     this.close();
     const lines = (options.summaryLines ?? []).filter((l) => l.trim().length > 0);
@@ -1457,6 +1487,9 @@ export class RenewalUi {
     const noteLines = [...lines];
     if (this.logPath) {
       noteLines.push(`Full log saved to: ${this.logPath}`);
+    }
+    if (options.retryCommand) {
+      noteLines.push('', options.retryLabel ?? 'Retry command:', `  ${options.retryCommand}`);
     }
     if (noteLines.length > 0) {
       clack.note(noteLines.join('\n'), 'Cancelled Summary', { output: this.clackOutput });
@@ -1865,7 +1898,7 @@ export class E2eTerminalUi {
     this.withPausedSpinner(() => {
       clack.note(
         this.scrub(formatInterruptBannerBody(options)),
-        options.title ?? '⏸️ Safe to Interrupt Anytime',
+        options.title ?? '🛡️ Safe to Interrupt Anytime',
         { output: this.clackOutput },
       );
     });

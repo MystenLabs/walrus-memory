@@ -65,6 +65,7 @@ export interface ScanProgressUpdate {
   skipsByReason?: Record<string, number>;
   currentEpoch?: number;
   owner?: string;
+  ownerTargetBlobs?: number;
   leasesFound?: number;
   leasePages?: number;
   leaseObjectsSeen?: number;
@@ -250,6 +251,8 @@ export async function scanEligibleCohort(params: {
   };
   // Per-owner lease cache prevents quadratic re-scans when an owner's rows span many DB pages.
   const ownerFullLeases = new Map<string, Map<string, OwnerLease>>();
+  const ownerExpiredEndEpochs = new Map<string, Map<string, number>>();
+  const ownerQueriedBlobIds = new Map<string, Set<string> | 'all'>();
   const scannedOwners = new Set<string>();
   let scannedRows = 0;
   let page = 0;
@@ -273,6 +276,19 @@ export async function scanEligibleCohort(params: {
     );
 
     const ownersToQuery = new Set<string>();
+    const batchBlobIdsByOwner = new Map<string, Set<string>>();
+    const rawOwnersByNorm = new Map<string, Set<string>>();
+    if (params.targetOwners) {
+      for (const raw of params.targetOwners) {
+        const norm = normalizeOwnerKey(raw);
+        let set = rawOwnersByNorm.get(norm);
+        if (!set) {
+          set = new Set<string>([norm]);
+          rawOwnersByNorm.set(norm, set);
+        }
+        set.add(raw);
+      }
+    }
     const preFiltered: VectorCandidateRow[] = [];
 
     for (const row of batch) {
@@ -345,7 +361,21 @@ export async function scanEligibleCohort(params: {
       }
 
       preFiltered.push(row);
-      if (!ownerFullLeases.has(normOwner)) {
+      let rawSet = rawOwnersByNorm.get(normOwner);
+      if (!rawSet) {
+        rawSet = new Set<string>([normOwner]);
+        rawOwnersByNorm.set(normOwner, rawSet);
+      }
+      rawSet.add(row.owner);
+      let blobSet = batchBlobIdsByOwner.get(normOwner);
+      if (!blobSet) {
+        blobSet = new Set<string>();
+        batchBlobIdsByOwner.set(normOwner, blobSet);
+      }
+      blobSet.add(row.blob_id);
+
+      const queried = ownerQueriedBlobIds.get(normOwner);
+      if (!queried || (queried !== 'all' && !queried.has(row.blob_id))) {
         ownersToQuery.add(normOwner);
       }
     }
@@ -389,25 +419,54 @@ export async function scanEligibleCohort(params: {
               let lastLeasePages = 0;
               let lastLeaseObjects = 0;
               let lastProvenanceChecked = 0;
-              params.onProgress?.({
-                stage: 'owner_leases_start',
-                page,
-                owner,
-                scannedRows,
-                uniqueOwnersScanned: scannedOwners.size,
-                eligibleBlobs: eligibleByKey.size,
-                eligibleAccounts: eligibleOwners.size,
-                targetCount: finiteTarget,
-                skipsTotal: skips.length,
-                skipsByReason: { ...skipsByReason },
-                currentEpoch,
-                ownersInFlight: [...ownersInFlight],
-                ownersCompletedInPage,
-                ownersTotalInPage: ownerTasks.length,
-              });
               try {
+                const batchBlobs = batchBlobIdsByOwner.get(owner) ?? new Set<string>();
+                const prevQueried = ownerQueriedBlobIds.get(owner);
+                let requestedBlobIds: string[] | undefined;
+                if (prevQueried && prevQueried !== 'all') {
+                  requestedBlobIds = [...batchBlobs].filter((b) => !prevQueried.has(b));
+                  if (requestedBlobIds.length === 0) {
+                    ownersInFlight.delete(owner);
+                    ownersCompletedInPage += 1;
+                    continue;
+                  }
+                } else if (batch.length < pageSize) {
+                  requestedBlobIds = [...batchBlobs];
+                } else if (typeof params.db.fetchOwnerCandidateBlobIds === 'function') {
+                  const allOwnerBlobs = await params.db.fetchOwnerCandidateBlobIds({
+                    owners: [...(rawOwnersByNorm.get(owner) ?? [owner])],
+                    maxEndEpoch: params.maxEndEpoch,
+                  });
+                  const union = new Set<string>(batchBlobs);
+                  for (const b of allOwnerBlobs) union.add(b);
+                  requestedBlobIds = [...union];
+                } else {
+                  requestedBlobIds = undefined;
+                }
+                const ownerTargetBlobs = requestedBlobIds?.length;
+
+                params.onProgress?.({
+                  stage: 'owner_leases_start',
+                  page,
+                  owner,
+                  ownerTargetBlobs,
+                  scannedRows,
+                  uniqueOwnersScanned: scannedOwners.size,
+                  eligibleBlobs: eligibleByKey.size,
+                  eligibleAccounts: eligibleOwners.size,
+                  targetCount: finiteTarget,
+                  skipsTotal: skips.length,
+                  skipsByReason: { ...skipsByReason },
+                  currentEpoch,
+                  ownersInFlight: [...ownersInFlight],
+                  ownersCompletedInPage,
+                  ownersTotalInPage: ownerTasks.length,
+                });
+
                 const response = await params.chain.listOwnerLeases({
                   owner,
+                  ...(requestedBlobIds !== undefined ? { blobIds: requestedBlobIds } : {}),
+                  minStorageEndEpoch: currentEpoch + 1,
                   trustedUploaders: params.trustedUploaders,
                   signal: scanAbort.signal,
                   onProgress: (lp) => {
@@ -418,6 +477,7 @@ export async function scanEligibleCohort(params: {
                       stage: 'owner_leases_progress',
                       page,
                       owner,
+                      ownerTargetBlobs,
                       scannedRows,
                       uniqueOwnersScanned: scannedOwners.size,
                       eligibleBlobs: eligibleByKey.size,
@@ -438,13 +498,46 @@ export async function scanEligibleCohort(params: {
                 if (response.currentEpoch !== null) {
                   currentEpoch = Math.max(currentEpoch, response.currentEpoch);
                 }
-                ownerFullLeases.set(owner, response.leasesByBlobId);
+                let existingLeases = ownerFullLeases.get(owner);
+                if (!existingLeases) {
+                  existingLeases = new Map(response.leasesByBlobId);
+                  ownerFullLeases.set(owner, existingLeases);
+                } else {
+                  for (const [bid, lease] of response.leasesByBlobId) {
+                    const prev = existingLeases.get(bid);
+                    if (!prev || lease.storageEndEpoch > prev.storageEndEpoch) {
+                      existingLeases.set(bid, lease);
+                    }
+                  }
+                }
+                if (response.expiredMaxEndEpochByBlobId && response.expiredMaxEndEpochByBlobId.size > 0) {
+                  let existingExpired = ownerExpiredEndEpochs.get(owner);
+                  if (!existingExpired) {
+                    existingExpired = new Map(response.expiredMaxEndEpochByBlobId);
+                    ownerExpiredEndEpochs.set(owner, existingExpired);
+                  } else {
+                    for (const [bid, endEp] of response.expiredMaxEndEpochByBlobId) {
+                      const prev = existingExpired.get(bid);
+                      if (prev === undefined || endEp > prev) {
+                        existingExpired.set(bid, endEp);
+                      }
+                    }
+                  }
+                }
+                if (requestedBlobIds === undefined) {
+                  ownerQueriedBlobIds.set(owner, 'all');
+                } else if (prevQueried && prevQueried !== 'all') {
+                  for (const b of requestedBlobIds) prevQueried.add(b);
+                } else {
+                  ownerQueriedBlobIds.set(owner, new Set(requestedBlobIds));
+                }
                 ownersInFlight.delete(owner);
                 ownersCompletedInPage += 1;
                 params.onProgress?.({
                   stage: 'owner_leases_done',
                   page,
                   owner,
+                  ownerTargetBlobs,
                   leasesFound: response.leasesByBlobId.size,
                   leasePages: lastLeasePages,
                   leaseObjectsSeen: lastLeaseObjects,
@@ -496,6 +589,17 @@ export async function scanEligibleCohort(params: {
 
       const lease = ownerFullLeases.get(normOwner)?.get(row.blob_id);
       if (!lease || !lease.objectId) {
+        const expiredEnd = ownerExpiredEndEpochs.get(normOwner)?.get(row.blob_id);
+        if (expiredEnd !== undefined && currentEpoch >= expiredEnd) {
+          recordSkip({
+            vectorEntryId: row.id,
+            owner: normOwner,
+            blobId: row.blob_id,
+            reason: 'expired',
+            detail: { currentEpoch, chainEndEpoch: expiredEnd },
+          });
+          continue;
+        }
         recordSkip({
           vectorEntryId: row.id,
           owner: normOwner,
@@ -741,14 +845,35 @@ export async function scanEligibleAccounts(params: {
     return merged;
   };
 
-  for await (const entry of iterateCandidateOwners({
+  const accountScanConcurrency = Math.max(1, Math.min(4, params.accountLimit));
+  const maxBuffered = accountScanConcurrency * 2;
+  const windowAbort = new AbortController();
+  const onOuterAbort = () => {
+    if (!windowAbort.signal.aborted) windowAbort.abort(params.signal?.reason);
+  };
+  params.signal?.addEventListener('abort', onOuterAbort, { once: true });
+
+  type OwnerEntry = { owner: string; rawOwners: string[] };
+  type PendingAccountTask = { entry: OwnerEntry; promise: Promise<CohortScanResult> };
+
+  const activeOwners = new Set<string>();
+  const queue: PendingAccountTask[] = [];
+  let runningCount = 0;
+  let iteratorDone = false;
+  let firstError: unknown = null;
+  let refillPromise: Promise<void> | null = null;
+
+  const ownerIter = iterateCandidateOwners({
     db: params.db,
     maxEndEpoch: params.maxEndEpoch,
     targetOwners: params.targetOwners,
-    signal: params.signal,
-  })) {
-    if (accountCohorts.length >= params.accountLimit || params.signal?.aborted) break;
-    const scan = await scanEligibleCohort({
+    signal: windowAbort.signal,
+  })[Symbol.asyncIterator]();
+
+  const startOwnerTask = (entry: OwnerEntry): PendingAccountTask => {
+    activeOwners.add(entry.owner);
+    runningCount += 1;
+    const promise = scanEligibleCohort({
       db: params.db,
       chain: params.chain,
       store: params.store,
@@ -760,7 +885,7 @@ export async function scanEligibleAccounts(params: {
       targetOwners: entry.rawOwners,
       optOutOwners: params.optOutOwners,
       existingCount: 0,
-      signal: params.signal,
+      signal: windowAbort.signal,
       onMetric: params.onMetric,
       onProgress: params.onProgress
         ? (u) => {
@@ -768,48 +893,129 @@ export async function scanEligibleAccounts(params: {
               ...u,
               owner: u.owner ?? entry.owner,
               scannedRows: scannedRows + u.scannedRows,
-              uniqueOwnersScanned: uniqueOwnersScanned + u.uniqueOwnersScanned,
+              uniqueOwnersScanned: uniqueOwnersScanned + activeOwners.size,
               eligibleBlobs: eligible.length + u.eligibleBlobs,
               eligibleAccounts: accountCohorts.length,
               targetCount: params.accountLimit,
               skipsTotal: skips.length + u.skipsTotal,
               skipsByReason: mergeSkips(u.skipsByReason),
+              ownersInFlight: [...activeOwners],
             });
           }
         : undefined,
+    }).finally(() => {
+      activeOwners.delete(entry.owner);
+      runningCount -= 1;
+      void ensureRefill();
     });
-    scannedRows += scan.scannedRows;
-    uniqueOwnersScanned += scan.uniqueOwnersScanned;
-    currentEpoch = Math.max(currentEpoch, scan.currentEpoch);
-    for (const s of scan.skips) {
-      skips.push(s);
-      skipsByReason[s.reason] = (skipsByReason[s.reason] ?? 0) + 1;
-    }
-    if (scan.eligible.length > 0) {
-      eligible.push(...scan.eligible);
-      accountCohorts.push({ owner: entry.owner, rawOwners: entry.rawOwners, scan });
-    }
-    const lastBlob = scan.eligible.at(-1);
-    params.onProgress?.({
-      stage: 'account_done',
-      owner: entry.owner,
-      scannedRows,
-      uniqueOwnersScanned,
-      eligibleBlobs: eligible.length,
-      eligibleAccounts: accountCohorts.length,
-      targetCount: params.accountLimit,
-      skipsTotal: skips.length,
-      skipsByReason: { ...skipsByReason },
-      currentEpoch,
-      ...(lastBlob
-        ? {
-            latestBlobId: lastBlob.blobId,
-            latestNamespace: lastBlob.namespace,
-            latestEndEpoch: lastBlob.sourceEndEpoch,
+    // Prevent unhandled rejections if an earlier worker errors or accountLimit aborts speculative prefetches.
+    promise.catch((err) => {
+      if (!windowAbort.signal.aborted && !firstError) {
+        firstError = err;
+        windowAbort.abort(err);
+      }
+    });
+    return { entry, promise };
+  };
+
+  const ensureRefill = (): Promise<void> => {
+    if (refillPromise) return refillPromise;
+    const p = (async () => {
+      try {
+        while (
+          !iteratorDone &&
+          !windowAbort.signal.aborted &&
+          accountCohorts.length < params.accountLimit &&
+          runningCount < accountScanConcurrency &&
+          queue.length < maxBuffered
+        ) {
+          const next = await ownerIter.next();
+          if (next.done) {
+            iteratorDone = true;
+            break;
           }
-        : {}),
+          if (windowAbort.signal.aborted || accountCohorts.length >= params.accountLimit) {
+            break;
+          }
+          queue.push(startOwnerTask(next.value));
+        }
+      } catch (err) {
+        if (!windowAbort.signal.aborted && !firstError) {
+          firstError = err;
+          windowAbort.abort(err);
+        }
+      }
+    })();
+    refillPromise = p;
+    void p.finally(() => {
+      if (refillPromise === p) refillPromise = null;
     });
-    if (accountCohorts.length >= params.accountLimit) break;
+    return p;
+  };
+
+  try {
+    await ensureRefill();
+    while (accountCohorts.length < params.accountLimit && !params.signal?.aborted) {
+      if (queue.length === 0) {
+        if (iteratorDone) break;
+        await ensureRefill();
+        if (queue.length === 0) {
+          if (iteratorDone || firstError || windowAbort.signal.aborted) break;
+          await ensureRefill();
+          if (queue.length === 0) break;
+        }
+      }
+      const head = queue.shift()!;
+      void ensureRefill();
+      const scan = await head.promise;
+      if (firstError) throw firstError;
+      if (params.signal?.aborted) break;
+
+      scannedRows += scan.scannedRows;
+      uniqueOwnersScanned += scan.uniqueOwnersScanned;
+      currentEpoch = Math.max(currentEpoch, scan.currentEpoch);
+      for (const s of scan.skips) {
+        skips.push(s);
+        skipsByReason[s.reason] = (skipsByReason[s.reason] ?? 0) + 1;
+      }
+      if (scan.eligible.length > 0) {
+        eligible.push(...scan.eligible);
+        accountCohorts.push({ owner: head.entry.owner, rawOwners: head.entry.rawOwners, scan });
+      }
+      const lastBlob = scan.eligible.at(-1);
+      params.onProgress?.({
+        stage: 'account_done',
+        owner: head.entry.owner,
+        scannedRows,
+        uniqueOwnersScanned,
+        eligibleBlobs: eligible.length,
+        eligibleAccounts: accountCohorts.length,
+        targetCount: params.accountLimit,
+        skipsTotal: skips.length,
+        skipsByReason: { ...skipsByReason },
+        currentEpoch,
+        ownersInFlight: [...activeOwners],
+        ...(lastBlob
+          ? {
+              latestBlobId: lastBlob.blobId,
+              latestNamespace: lastBlob.namespace,
+              latestEndEpoch: lastBlob.sourceEndEpoch,
+            }
+          : {}),
+      });
+      if (accountCohorts.length >= params.accountLimit) break;
+    }
+    if (firstError) throw firstError;
+  } finally {
+    if (!windowAbort.signal.aborted) {
+      windowAbort.abort(new Error('Account scan window closed'));
+    }
+    params.signal?.removeEventListener('abort', onOuterAbort);
+    if (refillPromise) {
+      await Promise.resolve(refillPromise).catch(() => {});
+    }
+    await Promise.allSettled(queue.map((t) => t.promise));
+    await ownerIter.return?.(undefined).catch(() => {});
   }
 
   return {

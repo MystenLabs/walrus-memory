@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { parseArgs } from 'node:util';
 
 export type CliMode = 'plan' | 'run' | 'verify' | 'status' | 'e2e' | 'e2e-cleanup' | 'rehearsal-seed';
@@ -508,22 +509,32 @@ function shellQuote(arg: string): string {
   return JSON.stringify(arg);
 }
 
-export function buildRenewalResumeCommand(params: {
+function isSamePath(a: string, b?: string): boolean {
+  return Boolean(b && path.resolve(a) === path.resolve(b));
+}
+
+export function buildPlanRetryCommand(params: {
   network: 'mainnet' | 'testnet';
   mode: 'blob' | 'account';
   count: number;
   renewalEpochs: number;
   maxEndEpoch: number | null;
-  runId: string;
-  stateDir: string;
+  workers?: number;
+  chainConcurrency?: number;
+  stateDir?: string;
+  defaultStateDir?: string;
   writersFile?: string;
+  defaultWritersFile?: string;
   owners?: string[];
   ownersFile?: string;
   optOutFile?: string;
+  envFiles?: string[];
   allowProduction?: boolean;
+  allowSingleWriter?: boolean;
+  skipProvenanceCheck?: boolean;
 }): string {
   const parts = [
-    'npm --prefix tools/renewal start -- run',
+    'npm --prefix tools/renewal start -- plan --ci',
     '--network', params.network,
     '--mode', params.mode,
     '--count', String(params.count),
@@ -532,7 +543,7 @@ export function buildRenewalResumeCommand(params: {
   if (params.maxEndEpoch !== null) {
     parts.push('--max-end-epoch', String(params.maxEndEpoch));
   }
-  if (params.writersFile) {
+  if (params.writersFile && !isSamePath(params.writersFile, params.defaultWritersFile)) {
     parts.push('--writers-file', shellQuote(params.writersFile));
   }
   for (const owner of params.owners ?? []) {
@@ -544,10 +555,135 @@ export function buildRenewalResumeCommand(params: {
   if (params.optOutFile) {
     parts.push('--opt-out-file', shellQuote(params.optOutFile));
   }
-  parts.push('--state-dir', shellQuote(params.stateDir));
-  parts.push('--run-id', params.runId);
+  if (params.workers !== undefined && params.workers !== 8) {
+    parts.push('--workers', String(params.workers));
+  }
+  if (params.chainConcurrency !== undefined && params.chainConcurrency !== 4) {
+    parts.push('--chain-concurrency', String(params.chainConcurrency));
+  }
+  if (params.stateDir && !isSamePath(params.stateDir, params.defaultStateDir)) {
+    parts.push('--state-dir', shellQuote(params.stateDir));
+  }
+  for (const envFile of params.envFiles ?? []) {
+    parts.push('--env-file', shellQuote(envFile));
+  }
   if (params.allowProduction) {
     parts.push('--allow-production');
+  }
+  if (params.allowSingleWriter) {
+    parts.push('--allow-single-writer');
+  }
+  if (params.skipProvenanceCheck) {
+    parts.push('--skip-provenance-check');
+  }
+  return parts.join(' ');
+}
+
+export function buildVerifyRetryCommand(params: {
+  network: 'mainnet' | 'testnet';
+  runId: string;
+  verifyConcurrency?: number;
+  stateDir?: string;
+  defaultStateDir?: string;
+  envFiles?: string[];
+  allowProduction?: boolean;
+}): string {
+  const parts = [
+    'npm --prefix tools/renewal start -- verify --ci',
+    '--network', params.network,
+    '--run-id', shellQuote(params.runId),
+  ];
+  if (params.verifyConcurrency !== undefined && params.verifyConcurrency !== 8) {
+    parts.push('--verify-concurrency', String(params.verifyConcurrency));
+  }
+  if (params.stateDir && !isSamePath(params.stateDir, params.defaultStateDir)) {
+    parts.push('--state-dir', shellQuote(params.stateDir));
+  }
+  for (const envFile of params.envFiles ?? []) {
+    parts.push('--env-file', shellQuote(envFile));
+  }
+  if (params.allowProduction) {
+    parts.push('--allow-production');
+  }
+  return parts.join(' ');
+}
+
+export function buildRenewalResumeCommand(params: {
+  network: 'mainnet' | 'testnet';
+  mode: 'blob' | 'account';
+  count: number;
+  renewalEpochs: number;
+  maxEndEpoch: number | null;
+  runId: string;
+  stateDir: string;
+  defaultStateDir?: string;
+  writersFile?: string;
+  defaultWritersFile?: string;
+  owners?: string[];
+  ownersFile?: string;
+  optOutFile?: string;
+  workers?: number;
+  chainConcurrency?: number;
+  metadataThreads?: number;
+  verifyConcurrency?: number;
+  maxPerMinute?: number;
+  envFiles?: string[];
+  allowProduction?: boolean;
+  allowSingleWriter?: boolean;
+  skipProvenanceCheck?: boolean;
+}): string {
+  const parts = [
+    'npm --prefix tools/renewal start -- run --ci',
+    '--network', params.network,
+    '--mode', params.mode,
+    '--count', String(params.count),
+    '--renewal-epochs', String(params.renewalEpochs),
+  ];
+  if (params.maxEndEpoch !== null) {
+    parts.push('--max-end-epoch', String(params.maxEndEpoch));
+  }
+  if (params.writersFile && !isSamePath(params.writersFile, params.defaultWritersFile)) {
+    parts.push('--writers-file', shellQuote(params.writersFile));
+  }
+  for (const owner of params.owners ?? []) {
+    parts.push('--owner', owner);
+  }
+  if (params.ownersFile) {
+    parts.push('--owners-file', shellQuote(params.ownersFile));
+  }
+  if (params.optOutFile) {
+    parts.push('--opt-out-file', shellQuote(params.optOutFile));
+  }
+  if (params.workers !== undefined && params.workers !== 8) {
+    parts.push('--workers', String(params.workers));
+  }
+  if (params.chainConcurrency !== undefined && params.chainConcurrency !== 4) {
+    parts.push('--chain-concurrency', String(params.chainConcurrency));
+  }
+  if (params.metadataThreads !== undefined && params.metadataThreads !== 4) {
+    parts.push('--metadata-threads', String(params.metadataThreads));
+  }
+  if (params.verifyConcurrency !== undefined && params.verifyConcurrency !== 8) {
+    parts.push('--verify-concurrency', String(params.verifyConcurrency));
+  }
+  if (params.maxPerMinute !== undefined) {
+    parts.push('--max-per-minute', String(params.maxPerMinute));
+  }
+  if (!isSamePath(params.stateDir, params.defaultStateDir)) {
+    parts.push('--state-dir', shellQuote(params.stateDir));
+  }
+  parts.push('--run-id', params.runId);
+  for (const envFile of params.envFiles ?? []) {
+    parts.push('--env-file', shellQuote(envFile));
+  }
+  if (params.allowProduction) {
+    parts.push('--allow-production');
+  }
+  if (params.allowSingleWriter) {
+    parts.push('--allow-single-writer');
+  }
+  if (params.skipProvenanceCheck) {
+    parts.push('--skip-provenance-check');
   }
   parts.push('--execute');
   return parts.join(' ');
@@ -556,13 +692,64 @@ export function buildRenewalResumeCommand(params: {
 export function buildE2eRetryCommand(params: {
   phase: string;
   runTag: string;
+  owners?: string[];
+  writersFile?: string;
+  defaultWritersFile?: string;
+  bulkCount?: number;
+  renewalEpochs?: number;
+  concurrencyMaxPerMinute?: number;
+  expirySweepTimeoutSec?: number;
+  deleteOldBlob?: boolean;
 }): string {
-  return `npm --prefix tools/renewal start -- e2e --ci --phase ${params.phase} --run-tag ${shellQuote(params.runTag)}`;
+  const parts = [
+    'npm --prefix tools/renewal start -- e2e --ci',
+    '--phase', params.phase,
+    '--run-tag', shellQuote(params.runTag),
+  ];
+  for (const owner of params.owners ?? []) {
+    parts.push('--owner', owner);
+  }
+  if (params.writersFile && !isSamePath(params.writersFile, params.defaultWritersFile)) {
+    parts.push('--writers-file', shellQuote(params.writersFile));
+  }
+  if (
+    params.bulkCount !== undefined &&
+    params.bulkCount !== 100 &&
+    (params.phase === 'all' || params.phase === 'seed' || params.phase === 'stop-resume')
+  ) {
+    parts.push('--bulk-count', String(params.bulkCount));
+  }
+  if (
+    params.renewalEpochs !== undefined &&
+    params.renewalEpochs !== 6 &&
+    (params.phase === 'all' || params.phase === 'stop-resume' || params.phase === 'concurrency')
+  ) {
+    parts.push('--renewal-epochs', String(params.renewalEpochs));
+  }
+  if (
+    params.concurrencyMaxPerMinute !== undefined &&
+    params.concurrencyMaxPerMinute !== 30 &&
+    (params.phase === 'all' || params.phase === 'concurrency')
+  ) {
+    parts.push('--concurrency-max-per-minute', String(params.concurrencyMaxPerMinute));
+  }
+  if (
+    params.expirySweepTimeoutSec !== undefined &&
+    params.expirySweepTimeoutSec !== 420 &&
+    params.phase === 'expiry-verify'
+  ) {
+    parts.push('--expiry-sweep-timeout-sec', String(params.expirySweepTimeoutSec));
+  }
+  if (params.deleteOldBlob) {
+    parts.push('--delete-old-blob');
+  }
+  return parts.join(' ');
 }
 
 export function buildE2eCleanupCommand(params: {
   runTags?: string[];
   all?: boolean;
+  owners?: string[];
   removeLocalState?: boolean;
 }): string {
   const parts = ['npm --prefix tools/renewal start -- e2e-cleanup --ci'];
@@ -572,6 +759,9 @@ export function buildE2eCleanupCommand(params: {
     for (const tag of params.runTags ?? []) {
       parts.push('--run-tag', shellQuote(tag));
     }
+  }
+  for (const owner of params.owners ?? []) {
+    parts.push('--owner', owner);
   }
   if (params.removeLocalState) {
     parts.push('--remove-local-state');
@@ -585,20 +775,36 @@ export function buildRehearsalSeedResumeCommand(params: {
   ownerCount: number;
   seedEpochs: number;
   writersFile?: string;
+  defaultWritersFile?: string;
+  workers?: number;
+  chainConcurrency?: number;
+  metadataThreads?: number;
   stateDir: string;
+  defaultStateDir?: string;
   allowRehearsalDb?: boolean;
 }): string {
   const parts = [
-    'npm --prefix tools/renewal start -- rehearsal-seed',
+    'npm --prefix tools/renewal start -- rehearsal-seed --ci',
     '--seed-tag', shellQuote(params.seedTag),
     '--count', String(params.count),
     '--owner-count', String(params.ownerCount),
     '--seed-epochs', String(params.seedEpochs),
   ];
-  if (params.writersFile) {
+  if (params.writersFile && !isSamePath(params.writersFile, params.defaultWritersFile)) {
     parts.push('--writers-file', shellQuote(params.writersFile));
   }
-  parts.push('--state-dir', shellQuote(params.stateDir));
+  if (params.workers !== undefined && params.workers !== 16) {
+    parts.push('--workers', String(params.workers));
+  }
+  if (params.chainConcurrency !== undefined && params.chainConcurrency !== 16) {
+    parts.push('--chain-concurrency', String(params.chainConcurrency));
+  }
+  if (params.metadataThreads !== undefined && params.metadataThreads !== 8) {
+    parts.push('--metadata-threads', String(params.metadataThreads));
+  }
+  if (!isSamePath(params.stateDir, params.defaultStateDir)) {
+    parts.push('--state-dir', shellQuote(params.stateDir));
+  }
   if (params.allowRehearsalDb) {
     parts.push('--allow-rehearsal-db');
   }

@@ -45,6 +45,10 @@ export interface RenewalDb {
     maxEndEpoch: number | null;
     owners?: string[];
   }): Promise<string[]>;
+  fetchOwnerCandidateBlobIds?(params: {
+    owners: string[];
+    maxEndEpoch: number | null;
+  }): Promise<string[]>;
   updateRenewedEntries(params: {
     vectorEntryIds: string[];
     owner: string;
@@ -403,6 +407,23 @@ export class PostgresRenewalDb implements RenewalDb {
           LIMIT ${params.limit}
         `;
     return rows.map((r: any) => String(r.owner));
+  }
+
+  async fetchOwnerCandidateBlobIds(params: {
+    owners: string[];
+    maxEndEpoch: number | null;
+  }): Promise<string[]> {
+    const ownerFilter = [...new Set(params.owners.flatMap((o) => [o, normalizeOwnerKey(o)]))];
+    if (ownerFilter.length === 0) return [];
+    const rows = await this.sql`
+      SELECT DISTINCT v.blob_id
+      FROM vector_entries v
+      LEFT JOIN memory_tombstones t ON t.memory_id = v.id
+      WHERE t.memory_id IS NULL
+        AND v.owner = ANY(${ownerFilter})
+        AND (${params.maxEndEpoch}::int IS NULL OR v.end_epoch IS NULL OR v.end_epoch <= ${params.maxEndEpoch})
+    `;
+    return rows.map((r: any) => String(r.blob_id));
   }
 
   /**

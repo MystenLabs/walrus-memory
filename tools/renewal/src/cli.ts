@@ -8,7 +8,9 @@ import { normalizeSuiAddress } from '@mysten/sui/utils';
 import { LiveChainClient } from './chain.js';
 import {
   buildParseArgsOptions,
+  buildPlanRetryCommand,
   buildRenewalResumeCommand,
+  buildVerifyRetryCommand,
   formatMainUsage,
   formatModeUsage,
   parseOptionalNonNegInt,
@@ -536,9 +538,31 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           ui.stepSeparator();
 
           ui.section(`Plan (${opts.mode} mode)`);
+          const planRetryCommand = buildPlanRetryCommand({
+            network: networkConfig.network,
+            mode: opts.mode,
+            count: opts.count,
+            renewalEpochs: opts.renewalEpochs,
+            maxEndEpoch: opts.maxEndEpoch,
+            workers: opts.workers,
+            chainConcurrency: opts.chainConcurrency,
+            stateDir: opts.stateDir,
+            defaultStateDir,
+            writersFile: opts.writersFile,
+            defaultWritersFile: envDefaults.defaultTestnetWritersFile,
+            owners: opts.owners,
+            ownersFile: opts.ownersFile,
+            optOutFile: opts.optOutFile,
+            envFiles: opts.envFiles,
+            allowProduction: opts.allowProduction,
+            allowSingleWriter: opts.allowSingleWriter,
+            skipProvenanceCheck: opts.skipProvenanceCheck,
+          });
           ui.renderInterruptBanner({
             message:
-              'Read-only scan: press Ctrl-C anytime to cancel (no Postgres or SQLite writes). Re-run the same command to retry.',
+              'Read-only scan: press Ctrl-C anytime to cancel (no Postgres or SQLite writes).',
+            resumeLabel: 'Quick retry command:',
+            resumeCommand: planRetryCommand,
             ...(planLogPath ? { extraHints: [`Full log: ${planLogPath}`] } : {}),
           });
           const scanStep = 'Scan eligible cohort & estimate cost';
@@ -597,6 +621,8 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
                 title: 'Plan cancelled by user',
                 reason: msg,
                 summaryLines,
+                retryLabel: 'Quick retry command:',
+                retryCommand: planRetryCommand,
               });
               process.exitCode = 1;
               return;
@@ -631,9 +657,19 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
         try {
           ui.stepSeparator();
           ui.section('Verify Run');
+          const verifyRetryCommand = buildVerifyRetryCommand({
+            network: networkConfig.network,
+            runId: opts.runId!,
+            verifyConcurrency: opts.verifyConcurrency,
+            stateDir: opts.stateDir,
+            defaultStateDir,
+            envFiles: opts.envFiles,
+            allowProduction: opts.allowProduction,
+          });
           ui.renderInterruptBanner({
-            message:
-              'Read-only audit: press Ctrl-C anytime to cancel. Re-run the same verify --run-id command to retry.',
+            message: 'Read-only audit: press Ctrl-C anytime to cancel.',
+            resumeLabel: 'Quick retry command:',
+            resumeCommand: verifyRetryCommand,
             ...(verifyLogPath ? { extraHints: [`Full log: ${verifyLogPath}`] } : {}),
           });
           const runDir = path.join(opts.stateDir, 'runs', opts.runId!);
@@ -667,6 +703,8 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
               ui.renderCancelled({
                 title: 'Verification cancelled by user',
                 reason: msg,
+                retryLabel: 'Quick retry command:',
+                retryCommand: verifyRetryCommand,
               });
               process.exitCode = 1;
               return;
@@ -840,13 +878,26 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           maxEndEpoch: opts.maxEndEpoch,
           runId: activeRunId,
           stateDir: opts.stateDir,
+          defaultStateDir,
           writersFile: opts.writersFile,
+          defaultWritersFile: envDefaults.defaultTestnetWritersFile,
           owners: opts.owners,
           ownersFile: opts.ownersFile,
           optOutFile: opts.optOutFile,
+          workers: opts.workers,
+          chainConcurrency: opts.chainConcurrency,
+          metadataThreads: opts.metadataThreads,
+          verifyConcurrency: opts.verifyConcurrency,
+          maxPerMinute: opts.maxPerMinute,
+          envFiles: opts.envFiles,
           allowProduction: opts.allowProduction,
+          allowSingleWriter: opts.allowSingleWriter,
+          skipProvenanceCheck: opts.skipProvenanceCheck,
         });
-        const statusCommand = `npm --prefix tools/renewal start -- status --network ${networkConfig.network} --state-dir ${opts.stateDir}`;
+        const statusCommand =
+          path.resolve(opts.stateDir) !== path.resolve(defaultStateDir)
+            ? `npm --prefix tools/renewal start -- status --network ${networkConfig.network} --state-dir ${opts.stateDir}`
+            : `npm --prefix tools/renewal start -- status --network ${networkConfig.network}`;
         ui.renderInterruptBanner({
           message:
             'Press Ctrl-C once at any time to pause cleanly (drains in-flight TXs & releases locks with zero double-spend).',

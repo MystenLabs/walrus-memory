@@ -1041,11 +1041,16 @@ export async function runE2eCleanupMode(
 
   let targetTags = [...cfg.runTags];
   const completedTags = new Set<string>();
+  const explicitOwners =
+    cfg.sources.owners === 'CLI --owner' || cfg.sources.owners === 'interactive input'
+      ? cfg.owners
+      : undefined;
   const getRetryCommand = () => {
     const remaining = targetTags.filter((t) => !completedTags.has(t));
     return buildE2eCleanupCommand({
       runTags: remaining.length > 0 ? remaining : targetTags,
       all: remaining.length === 0 && cfg.all,
+      owners: explicitOwners,
       removeLocalState: cfg.removeLocalState,
     });
   };

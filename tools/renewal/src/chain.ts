@@ -125,6 +125,7 @@ export { reduceBlobLeases };
 export interface OwnerLeaseResponse {
   leasesByBlobId: Map<string, OwnerLease>;
   currentEpoch: number | null;
+  expiredMaxEndEpochByBlobId?: Map<string, number>;
 }
 
 export interface RelayerConfig {
@@ -182,6 +183,7 @@ export interface ChainClient extends BalanceReader {
   listOwnerLeases(params: {
     owner: string;
     blobIds?: readonly string[];
+    minStorageEndEpoch?: number;
     trustedUploaders?: ReadonlySet<string>;
     signal?: AbortSignal;
     onProgress?: (progress: OwnerLeaseProgress) => void;
@@ -1100,6 +1102,7 @@ export class LiveChainClient implements ChainClient {
   async listOwnerLeases(params: {
     owner: string;
     blobIds?: readonly string[];
+    minStorageEndEpoch?: number;
     trustedUploaders?: ReadonlySet<string>;
     signal?: AbortSignal;
     onProgress?: (progress: OwnerLeaseProgress) => void;
@@ -1189,6 +1192,8 @@ export class LiveChainClient implements ChainClient {
       trustedUploaders: trusted,
       requireCertifiedDeletable: true,
       ignoreMalformed: true,
+      minStorageEndEpoch: params.minStorageEndEpoch,
+      pageSize: 1_000,
       concurrency: 8,
       wrapError: (_blob, error) => error,
       signal: params.signal,

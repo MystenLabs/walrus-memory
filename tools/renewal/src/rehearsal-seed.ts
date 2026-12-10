@@ -604,7 +604,12 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
     ownerCount: opts.ownerCount,
     seedEpochs: opts.seedEpochs,
     writersFile: resolvedWritersFile,
+    defaultWritersFile: envDefaults.defaultTestnetWritersFile,
+    workers: opts.workers,
+    chainConcurrency: opts.chainConcurrency,
+    metadataThreads: opts.metadataThreads,
     stateDir: opts.stateDir,
+    defaultStateDir: resolveDefaultSeedStateDir(),
     allowRehearsalDb: opts.allowRehearsalDb,
   });
 

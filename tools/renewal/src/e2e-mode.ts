@@ -172,6 +172,7 @@ export interface DraftE2eConfig {
   phase: Phase;
   owners: string[];
   writersFile?: string;
+  defaultWritersFile?: string;
   runTag: string;
   localRenewalDir: string;
   repoRoot: string | null;
@@ -198,6 +199,7 @@ export interface ParsedE2eConfig {
   owner: string;
   optOutOwner?: string;
   writersFile: string;
+  defaultWritersFile?: string;
   runTag: string;
   repoRoot: string | null;
   stateDir: string;
@@ -293,6 +295,9 @@ export function resolveE2eDraftConfig(
     phase,
     owners,
     writersFile: rawWritersFile ? path.resolve(rawWritersFile) : undefined,
+    defaultWritersFile: defaults.defaultWritersFile
+      ? path.resolve(defaults.defaultWritersFile)
+      : undefined,
     runTag,
     localRenewalDir: defaults.localRenewalDir,
     repoRoot: anchorRoot,
@@ -373,6 +378,7 @@ export function finalizeE2eConfig(draft: DraftE2eConfig): ParsedE2eConfig {
     owner: draft.owners[0],
     optOutOwner: draft.owners[1],
     writersFile: draft.writersFile,
+    defaultWritersFile: draft.defaultWritersFile,
     runTag: draft.runTag,
     repoRoot: draft.repoRoot,
     stateDir: path.join(draft.defaultStateBaseDir, draft.runTag),
@@ -1026,8 +1032,25 @@ export async function runE2eMode(
     `SOURCES: phase=${sources.phase} owners=${sources.owners} writers=${sources.writersFile} relayer=${sources.serverUrl} db=${sources.databaseUrl} account=${sources.accountId} key=${sources.delegatePrivateKey}`,
   );
 
-  const retryCommand = buildE2eRetryCommand({ phase, runTag });
-  const cleanupCommand = buildE2eCleanupCommand({ runTags: [runTag] });
+  const explicitOwners =
+    sources.owners === 'CLI --owner' || sources.owners === 'interactive input' ? owners : undefined;
+  const explicitWritersFile =
+    sources.writersFile === 'CLI --writers-file' || sources.writersFile === 'interactive input'
+      ? writersFile
+      : undefined;
+  const retryCommand = buildE2eRetryCommand({
+    phase,
+    runTag,
+    owners: explicitOwners,
+    writersFile: explicitWritersFile,
+    defaultWritersFile: cfg.defaultWritersFile,
+    bulkCount,
+    renewalEpochs,
+    concurrencyMaxPerMinute,
+    expirySweepTimeoutSec,
+    deleteOldBlob: deleteOldBlobCli,
+  });
+  const cleanupCommand = buildE2eCleanupCommand({ runTags: [runTag], owners: explicitOwners });
 
   const client = new E2eMemWalClient({
     serverUrl,

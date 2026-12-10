@@ -30,8 +30,10 @@ import {
   CLI_MODE_SPECS,
   buildE2eCleanupCommand,
   buildE2eRetryCommand,
+  buildPlanRetryCommand,
   buildRehearsalSeedResumeCommand,
   buildRenewalResumeCommand,
+  buildVerifyRetryCommand,
   formatMainUsage,
   formatModeUsage,
 } from '../src/cli-modes.js';
@@ -1867,8 +1869,89 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
     assert.match(runResume, /--execute/);
     assert.equal(runResume.includes('--new-run'), false);
 
-    const e2eRetry = buildE2eRetryCommand({ phase: 'stop-resume', runTag: 'tag42' });
+    const e2eRetry = buildE2eRetryCommand({
+      phase: 'stop-resume',
+      runTag: 'tag42',
+      owners: [normalizeSuiAddress('0x11')],
+      bulkCount: 50,
+      renewalEpochs: 8,
+    });
     assert.match(e2eRetry, /start -- e2e --ci --phase stop-resume --run-tag tag42/);
+    assert.match(e2eRetry, /--owner 0x0+11/);
+    assert.match(e2eRetry, /--bulk-count 50/);
+    assert.match(e2eRetry, /--renewal-epochs 8/);
+
+    const planRetry = buildPlanRetryCommand({
+      network: 'testnet',
+      mode: 'account',
+      count: 10,
+      renewalEpochs: 5,
+      maxEndEpoch: 620,
+      workers: 16,
+      chainConcurrency: 8,
+      owners: [normalizeSuiAddress('0x22')],
+      writersFile: '/tmp/writers.testnet.json',
+      allowProduction: true,
+    });
+    assert.match(planRetry, /start -- plan --ci --network testnet --mode account --count 10 --renewal-epochs 5 --max-end-epoch 620/);
+    assert.match(planRetry, /--writers-file \/tmp\/writers\.testnet\.json/);
+    assert.match(planRetry, /--owner 0x0+22/);
+    assert.match(planRetry, /--workers 16 --chain-concurrency 8/);
+    assert.match(planRetry, /--allow-production/);
+
+    // When writersFile matches defaultWritersFile, omit --writers-file across plan/run/e2e/rehearsal-seed.
+    const defaultWriters = '/tmp/.local/renewal/writers.testnet.json';
+    const planDefaultWriters = buildPlanRetryCommand({
+      network: 'testnet',
+      mode: 'account',
+      count: 10,
+      renewalEpochs: 5,
+      maxEndEpoch: null,
+      writersFile: defaultWriters,
+      defaultWritersFile: defaultWriters,
+    });
+    assert.equal(planDefaultWriters.includes('--writers-file'), false);
+    const runDefaultWriters = buildRenewalResumeCommand({
+      network: 'testnet',
+      mode: 'blob',
+      count: 10,
+      renewalEpochs: 5,
+      maxEndEpoch: null,
+      runId: 'renew-testnet-1',
+      stateDir: '/tmp/.local/renewal/state',
+      defaultStateDir: '/tmp/.local/renewal/state',
+      writersFile: defaultWriters,
+      defaultWritersFile: defaultWriters,
+    });
+    assert.equal(runDefaultWriters.includes('--writers-file'), false);
+    assert.equal(runDefaultWriters.includes('--state-dir'), false);
+    const e2eDefaultWriters = buildE2eRetryCommand({
+      phase: 'preflight',
+      runTag: 'tag99',
+      writersFile: defaultWriters,
+      defaultWritersFile: defaultWriters,
+    });
+    assert.equal(e2eDefaultWriters.includes('--writers-file'), false);
+    const seedDefaultWriters = buildRehearsalSeedResumeCommand({
+      seedTag: 'scale-10k',
+      count: 1000,
+      ownerCount: 10,
+      seedEpochs: 2,
+      writersFile: defaultWriters,
+      defaultWritersFile: defaultWriters,
+      stateDir: '/tmp/.local/renewal/state/rehearsal-seed',
+      defaultStateDir: '/tmp/.local/renewal/state/rehearsal-seed',
+    });
+    assert.equal(seedDefaultWriters.includes('--writers-file'), false);
+    assert.equal(seedDefaultWriters.includes('--state-dir'), false);
+
+    const verifyRetry = buildVerifyRetryCommand({
+      network: 'testnet',
+      runId: 'renew-testnet-99',
+      verifyConcurrency: 12,
+      allowProduction: true,
+    });
+    assert.match(verifyRetry, /start -- verify --ci --network testnet --run-id renew-testnet-99 --verify-concurrency 12 --allow-production/);
 
     const e2eCleanupCmd = buildE2eCleanupCommand({ runTags: ['tag42', 'tag99'], removeLocalState: true });
     assert.match(e2eCleanupCmd, /start -- e2e-cleanup --ci --run-tag tag42 --run-tag tag99 --remove-local-state/);
@@ -2285,7 +2368,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
     });
     prettyUi.close();
     const prettyOut = prettyChunks.join('');
-    assert.match(prettyOut, /Safe to Interrupt Anytime/);
+    assert.match(prettyOut, /🛡️ Safe to Interrupt Anytime/);
     assert.match(prettyOut, /Ctrl-C/);
     assert.match(prettyOut, /--run-id renew-test-1/);
 
@@ -2817,6 +2900,102 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       assert.match(diskJsonPlanLog, /STEP_START: Scan eligible cohort/);
       assert.match(diskJsonPlanLog, /STEP_OK: Scan eligible cohort/);
       assert.match(diskJsonPlanLog, /PLAN_SUMMARY:/);
+
+      // createScanProgressFormatter logs throttled owner_leases_progress milestones & db blob target count.
+      const fmtScan = createScanProgressFormatter('account', 10);
+      const ownerBig = normalizeSuiAddress('0x158a78f0');
+      const startEvt = fmtScan({
+        stage: 'owner_leases_start',
+        owner: ownerBig,
+        ownerTargetBlobs: 1,
+        scannedRows: 95,
+        uniqueOwnersScanned: 7,
+        eligibleBlobs: 0,
+        eligibleAccounts: 0,
+        skipsTotal: 94,
+        ownersInFlight: [ownerBig],
+      });
+      assert.match(startEvt.detailLines[0], /\(1 db blob\)/);
+
+      const p1 = fmtScan({
+        stage: 'owner_leases_progress',
+        owner: ownerBig,
+        ownerTargetBlobs: 1,
+        leasePages: 1,
+        leaseObjectsSeen: 709,
+        provenanceChecked: 0,
+        scannedRows: 95,
+        uniqueOwnersScanned: 7,
+        eligibleBlobs: 0,
+        eligibleAccounts: 0,
+        skipsTotal: 94,
+        ownersInFlight: [ownerBig],
+      });
+      assert.equal(p1.logLine, undefined, 'Single-page owner should not spam log');
+
+      const p5 = fmtScan({
+        stage: 'owner_leases_progress',
+        owner: ownerBig,
+        ownerTargetBlobs: 1,
+        leasePages: 5,
+        leaseObjectsSeen: 3545,
+        provenanceChecked: 0,
+        scannedRows: 95,
+        uniqueOwnersScanned: 7,
+        eligibleBlobs: 0,
+        eligibleAccounts: 0,
+        skipsTotal: 94,
+        ownersInFlight: [ownerBig],
+      });
+      assert.match(p5.logLine ?? '', /SCAN \[owner_leases_progress\]:.*dbBlobs=1 pages=5 objs=3545 prov=0/);
+
+      const p10 = fmtScan({
+        stage: 'owner_leases_progress',
+        owner: ownerBig,
+        ownerTargetBlobs: 1,
+        leasePages: 10,
+        leaseObjectsSeen: 7090,
+        provenanceChecked: 0,
+        scannedRows: 95,
+        uniqueOwnersScanned: 7,
+        eligibleBlobs: 0,
+        eligibleAccounts: 0,
+        skipsTotal: 94,
+        ownersInFlight: [ownerBig],
+      });
+      assert.equal(p10.logLine, undefined, 'Throttled until +10 pages past previous logged milestone');
+
+      const p15 = fmtScan({
+        stage: 'owner_leases_progress',
+        owner: ownerBig,
+        ownerTargetBlobs: 1,
+        leasePages: 15,
+        leaseObjectsSeen: 10635,
+        provenanceChecked: 0,
+        scannedRows: 95,
+        uniqueOwnersScanned: 7,
+        eligibleBlobs: 0,
+        eligibleAccounts: 0,
+        skipsTotal: 94,
+        ownersInFlight: [ownerBig],
+      });
+      assert.match(p15.logLine ?? '', /SCAN \[owner_leases_progress\]:.*pages=15 objs=10635/);
+
+      const doneEvt = fmtScan({
+        stage: 'owner_leases_done',
+        owner: ownerBig,
+        ownerTargetBlobs: 1,
+        leasesFound: 0,
+        leasePages: 55,
+        leaseObjectsSeen: 38674,
+        provenanceChecked: 0,
+        scannedRows: 95,
+        uniqueOwnersScanned: 7,
+        eligibleBlobs: 0,
+        eligibleAccounts: 0,
+        skipsTotal: 94,
+      });
+      assert.match(doneEvt.logLine ?? '', /SCAN \[owner_leases_done\]:.*dbBlobs=1 leases=0 pages=55 objs=38674 prov=0/);
     } finally {
       await rm(tmpRepo, { recursive: true, force: true });
     }
