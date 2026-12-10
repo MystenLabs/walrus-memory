@@ -1,0 +1,518 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { Ed25519Keypair } from '@mysten/sui/keypairs/ed25519';
+import { normalizeSuiAddress } from '@mysten/sui/utils';
+import {
+  assertMcpRecallHealthy,
+  parseEd25519Seed,
+  rememberViaMcpAndWait,
+  withRateLimitRetry,
+} from '../scripts/e2e/client.js';
+import { runExpiryVerifyPhase } from '../scripts/e2e/phases.js';
+import {
+  assertExactlyOnceRenewalJournal,
+  assertNoSecretOrPlaintextLeak,
+  assertSafeRelayerConfig,
+  assertSafeTestnetDatabaseUrl,
+  assertSafeTestnetServerUrl,
+  buildSanitizedChildEnv,
+  extractDatabasePasswordTokens,
+  scrubSecrets,
+  spawnRenewalCli,
+  validateStopAfterBounds,
+  type VectorChecksumRow,
+} from '../scripts/e2e/runner.js';
+import { RenewalStore } from '../src/store.js';
+import { writersFingerprint } from '../src/writers.js';
+import { makeWriter } from './helpers.js';
+
+const OWNER_A = normalizeSuiAddress('0xaaaa');
+
+test('assertExactlyOnceRenewalJournal passes on single finalized txs and rejects duplicates', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'memwal-e2e-journal-'));
+  try {
+    const writers = [makeWriter('w1'), makeWriter('w2')];
+    const runId = 'journal-check';
+    const store = new RenewalStore(dir, { readOnly: false });
+    try {
+      store.createOrResumeRun({
+        runId,
+        network: 'testnet',
+        renewalEpochs: 5,
+        maxEndEpoch: 55,
+        targetCount: 1,
+        targetOwners: [OWNER_A],
+        writersFingerprint: writersFingerprint(writers),
+        writers,
+      });
+      store.seedMemory({
+        runId,
+        seq: 1,
+        owner: OWNER_A,
+        blobId: 'blob-1',
+        vectorEntryIds: ['v-1'],
+        namespace: 'bulk',
+        sourceObjectId: normalizeSuiAddress('0x101'),
+        sourceEndEpoch: 52,
+        ciphertextSha256: 'abc',
+        ciphertextBytes: 16,
+        sourceMetadata: {},
+        writerAddress: writers[0].fundingAddress,
+      });
+      store.appendJournal({
+        runId,
+        owner: OWNER_A,
+        blobId: 'blob-1',
+        phase: 'renew.register',
+        state: 'finalized',
+        digest: 'reg-1',
+        payload: {},
+      });
+      store.appendJournal({
+        runId,
+        owner: OWNER_A,
+        blobId: 'blob-1',
+        phase: 'renew.certify_transfer',
+        state: 'finalized',
+        digest: 'cert-1',
+        payload: {},
+      });
+      store.markMemoryMigrated({
+        runId,
+        owner: OWNER_A,
+        blobId: 'blob-1',
+        newObjectId: normalizeSuiAddress('0x201'),
+        newEndEpoch: 57,
+        registerDigest: 'reg-1',
+        certifyDigest: 'cert-1',
+        registerGasMist: '100',
+        certifyGasMist: '100',
+        suiTipMist: '0',
+        walCostFrost: '1000',
+      });
+    } finally {
+      store.close();
+    }
+
+    assert.deepEqual(assertExactlyOnceRenewalJournal(dir, runId), {
+      migrated: 1,
+      finalizedRegisters: 1,
+      finalizedCertifies: 1,
+    });
+
+    // Inject a duplicate finalized register entry and verify it is caught.
+    const dupStore = new RenewalStore(dir, { readOnly: false });
+    try {
+      dupStore.appendJournal({
+        runId,
+        owner: OWNER_A,
+        blobId: 'blob-1',
+        phase: 'renew.register',
+        state: 'finalized',
+        digest: 'reg-2',
+        payload: {},
+      });
+    } finally {
+      dupStore.close();
+    }
+    assert.throws(() => assertExactlyOnceRenewalJournal(dir, runId), /Double register detected/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('upfront testnet safety guards normalize URLs, block production/non-http(s), and check --stop-after bounds', () => {
+  assert.equal(assertSafeTestnetServerUrl('https://relayer.dev.memwal.ai/'), 'https://relayer.dev.memwal.ai');
+  assert.equal(assertSafeTestnetServerUrl('http://127.0.0.1:8000///'), 'http://127.0.0.1:8000');
+  assert.throws(() => assertSafeTestnetServerUrl('ftp://relayer.dev.memwal.ai'), /http or https/);
+  assert.throws(() => assertSafeTestnetServerUrl('file:///tmp/x'), /http or https/);
+  assert.throws(() => assertSafeTestnetServerUrl('https://relayer.memwal.ai'), /production\/mainnet/);
+  assert.throws(() => assertSafeTestnetServerUrl('https://relayer.memory.walrus.xyz'), /production\/mainnet/);
+  assert.throws(() => assertSafeTestnetServerUrl('https://relayer-prod.example.com'), /production\/mainnet/);
+  assert.throws(() => assertSafeTestnetServerUrl('https://relayer.mainnet.memwal.ai'), /production\/mainnet/);
+
+  assert.doesNotThrow(() =>
+    assertSafeTestnetDatabaseUrl('postgresql://user:pass@ep-cool-dev-123.us-east-2.aws.neon.tech/memwal?sslmode=require'),
+  );
+  assert.throws(
+    () => assertSafeTestnetDatabaseUrl('postgresql://user:pass@ep-cool-pooler.us-east-2.aws.neon.tech/memwal'),
+    /pooler/i,
+  );
+  assert.throws(
+    () => assertSafeTestnetDatabaseUrl('postgresql://user:pass@db-prod.example.com/memwal'),
+    /production\/mainnet/,
+  );
+  assert.throws(
+    () => assertSafeTestnetDatabaseUrl('postgresql://user:pass@ep-cool-123.aws.neon.tech/memwal_mainnet'),
+    /production\/mainnet/,
+  );
+
+  assert.doesNotThrow(() => assertSafeRelayerConfig({ network: 'testnet' }));
+  assert.throws(() => assertSafeRelayerConfig({ network: 'mainnet' }), /expected "testnet"/);
+  assert.throws(() => assertSafeRelayerConfig({ network: '' }), /expected "testnet"/);
+
+  assert.doesNotThrow(() => validateStopAfterBounds('all', 100, 35));
+  assert.doesNotThrow(() => validateStopAfterBounds('concurrency', 20, 35));
+  assert.throws(() => validateStopAfterBounds('all', 20, 35), /strictly less than --bulk-count/);
+  assert.throws(() => validateStopAfterBounds('stop-resume', 20, 20), /strictly less than --bulk-count/);
+});
+
+test('MCP helpers verify recall hits, handle async polling, and cancel promptly on AbortSignal', async () => {
+  assert.doesNotThrow(() =>
+    assertMcpRecallHealthy(
+      { isError: false, text: '1. [score=0.912 distance=0.088] [written=2026-12-09] e2e-sentinel-abc-live-1: ok' },
+      'e2e-sentinel-abc-live',
+    ),
+  );
+  assert.throws(
+    () => assertMcpRecallHealthy({ isError: false, text: 'No matching memories found in namespace "live".' }),
+    /no hits/,
+  );
+  assert.throws(
+    () => assertMcpRecallHealthy({ isError: false, text: 'All matching memories were outside maxDistance.' }),
+    /no hits/,
+  );
+  assert.throws(
+    () =>
+      assertMcpRecallHealthy({
+        isError: false,
+        text: '1. [score=0.900 distance=0.100] ok\n\n(2 additional matches could not be decrypted and were omitted.)',
+      }),
+    /dropped\/undecryptable/,
+  );
+  assert.throws(
+    () =>
+      assertMcpRecallHealthy(
+        { isError: false, text: '1. [score=0.900 distance=0.100] unrelated memory' },
+        'e2e-sentinel-abc-live',
+      ),
+    /expected namespace sentinel/,
+  );
+
+  // 1. Inline completion (`blob_id=` with no `job_id=`).
+  let statusCalls = 0;
+  const inlineRes = await rememberViaMcpAndWait(
+    {
+      callTool: async (name) => {
+        if (name === 'memwal_remember') {
+          return { isError: false, text: 'Saved to Walrus Memory. blob_id=InlineBlob_123 namespace=live' };
+        }
+        statusCalls += 1;
+        return { isError: true, text: 'should not poll' };
+      },
+    },
+    { namespace: 'live', text: 'inline fact' },
+  );
+  assert.deepEqual(inlineRes, { blobId: 'InlineBlob_123', jobId: null });
+  assert.equal(statusCalls, 0);
+
+  // 2. Async job: STILL UPLOADING once, then blob_id= on second poll.
+  let pollAttempt = 0;
+  const asyncRes = await rememberViaMcpAndWait(
+    {
+      callTool: async (name) => {
+        if (name === 'memwal_remember') {
+          return { isError: false, text: 'Accepted job_id=11111111-2222-3333-4444-555555555555' };
+        }
+        pollAttempt += 1;
+        if (pollAttempt === 1) {
+          return {
+            isError: false,
+            text: 'STILL UPLOADING — not saved yet (state: running).\njob_id=11111111-2222-3333-4444-555555555555',
+          };
+        }
+        return { isError: false, text: 'Saved to Walrus Memory. blob_id=AsyncBlob-456 namespace=live' };
+      },
+    },
+    { namespace: 'live', text: 'async fact', timeoutMs: 2_000, pollWaitMs: 200, pollDelayMs: 5 },
+  );
+  assert.deepEqual(asyncRes, { blobId: 'AsyncBlob-456', jobId: '11111111-2222-3333-4444-555555555555' });
+  assert.equal(pollAttempt, 2);
+
+  // 3. Persistent STILL UPLOADING fails instead of false-passing on isError === false.
+  await assert.rejects(
+    () =>
+      rememberViaMcpAndWait(
+        {
+          callTool: async (name) => {
+            if (name === 'memwal_remember') {
+              return { isError: false, text: 'Accepted job_id=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' };
+            }
+            return { isError: false, text: 'STILL UPLOADING — not saved yet (state: pending).' };
+          },
+        },
+        { namespace: 'live', text: 'stuck fact', timeoutMs: 40, pollWaitMs: 10, pollDelayMs: 10 },
+      ),
+    /did not produce blob_id/,
+  );
+
+  // 4. AbortSignal cancels polling immediately without waiting for timeoutMs.
+  const abort = new AbortController();
+  const startedAt = Date.now();
+  setTimeout(() => abort.abort(new Error('teardown')), 25);
+  await assert.rejects(
+    () =>
+      rememberViaMcpAndWait(
+        {
+          callTool: async (name) => {
+            if (name === 'memwal_remember') {
+              return { isError: false, text: 'Accepted job_id=bbbbbbbb-cccc-dddd-eeee-ffffffffffff' };
+            }
+            return { isError: false, text: 'STILL UPLOADING — not saved yet (state: pending).' };
+          },
+        },
+        {
+          namespace: 'live',
+          text: 'aborted fact',
+          timeoutMs: 60_000,
+          pollWaitMs: 30_000,
+          pollDelayMs: 5_000,
+          signal: abort.signal,
+        },
+      ),
+    /teardown/,
+  );
+  assert.ok(Date.now() - startedAt < 1_000, 'MCP polling did not cancel promptly on AbortSignal');
+});
+
+test('withRateLimitRetry retries HTTP 429, propagates non-429 immediately, and cancels on AbortSignal', async () => {
+  let attempts = 0;
+  const ok = await withRateLimitRetry(
+    async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw Object.assign(
+          new Error('Walrus Memory server error (429): {"error":"Rate limit exceeded","retry_after_seconds":1} [status=429]'),
+          { status: 429 },
+        );
+      }
+      return 'recovered';
+    },
+    { maxAttempts: 3, defaultWaitMs: 10, maxWaitMs: 25 },
+  );
+  assert.equal(ok, 'recovered');
+  assert.equal(attempts, 2);
+
+  let non429Attempts = 0;
+  await assert.rejects(
+    () =>
+      withRateLimitRetry(
+        async () => {
+          non429Attempts += 1;
+          throw Object.assign(new Error('HTTP 500 internal error'), { status: 500 });
+        },
+        { maxAttempts: 3, defaultWaitMs: 10, maxWaitMs: 25 },
+      ),
+    /HTTP 500/,
+  );
+  assert.equal(non429Attempts, 1);
+
+  const abort = new AbortController();
+  const startedAt = Date.now();
+  setTimeout(() => abort.abort(new Error('rate-limit-abort')), 25);
+  await assert.rejects(
+    () =>
+      withRateLimitRetry(
+        async () => {
+          throw Object.assign(new Error('Rate limit exceeded'), { status: 429, retryAfterSeconds: 60 });
+        },
+        { signal: abort.signal, maxAttempts: 3, defaultWaitMs: 60_000, maxWaitMs: 65_000 },
+      ),
+    /rate-limit-abort/,
+  );
+  assert.ok(Date.now() - startedAt < 1_000, 'Rate-limit retry did not abort promptly');
+});
+
+test('runExpiryVerifyPhase waits for sweep write-back (expiry_synced_at + expires_at) and catches regression', async () => {
+  const nsShort = 'renew-e2e-tag1-short';
+  let fetches = 0;
+  let sweptEpoch = 60;
+  let repopulateExpiresAt = true;
+  const fakeDb = {
+    resetExpiryForSweep: async () => 1,
+    fetchVectorChecksums: async (): Promise<Map<string, VectorChecksumRow>> => {
+      fetches += 1;
+      if (fetches === 1) {
+        return new Map([
+          [
+            'v-short-1',
+            {
+              blobId: 'blob-short-1',
+              namespace: nsShort,
+              endEpoch: 60,
+              expiresAt: '2026-12-20T00:00:00Z',
+              expirySyncedAt: '2026-12-09T00:00:00Z',
+              importance: 0.5,
+              embeddingMd5: 'md5',
+            },
+          ],
+        ]);
+      }
+      // Poll 2 simulates mark_expiry_scheduled (expirySyncedAt stamped, expiresAt still NULL);
+      // poll 3 simulates set_memory_expiry write-back completing (both non-null).
+      return new Map([
+        [
+          'v-short-1',
+          {
+            blobId: 'blob-short-1',
+            namespace: nsShort,
+            endEpoch: sweptEpoch,
+            expiresAt: fetches >= 3 && repopulateExpiresAt ? '2026-12-20T00:00:00Z' : null,
+            expirySyncedAt: '2026-12-09T00:05:00Z',
+            importance: 0.5,
+            embeddingMd5: 'md5',
+          },
+        ],
+      ]);
+    },
+  };
+  const fakeClient = {
+    sdk: {
+      recall: async () => ({ results: [{ blob_id: 'blob-short-1', text: 'ok', distance: 0.1 }], total: 1 }),
+    },
+    listAllMemories: async () => ({
+      memories: [
+        {
+          memory_id: 'v-short-1',
+          namespace_id: nsShort,
+          blob_id: 'blob-short-1',
+          status: 'active',
+          end_epoch: sweptEpoch,
+          expires_at: '2026-12-20T00:00:00Z',
+        },
+      ],
+      deleted: [],
+      cursor: 'c1',
+      mustResync: false,
+    }),
+  };
+
+  const okRes = await runExpiryVerifyPhase(
+    {
+      runTag: 'tag1',
+      owner: OWNER_A,
+      db: fakeDb as any,
+      client: fakeClient as any,
+      expirySweepTimeoutSec: 5,
+      signal: new AbortController().signal,
+    },
+    10,
+  );
+  assert.equal(okRes.checkedCount, 1);
+  assert.equal(fetches, 3);
+
+  // If sweep schedules (expirySyncedAt != NULL) but query_blob_storage_leases fails (expiresAt stays NULL), must timeout.
+  fetches = 0;
+  repopulateExpiresAt = false;
+  await assert.rejects(
+    () =>
+      runExpiryVerifyPhase(
+        {
+          runTag: 'tag1',
+          owner: OWNER_A,
+          db: fakeDb as any,
+          client: fakeClient as any,
+          expirySweepTimeoutSec: 0.04,
+          signal: new AbortController().signal,
+        },
+        10,
+      ),
+    /waiting for relayer expiry sweep write-back/,
+  );
+
+  // Regression after sweep (end_epoch drops from 60 -> 52) must fail.
+  fetches = 0;
+  repopulateExpiresAt = true;
+  sweptEpoch = 52;
+  await assert.rejects(
+    () =>
+      runExpiryVerifyPhase(
+        {
+          runTag: 'tag1',
+          owner: OWNER_A,
+          db: fakeDb as any,
+          client: fakeClient as any,
+          expirySweepTimeoutSec: 5,
+          signal: new AbortController().signal,
+        },
+        10,
+      ),
+    /end_epoch regressed during expiry sweep: 60 -> 52/,
+  );
+});
+
+test('child env stripping, AbortSignal teardown, DB password scrubbing, and leak sanitizer', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'memwal-e2e-sec-'));
+  try {
+    const childEnv = buildSanitizedChildEnv(undefined, {
+      DATABASE_URL: 'postgresql://u:p@localhost:5432/memwal',
+      MEMWAL_SERVER_URL: 'https://relayer.dev.memwal.ai',
+      MEMWAL_PRIVATE_KEY: 'super-secret-delegate-key',
+      MEMWAL_OWNER_BEARER_TOKEN: 'super-secret-owner-bearer',
+      MEMWAL_DELEGATE_KEY: 'legacy-secret',
+    });
+    assert.equal(childEnv.MEMWAL_PRIVATE_KEY, undefined);
+    assert.equal(childEnv.MEMWAL_OWNER_BEARER_TOKEN, undefined);
+    assert.equal(childEnv.MEMWAL_DELEGATE_KEY, undefined);
+    assert.equal(childEnv.DATABASE_URL, 'postgresql://u:p@localhost:5432/memwal');
+    assert.equal(childEnv.MEMWAL_SERVER_URL, 'https://relayer.dev.memwal.ai');
+
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(new Error('teardown')), 60);
+    const proc = await spawnRenewalCli({
+      args: [],
+      signal: abort.signal,
+      graceMs: 100,
+      killMs: 100,
+      commandOverride: {
+        command: process.execPath,
+        args: ['-e', 'setInterval(() => {}, 1000)'],
+      },
+    });
+    assert.ok(proc.signal === 'SIGINT' || proc.signal === 'SIGTERM' || proc.exitCode !== 0);
+
+    const kp = new Ed25519Keypair();
+    const parsed = parseEd25519Seed(kp.getSecretKey());
+    assert.equal(parsed.seedHex.length, 64);
+    assert.equal(parsed.publicKeyHex.length, 64);
+    assert.ok(parsed.privKey);
+
+    const dbUrl = 'postgresql://memwal_user:s3cr3t%21Pass@ep-dev.aws.neon.tech/memwal';
+    const dbTokens = extractDatabasePasswordTokens(dbUrl);
+    assert.ok(dbTokens.includes('s3cr3t%21Pass'));
+    assert.ok(dbTokens.includes('s3cr3t!Pass'));
+
+    const scrubbed = scrubSecrets(
+      `failed connecting ${dbUrl} with s3cr3t!Pass and ${kp.getSecretKey()} and Bearer abcdefghijklmnopqrstuv`,
+      [...dbTokens, kp.getSecretKey(), 'e2e-sentinel-xyz'],
+    );
+    assert.equal(scrubbed.includes('s3cr3t!Pass'), false);
+    assert.equal(scrubbed.includes('s3cr3t%21Pass'), false);
+    assert.equal(scrubbed.includes('suiprivkey1'), false);
+    assert.equal(scrubbed.includes('abcdefghijklmnopqrstuv'), false);
+
+    const skipsFile = path.join(dir, 'skips.json');
+    await writeFile(skipsFile, JSON.stringify([{ reason: 's3cr3t!Pass' }]));
+    await assert.rejects(
+      () => assertNoSecretOrPlaintextLeak([{ label: 'skips.json', filePath: skipsFile }], dbTokens),
+      /Sensitive\/plaintext/,
+    );
+    await assert.rejects(
+      () => assertNoSecretOrPlaintextLeak([{ label: 'stderr', content: `err ${kp.getSecretKey()}` }], []),
+      /Secret pattern/,
+    );
+    await assert.rejects(
+      () =>
+        assertNoSecretOrPlaintextLeak(
+          [{ label: 'evidence.json', content: '{"note":"e2e-sentinel-xyz"}' }],
+          ['e2e-sentinel-xyz'],
+        ),
+      /Sensitive\/plaintext/,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

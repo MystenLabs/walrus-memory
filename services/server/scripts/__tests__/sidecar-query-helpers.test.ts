@@ -15,6 +15,7 @@ import {
     clearBlobProvenanceCache,
     CREATION_TRANSACTION_QUERY,
     filterTrustedBlobCandidates,
+    findBlobCreationProvenance,
     findBlobCreationSender,
     isSourceCapped,
     isWalrusBlobObjectType,
@@ -55,6 +56,11 @@ import {
     DURABLE_WALLET_FALLBACK_POLICY,
 } from "../sidecar/wallet.js";
 import { enforceAddressBalanceCoinIntents } from "../sidecar/address-balance.js";
+import {
+    BlobProvenanceCache,
+    createGraphqlBlobHistoryClient,
+    queryTrustedOwnerBlobLeases,
+} from "../sidecar/walrus-leases.js";
 
 async function preparedRegisterFixture(funding: "addressBalance" | "coin" | "mixedLegacy" = "addressBalance"): Promise<{
     signer: Ed25519Keypair;
@@ -1549,4 +1555,181 @@ test("filterTrustedBlobCandidates carries createdAt directly on returned blobs e
     } finally {
         clearBlobProvenanceCache();
     }
+});
+
+test("createGraphqlBlobHistoryClient propagates Missing response data instead of dropping blobs as untrusted", async () => {
+    const recipient = `0x${"2".repeat(64)}`;
+    const blob = {
+        objectId: `0x${"1".repeat(64)}`,
+        owner: { AddressOwner: recipient },
+        previousTransaction: "create-tx",
+    };
+    const txCache = new Map<string, Promise<any>>();
+    let getTxCalls = 0;
+    const historyClient = createGraphqlBlobHistoryClient(
+        {
+            async getTransaction() {
+                getTxCalls += 1;
+                throw new Error("Missing response data");
+            },
+            async query<T = any>() {
+                return {
+                    data: {
+                        object: {
+                            objectVersionsBefore: {
+                                nodes: [{ previousTransaction: { digest: "create-tx" } }],
+                            },
+                        },
+                    } as T,
+                };
+            },
+        },
+        (_label, fn) => fn(),
+        { txCache },
+    );
+
+    await assert.rejects(
+        filterTrustedBlobCandidates(
+            [blob],
+            recipient,
+            "req-missing-tx",
+            (candidate) => new BlobProvenanceCache().resolve(candidate, historyClient),
+            new Set([recipient]),
+        ),
+        /unable to verify creation provenance.*Missing response data/,
+    );
+    assert.equal(getTxCalls, 1);
+    assert.equal(txCache.size, 0, "failed transaction lookup must not stay cached in txCache");
+});
+
+test("queryTrustedOwnerBlobLeases default strict mode validates blob_id and normalized numeric-string storageEndEpoch", async () => {
+    const owner = `0x${"2".repeat(64)}`;
+    const walrusPackageId = `0x${"a".repeat(64)}`;
+    const makeClient = (objects: any[]) => ({
+        async listOwnedObjects() {
+            return { objects, hasNextPage: false, cursor: null };
+        },
+    });
+
+    // Valid numeric-string storageEndEpoch ("460") succeeds in default ignoreMalformed: false mode.
+    const ok = await queryTrustedOwnerBlobLeases({
+        suiClient: makeClient([
+            {
+                objectId: `0x${"3".repeat(64)}`,
+                owner: { AddressOwner: owner },
+                json: { blob_id: "7", storage: { end_epoch: "460" } },
+            },
+        ]),
+        provenanceCache: new BlobProvenanceCache(),
+        getCurrentEpoch: async () => 400,
+        walrusPackageId,
+        owner,
+    });
+    assert.equal(ok.leasesByBlobId.get(chainBlobIdFromRaw("7")!)?.storageEndEpoch, 460);
+
+    // Invalid/overflow blob_id throws in default strict mode even when storageEndEpoch is a valid u32.
+    await assert.rejects(
+        queryTrustedOwnerBlobLeases({
+            suiClient: makeClient([
+                {
+                    objectId: `0x${"4".repeat(64)}`,
+                    owner: { AddressOwner: owner },
+                    json: { blob_id: (1n << 256n).toString(), storage: { end_epoch: 460 } },
+                },
+            ]),
+            provenanceCache: new BlobProvenanceCache(),
+            getCurrentEpoch: async () => 400,
+            walrusPackageId,
+            owner,
+        }),
+        RangeError,
+    );
+
+    // Missing blob_id throws in default strict mode even when storageEndEpoch is a valid u32.
+    await assert.rejects(
+        queryTrustedOwnerBlobLeases({
+            suiClient: makeClient([
+                {
+                    objectId: `0x${"5".repeat(64)}`,
+                    owner: { AddressOwner: owner },
+                    json: { blob_id: null, storage: { end_epoch: 460 } },
+                },
+            ]),
+            provenanceCache: new BlobProvenanceCache(),
+            getCurrentEpoch: async () => 400,
+            walrusPackageId,
+            owner,
+        }),
+        /blob_id is missing or invalid/,
+    );
+
+    // Invalid storageEndEpoch throws in default strict mode.
+    await assert.rejects(
+        queryTrustedOwnerBlobLeases({
+            suiClient: makeClient([
+                {
+                    objectId: `0x${"6".repeat(64)}`,
+                    owner: { AddressOwner: owner },
+                    json: { blob_id: "7", storage: { end_epoch: "not-a-number" } },
+                },
+            ]),
+            provenanceCache: new BlobProvenanceCache(),
+            getCurrentEpoch: async () => 400,
+            walrusPackageId,
+            owner,
+        }),
+        /storage end epoch must be a u32/,
+    );
+});
+
+test("filterTrustedBlobCandidates invokes creationProvenance with 1 argument so defaulted 2nd params are never overwritten by AbortSignal", async () => {
+    const owner = `0x${"2".repeat(64)}`;
+    const trusted = `0x${"3".repeat(64)}`;
+    const objectId = `0x${"4".repeat(64)}`;
+    const blob = {
+        objectId,
+        owner: { AddressOwner: owner },
+        previousTransaction: "tx-latest",
+    };
+
+    const fallbackClient = {
+        async getCreationTransaction() {
+            return { digest: "tx-create", createdAt: "2026-10-01T00:00:00.000Z" };
+        },
+        async getTransaction() {
+            return {
+                $kind: "Transaction",
+                Transaction: {
+                    status: { success: true },
+                    transaction: { sender: trusted },
+                    effects: {
+                        changedObjects: [{ objectId, idOperation: "Created" }],
+                    },
+                },
+            };
+        },
+    };
+
+    let observedArgCount = -1;
+    // Mirrors cachedBlobCreationProvenance(blob, client = blobHistoryClient).
+    async function provenanceWithDefaultClient(
+        candidate: typeof blob,
+        client = fallbackClient,
+    ) {
+        observedArgCount = arguments.length;
+        return findBlobCreationProvenance(candidate, client);
+    }
+
+    const filtered = await filterTrustedBlobCandidates(
+        [blob],
+        owner,
+        "req-arity",
+        provenanceWithDefaultClient,
+        new Set([trusted]),
+    );
+
+    assert.equal(observedArgCount, 1);
+    assert.equal(filtered.length, 1);
+    assert.equal(filtered[0].objectId, objectId);
+    assert.equal(filtered[0].createdAt, "2026-10-01T00:00:00.000Z");
 });

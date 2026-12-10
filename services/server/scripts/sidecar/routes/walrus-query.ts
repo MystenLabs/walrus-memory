@@ -4,7 +4,6 @@
  */
 
 import express, { type Express } from "express";
-import { blobIdFromInt } from "@mysten/walrus";
 import { bcs } from "@mysten/sui/bcs";
 import { normalizeSuiAddress } from "@mysten/sui/utils";
 import {
@@ -18,48 +17,41 @@ import { getWalrusClient, refreshWalrusClientIfStale, suiClient, suiGraphqlClien
 import { requestIdFor, sanitizeRequestId, sidecarLog } from "../log.js";
 import { withRpcRetry } from "../retry/rpc.js";
 import { MEMWAL_JOB_TAG_KEY, errorMessage, mapConcurrent } from "../util.js";
+import {
+    BlobProvenanceCache,
+    CREATION_TRANSACTION_QUERY,
+    blobIdFromRaw,
+    blobIdMatchesRequested,
+    chainBlobIdFromRaw,
+    createGraphqlBlobHistoryClient,
+    filterTrustedBlobList,
+    findBlobCreationProvenance,
+    findBlobCreationSender,
+    listOwnedBlobObjects,
+    normalizedSuiAddressOrNull,
+    ownerMatchesRecipient,
+    parseIsoTimestampOrNull,
+    strictWalrusEpoch,
+    trustedBlobCandidate,
+    type BlobCreationProvenance,
+    type BlobHistoryClient,
+    type RawBlobObj,
+} from "../walrus-leases.js";
 
-/**
- * blob_id from chain is a big integer (U256); convert to base64url
- * (little-endian) — the form Walrus aggregators expect.
- */
-export function blobIdFromRaw(rawBlobId: string | number | null | undefined): string | null {
-    if (!rawBlobId) return null;
-    let blobIdStr = String(rawBlobId);
-    if (/^\d+$/.test(blobIdStr) && blobIdStr.length > 20) {
-        try {
-            const bigInt = BigInt(blobIdStr);
-            const hex = bigInt.toString(16).padStart(64, "0");
-            const bytesBE = hex.match(/.{2}/g)!.map((b) => parseInt(b, 16));
-            const bytesLE = new Uint8Array(bytesBE.reverse());
-            blobIdStr = Buffer.from(bytesLE).toString("base64url");
-        } catch {
-            // Keep as-is if conversion fails.
-        }
-    }
-    return blobIdStr;
-}
-
-/**
- * Canonical Sui address form (lowercase, 0x-prefixed, zero-padded) for
- * comparisons, or null for non-string/empty inputs. gRPC returns lowercase
- * addresses while journaled callers may send mixed-case hex, so exact-string
- * equality would strand otherwise-completed transfers.
- */
-export function normalizedSuiAddressOrNull(value: unknown): string | null {
-    if (typeof value !== "string" || value.length === 0) return null;
-    return normalizeSuiAddress(value);
-}
-
-export function ownerMatchesRecipient(recipient: any, owner: string): boolean {
-    const target = normalizedSuiAddressOrNull(owner);
-    if (target === null) return false;
-    if (typeof recipient === "string") return normalizedSuiAddressOrNull(recipient) === target;
-    if (!recipient || typeof recipient !== "object") return false;
-    return [recipient.AddressOwner, recipient.ObjectOwner, recipient.SingleOwner, recipient.owner].some(
-        (candidate) => normalizedSuiAddressOrNull(candidate) === target
-    );
-}
+export {
+    CREATION_TRANSACTION_QUERY,
+    blobIdFromRaw,
+    blobIdMatchesRequested,
+    chainBlobIdFromRaw,
+    findBlobCreationProvenance,
+    findBlobCreationSender,
+    normalizedSuiAddressOrNull,
+    ownerMatchesRecipient,
+    parseIsoTimestampOrNull,
+    strictWalrusEpoch,
+    trustedBlobCandidate,
+    type BlobCreationProvenance,
+};
 
 export function isWalrusBlobObjectType(objectType: any, blobType: string): boolean {
     if (objectType === blobType) return true;
@@ -73,28 +65,6 @@ export function isWalrusBlobObjectType(objectType: any, blobType: string): boole
         objectParts[2] === blobParts[2] &&
         objectParts[0].toLowerCase().replace(/^0x0+/, "0x") === blobParts[0].toLowerCase().replace(/^0x0+/, "0x")
     );
-}
-
-export function blobIdMatchesRequested(
-    rawBlobId: string | number | null | undefined,
-    requestedBlobIds?: ReadonlySet<string>
-): boolean {
-    if (!requestedBlobIds) return true;
-    const blobId = blobIdFromRaw(rawBlobId);
-    return blobId !== null && requestedBlobIds.has(blobId);
-}
-
-export function chainBlobIdFromRaw(rawBlobId: string | number | null | undefined): string | null {
-    if (rawBlobId === null || rawBlobId === undefined || rawBlobId === "") return null;
-    const value = String(rawBlobId);
-    return /^\d+$/.test(value) ? blobIdFromInt(value) : blobIdFromRaw(value);
-}
-
-export function strictWalrusEpoch(value: unknown, field: string): number {
-    if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 0xffff_ffff) {
-        throw new Error(`[query-blobs] ${field} must be a u32`);
-    }
-    return value;
 }
 
 export function isVerifiedNonexistentSource(status: { type?: unknown }): boolean {
@@ -122,206 +92,26 @@ export async function readBlobObject(
     }
 }
 
-type RawBlobObj = {
-    objectId: string;
-    owner: unknown;
-    rawBlobId: string | number | null;
-    rawSize: string | number | null;
-    deletable: boolean | null;
-    storageEndEpoch: unknown;
-    previousTransaction?: string | null;
-    timestampMs?: string | null;
-};
+const blobHistoryClient: BlobHistoryClient = createGraphqlBlobHistoryClient(
+    suiGraphqlClient as any,
+    (label, fn) => withRpcRetry(label, fn, 2)
+);
 
-type BlobCreationInfo = {
-    digest: string;
-    createdAt: string | null;
-};
-
-export type BlobCreationProvenance = {
-    sender: string;
-    createdAt: string | null;
-};
-
-type BlobHistoryClient = {
-    getTransaction(digest: string): Promise<any>;
-    getCreationTransaction(objectId: string): Promise<string | BlobCreationInfo | null>;
-};
-
-function finalizedTransaction(response: any): any | null {
-    if (response?.$kind === "Transaction") return response.Transaction ?? null;
-    // Keep the helper usable with a narrow mock and with SDK transports that
-    // return the transaction payload directly.
-    return response?.effects && response?.transaction ? response : null;
-}
-
-export function parseIsoTimestampOrNull(value: unknown): string | null {
-    if (typeof value !== "string") return null;
-    const trimmed = value.trim();
-    if (!trimmed) return null;
-    const parsedMs = Date.parse(trimmed);
-    if (!Number.isFinite(parsedMs)) return null;
-    return new Date(parsedMs).toISOString();
-}
-
-function normalizeCreationInfo(raw: string | BlobCreationInfo | null): BlobCreationInfo | null {
-    if (typeof raw === "string") {
-        return raw.length > 0 ? { digest: raw, createdAt: null } : null;
-    }
-    if (raw && typeof raw.digest === "string" && raw.digest.length > 0) {
-        return {
-            digest: raw.digest,
-            createdAt: parseIsoTimestampOrNull(raw.createdAt),
-        };
-    }
-    return null;
-}
-
-/**
- * Resolve the immutable UID-creation transaction through archival GraphQL and
- * return its verified sender plus checkpoint execution timestamp (`effects.timestamp`).
- * The current object's `previousTransaction` is insufficient: metadata attachment,
- * lease renewal and ownership transfer all mutate a Blob.
- */
-export async function findBlobCreationProvenance(
-    blob: Pick<RawBlobObj, "objectId" | "previousTransaction">,
-    client: BlobHistoryClient
-): Promise<BlobCreationProvenance | null> {
-    const info = normalizeCreationInfo(await client.getCreationTransaction(blob.objectId));
-    if (!info) return null;
-    const transaction = finalizedTransaction(await client.getTransaction(info.digest));
-    if (!transaction?.status?.success) return null;
-    const created = transaction.effects?.changedObjects?.find(
-        (object: any) =>
-            normalizedSuiAddressOrNull(object?.objectId) === normalizedSuiAddressOrNull(blob.objectId) &&
-            object?.idOperation === "Created"
-    );
-    if (!created) return null;
-    const sender = normalizedSuiAddressOrNull(transaction.transaction?.sender);
-    if (!sender) return null;
-    return { sender, createdAt: info.createdAt };
-}
-
-export async function findBlobCreationSender(
-    blob: Pick<RawBlobObj, "objectId" | "previousTransaction">,
-    client: BlobHistoryClient
-): Promise<string | null> {
-    return (await findBlobCreationProvenance(blob, client))?.sender ?? null;
-}
-
-export const CREATION_TRANSACTION_QUERY = `
-query BlobCreationTransaction($objectId: SuiAddress!) {
-  object(address: $objectId) {
-    previousTransaction {
-      digest
-      effects { timestamp }
-    }
-    objectVersionsBefore(first: 1) {
-      nodes {
-        previousTransaction {
-          digest
-          effects { timestamp }
-        }
-      }
-    }
-  }
-}`;
-
-const blobHistoryClient: BlobHistoryClient = {
-    getTransaction: (digest) =>
-        withRpcRetry(
-            `[query-blobs] archival transaction ${digest}`,
-            () =>
-                suiGraphqlClient.getTransaction({
-                    digest,
-                    include: { effects: true, transaction: true },
-                }),
-            2
-        ),
-    getCreationTransaction: async (objectId) => {
-        const result: any = await withRpcRetry(
-            `[query-blobs] creation version ${objectId}`,
-            () =>
-                suiGraphqlClient.query({
-                    query: CREATION_TRANSACTION_QUERY,
-                    variables: { objectId },
-                }),
-            2
-        );
-        if (Array.isArray(result?.errors) && result.errors.length > 0) {
-            throw new Error(`archival GraphQL lookup failed: ${result.errors[0]?.message ?? "unknown error"}`);
-        }
-        const object = result?.data?.object;
-        if (!object) return null;
-        // GraphQL connections are ascending for `first`; node[0] is the UID's
-        // earliest retained version. A never-mutated object has no prior nodes,
-        // so its current version is itself the creation version.
-        const creationVersion = object.objectVersionsBefore?.nodes?.[0] ?? object;
-        const digest = creationVersion?.previousTransaction?.digest;
-        if (typeof digest !== "string" || digest.length === 0) return null;
-        return {
-            digest,
-            createdAt: parseIsoTimestampOrNull(creationVersion?.previousTransaction?.effects?.timestamp),
-        };
-    },
-};
-
-// Creation provenance (sender + mint timestamp) is immutable for an object ID.
-// Bound the process cache so repeated restores avoid walking the same version
-// history while memory use remains predictable. Null/error results are not
-// cached because they may be caused by transient archive-node lag, and entries
-// are inserted only after `findBlobCreationProvenance` verifies `Created` + `sender`.
-const BLOB_PROVENANCE_CACHE_MAX = 10_000;
-const blobProvenanceCache = new Map<string, BlobCreationProvenance>();
+const blobProvenanceCache = new BlobProvenanceCache(10_000);
 
 export function clearBlobProvenanceCache(): void {
     blobProvenanceCache.clear();
 }
 
 export function cacheBlobProvenance(objectId: string, entry: BlobCreationProvenance): void {
-    const existing = blobProvenanceCache.get(objectId);
-    const merged: BlobCreationProvenance = {
-        sender: entry.sender,
-        createdAt: entry.createdAt ?? existing?.createdAt ?? null,
-    };
-    blobProvenanceCache.delete(objectId);
-    blobProvenanceCache.set(objectId, merged);
-    if (blobProvenanceCache.size > BLOB_PROVENANCE_CACHE_MAX) {
-        blobProvenanceCache.delete(blobProvenanceCache.keys().next().value!);
-    }
+    blobProvenanceCache.set(objectId, entry);
 }
 
 export async function cachedBlobCreationProvenance(
     blob: Pick<RawBlobObj, "objectId" | "previousTransaction">,
     client: BlobHistoryClient = blobHistoryClient
 ): Promise<BlobCreationProvenance | null> {
-    const cached = blobProvenanceCache.get(blob.objectId);
-    if (cached) {
-        // Refresh insertion order for simple LRU eviction.
-        blobProvenanceCache.delete(blob.objectId);
-        blobProvenanceCache.set(blob.objectId, cached);
-        return cached;
-    }
-    const provenance = await findBlobCreationProvenance(blob, client);
-    if (provenance) {
-        cacheBlobProvenance(blob.objectId, provenance);
-    }
-    return provenance;
-}
-
-export async function trustedBlobCandidate(
-    blob: Pick<RawBlobObj, "objectId" | "owner" | "previousTransaction">,
-    recipient: string,
-    trustedUploaders: ReadonlySet<string>,
-    client: BlobHistoryClient
-): Promise<{ trusted: boolean; reason: "trusted" | "owner" | "provenance"; uploader: string | null }> {
-    if (!ownerMatchesRecipient(blob.owner, recipient)) {
-        return { trusted: false, reason: "owner", uploader: null };
-    }
-    const uploader = await findBlobCreationSender(blob, client);
-    return uploader && trustedUploaders.has(uploader)
-        ? { trusted: true, reason: "trusted", uploader }
-        : { trusted: false, reason: "provenance", uploader };
+    return blobProvenanceCache.resolve(blob, client);
 }
 
 export async function filterTrustedBlobCandidates<
@@ -333,48 +123,27 @@ export async function filterTrustedBlobCandidates<
     creationProvenance: (blob: T) => Promise<string | BlobCreationProvenance | null> = cachedBlobCreationProvenance,
     trustedUploaders: ReadonlySet<string> = SERVER_SUI_ADDRESS_SET
 ): Promise<Array<T & { createdAt?: string | null }>> {
-    const provenance = await mapConcurrent(candidates, 2, async (blob) => {
-        try {
-            if (!ownerMatchesRecipient(blob.owner, recipient)) {
-                return {
-                    blob,
-                    createdAt: null as string | null,
-                    result: { trusted: false as const, reason: "owner" as const, uploader: null as string | null },
-                };
-            }
-            const raw = await creationProvenance(blob);
-            const uploader = typeof raw === "string" ? raw : (raw?.sender ?? null);
-            const createdAt = typeof raw === "string" ? null : (raw?.createdAt ?? null);
-            const result =
-                uploader && trustedUploaders.has(uploader)
-                    ? { trusted: true as const, reason: "trusted" as const, uploader }
-                    : { trusted: false as const, reason: "provenance" as const, uploader };
-            return { blob, createdAt, result };
-        } catch (error: unknown) {
-            // Abort this query on the first exhausted archival lookup rather
-            // than silently omitting a legitimate Blob or waiting for every
-            // remaining candidate to fail during an outage.
-            throw new Error(`unable to verify creation provenance for ${blob.objectId}: ${errorMessage(error)}`);
-        }
+    return filterTrustedBlobList({
+        candidates,
+        recipient,
+        trustedUploaders,
+        creationProvenance: (blob) => creationProvenance(blob),
+        concurrency: 2,
+        onExcluded: (excluded) => {
+            sidecarLog("warn", "walrus_query_blobs_untrusted_candidates_excluded", {
+                requestId,
+                owner: recipient,
+                excludedCount: excluded.length,
+                ownershipMismatchCount: excluded.filter((e) => e.reason === "owner").length,
+                unverifiedProvenanceCount: excluded.filter((e) => e.reason === "provenance").length,
+                sample: excluded.slice(0, 5).map(({ blob, uploader, reason }) => ({
+                    objectId: blob.objectId,
+                    uploader,
+                    reason,
+                })),
+            });
+        },
     });
-    const excluded = provenance.filter(({ result }) => !result.trusted);
-    if (excluded.length > 0) {
-        sidecarLog("warn", "walrus_query_blobs_untrusted_candidates_excluded", {
-            requestId,
-            owner: recipient,
-            excludedCount: excluded.length,
-            ownershipMismatchCount: excluded.filter(({ result }) => result.reason === "owner").length,
-            unverifiedProvenanceCount: excluded.filter(({ result }) => result.reason === "provenance").length,
-            sample: excluded.slice(0, 5).map(({ blob, result }) => ({
-                objectId: blob.objectId,
-                uploader: result.uploader,
-                reason: result.reason,
-            })),
-        });
-    }
-    return provenance
-        .filter(({ result }) => result.trusted)
-        .map(({ blob, createdAt }) => (createdAt !== null ? { ...blob, createdAt } : blob));
 }
 
 /**
@@ -405,44 +174,14 @@ async function listBlobObjectsGrpc(
     cap: number,
     requestedBlobIds?: ReadonlySet<string>
 ): Promise<RawBlobObj[]> {
-    const out: RawBlobObj[] = [];
-    let cursor: string | null = null;
-
-    while (out.length < cap) {
-        const page = await withRpcRetry<any>("[query-blobs] listOwnedObjects", () =>
-            (suiClient as any).listOwnedObjects({
-                owner,
-                type: blobType,
-                include: { json: true, previousTransaction: true },
-                cursor: cursor ?? undefined,
-                limit: 50,
-            })
-        );
-
-        for (const obj of page?.objects ?? []) {
-            if (typeof obj?.objectId !== "string") continue;
-            const rawBlobId = obj.json?.blob_id ?? obj.json?.blobId ?? null;
-            // Migration already knows the legacy blob IDs. Filter directly
-            // from the Blob fields returned by listOwnedObjects so metadata is
-            // fetched only for requested candidates, not every owned Blob.
-            if (requestedBlobIds && !requestedBlobIds.has(chainBlobIdFromRaw(rawBlobId) ?? "")) continue;
-            out.push({
-                objectId: obj.objectId,
-                owner: obj.owner,
-                rawBlobId,
-                rawSize: obj.json?.size ?? null,
-                deletable: typeof obj.json?.deletable === "boolean" ? obj.json.deletable : null,
-                storageEndEpoch: obj.json?.storage?.end_epoch,
-                previousTransaction: obj.previousTransaction,
-            });
-            if (out.length >= cap) break;
-        }
-
-        if (!page?.hasNextPage || !page?.cursor) break;
-        cursor = page.cursor;
-    }
-
-    return out;
+    return listOwnedBlobObjects({
+        client: suiClient as any,
+        owner,
+        blobType,
+        cap,
+        requestedBlobIds,
+        runRetry: (label, fn) => withRpcRetry(label, fn),
+    });
 }
 
 export function blobObjectMatchesRegistration(

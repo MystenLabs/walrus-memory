@@ -664,6 +664,7 @@ mod mcp_rate_limit_tests {
             walrus_aggregator_race_after_ms: types::DEFAULT_WALRUS_AGGREGATOR_RACE_AFTER_MS,
             sui_private_key: None,
             sui_private_keys: vec![],
+            trusted_blob_uploader_addresses: vec![],
             package_id: "0xpackage".to_string(),
             seal_policy_package_id: "0xpackage".to_string(),
             registry_id: "0xregistry".to_string(),
@@ -2621,6 +2622,100 @@ mod shutdown_drain_timeout_tests {
     }
 }
 
+/// A blob's storage_end_epoch and the current_epoch its lease lookup was
+/// observed at — both scoped to the same sidecar response, both needed by
+/// `expires_at_from_epoch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LeaseEpochs {
+    storage_end_epoch: i32,
+    current_epoch: i32,
+}
+
+/// Reduce sidecar storage-lease entries per `blob_id` by keeping the maximum
+/// `storage_end_epoch`. Renewed memories own multiple `Blob` objects under the
+/// same `blob_id` in unspecified gRPC order, so last-wins collection would
+/// regress `end_epoch` back to an expiring or expired object.
+fn reduce_storage_leases(
+    leases: storage::walrus::BlobStorageLeases,
+) -> std::collections::HashMap<String, LeaseEpochs> {
+    let current_epoch = leases.current_epoch;
+    let mut by_blob_id = std::collections::HashMap::<String, LeaseEpochs>::new();
+    for lease in leases.blobs {
+        by_blob_id
+            .entry(lease.blob_id)
+            .and_modify(|existing| {
+                if lease.storage_end_epoch > existing.storage_end_epoch {
+                    existing.storage_end_epoch = lease.storage_end_epoch;
+                }
+            })
+            .or_insert(LeaseEpochs {
+                storage_end_epoch: lease.storage_end_epoch,
+                current_epoch,
+            });
+    }
+    by_blob_id
+}
+
+#[cfg(test)]
+mod reduce_storage_leases_tests {
+    use super::*;
+    use crate::storage::walrus::{BlobStorageLease, BlobStorageLeases};
+
+    fn lease(blob_id: &str, object_id: &str, storage_end_epoch: i32) -> BlobStorageLease {
+        BlobStorageLease {
+            blob_id: blob_id.to_string(),
+            object_id: object_id.to_string(),
+            storage_end_epoch,
+        }
+    }
+
+    #[test]
+    fn keeps_maximum_end_epoch_when_older_object_arrives_last() {
+        let reduced = reduce_storage_leases(BlobStorageLeases {
+            current_epoch: 50,
+            blobs: vec![
+                lease("blob-renewed", "0xnew", 65),
+                lease("blob-renewed", "0xold", 49),
+            ],
+        });
+        assert_eq!(
+            reduced.get("blob-renewed"),
+            Some(&LeaseEpochs {
+                storage_end_epoch: 65,
+                current_epoch: 50,
+            })
+        );
+    }
+
+    #[test]
+    fn keeps_maximum_end_epoch_across_arbitrary_order_and_multiple_blobs() {
+        let reduced = reduce_storage_leases(BlobStorageLeases {
+            current_epoch: 52,
+            blobs: vec![
+                lease("blob-a", "0xexpired", 40),
+                lease("blob-b", "0xb1", 70),
+                lease("blob-a", "0xactive", 67),
+                lease("blob-a", "0xmid", 55),
+            ],
+        });
+        assert_eq!(reduced.len(), 2);
+        assert_eq!(
+            reduced.get("blob-a"),
+            Some(&LeaseEpochs {
+                storage_end_epoch: 67,
+                current_epoch: 52,
+            })
+        );
+        assert_eq!(
+            reduced.get("blob-b"),
+            Some(&LeaseEpochs {
+                storage_end_epoch: 70,
+                current_epoch: 52,
+            })
+        );
+    }
+}
+
 /// MCP proxy routes — reverse-proxy to the Node sidecar's `/mcp/*` routes.
 ///
 /// No signed-request auth here: MCP clients ship a single Bearer at SSE
@@ -3718,15 +3813,6 @@ async fn main() {
         }
     });
 
-    // A blob's storage_end_epoch and the current_epoch its lease lookup
-    // was observed at — both scoped to the same sidecar response, both
-    // needed by the current-epoch-anchored `expires_at_from_epoch` formula
-    // (the expiry sweep, below).
-    struct LeaseEpochs {
-        storage_end_epoch: i32,
-        current_epoch: i32,
-    }
-
     // Spawn background task for per-memory expiry refresh.
     //
     // Populates `end_epoch`/`expires_at` on `vector_entries` rows so the
@@ -3820,27 +3906,10 @@ async fn main() {
                     }
                 };
 
-                // Widen the per-blob-id map to carry each blob's
-                // storage_end_epoch AND the current_epoch this owner's
-                // lease lookup observed — the current-epoch-anchored
-                // expires_at_from_epoch formula needs both, and
-                // current_epoch is scoped to this exact lease response
-                // (not the once-per-tick schedule, which only carries
-                // epoch_duration_ms).
-                let current_epoch = leases.current_epoch;
-                let by_blob_id: std::collections::HashMap<String, LeaseEpochs> = leases
-                    .blobs
-                    .into_iter()
-                    .map(|lease| {
-                        (
-                            lease.blob_id,
-                            LeaseEpochs {
-                                storage_end_epoch: lease.storage_end_epoch,
-                                current_epoch,
-                            },
-                        )
-                    })
-                    .collect();
+                // Reduce duplicate owned Blob objects for the same blob_id by
+                // keeping the maximum storage_end_epoch so an expiring/expired
+                // pre-renewal object never regresses a renewed memory's lease.
+                let by_blob_id = reduce_storage_leases(leases);
 
                 let now = chrono::Utc::now();
                 for (id, blob_id) in id_blob_pairs {
