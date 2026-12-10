@@ -124,6 +124,25 @@ npm --prefix tools/renewal run rehearsal:seed -- \
   --allow-rehearsal-db
 ```
 
+## Live E2E Orchestrator (dev/testnet)
+
+Runs the full stop/resume (100-memory intentional `SIGINT` interrupt and resume) and live concurrency (SDK recall/remember/forget/restore, Streamable HTTP MCP, Console incremental Read API, and post-expiry survival) flow against a non-production dev/testnet relayer. Every phase checks up front that the relayer (`GET /config` with `trustedBlobUploaderAddresses`), Sui GraphQL chain identity, and `DATABASE_URL` target testnet/non-production before mutating anything:
+
+```sh
+export DATABASE_URL='postgresql://user:pass@ep-direct-host.aws.neon.tech/memwal?sslmode=require'
+export MEMWAL_SERVER_URL='https://relayer.dev.memwal.ai'
+export MEMWAL_PRIVATE_KEY='...'
+export MEMWAL_ACCOUNT_ID='0x...'
+
+npm --prefix tools/renewal run e2e:live -- \
+  --phase all \
+  --owner 0xE2E_OWNER \
+  --writers-file ./writers.testnet.json \
+  --out ./e2e-evidence.json
+```
+
+Individual phases: `preflight`, `seed`, `stop-resume`, `concurrency`, `expiry-verify`, `cleanup`. Use `--phase expiry-verify --run-tag <tag>` ~25 hours later (after 1 Walrus testnet epoch; waits up to `--expiry-sweep-timeout-sec`, default 420s, for the 5-minute relayer expiry sweep) to verify survival and monotonic `end_epoch` after pre-renewal `Blob` objects naturally expire.
+
 ## Offline checks
 
 ```sh

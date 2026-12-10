@@ -1,0 +1,306 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { normalizeSuiAddress } from '@mysten/sui/utils';
+import { sleepWithSignal } from '../../src/retry.js';
+import { withRateLimitRetry, type E2eMemWalClient } from './client.js';
+import {
+  assertExactlyOnceRenewalJournal,
+  assertNoSecretOrPlaintextLeak,
+  spawnRenewalCli,
+  type E2eDb,
+  type TestnetGuardResult,
+} from './runner.js';
+
+export interface E2eLiveContext {
+  runTag: string;
+  network: 'testnet';
+  owner: string;
+  optOutOwner?: string;
+  writersFile: string;
+  stateDir: string;
+  databaseUrl: string;
+  serverUrl: string;
+  client: E2eMemWalClient;
+  db: E2eDb;
+  bulkCount: number;
+  stopAfter: number;
+  renewalEpochs: number;
+  concurrencyMaxPerMinute: number;
+  expirySweepTimeoutSec: number;
+  deleteOldBlobCli: boolean;
+  signal: AbortSignal;
+}
+
+interface E2eNamespaces {
+  bulk: string;
+  live: string;
+  forget: string;
+  restore: string;
+  short: string;
+}
+
+export function e2eNamespaces(runTag: string): E2eNamespaces {
+  const prefix = `renew-e2e-${runTag}`;
+  return {
+    bulk: `${prefix}-bulk`,
+    live: `${prefix}-live`,
+    forget: `${prefix}-forget`,
+    restore: `${prefix}-restore`,
+    short: `${prefix}-short`,
+  };
+}
+
+export function sharedRenewalStateDir(stateDir: string): string {
+  return path.join(stateDir, 'renewal-state');
+}
+
+async function seedNamespace(
+  ctx: E2eLiveContext,
+  namespace: string,
+  count: number,
+  label: string,
+): Promise<number> {
+  const items = Array.from({ length: count }, (_, i) => {
+    const idx = i + 1;
+    return {
+      text: `e2e-sentinel-${ctx.runTag}-${label}-${idx}: verified memory payload #${idx}`,
+    };
+  });
+  const blobIds = await ctx.client.rememberBulkAndWait(namespace, items, 180_000, ctx.signal);
+  return blobIds.length;
+}
+
+export async function runPreflightPhase(
+  ctx: E2eLiveContext,
+  guard: TestnetGuardResult,
+): Promise<Record<string, unknown>> {
+  const health = await ctx.client.sdk.health();
+  assert.equal(health.status, 'ok', `Relayer /health not ok: ${JSON.stringify(health)}`);
+  assert.equal(health.write_ready, true, `Relayer write_ready is false: ${JSON.stringify(health)}`);
+
+  const lockHeld = await ctx.db.isRenewalAdvisoryLockHeld();
+  assert.equal(lockHeld, false, 'Postgres renewal advisory lock is already held');
+  const balances = await guard.chain.getWriterBalances(guard.writers.map((w) => w.fundingAddress));
+
+  return {
+    relayerVersion: health.version ?? null,
+    relayerNetwork: guard.relayerConfig.network,
+    graphqlShortChainId: guard.graphqlShortChainId,
+    writerCount: guard.writers.length,
+    trustedUploaderCount: guard.trustedUploaderCount,
+    balances,
+  };
+}
+
+export async function runSeedPhase(ctx: E2eLiveContext): Promise<Record<string, unknown>> {
+  const ns = e2eNamespaces(ctx.runTag);
+  const bulk = await seedNamespace(ctx, ns.bulk, ctx.bulkCount, 'bulk');
+  return { namespaces: ns, seeded: { bulk } };
+}
+
+export async function runStopResumePhase(
+  ctx: E2eLiveContext,
+  forbiddenTokens: string[],
+): Promise<Record<string, unknown>> {
+  const ns = e2eNamespaces(ctx.runTag);
+  const planStateDir = path.join(ctx.stateDir, 'stop-resume-plan-check');
+  const runStateDir = sharedRenewalStateDir(ctx.stateDir);
+  const optOutPath = path.join(ctx.stateDir, 'opt-out.txt');
+  await writeFile(optOutPath, ctx.optOutOwner ? `${normalizeSuiAddress(ctx.optOutOwner)}\n` : '', { mode: 0o600 });
+
+  const owners = [normalizeSuiAddress(ctx.owner)];
+  if (ctx.optOutOwner) owners.push(normalizeSuiAddress(ctx.optOutOwner));
+  const ownerFlags = owners.flatMap((o) => ['--owner', o]);
+  const common = [
+    '--network', ctx.network,
+    '--relayer-url', ctx.serverUrl,
+    '--count', String(ctx.bulkCount),
+    '--renewal-epochs', String(ctx.renewalEpochs),
+    '--writers-file', ctx.writersFile,
+    '--opt-out-file', optOutPath,
+    '--allow-production',
+    ...ownerFlags,
+  ];
+  const beforeChecksums = await ctx.db.fetchVectorChecksums(normalizeSuiAddress(ctx.owner), [ns.bulk]);
+  assert.ok(beforeChecksums.size >= ctx.bulkCount, `Expected >=${ctx.bulkCount} seeded rows in ${ns.bulk}`);
+
+  // 1. Read-only plan must not create SQLite or mutate Postgres.
+  const planRes = await spawnRenewalCli({
+    args: ['plan', ...common, '--state-dir', planStateDir],
+    signal: ctx.signal,
+  });
+  assert.equal(planRes.exitCode, 0, `plan failed: ${planRes.stderr}`);
+  assert.equal(existsSync(path.join(planStateDir, 'renewal.sqlite')), false, 'plan created renewal.sqlite');
+  const planSummary = planRes.events.find((e) => typeof e.eligibleUniqueBlobs === 'number');
+  assert.ok(planSummary, 'plan did not emit summary JSON');
+
+  // 2. Intentional stop mid-run via SIGINT.
+  const stoppedRes = await spawnRenewalCli({
+    args: ['run', ...common, '--state-dir', runStateDir, '--workers', '8', '--chain-concurrency', '4', '--execute'],
+    stopAfterMigrated: ctx.stopAfter,
+    stopSignal: 'SIGINT',
+    signal: ctx.signal,
+  });
+  assert.notEqual(stoppedRes.exitCode, 0, 'Expected non-zero exit after intentional SIGINT stop');
+  assert.equal(await ctx.db.isRenewalAdvisoryLockHeld(), false, 'Advisory lock still held after SIGINT');
+
+  const statusMid = await spawnRenewalCli({
+    args: ['status', '--network', ctx.network, '--state-dir', runStateDir],
+    signal: ctx.signal,
+  });
+  assert.equal(statusMid.exitCode, 0, `status failed: ${statusMid.stderr}`);
+  const midJson = statusMid.events.at(-1) as Record<string, any>;
+  assert.ok(midJson?.runId, 'status missing runId');
+  assert.ok(midJson.counts.migrated >= ctx.stopAfter && midJson.counts.migrated < ctx.bulkCount);
+
+  // 3. Resume same run -> finish cleanly, renew every eligible memory exactly once.
+  const resumedRes = await spawnRenewalCli({
+    args: ['run', ...common, '--state-dir', runStateDir, '--workers', '8', '--chain-concurrency', '4', '--execute'],
+    signal: ctx.signal,
+  });
+  assert.equal(resumedRes.exitCode, 0, `resumed run failed: ${resumedRes.stderr}`);
+  const preflight = resumedRes.events.find((e) => e.event === 'preflight_complete');
+  assert.equal(preflight?.resumed, true, 'Second run did not resume incomplete run');
+
+  const runId = String(midJson.runId);
+  const exactlyOnce = assertExactlyOnceRenewalJournal(runStateDir, runId);
+  const reportPath = path.join(runStateDir, 'runs', runId, 'report.json');
+  const skipsPath = path.join(runStateDir, 'runs', runId, 'skips.json');
+  const report = JSON.parse(await readFile(reportPath, 'utf8')) as Record<string, any>;
+  assert.equal(report.passed, true, 'Stop/resume verification report failed');
+
+  // 4. Verify vectors/embeddings/blob_ids unchanged on bulk namespace.
+  const afterChecksums = await ctx.db.fetchVectorChecksums(normalizeSuiAddress(ctx.owner), [ns.bulk]);
+  for (const [id, before] of beforeChecksums) {
+    const after = afterChecksums.get(id);
+    assert.ok(after, `Bulk vector ${id} missing after renewal`);
+    assert.equal(after.blobId, before.blobId, `blob_id drifted for ${id}`);
+    assert.equal(after.embeddingMd5, before.embeddingMd5, `embedding drifted for ${id}`);
+    assert.ok(after.endEpoch !== null && (before.endEpoch === null || after.endEpoch >= before.endEpoch));
+  }
+
+  await assertNoSecretOrPlaintextLeak(
+    [
+      { label: 'plan.stdout', content: planRes.stdout },
+      { label: 'plan.stderr', content: planRes.stderr },
+      { label: 'stopped.stdout', content: stoppedRes.stdout },
+      { label: 'stopped.stderr', content: stoppedRes.stderr },
+      { label: 'status.stdout', content: statusMid.stdout },
+      { label: 'status.stderr', content: statusMid.stderr },
+      { label: 'resumed.stdout', content: resumedRes.stdout },
+      { label: 'resumed.stderr', content: resumedRes.stderr },
+      { label: 'report.json', filePath: reportPath },
+      { label: 'skips.json', filePath: skipsPath },
+    ],
+    forbiddenTokens,
+  );
+  return {
+    runId,
+    planSummary,
+    midCounts: midJson.counts,
+    exactlyOnce,
+    costAudit: report.costAudit,
+    skipsByReason: report.skipsByReason,
+  };
+}
+
+export async function runExpiryVerifyPhase(
+  ctx: Pick<E2eLiveContext, 'runTag' | 'owner' | 'db' | 'client' | 'expirySweepTimeoutSec' | 'signal'>,
+  pollIntervalMs = 5_000,
+): Promise<Record<string, unknown>> {
+  const ns = e2eNamespaces(ctx.runTag);
+  const normOwner = normalizeSuiAddress(ctx.owner);
+  const beforeRows = await ctx.db.fetchVectorChecksums(normOwner, [ns.short]);
+  const ids = [...beforeRows.keys()];
+  assert.ok(ids.length > 0, `No rows found in ${ns.short} for expiry-verify`);
+
+  // Clear expiry_synced_at + expires_at and wait for the relayer's 5-minute sweep to complete
+  // query_blob_storage_leases + set_memory_expiry (which repopulates expires_at only when
+  // end_epoch <= storage_end_epoch, proving write-back completed without provenance failure).
+  await ctx.db.resetExpiryForSweep(ids);
+  const timeoutMs = ctx.expirySweepTimeoutSec * 1_000;
+  const deadline = Date.now() + timeoutMs;
+  const waitStartedAt = Date.now();
+  let afterRows = await ctx.db.fetchVectorChecksums(normOwner, [ns.short]);
+
+  while (!ids.every((id) => {
+    const row = afterRows.get(id);
+    return Boolean(row?.expirySyncedAt && row?.expiresAt);
+  })) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      const pendingCount = ids.filter((id) => {
+        const row = afterRows.get(id);
+        return !row?.expirySyncedAt || !row?.expiresAt;
+      }).length;
+      throw new Error(
+        `Timed out after ${ctx.expirySweepTimeoutSec}s waiting for relayer expiry sweep write-back (${pendingCount}/${ids.length} rows still pending in ${ns.short})`,
+      );
+    }
+    await sleepWithSignal(Math.min(pollIntervalMs, remaining), ctx.signal);
+    afterRows = await ctx.db.fetchVectorChecksums(normOwner, [ns.short]);
+  }
+  const sweepWaitMs = Date.now() - waitStartedAt;
+
+  for (const [id, before] of beforeRows) {
+    const after = afterRows.get(id);
+    assert.ok(after, `Short-lease vector ${id} missing after expiry sweep`);
+    assert.ok(after.expirySyncedAt !== null, `Vector ${id} still has NULL expiry_synced_at`);
+    assert.ok(after.expiresAt !== null, `Vector ${id} still has NULL expires_at after expiry sweep`);
+    assert.ok(after.endEpoch !== null, `Vector ${id} has NULL end_epoch after expiry sweep`);
+    if (before.endEpoch !== null) {
+      assert.ok(
+        after.endEpoch >= before.endEpoch,
+        `Vector ${id} end_epoch regressed during expiry sweep: ${before.endEpoch} -> ${after.endEpoch}`,
+      );
+    }
+  }
+
+  const recall = await withRateLimitRetry(
+    () =>
+      ctx.client.sdk.recall({
+        query: `e2e-sentinel-${ctx.runTag}-short`,
+        namespace: ns.short,
+        limit: 10,
+      }),
+    { signal: ctx.signal },
+  );
+  assert.ok(recall.results.length > 0, 'Renewed memory missing from recall after old object expiry');
+  assert.equal(recall.dropped_count ?? 0, 0, 'Recall dropped expired-old-object memory');
+
+  const listing = await ctx.client.listAllMemories(normOwner);
+  const shortItems = listing.memories.filter((m) => m.namespace_id === ns.short);
+  assert.ok(
+    shortItems.length >= beforeRows.size,
+    `Short-lease renewed memories missing from Read API (${shortItems.length}/${beforeRows.size})`,
+  );
+  for (const item of shortItems) {
+    assert.equal(item.status, 'active', `Memory ${item.memory_id} flipped to ${item.status}`);
+    assert.ok(item.end_epoch !== null && item.expires_at !== null, `Missing expiry on ${item.memory_id}`);
+    const before = beforeRows.get(item.memory_id);
+    if (before?.endEpoch !== null && before?.endEpoch !== undefined) {
+      assert.ok(
+        item.end_epoch >= before.endEpoch,
+        `Read API end_epoch regressed for ${item.memory_id}: ${before.endEpoch} -> ${item.end_epoch}`,
+      );
+    }
+  }
+  return {
+    checkedCount: shortItems.length,
+    recalledCount: recall.results.length,
+    sweepWaitMs,
+    statuses: shortItems.map((i) => ({ id: i.memory_id, end_epoch: i.end_epoch, status: i.status })),
+  };
+}
+
+export async function runCleanupPhase(ctx: E2eLiveContext): Promise<Record<string, unknown>> {
+  const ns = e2eNamespaces(ctx.runTag);
+  const deleted: Record<string, number> = {};
+  for (const [key, name] of Object.entries(ns)) {
+    const res = await ctx.client.forget(name);
+    deleted[key] = res.deleted;
+  }
+  return { deleted };
+}

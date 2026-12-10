@@ -8,6 +8,7 @@
   },
   "scripts": {
     "renewal": "tsx src/cli.ts",
+    "e2e:live": "tsx scripts/e2e-live.ts",
     "rehearsal:seed": "tsx scripts/rehearsal-seed.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test --import tsx 'tests/*.test.ts'"
@@ -20,6 +21,9 @@
     "tsx": "4.21.0"
   },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.32.1",
+    "@mysten-incubation/memwal": "0.1.15",
+    "@mysten/seal": "1.1.0",
     "@types/node": "22.15.30",
     "typescript": "5.6.3"
   }
