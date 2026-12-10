@@ -1,37 +1,43 @@
-#!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
-import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import * as clack from '@clack/prompts';
+import {
+  CLI_MODE_SPECS,
+  buildE2eCleanupCommand,
+  buildE2eRetryCommand,
+  buildParseArgsOptions,
+  formatModeUsage,
+} from './cli-modes.js';
 import {
   parseOwnerAddresses,
   readRenewalProgress,
   resolveE2eDefaults,
-} from '../src/env.js';
-import { cleanError } from '../src/retry.js';
+} from './env.js';
+import { cleanError } from './retry.js';
 import {
   attachStderrInterceptor,
   E2eTerminalUi,
   formatDurationMs,
   renderTable,
   shortIdentifier,
+  wrapDisplayText,
   type E2eSummaryPhaseRow,
-} from '../src/ui.js';
-import { E2eMemWalClient } from './e2e/client.js';
-import { runConcurrencyPhase } from './e2e/concurrency.js';
+} from './ui.js';
+import { E2eMemWalClient } from '../scripts/e2e/client.js';
+import { runConcurrencyPhase } from '../scripts/e2e/concurrency.js';
 import {
   e2eNamespaces,
-  runCleanupPhase,
   runExpiryVerifyPhase,
   runPreflightPhase,
   runSeedPhase,
   runStopResumePhase,
+  StaleE2eSessionsError,
   type E2eLiveContext,
-} from './e2e/phases.js';
+} from '../scripts/e2e/phases.js';
 import {
   assertSafeTestnetDatabaseUrl,
   assertSafeTestnetServerUrl,
@@ -40,9 +46,9 @@ import {
   extractDatabasePasswordTokens,
   scrubSecrets,
   validateStopAfterBounds,
-} from './e2e/runner.js';
+} from '../scripts/e2e/runner.js';
 
-export type Phase = 'all' | 'preflight' | 'seed' | 'stop-resume' | 'concurrency' | 'expiry-verify' | 'cleanup';
+export type Phase = 'all' | 'preflight' | 'seed' | 'stop-resume' | 'concurrency' | 'expiry-verify';
 
 const VALID_PHASES: readonly Phase[] = [
   'preflight',
@@ -51,10 +57,7 @@ const VALID_PHASES: readonly Phase[] = [
   'stop-resume',
   'concurrency',
   'expiry-verify',
-  'cleanup',
 ];
-
-const activeForbiddenTokens: string[] = [];
 
 function parsePosInt(raw: string | undefined, fallback: number, label: string): number {
   if (!raw) return fallback;
@@ -108,9 +111,23 @@ export function renderE2eReviewTable(cfg: ParsedE2eConfig): string {
     ['Database URL', maskDatabaseUrl(cfg.databaseUrl), cfg.sources.databaseUrl],
     ['Account ID', shortIdentifier(cfg.accountId, 10, 6), cfg.sources.accountId],
     ['Private Key', '[configured (hidden)]', cfg.sources.delegatePrivateKey],
+  ];
+  if (cfg.phase === 'all' || cfg.phase === 'seed' || cfg.phase === 'stop-resume') {
+    reviewRows.push(['Bulk count', String(cfg.bulkCount), cfg.sources.bulkCount]);
+  }
+  if (cfg.phase === 'all' || cfg.phase === 'stop-resume' || cfg.phase === 'concurrency') {
+    reviewRows.push(['Renewal epochs', String(cfg.renewalEpochs), cfg.sources.renewalEpochs]);
+  }
+  if (cfg.phase === 'all' || cfg.phase === 'concurrency') {
+    reviewRows.push(['Max TX/min', String(cfg.concurrencyMaxPerMinute), cfg.sources.concurrencyMaxPerMinute]);
+  }
+  if (cfg.phase === 'expiry-verify') {
+    reviewRows.push(['Sweep timeout', `${cfg.expirySweepTimeoutSec}s`, cfg.sources.expirySweepTimeoutSec]);
+  }
+  reviewRows.push(
     ['State Dir', formatSourceLabel(cfg.stateDir, cfg.repoRoot), 'default'],
     ['Log File', formatSourceLabel(cfg.logPath, cfg.repoRoot), 'default'],
-  ];
+  );
   return renderTable('Review E2E Configuration', ['Parameter', 'Value', 'Source'], reviewRows);
 }
 
@@ -131,46 +148,9 @@ function formatPhaseSummary(phase: string, result: Record<string, unknown>): str
       return `recalls=${String(result.recallSamples ?? 0)} SDK / ${String(result.mcpRecallSamples ?? 0)} MCP`;
     case 'expiry-verify':
       return `checked=${String(result.checkedCount ?? 0)} · recalled=${String(result.recalledCount ?? 0)} · sweep=${formatDurationMs(Number(result.sweepWaitMs ?? 0))}`;
-    case 'cleanup': {
-      const deleted = result.deleted as Record<string, number> | undefined;
-      const total = deleted ? Object.values(deleted).reduce((a, b) => a + b, 0) : 0;
-      return `deleted=${total} across namespaces`;
-    }
     default:
       return 'ok';
   }
-}
-
-function printUsage(): void {
-  console.log(`Usage: npm --prefix tools/renewal run e2e:live -- [options]
-
-Modes:
-  (default)                          Interactive mode: review, enter, or confirm each parameter + source
-  --ci                               Non-interactive mode: use CLI flags, env vars, and defaults directly
-
-Options:
-  --phase <preflight|all|seed|stop-resume|concurrency|expiry-verify|cleanup>  (default: preflight)
-  --owner <0x...>                    E2E owner address (repeatable, max 2; default: E2E_OWNER_ADDRESSES)
-  --writers-file <path>              Public writers JSON with >=2 testnet writers (default: .local/e2e-renewal/writers.testnet.json)
-  --run-tag <tag>                    Namespace & log tag (reuse across seed -> expiry-verify; default: random 8-char hex)
-  --bulk-count <N>                   Stop/resume bulk memory count (default: 100)
-  --renewal-epochs <N>               Target testnet epochs (default: 6)
-  --concurrency-max-per-minute <N>   Rate cap during concurrency phase (default: 30)
-  --expiry-sweep-timeout-sec <N>     Max wait for 5-min relayer expiry sweep in expiry-verify (default: 420)
-  --delete-old-blob                  Run walrus delete --object-id on 1 renewed short-lease blob
-  --env-file <path>                  Load additional .env file(s) before resolving defaults (repeatable)
-
-Defaults & outputs:
-  State directory:  .local/e2e-renewal/state/<runTag>
-  Saved log file:   .local/e2e-renewal/output-<runTag>.log (always saved, including errors/crashes)
-
-Required env (auto-loaded from .env / .local/e2e-renewal/e2e-account.env when present):
-  DATABASE_URL, MEMWAL_PRIVATE_KEY, MEMWAL_ACCOUNT_ID
-Optional env:
-  E2E_OWNER_ADDRESSES                Comma-separated owner addresses (max 2) when --owner is omitted
-  MEMWAL_SERVER_URL                  Default: https://relayer.dev.memwal.ai
-  MEMWAL_OWNER_BEARER_TOKEN
-`);
 }
 
 export interface E2eParamSources {
@@ -244,29 +224,20 @@ export function resolveE2eDraftConfig(
   argv: string[],
   options: { env?: NodeJS.ProcessEnv; startDirs?: string[] } = {},
 ): DraftE2eConfig {
-  const { values } = parseArgs({
+  const { values, positionals } = parseArgs({
     args: argv,
-    options: {
-      ci: { type: 'boolean', default: false },
-      phase: { type: 'string' },
-      owner: { type: 'string', multiple: true },
-      'writers-file': { type: 'string' },
-      'run-tag': { type: 'string' },
-      'bulk-count': { type: 'string' },
-      'renewal-epochs': { type: 'string' },
-      'concurrency-max-per-minute': { type: 'string' },
-      'expiry-sweep-timeout-sec': { type: 'string' },
-      'delete-old-blob': { type: 'boolean' },
-      'env-file': { type: 'string', multiple: true },
-      help: { type: 'boolean', short: 'h', default: false },
-    },
+    allowPositionals: false,
+    options: buildParseArgsOptions('e2e'),
   });
+  if (positionals.length > 0) {
+    throw new Error(`Unexpected positional argument(s) in e2e mode: ${positionals.join(' ')}`);
+  }
 
   if (values.help) {
     return { help: true } as DraftE2eConfig;
   }
 
-  const phase = (values.phase ?? 'preflight') as Phase;
+  const phase = ((values.phase as string | undefined) ?? 'preflight') as Phase;
   if (!VALID_PHASES.includes(phase)) {
     throw new Error(`Invalid --phase ${JSON.stringify(phase)}`);
   }
@@ -275,11 +246,11 @@ export function resolveE2eDraftConfig(
   const defaults = resolveE2eDefaults({
     env,
     startDirs: options.startDirs,
-    explicitEnvFiles: values['env-file'] ?? [],
+    explicitEnvFiles: (values['env-file'] as string[] | undefined) ?? [],
   });
   const anchorRoot = defaults.repoRoot;
 
-  const cliOwners = values.owner ?? [];
+  const cliOwners = (values.owner as string[] | undefined) ?? [];
   const owners =
     cliOwners.length > 0
       ? parseOwnerAddresses(cliOwners, '--owner', 2)
@@ -291,7 +262,7 @@ export function resolveE2eDraftConfig(
         ? `env E2E_OWNER_ADDRESSES (${formatSourceLabel(defaults.envSources.E2E_OWNER_ADDRESSES, anchorRoot)})`
         : 'missing';
 
-  const cliWriters = values['writers-file']?.trim();
+  const cliWriters = (values['writers-file'] as string | undefined)?.trim();
   const rawWritersFile = cliWriters || defaults.defaultWritersFile;
   const writersSource = cliWriters
     ? 'CLI --writers-file'
@@ -299,15 +270,15 @@ export function resolveE2eDraftConfig(
       ? formatSourceLabel(defaults.defaultWritersFile, anchorRoot)
       : 'missing';
 
-  const bulkCount = parsePosInt(values['bulk-count'], 100, '--bulk-count');
-  const renewalEpochs = parsePosInt(values['renewal-epochs'], 6, '--renewal-epochs');
+  const bulkCount = parsePosInt(values['bulk-count'] as string | undefined, 100, '--bulk-count');
+  const renewalEpochs = parsePosInt(values['renewal-epochs'] as string | undefined, 6, '--renewal-epochs');
   const concurrencyMaxPerMinute = parsePosInt(
-    values['concurrency-max-per-minute'],
+    values['concurrency-max-per-minute'] as string | undefined,
     30,
     '--concurrency-max-per-minute',
   );
   const expirySweepTimeoutSec = parsePosInt(
-    values['expiry-sweep-timeout-sec'],
+    values['expiry-sweep-timeout-sec'] as string | undefined,
     420,
     '--expiry-sweep-timeout-sec',
   );
@@ -316,12 +287,12 @@ export function resolveE2eDraftConfig(
   const delegatePrivateKey = env.MEMWAL_PRIVATE_KEY?.trim() || undefined;
   const accountId = env.MEMWAL_ACCOUNT_ID?.trim() || undefined;
   const serverUrl = env.MEMWAL_SERVER_URL?.trim() || 'https://relayer.dev.memwal.ai';
-  const cliRunTag = values['run-tag']?.trim();
+  const cliRunTag = (values['run-tag'] as string | undefined)?.trim();
   const runTag = cliRunTag || randomUUID().replaceAll('-', '').slice(0, 8);
 
   return {
     help: false,
-    ci: Boolean(values.ci),
+    ci: Boolean(values.ci) && !Boolean(values.interactive),
     phase,
     owners,
     writersFile: rawWritersFile ? path.resolve(rawWritersFile) : undefined,
@@ -436,7 +407,7 @@ export function resolveE2eRunConfig(
 
 function unwrapPrompt<T>(value: T, io: { output?: Writable }): Exclude<T, symbol> | null {
   if (clack.isCancel(value)) {
-    clack.cancel('🚫 Cancelled by user.', io);
+    clack.cancel('Cancelled by user.', io);
     return null;
   }
   return value as Exclude<T, symbol>;
@@ -448,7 +419,7 @@ function unwrapPrompt<T>(value: T, io: { output?: Writable }): Exclude<T, symbol
  */
 export async function promptInteractiveE2eConfig(
   draft: DraftE2eConfig,
-  io: { input?: Readable; output?: Writable; interceptStderr?: boolean } = {},
+  io: { input?: Readable; output?: Writable; interceptStderr?: boolean; skipIntro?: boolean } = {},
 ): Promise<ParsedE2eConfig | null> {
   if (!io.input && !process.stdin.isTTY) {
     throw new Error('Interactive mode requires a TTY stdin (pass --ci for non-interactive runs)');
@@ -514,145 +485,150 @@ export async function promptInteractiveE2eConfig(
   };
 
   try {
-    clack.intro('🎛️  MemWal E2E Live — Interactive Mode', common);
+    if (!io.skipIntro) {
+      clack.intro('🧪 MemWal E2E Live — Interactive Mode', common);
+    }
+    const e2eSpec = CLI_MODE_SPECS.e2e;
+    const cols =
+      (common.output as { columns?: number } | undefined)?.columns ??
+      (common.output ? 80 : process.stdout.columns || 80);
+    const noteWrapWidth = Math.min(104, Math.max(40, cols - 10));
+    clack.note(
+      wrapDisplayText(e2eSpec.description, noteWrapWidth),
+      `${e2eSpec.emoji} About ${e2eSpec.title}`,
+      common,
+    );
     const envNote =
       updated.loadedEnvFiles.length > 0
         ? updated.loadedEnvFiles.map((f) => `• ${formatSourceLabel(f, updated.repoRoot)}`).join('\n')
         : '• (none loaded — enter values manually or pass --env-file)';
     clack.note(`Loaded env files:\n${envNote}`, 'Parameter Sources', common);
 
-    // Let any queued startup nextTick warnings (e.g. Node deprecation notices) flush cleanly
-    // above the first interactive menu instead of colliding with @clack/prompts cursor math.
     if (shouldInterceptStderr) {
       await new Promise<void>((resolve) => setImmediate(resolve));
       flushBufferedStderr();
     }
 
-    // 1. Phase
-    const phaseChoice = await runPrompt(() =>
-      clack.select<Phase>({
-        ...common,
-        message: `🎯 E2E phase [${updated.sources.phase}]:`,
-        initialValue: updated.phase,
-        options: [
-          { value: 'preflight', label: '🔍 preflight', hint: 'Read-only health, GraphQL, writers, lock check' },
-          { value: 'all', label: '🚀 all', hint: 'Full suite: preflight -> seed -> stop-resume -> concurrency' },
-          { value: 'seed', label: '🌱 seed', hint: 'Seed bulk test memories' },
-          { value: 'stop-resume', label: '🔄 stop-resume', hint: 'Plan, SIGINT interrupt, status & resume' },
-          { value: 'concurrency', label: '⚡ concurrency', hint: 'Live SDK/MCP/Read API alongside renewal' },
-          { value: 'expiry-verify', label: '⏳ expiry-verify', hint: 'Verify post-expiry sweep write-back & recall' },
-          { value: 'cleanup', label: '🧹 cleanup', hint: 'Forget all E2E test namespaces' },
-        ],
-      }),
-    );
-    if (phaseChoice === null) return null;
-    if (phaseChoice !== updated.phase) updated.sources.phase = 'interactive input';
-    updated.phase = phaseChoice;
-
-    // 2. Owner(s) (max 2)
-    const initialOwners = updated.owners.join(', ');
-    const ownerInput = await runPrompt(() =>
-      clack.text({
-        ...common,
-        message: `👤 Owner address(es, comma-separated, max 2) [${updated.sources.owners}]:`,
-        initialValue: initialOwners,
-        placeholder: '0x..., 0x... (optional 2nd owner for opt-out check)',
-        validate: (val) => {
-          try {
-            const parsed = parseOwnerAddresses([val ?? ''], 'owners', 2);
-            if (parsed.length === 0) return 'Enter at least 1 Sui owner address';
-            return undefined;
-          } catch (err) {
-            return cleanError(err);
-          }
-        },
-      }),
-    );
-    if (ownerInput === null) return null;
-    const parsedOwners = parseOwnerAddresses([ownerInput], 'owners', 2);
-    if (parsedOwners.join(',') !== updated.owners.join(',')) {
-      updated.sources.owners = 'interactive input';
-    }
-    updated.owners = parsedOwners;
-
-    // 3. Writers file
-    const writersInput = await runPrompt(() =>
-      clack.text({
-        ...common,
-        message: `💳 Public writers file [${updated.sources.writersFile}]:`,
-        initialValue: updated.writersFile ?? '',
-        placeholder: '.local/e2e-renewal/writers.testnet.json',
-        validate: (val) => {
-          const trimmed = (val ?? '').trim();
-          if (!trimmed) return 'Provide path to writers JSON file';
-          if (!existsSync(path.resolve(trimmed))) return `File not found: ${path.resolve(trimmed)}`;
-          return undefined;
-        },
-      }),
-    );
-    if (writersInput === null) return null;
-    const resolvedWriters = path.resolve(writersInput.trim());
-    if (resolvedWriters !== updated.writersFile) {
-      updated.sources.writersFile = 'interactive input';
-    }
-    updated.writersFile = resolvedWriters;
-
-    // 4. Run tag
-    const runTagInput = await runPrompt(() =>
-      clack.text({
-        ...common,
-        message: `🏷️  Run tag (used for namespaces & output-<tag>.log) [${updated.sources.runTag}]:`,
-        initialValue: updated.runTag,
-        validate: (val) => (!(val ?? '').trim() ? 'Run tag must not be empty' : undefined),
-      }),
-    );
-    if (runTagInput === null) return null;
-    if (runTagInput.trim() !== updated.runTag) {
-      updated.sources.runTag = 'interactive input';
-    }
-    updated.runTag = runTagInput.trim();
-
-    // 5. Relayer URL
-    const serverInput = await runPrompt(() =>
-      clack.text({
-        ...common,
-        message: `🌐 MemWal server URL [${updated.sources.serverUrl}]:`,
-        initialValue: updated.serverUrl,
-        validate: (val) => {
-          try {
-            assertSafeTestnetServerUrl((val ?? '').trim());
-            return undefined;
-          } catch (err) {
-            return cleanError(err);
-          }
-        },
-      }),
-    );
-    if (serverInput === null) return null;
-    const trimmedServer = serverInput.trim();
-    if (trimmedServer !== updated.serverUrl) {
-      updated.sources.serverUrl = 'interactive input';
-    }
-    updated.serverUrl = trimmedServer;
-
-    // 6. Database URL (confirm masked if loaded; prompt if missing or declined)
-    let needDbInput = !updated.databaseUrl;
-    if (updated.databaseUrl) {
-      const keepDb = await runPrompt(() =>
-        clack.confirm({
+    const promptPhase = async (): Promise<boolean> => {
+      const phaseChoice = await runPrompt(() =>
+        clack.select<Phase>({
           ...common,
-          message: `🗄️  Use Postgres URL ${maskDatabaseUrl(updated.databaseUrl!)} [${updated.sources.databaseUrl}]?`,
-          initialValue: true,
+          message: `E2E phase [${updated.sources.phase}]:`,
+          initialValue: updated.phase,
+          options: [
+            { value: 'preflight', label: 'preflight', hint: 'Read-only health, GraphQL, writers, lock check' },
+            { value: 'all', label: 'all', hint: 'Full suite: preflight -> seed -> stop-resume -> concurrency' },
+            { value: 'seed', label: 'seed', hint: 'Seed bulk test memories' },
+            { value: 'stop-resume', label: 'stop-resume', hint: 'Plan, SIGINT interrupt, status & resume' },
+            { value: 'concurrency', label: 'concurrency', hint: 'Live SDK/MCP/Read API alongside renewal' },
+            { value: 'expiry-verify', label: 'expiry-verify', hint: 'Verify post-expiry sweep write-back & recall' },
+          ],
         }),
       );
-      if (keepDb === null) return null;
-      needDbInput = !keepDb;
-    }
-    if (needDbInput) {
+      if (phaseChoice === null) return false;
+      if (phaseChoice !== updated.phase) updated.sources.phase = 'interactive input';
+      updated.phase = phaseChoice;
+      return true;
+    };
+
+    const promptOwners = async (): Promise<boolean> => {
+      const ownerInput = await runPrompt(() =>
+        clack.text({
+          ...common,
+          message: `Owner address(es, comma-separated, max 2) [${updated.sources.owners}]:`,
+          initialValue: updated.owners.join(', '),
+          placeholder: '0x..., 0x... (optional 2nd owner for opt-out check)',
+          validate: (val) => {
+            try {
+              const parsed = parseOwnerAddresses([val ?? ''], 'owners', 2);
+              if (parsed.length === 0) return 'Enter at least 1 Sui owner address';
+              return undefined;
+            } catch (err) {
+              return cleanError(err);
+            }
+          },
+        }),
+      );
+      if (ownerInput === null) return false;
+      const parsedOwners = parseOwnerAddresses([ownerInput], 'owners', 2);
+      if (parsedOwners.join(',') !== updated.owners.join(',')) {
+        updated.sources.owners = 'interactive input';
+      }
+      updated.owners = parsedOwners;
+      return true;
+    };
+
+    const promptWritersFile = async (): Promise<boolean> => {
+      const writersInput = await runPrompt(() =>
+        clack.text({
+          ...common,
+          message: `Public writers file [${updated.sources.writersFile}]:`,
+          initialValue: updated.writersFile ?? '',
+          placeholder: '.local/e2e-renewal/writers.testnet.json',
+          validate: (val) => {
+            const trimmed = (val ?? '').trim();
+            if (!trimmed) return 'Provide path to writers JSON file';
+            if (!existsSync(path.resolve(trimmed))) return `File not found: ${path.resolve(trimmed)}`;
+            return undefined;
+          },
+        }),
+      );
+      if (writersInput === null) return false;
+      const resolvedWriters = path.resolve(writersInput.trim());
+      if (resolvedWriters !== updated.writersFile) {
+        updated.sources.writersFile = 'interactive input';
+      }
+      updated.writersFile = resolvedWriters;
+      return true;
+    };
+
+    const promptRunTag = async (): Promise<boolean> => {
+      const runTagInput = await runPrompt(() =>
+        clack.text({
+          ...common,
+          message: `Run tag (used for namespaces & output-<tag>.log) [${updated.sources.runTag}]:`,
+          initialValue: updated.runTag,
+          validate: (val) => (!(val ?? '').trim() ? 'Run tag must not be empty' : undefined),
+        }),
+      );
+      if (runTagInput === null) return false;
+      if (runTagInput.trim() !== updated.runTag) {
+        updated.sources.runTag = 'interactive input';
+      }
+      updated.runTag = runTagInput.trim();
+      return true;
+    };
+
+    const promptServerUrl = async (): Promise<boolean> => {
+      const serverInput = await runPrompt(() =>
+        clack.text({
+          ...common,
+          message: `MemWal server URL [${updated.sources.serverUrl}]:`,
+          initialValue: updated.serverUrl,
+          validate: (val) => {
+            try {
+              assertSafeTestnetServerUrl((val ?? '').trim());
+              return undefined;
+            } catch (err) {
+              return cleanError(err);
+            }
+          },
+        }),
+      );
+      if (serverInput === null) return false;
+      const trimmedServer = serverInput.trim();
+      if (trimmedServer !== updated.serverUrl) {
+        updated.sources.serverUrl = 'interactive input';
+      }
+      updated.serverUrl = trimmedServer;
+      return true;
+    };
+
+    const promptDatabaseUrl = async (): Promise<boolean> => {
       const dbInput = await runPrompt(() =>
         clack.password({
           ...common,
-          message: `🗄️  Enter direct testnet Postgres DATABASE_URL [${updated.sources.databaseUrl}]:`,
+          message: `Enter direct testnet Postgres DATABASE_URL [${updated.sources.databaseUrl}]:`,
           validate: (val) => {
             try {
               assertSafeTestnetDatabaseUrl((val ?? '').trim());
@@ -663,58 +639,48 @@ export async function promptInteractiveE2eConfig(
           },
         }),
       );
-      if (dbInput === null) return null;
+      if (dbInput === null) return false;
       updated.databaseUrl = dbInput.trim();
       updated.sources.databaseUrl = 'interactive input';
-    }
+      return true;
+    };
 
-    // 7. Account ID
-    const accountInput = await runPrompt(() =>
-      clack.text({
-        ...common,
-        message: `🪪 MemWal Account ID (MEMWAL_ACCOUNT_ID) [${updated.sources.accountId}]:`,
-        initialValue: updated.accountId ?? '',
-        validate: (val) => (!(val ?? '').trim() ? 'MEMWAL_ACCOUNT_ID is required' : undefined),
-      }),
-    );
-    if (accountInput === null) return null;
-    if (accountInput.trim() !== updated.accountId) {
-      updated.sources.accountId = 'interactive input';
-    }
-    updated.accountId = accountInput.trim();
-
-    // 8. Delegate private key (confirm hidden if loaded; prompt masked if missing or declined)
-    let needKeyInput = !updated.delegatePrivateKey;
-    if (updated.delegatePrivateKey) {
-      const keepKey = await runPrompt(() =>
-        clack.confirm({
+    const promptAccountId = async (): Promise<boolean> => {
+      const accountInput = await runPrompt(() =>
+        clack.text({
           ...common,
-          message: `🔑 Use delegate private key [${updated.sources.delegatePrivateKey}]?`,
-          initialValue: true,
+          message: `MemWal Account ID (MEMWAL_ACCOUNT_ID) [${updated.sources.accountId}]:`,
+          initialValue: updated.accountId ?? '',
+          validate: (val) => (!(val ?? '').trim() ? 'MEMWAL_ACCOUNT_ID is required' : undefined),
         }),
       );
-      if (keepKey === null) return null;
-      needKeyInput = !keepKey;
-    }
-    if (needKeyInput) {
+      if (accountInput === null) return false;
+      if (accountInput.trim() !== updated.accountId) {
+        updated.sources.accountId = 'interactive input';
+      }
+      updated.accountId = accountInput.trim();
+      return true;
+    };
+
+    const promptPrivateKey = async (): Promise<boolean> => {
       const keyInput = await runPrompt(() =>
         clack.password({
           ...common,
-          message: `🔑 Enter MEMWAL_PRIVATE_KEY [${updated.sources.delegatePrivateKey}]:`,
+          message: `Enter MEMWAL_PRIVATE_KEY [${updated.sources.delegatePrivateKey}]:`,
           validate: (val) => (!(val ?? '').trim() ? 'MEMWAL_PRIVATE_KEY is required' : undefined),
         }),
       );
-      if (keyInput === null) return null;
+      if (keyInput === null) return false;
       updated.delegatePrivateKey = keyInput.trim();
       updated.sources.delegatePrivateKey = 'interactive input';
-    }
+      return true;
+    };
 
-    // 9. Phase-specific options (only ask when applicable)
-    if (updated.phase === 'all' || updated.phase === 'seed' || updated.phase === 'stop-resume') {
+    const promptBulkCount = async (): Promise<boolean> => {
       const bulkInput = await runPrompt(() =>
         clack.text({
           ...common,
-          message: `📦 Bulk memory count [${updated.sources.bulkCount}]:`,
+          message: `Bulk memory count [${updated.sources.bulkCount}]:`,
           initialValue: String(updated.bulkCount),
           validate: (val) => {
             try {
@@ -726,17 +692,18 @@ export async function promptInteractiveE2eConfig(
           },
         }),
       );
-      if (bulkInput === null) return null;
+      if (bulkInput === null) return false;
       const n = parsePosInt(bulkInput, updated.bulkCount, '--bulk-count');
       if (n !== updated.bulkCount) updated.sources.bulkCount = 'interactive input';
       updated.bulkCount = n;
-    }
+      return true;
+    };
 
-    if (updated.phase === 'all' || updated.phase === 'stop-resume' || updated.phase === 'concurrency') {
+    const promptRenewalEpochs = async (): Promise<boolean> => {
       const epochsInput = await runPrompt(() =>
         clack.text({
           ...common,
-          message: `⏱️  Renewal epochs [${updated.sources.renewalEpochs}]:`,
+          message: `Renewal epochs [${updated.sources.renewalEpochs}]:`,
           initialValue: String(updated.renewalEpochs),
           validate: (val) => {
             try {
@@ -748,17 +715,18 @@ export async function promptInteractiveE2eConfig(
           },
         }),
       );
-      if (epochsInput === null) return null;
+      if (epochsInput === null) return false;
       const n = parsePosInt(epochsInput, updated.renewalEpochs, '--renewal-epochs');
       if (n !== updated.renewalEpochs) updated.sources.renewalEpochs = 'interactive input';
       updated.renewalEpochs = n;
-    }
+      return true;
+    };
 
-    if (updated.phase === 'all' || updated.phase === 'concurrency') {
+    const promptConcurrencyRpm = async (): Promise<boolean> => {
       const rpmInput = await runPrompt(() =>
         clack.text({
           ...common,
-          message: `🚦 Max chain TX/min during concurrency [${updated.sources.concurrencyMaxPerMinute}]:`,
+          message: `Max chain TX/min during concurrency [${updated.sources.concurrencyMaxPerMinute}]:`,
           initialValue: String(updated.concurrencyMaxPerMinute),
           validate: (val) => {
             try {
@@ -770,19 +738,20 @@ export async function promptInteractiveE2eConfig(
           },
         }),
       );
-      if (rpmInput === null) return null;
+      if (rpmInput === null) return false;
       const n = parsePosInt(rpmInput, updated.concurrencyMaxPerMinute, '--concurrency-max-per-minute');
       if (n !== updated.concurrencyMaxPerMinute) {
         updated.sources.concurrencyMaxPerMinute = 'interactive input';
       }
       updated.concurrencyMaxPerMinute = n;
-    }
+      return true;
+    };
 
-    if (updated.phase === 'expiry-verify') {
+    const promptExpiryTimeout = async (): Promise<boolean> => {
       const sweepInput = await runPrompt(() =>
         clack.text({
           ...common,
-          message: `⏳ Expiry sweep wait timeout (sec) [${updated.sources.expirySweepTimeoutSec}]:`,
+          message: `Expiry sweep wait timeout (sec) [${updated.sources.expirySweepTimeoutSec}]:`,
           initialValue: String(updated.expirySweepTimeoutSec),
           validate: (val) => {
             try {
@@ -794,34 +763,197 @@ export async function promptInteractiveE2eConfig(
           },
         }),
       );
-      if (sweepInput === null) return null;
+      if (sweepInput === null) return false;
       const n = parsePosInt(sweepInput, updated.expirySweepTimeoutSec, '--expiry-sweep-timeout-sec');
       if (n !== updated.expirySweepTimeoutSec) {
         updated.sources.expirySweepTimeoutSec = 'interactive input';
       }
       updated.expirySweepTimeoutSec = n;
-    }
+      return true;
+    };
 
-    const finalized = finalizeE2eConfig(updated);
-
-    // 10. Summary table with sources & final Go/No-Go confirmation
-    clack.log.message(renderE2eReviewTable(finalized), {
-      ...common,
-      spacing: 1,
-    });
-
-    const confirmed = await runPrompt(() =>
-      clack.confirm({
-        ...common,
-        message: '🚀 Proceed with these parameters?',
-        initialValue: true,
-      }),
-    );
-    if (!confirmed) {
-      clack.cancel('🚫 Run cancelled by user.', common);
+    // Initial pass: ask phase, then prompt ONLY for missing required values.
+    // Values already populated via .env / e2e-account.env / shell env / defaults are shown in the
+    // Review E2E Configuration table and deferred for editing if the user selects No.
+    if (!(await promptPhase())) return null;
+    if (updated.owners.length === 0 && !(await promptOwners())) return null;
+    if (
+      (!updated.writersFile || !existsSync(updated.writersFile)) &&
+      !(await promptWritersFile())
+    ) {
       return null;
     }
-    return finalized;
+    if (
+      updated.phase === 'expiry-verify' &&
+      updated.sources.runTag === 'generated' &&
+      !(await promptRunTag())
+    ) {
+      return null;
+    }
+    if (!updated.databaseUrl && !(await promptDatabaseUrl())) return null;
+    if (!updated.accountId && !(await promptAccountId())) return null;
+    if (!updated.delegatePrivateKey && !(await promptPrivateKey())) return null;
+
+    type EditField =
+      | 'phase'
+      | 'owners'
+      | 'writersFile'
+      | 'runTag'
+      | 'serverUrl'
+      | 'databaseUrl'
+      | 'accountId'
+      | 'delegatePrivateKey'
+      | 'bulkCount'
+      | 'renewalEpochs'
+      | 'concurrencyMaxPerMinute'
+      | 'expirySweepTimeoutSec'
+      | 'all'
+      | 'cancel';
+
+    while (true) {
+      const finalized = finalizeE2eConfig(updated);
+
+      clack.log.message(renderE2eReviewTable(finalized), {
+        ...common,
+        spacing: 1,
+      });
+
+      const confirmed = await runPrompt(() =>
+        clack.confirm({
+          ...common,
+          message: 'Proceed with these parameters? (select No to edit any value, including .env values)',
+          initialValue: true,
+        }),
+      );
+      if (confirmed === null) return null;
+      if (confirmed) return finalized;
+
+      const editOptions: Array<{ value: EditField; label: string; hint?: string }> = [
+        { value: 'phase', label: 'Phase', hint: `${updated.phase} [${updated.sources.phase}]` },
+        {
+          value: 'owners',
+          label: 'Owner(s)',
+          hint: `${updated.owners.map((o) => shortIdentifier(o, 8, 4)).join(', ')} [${updated.sources.owners}]`,
+        },
+        {
+          value: 'writersFile',
+          label: 'Writers file',
+          hint: `${formatSourceLabel(updated.writersFile, updated.repoRoot)} [${updated.sources.writersFile}]`,
+        },
+        { value: 'runTag', label: 'Run tag', hint: `${updated.runTag} [${updated.sources.runTag}]` },
+        { value: 'serverUrl', label: 'Relayer URL', hint: `${updated.serverUrl} [${updated.sources.serverUrl}]` },
+        {
+          value: 'databaseUrl',
+          label: 'Database URL',
+          hint: `${maskDatabaseUrl(updated.databaseUrl!)} [${updated.sources.databaseUrl}]`,
+        },
+        {
+          value: 'accountId',
+          label: 'Account ID',
+          hint: `${shortIdentifier(updated.accountId!, 8, 4)} [${updated.sources.accountId}]`,
+        },
+        {
+          value: 'delegatePrivateKey',
+          label: 'Private Key',
+          hint: `[hidden] [${updated.sources.delegatePrivateKey}]`,
+        },
+      ];
+      if (updated.phase === 'all' || updated.phase === 'seed' || updated.phase === 'stop-resume') {
+        editOptions.push({
+          value: 'bulkCount',
+          label: 'Bulk count',
+          hint: `${updated.bulkCount} [${updated.sources.bulkCount}]`,
+        });
+      }
+      if (updated.phase === 'all' || updated.phase === 'stop-resume' || updated.phase === 'concurrency') {
+        editOptions.push({
+          value: 'renewalEpochs',
+          label: 'Renewal epochs',
+          hint: `${updated.renewalEpochs} [${updated.sources.renewalEpochs}]`,
+        });
+      }
+      if (updated.phase === 'all' || updated.phase === 'concurrency') {
+        editOptions.push({
+          value: 'concurrencyMaxPerMinute',
+          label: 'Max TX/min',
+          hint: `${updated.concurrencyMaxPerMinute} [${updated.sources.concurrencyMaxPerMinute}]`,
+        });
+      }
+      if (updated.phase === 'expiry-verify') {
+        editOptions.push({
+          value: 'expirySweepTimeoutSec',
+          label: 'Sweep timeout (sec)',
+          hint: `${updated.expirySweepTimeoutSec} [${updated.sources.expirySweepTimeoutSec}]`,
+        });
+      }
+      editOptions.push(
+        { value: 'all', label: 'Edit all parameters', hint: 'Walk through every field step-by-step' },
+        { value: 'cancel', label: 'Cancel run', hint: 'Exit without running' },
+      );
+
+      const field = await runPrompt(() =>
+        clack.select<EditField>({
+          ...common,
+          message: 'Which parameter would you like to edit?',
+          options: editOptions,
+        }),
+      );
+      if (field === null || field === 'cancel') {
+        clack.cancel('Run cancelled by user.', common);
+        return null;
+      }
+
+      if (field === 'all') {
+        if (!(await promptPhase())) return null;
+        if (!(await promptOwners())) return null;
+        if (!(await promptWritersFile())) return null;
+        if (!(await promptRunTag())) return null;
+        if (!(await promptServerUrl())) return null;
+        if (!(await promptDatabaseUrl())) return null;
+        if (!(await promptAccountId())) return null;
+        if (!(await promptPrivateKey())) return null;
+        if (
+          (updated.phase === 'all' || updated.phase === 'seed' || updated.phase === 'stop-resume') &&
+          !(await promptBulkCount())
+        ) {
+          return null;
+        }
+        if (
+          (updated.phase === 'all' || updated.phase === 'stop-resume' || updated.phase === 'concurrency') &&
+          !(await promptRenewalEpochs())
+        ) {
+          return null;
+        }
+        if ((updated.phase === 'all' || updated.phase === 'concurrency') && !(await promptConcurrencyRpm())) {
+          return null;
+        }
+        if (updated.phase === 'expiry-verify' && !(await promptExpiryTimeout())) {
+          return null;
+        }
+      } else {
+        const handlers: Record<Exclude<EditField, 'all' | 'cancel'>, () => Promise<boolean>> = {
+          phase: async () => {
+            if (!(await promptPhase())) return false;
+            if (updated.phase === 'expiry-verify' && updated.sources.runTag === 'generated') {
+              return promptRunTag();
+            }
+            return true;
+          },
+          owners: promptOwners,
+          writersFile: promptWritersFile,
+          runTag: promptRunTag,
+          serverUrl: promptServerUrl,
+          databaseUrl: promptDatabaseUrl,
+          accountId: promptAccountId,
+          delegatePrivateKey: promptPrivateKey,
+          bulkCount: promptBulkCount,
+          renewalEpochs: promptRenewalEpochs,
+          concurrencyMaxPerMinute: promptConcurrencyRpm,
+          expirySweepTimeoutSec: promptExpiryTimeout,
+        };
+        if (!(await handlers[field]())) return null;
+      }
+    }
   } finally {
     promptActive = false;
     detachStderr?.();
@@ -829,12 +961,13 @@ export async function promptInteractiveE2eConfig(
   }
 }
 
-let activeUi: E2eTerminalUi | null = null;
-
-async function main(): Promise<void> {
-  const draft = resolveE2eDraftConfig(process.argv.slice(2));
+export async function runE2eMode(
+  argv: string[],
+  options: { skipIntro?: boolean } = {},
+): Promise<void> {
+  const draft = resolveE2eDraftConfig(argv);
   if (draft.help) {
-    printUsage();
+    console.log(formatModeUsage('e2e'));
     return;
   }
 
@@ -842,7 +975,9 @@ async function main(): Promise<void> {
   if (draft.ci) {
     cfg = finalizeE2eConfig(draft);
   } else {
-    const interactiveCfg = await promptInteractiveE2eConfig(draft);
+    const interactiveCfg = await promptInteractiveE2eConfig(draft, {
+      skipIntro: options.skipIntro,
+    });
     if (!interactiveCfg) {
       process.exitCode = 1;
       return;
@@ -873,23 +1008,25 @@ async function main(): Promise<void> {
     sources,
   } = cfg;
 
-  activeForbiddenTokens.push(
+  const activeForbiddenTokens: string[] = [
     delegatePrivateKey,
     ...extractDatabasePasswordTokens(databaseUrl),
     ownerBearerToken,
     `e2e-sentinel-${runTag}`,
-  );
+  ];
 
   const scrub = (text: string) => scrubSecrets(text, activeForbiddenTokens);
   const ui = new E2eTerminalUi({
     logPath,
     scrub,
-    runHeader: `=== e2e:live mode=${cfg.ci ? 'ci' : 'interactive'} phase=${phase} runTag=${runTag} owners=${owners.join(',')} ===`,
+    runHeader: `=== renewal e2e mode=${cfg.ci ? 'ci' : 'interactive'} phase=${phase} runTag=${runTag} owners=${owners.join(',')} ===`,
   });
-  activeUi = ui;
   ui.appendLogLines(
     `SOURCES: phase=${sources.phase} owners=${sources.owners} writers=${sources.writersFile} relayer=${sources.serverUrl} db=${sources.databaseUrl} account=${sources.accountId} key=${sources.delegatePrivateKey}`,
   );
+
+  const retryCommand = buildE2eRetryCommand({ phase, runTag });
+  const cleanupCommand = buildE2eCleanupCommand({ runTags: [runTag] });
 
   const client = new E2eMemWalClient({
     serverUrl,
@@ -910,7 +1047,7 @@ async function main(): Promise<void> {
   const onSignal = (sig: NodeJS.Signals) => {
     if (!signalReceived) {
       signalReceived = true;
-      ui.warn(`⏸️ ${sig} received — draining active work and saving summary to ${logPath}...`);
+      ui.warn(`${sig} received — draining active work and saving summary to ${logPath}...`);
       runAbort.abort(new Error(`Interrupted by ${sig}`));
     }
   };
@@ -930,6 +1067,8 @@ async function main(): Promise<void> {
       logPath,
       phases: phaseRows,
       errorMessage: `${origin}: ${scrub(cleanError(err))}`,
+      retryCommand,
+      cleanupCommand,
     });
     process.exit(1);
   };
@@ -954,28 +1093,47 @@ async function main(): Promise<void> {
     logPath,
     ...(cfg.ci ? { reviewTable } : {}),
   });
+  ui.renderInterruptBanner({
+    message:
+      'Press Ctrl-C once at any time to stop cleanly, drain child processes, and save a full scrubbed log.',
+    resumeLabel: 'Retry / resume with the same run tag:',
+    resumeCommand: retryCommand,
+    extraHints: [`Cleanup E2E namespaces later:\n  ${cleanupCommand}`],
+  });
 
   const sqlitePath = path.join(stateDir, 'renewal-state', 'renewal.sqlite');
+  let activePhaseName = 'preflight-guard';
   let lastLoggedMilestone = '';
+  const recentPhaseLines: string[] = [];
+  const pushRecentPhaseLine = (line: string) => {
+    recentPhaseLines.unshift(line);
+    if (recentPhaseLines.length > 4) recentPhaseLines.pop();
+  };
+  const ownerSummaryLine = `account ${shortIdentifier(accountId, 8, 6)} · owner ${shortIdentifier(owner, 8, 6)}`;
+
   const ticker = setInterval(() => {
+    if (activePhaseName !== 'stop-resume' && activePhaseName !== 'concurrency') return;
     const snap = readRenewalProgress(sqlitePath);
     if (snap && snap.total > 0) {
       const skipPart = snap.skipped > 0 ? ` · skipped=${snap.skipped}` : '';
       const failPart = snap.failedAfterPayment > 0 ? ` · err=${snap.failedAfterPayment}` : '';
       const detail = `run=${snap.shortId} · migrated=${snap.migrated}/${snap.total} · remaining=${snap.seeded}${skipPart}${failPart}`;
-      ui.updateSpinner(detail);
+      ui.updateSpinner(detail, [ownerSummaryLine, ...recentPhaseLines]);
       if (detail !== lastLoggedMilestone) {
         lastLoggedMilestone = detail;
         ui.appendLogLines(`PROGRESS [${activePhaseLabel}]: ${detail}`);
       }
     } else if (snap) {
-      ui.updateSpinner(`run=${snap.shortId} · status=${snap.status} · preparing cohort...`);
+      ui.updateSpinner(`run=${snap.shortId} · status=${snap.status} · preparing cohort...`, [
+        ownerSummaryLine,
+        ...recentPhaseLines,
+      ]);
     }
   }, 1_500);
   ticker.unref?.();
 
   try {
-    ui.startPhase('🛡️', activePhaseLabel, `verifying ${serverUrl} & writers`);
+    ui.startPhase('🛡️', activePhaseLabel, `verifying ${serverUrl} & writers`, [ownerSummaryLine]);
     const guard = await assertSafeTestnetTarget({
       serverUrl,
       databaseUrl,
@@ -1013,27 +1171,74 @@ async function main(): Promise<void> {
       signal: runAbort.signal,
       onProgress: (event, data = {}) => {
         switch (event) {
-          case 'seed_started':
-            ui.updateSpinner(`seeding ${String(data.count ?? 0)} memories into ${String(data.namespace ?? '')}`);
-            ui.info(`🌱 Seeding ${String(data.count ?? 0)} memories into ${String(data.namespace ?? '')}...`);
+          case 'seed_started': {
+            const count = String(data.count ?? 0);
+            const ns = String(data.namespace ?? '');
+            ui.appendLogLines(`SEED_START: accountId=${accountId} owner=${owner} ns=${ns} count=${count}`);
+            ui.updateSpinner(`seeding ${count} memories`, [ownerSummaryLine, `namespace: ${ns}`]);
+            ui.info(`Seeding ${count} memories into ${ns}...`);
             break;
+          }
+          case 'seed_batch':
+          case 'concurrency_seed_batch': {
+            const batchIndex = Number(data.batchIndex ?? 0);
+            const totalBatches = Number(data.totalBatches ?? 0);
+            const status = String(data.status ?? '');
+            const completedCount = Number(data.completedCount ?? 0);
+            const totalCount = Number(data.totalCount ?? 0);
+            const namespaces = Array.isArray(data.namespaces) ? data.namespaces.map(String) : [];
+            const nsLabel = namespaces.join(', ');
+            if (status === 'submitted') {
+              const jobIds = Array.isArray(data.jobIds) ? data.jobIds.map(String) : [];
+              ui.appendLogLines(
+                `MEMORY_BATCH_SUBMITTED [${event}]: batch=${batchIndex}/${totalBatches} accountId=${accountId} owner=${owner} ns=${nsLabel} jobs=${jobIds.length}`,
+              );
+              ui.updateSpinner(
+                `batch ${batchIndex}/${totalBatches} · ${completedCount}/${totalCount} memories created`,
+                [
+                  ownerSummaryLine,
+                  `in-flight: batch ${batchIndex}/${totalBatches} (${jobIds.length} jobs) -> ${nsLabel}`,
+                  ...recentPhaseLines,
+                ],
+              );
+            } else if (status === 'completed') {
+              const memories = Array.isArray(data.memories)
+                ? (data.memories as Array<{ jobId?: string; namespace?: string; blobId?: string }>)
+                : [];
+              for (const m of memories) {
+                ui.appendLogLines(
+                  `MEMORY_CREATED [${event}]: accountId=${accountId} owner=${owner} ns=${String(m.namespace ?? '')} jobId=${String(m.jobId ?? '')} blobId=${String(m.blobId ?? '')}`,
+                );
+              }
+              for (const m of memories.slice(-3)) {
+                pushRecentPhaseLine(
+                  `created: blob ${shortIdentifier(String(m.blobId ?? ''), 8, 6)} · ns ${String(m.namespace ?? '')}`,
+                );
+              }
+              ui.updateSpinner(
+                `batch ${batchIndex}/${totalBatches} · ${completedCount}/${totalCount} memories created`,
+                [ownerSummaryLine, ...recentPhaseLines],
+              );
+            }
+            break;
+          }
           case 'stop_resume_step': {
             const step = String(data.step ?? '');
             const status = String(data.status ?? '');
             if (status === 'started') {
               const labelMap: Record<string, string> = {
-                plan: '📋 Running read-only plan check...',
-                stop: `⏸️ Running renewal (will SIGINT stop after ${String(data.stopAfter ?? stopAfter)} migrations)...`,
-                resume: `🔄 Resuming renewal run ${shortIdentifier(String(data.runId ?? ''), 10, 6)}...`,
+                plan: 'Running read-only plan check...',
+                stop: `Running renewal (will SIGINT stop after ${String(data.stopAfter ?? stopAfter)} migrations)...`,
+                resume: `Resuming renewal run ${shortIdentifier(String(data.runId ?? ''), 10, 6)}...`,
               };
               const msg = labelMap[step] ?? `Step ${step}`;
-              ui.updateSpinner(msg);
+              ui.appendLogLines(`STOP_RESUME_STEP: step=${step} status=started`);
+              ui.updateSpinner(msg, [ownerSummaryLine, ...recentPhaseLines]);
               ui.info(msg);
             } else if (status === 'completed' && step === 'status') {
               const counts = data.counts as Record<string, unknown> | undefined;
-              ui.info(
-                `📊 Mid-run SQLite status: migrated=${String(counts?.migrated ?? '?')} · seeded=${String(counts?.seeded ?? '?')} · skipped=${String(counts?.skipped ?? 0)}`,
-              );
+              const line = `Mid-run SQLite status: migrated=${String(counts?.migrated ?? '?')} · seeded=${String(counts?.seeded ?? '?')} · skipped=${String(counts?.skipped ?? 0)}`;
+              ui.info(line);
             }
             break;
           }
@@ -1041,43 +1246,84 @@ async function main(): Promise<void> {
             const childEvent = String(data.childEvent ?? '');
             if (childEvent === 'cohort_scanned') {
               const queued = String(data.totalWork ?? 0);
-              ui.updateSpinner(`cohort scanned (${queued} queued)`);
-              ui.info(`🔍 Cohort scanned: ${queued} queued (${String(data.resumedPending ?? 0)} resumed)`);
+              ui.appendLogLines(
+                `COHORT_SCANNED: owner=${owner} queued=${queued} resumed=${String(data.resumedPending ?? 0)}`,
+              );
+              ui.updateSpinner(`cohort scanned (${queued} queued)`, [ownerSummaryLine, ...recentPhaseLines]);
+              ui.info(`Cohort scanned: ${queued} queued (${String(data.resumedPending ?? 0)} resumed)`);
             } else if (childEvent === 'migrated') {
-              const blobId = shortIdentifier(String(data.blobId ?? ''), 8, 6);
-              ui.updateSpinner(`migrated blob ${blobId} (epoch ${String(data.oldEndEpoch ?? '?')}->${String(data.newEndEpoch ?? '?')})`);
+              const fullBlob = String(data.blobId ?? '');
+              const fullOwner = String(data.owner ?? owner);
+              const nsPart = data.namespace ? ` (${String(data.namespace)})` : '';
+              ui.appendLogLines(
+                `MEMORY_MIGRATED: owner=${fullOwner} blobId=${fullBlob} ns=${String(data.namespace ?? '')} oldObj=${String(data.oldObjectId ?? '')} newObj=${String(data.newObjectId ?? '')} epoch=${String(data.oldEndEpoch ?? '?')}->${String(data.newEndEpoch ?? '?')} writer=${String(data.writer ?? '')} rows=${String(data.updatedVectorEntries ?? 0)}`,
+              );
+              const blobId = shortIdentifier(fullBlob, 8, 6);
+              pushRecentPhaseLine(
+                `migrated: acct ${shortIdentifier(fullOwner, 6, 4)} · blob ${blobId}${nsPart} · epoch ${String(data.oldEndEpoch ?? '?')}->${String(data.newEndEpoch ?? '?')}`,
+              );
+              ui.updateSpinner(
+                `migrated blob ${blobId} (epoch ${String(data.oldEndEpoch ?? '?')}->${String(data.newEndEpoch ?? '?')})`,
+                [ownerSummaryLine, ...recentPhaseLines],
+              );
             } else if (childEvent === 'memory_skipped') {
-              ui.warn(`⏭️ Skipped blob ${shortIdentifier(String(data.blobId ?? ''))} (${String(data.reason ?? 'unknown')})`);
+              ui.appendLogLines(
+                `MEMORY_SKIPPED: owner=${String(data.owner ?? owner)} blobId=${String(data.blobId ?? '')} reason=${String(data.reason ?? 'unknown')}`,
+              );
+              ui.warn(`Skipped blob ${shortIdentifier(String(data.blobId ?? ''))} (${String(data.reason ?? 'unknown')})`);
             } else if (childEvent === 'run_stopped') {
-              ui.info(`⏸️ Renewal paused cleanly: ${String(data.reason ?? 'stopped')}`);
+              ui.info(`Renewal paused cleanly: ${String(data.reason ?? 'stopped')}`);
             } else if (childEvent === 'run_complete') {
-              ui.success(`✅ Renewal finished: migrated=${String(data.migrated ?? 0)} · SUI=${String(data.totalSui ?? '?')} · WAL=${String(data.totalWal ?? '?')}`);
+              ui.success(`Renewal finished: migrated=${String(data.migrated ?? 0)} · SUI=${String(data.totalSui ?? '?')} · WAL=${String(data.totalWal ?? '?')}`);
             }
             break;
           }
-          case 'concurrency_seed':
-            ui.updateSpinner(`seeding ${String(data.count ?? 0)} concurrency test memories`);
-            ui.info(`🌱 Seeding ${String(data.count ?? 0)} memories across live/forget/restore/short namespaces...`);
+          case 'concurrency_seed': {
+            const count = String(data.count ?? 0);
+            ui.appendLogLines(`CONCURRENCY_SEED_START: accountId=${accountId} owner=${owner} count=${count}`);
+            ui.updateSpinner(`seeding ${count} concurrency test memories`, [
+              ownerSummaryLine,
+              'namespaces: live, forget, restore, short',
+            ]);
+            ui.info(`Seeding ${count} memories across live/forget/restore/short namespaces...`);
             break;
+          }
+          case 'concurrency_memory_created': {
+            const source = String(data.source ?? 'sdk').toUpperCase();
+            const fullBlob = String(data.blobId ?? '');
+            const ns = String(data.namespace ?? '');
+            ui.appendLogLines(
+              `CONCURRENCY_MEMORY_CREATED: source=${source} accountId=${accountId} owner=${owner} ns=${ns} jobId=${String(data.jobId ?? '')} blobId=${fullBlob}`,
+            );
+            pushRecentPhaseLine(
+              `created (${source}): blob ${shortIdentifier(fullBlob, 8, 6)} · ns ${ns}`,
+            );
+            ui.updateSpinner(`concurrent ${source} write confirmed`, [ownerSummaryLine, ...recentPhaseLines]);
+            break;
+          }
           case 'concurrency_forget':
-            ui.info(`🧹 Triggered concurrent forget on ${String(data.namespace ?? '')}`);
+            ui.appendLogLines(`CONCURRENCY_FORGET: owner=${owner} ns=${String(data.namespace ?? '')}`);
+            pushRecentPhaseLine(`forgot: ns ${String(data.namespace ?? '')}`);
+            ui.info(`Triggered concurrent forget on ${String(data.namespace ?? '')}`);
             break;
           case 'concurrency_importance':
-            ui.info(`📝 Triggered concurrent DB importance update on ${String(data.rows ?? 0)} row(s)`);
+            ui.appendLogLines(`CONCURRENCY_IMPORTANCE: owner=${owner} rows=${String(data.rows ?? 0)}`);
+            pushRecentPhaseLine(`updated DB importance on ${String(data.rows ?? 0)} row(s)`);
+            ui.info(`Triggered concurrent DB importance update on ${String(data.rows ?? 0)} row(s)`);
             break;
-          case 'concurrency_sample':
-            ui.updateSpinner(
-              `recall checks: ${String(data.recallSamples ?? 0)} SDK / ${String(data.mcpRecallSamples ?? 0)} MCP`,
-            );
+          case 'concurrency_sample': {
+            const detail = `recall checks: ${String(data.recallSamples ?? 0)} SDK / ${String(data.mcpRecallSamples ?? 0)} MCP`;
+            ui.appendLogLines(`CONCURRENCY_SAMPLE: ${detail}`);
+            ui.updateSpinner(detail, [ownerSummaryLine, ...recentPhaseLines]);
             break;
-          case 'expiry_poll':
-            ui.updateSpinner(
-              `waiting for sweep: ${String(data.pending ?? 0)}/${String(data.total ?? 0)} pending (${formatDurationMs(Number(data.elapsedMs ?? 0))})`,
-            );
+          }
+          case 'expiry_poll': {
+            const ns = String(data.namespace ?? '');
+            const detail = `waiting for sweep: ${String(data.pending ?? 0)}/${String(data.total ?? 0)} pending (${formatDurationMs(Number(data.elapsedMs ?? 0))})`;
+            ui.appendLogLines(`EXPIRY_POLL: owner=${owner} ns=${ns} ${detail}`);
+            ui.updateSpinner(detail, [ownerSummaryLine, `namespace: ${ns}`]);
             break;
-          case 'cleanup_namespace':
-            ui.info(`🧹 Cleaned ${String(data.namespace ?? '')}: deleted=${String(data.deleted ?? 0)}`);
-            break;
+          }
           default:
             break;
         }
@@ -1090,9 +1336,11 @@ async function main(): Promise<void> {
       description: string,
       fn: () => Promise<Record<string, unknown>>,
     ) => {
+      activePhaseName = name;
       activePhaseLabel = `Phase: ${name}`;
+      recentPhaseLines.length = 0;
       const pStart = Date.now();
-      ui.startPhase(emoji, activePhaseLabel, description);
+      ui.startPhase(emoji, activePhaseLabel, description, [ownerSummaryLine]);
       try {
         const result = await fn();
         const dur = Date.now() - pStart;
@@ -1109,7 +1357,7 @@ async function main(): Promise<void> {
     };
 
     if (phase === 'all' || phase === 'preflight') {
-      await runPhase('🔍', 'preflight', 'checking relayer health, advisory lock, writer balances', () =>
+      await runPhase('🔍', 'preflight', 'checking relayer health, advisory lock, stale sessions, writer balances', () =>
         runPreflightPhase(ctx, guard),
       );
     }
@@ -1131,9 +1379,6 @@ async function main(): Promise<void> {
         runExpiryVerifyPhase(ctx),
       );
     }
-    if (phase === 'cleanup') {
-      await runPhase('🧹', 'cleanup', 'forgetting E2E namespaces', () => runCleanupPhase(ctx));
-    }
 
     ui.renderSummary({
       runTag,
@@ -1145,6 +1390,8 @@ async function main(): Promise<void> {
       durationMs: Date.now() - startedAtMs,
       logPath,
       phases: phaseRows,
+      retryCommand,
+      cleanupCommand,
     });
   } catch (error) {
     failureMessage = scrub(cleanError(error));
@@ -1165,6 +1412,8 @@ async function main(): Promise<void> {
       logPath,
       phases: phaseRows,
       errorMessage: failureMessage,
+      retryCommand,
+      cleanupCommand: error instanceof StaleE2eSessionsError ? error.cleanupCommand : cleanupCommand,
     });
     process.exitCode = 1;
   } finally {
@@ -1177,20 +1426,4 @@ async function main(): Promise<void> {
     client.destroy();
     await db.close();
   }
-}
-
-const isMain =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-if (isMain) {
-  main().catch((error) => {
-    const scrubbed = scrubSecrets(cleanError(error), activeForbiddenTokens);
-    if (activeUi) {
-      activeUi.appendLogLines(`FATAL: ${scrubbed}`);
-      activeUi.error(scrubbed);
-    } else {
-      console.error(`❌ ${scrubbed}`);
-    }
-    process.exit(1);
-  });
 }

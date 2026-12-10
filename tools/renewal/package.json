@@ -7,9 +7,7 @@
     "node": ">=22.13.0"
   },
   "scripts": {
-    "renewal": "tsx --no-deprecation src/cli.ts",
-    "e2e:live": "tsx --no-deprecation scripts/e2e-live.ts",
-    "rehearsal:seed": "tsx --no-deprecation scripts/rehearsal-seed.ts",
+    "start": "tsx --no-deprecation src/cli.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test --import tsx 'tests/*.test.ts'"
   },

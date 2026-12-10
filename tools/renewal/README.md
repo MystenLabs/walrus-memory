@@ -48,7 +48,22 @@ Create a public writers file (never commit private keys; use `sui keytool list -
 
 ## Usage
 
-Secrets are read strictly from environment variables and are never written to disk:
+All renewal workflows run through a single CLI (`src/cli.ts`) with seven modes (`plan`, `run`, `verify`, `status`, `e2e`, `e2e-cleanup`, `rehearsal-seed`):
+
+```sh
+# Interactive mode (TTY): asks which CLI mode to run first, explains what it does, then prompts only relevant options
+npm --prefix tools/renewal start
+# or from tools/renewal/:
+npm start
+
+# Grouped per-mode CLI reference
+npm --prefix tools/renewal start -- --help
+npm --prefix tools/renewal start -- <plan|run|verify|status|e2e|e2e-cleanup|rehearsal-seed> --help
+```
+
+While running on an interactive TTY, each mode displays a **Safe to Interrupt Anytime** banner with the exact copy-pasteable command to resume or retry (suppressed in `--output json` / piped stdout so JSONL stays clean).
+
+Secrets are read strictly from environment variables and are never written to disk (mainnet never auto-loads implicit `.env` files):
 
 ```sh
 export DATABASE_URL='postgresql://user:pass@db-direct.example.com/app?sslmode=require'
@@ -65,7 +80,7 @@ export DATABASE_URL='postgresql://user:pass@db-direct.example.com/app?sslmode=re
 Scans the real cohort, prints skip counts, live Walrus WAL cost (`walrus.storageCost`), SUI estimate, writer count, and ETA without modifying Postgres or creating/mutating SQLite:
 
 ```sh
-npm --prefix tools/renewal run renewal -- plan \
+npm --prefix tools/renewal start -- plan \
   --network testnet \
   --mode blob \
   --count 100 \
@@ -84,7 +99,7 @@ Pass repeatable `--owner <0x...>` or `--owners-file <path>` to scope a run to sp
 ### 2. Execute / resume a run
 
 ```sh
-npm --prefix tools/renewal run renewal -- run \
+npm --prefix tools/renewal start -- run \
   --network testnet \
   --mode blob \
   --output auto \
@@ -101,7 +116,7 @@ npm --prefix tools/renewal run renewal -- run \
   --execute
 ```
 
-`--output auto` (default) renders animated step spinners, step/blob/account separators, and summary tables on interactive TTYs while emitting compact JSONL (ending with `run_summary`) when piped or redirected. Use `--output pretty` or `--output json` to force either format explicitly; the summary table (or `run_summary` event) is always printed even if interrupted midway.
+`--output auto` (default) renders animated multi-row step spinners (showing active accounts, blob IDs, namespaces, and steps), step/blob/account separators, and summary tables on interactive TTYs while emitting compact JSONL (ending with `run_summary`) when piped or redirected. Use `--output pretty` or `--output json` to force either format explicitly; the summary table (or `run_summary` event) is always printed even if interrupted midway, and a full scrubbed run log is written to `<state-dir>/runs/<run-id>/output.log`.
 
 Interrupting with `SIGINT`/`SIGTERM` stops scheduling new work and waits for in-flight transactions to journal before releasing locks. Re-running with the original `--mode`, `--count`, `--renewal-epochs`, `--max-end-epoch`, and writers resumes the latest incomplete run, reconciles any pending prepared transactions before sending new ones, and skips already-renewed memories.
 
@@ -110,18 +125,18 @@ Pass `--new-run` to start a new run ID (cross-run deduplication still skips `(ow
 ### 3. Inspect status & re-verify
 
 ```sh
-npm --prefix tools/renewal run renewal -- status --network testnet
-npm --prefix tools/renewal run renewal -- verify --network testnet --run-id <RUN_ID> --allow-production
+npm --prefix tools/renewal start -- status --network testnet
+npm --prefix tools/renewal start -- verify --network testnet --run-id <RUN_ID> --allow-production
 ```
 
 Sanitized outputs (`report.json` and `skips.json`) are written under `<state-dir>/runs/<run-id>/` with mode `0600`. `report.json` includes per-phase timings (`preflight`, `reconcile`, `prepare`, `migrate`, `verify`), throughput (`migratedMemoriesPerMinute`, `endToEndMemoriesPerMinute`), and cohort size-mix percentiles.
 
-### 4. Testnet scale rehearsal seeder
+### 4. Testnet scale rehearsal seeder (`rehearsal-seed` mode)
 
-Seeds a synthetic testnet cohort (`scripts/rehearsal-seed.ts`; strictly locked to Sui/Walrus testnet, fails closed on mainnet/non-testnet watermarks or any non-rehearsal database rows):
+Seeds a synthetic testnet cohort (`src/rehearsal-seed.ts`; strictly locked to Sui/Walrus testnet, fails closed on mainnet/non-testnet watermarks or any non-rehearsal database rows), displaying live multi-row account and memory creation progress under the spinner and writing the full scrubbed seed log to `<state-dir>/output-seed-<seed-tag>.log`:
 
 ```sh
-npm --prefix tools/renewal run rehearsal:seed -- \
+npm --prefix tools/renewal start -- rehearsal-seed \
   --count 10000 \
   --owner-count 100 \
   --seed-epochs 2 \
@@ -129,9 +144,12 @@ npm --prefix tools/renewal run rehearsal:seed -- \
   --workers 32 \
   --chain-concurrency 16 \
   --allow-rehearsal-db
+
+# Dry-run cohort shape preview:
+npm --prefix tools/renewal start -- rehearsal-seed --dry-run
 ```
 
-## Live E2E Orchestrator (dev/testnet)
+## Live E2E Orchestrator (`e2e` mode, dev/testnet)
 
 Runs the full stop/resume (100-memory intentional `SIGINT` interrupt and resume) and live concurrency (SDK recall/remember/forget/restore, Streamable HTTP MCP, Console incremental Read API, and post-expiry survival) flow against a non-production dev/testnet relayer. Every phase checks up front that the relayer (`GET /config` with `trustedBlobUploaderAddresses`), Sui GraphQL chain identity, and `DATABASE_URL` target testnet/non-production before mutating anything:
 
@@ -141,24 +159,37 @@ export MEMWAL_SERVER_URL='https://relayer.dev.memwal.ai'
 export MEMWAL_PRIVATE_KEY='...'
 export MEMWAL_ACCOUNT_ID='0x...'
 
-npm --prefix tools/renewal run e2e:live -- \
+npm --prefix tools/renewal start -- e2e \
   --phase all \
   --owner 0xE2E_OWNER \
   --owner 0xOPTIONAL_OPTOUT_OWNER \
   --writers-file ./writers.testnet.json
 ```
 
-When repo `.env` (`DATABASE_URL`) and `.local/e2e-renewal/` (`e2e-account.env` with `MEMWAL_PRIVATE_KEY`, `MEMWAL_ACCOUNT_ID`, `E2E_OWNER_ADDRESSES` comma-separated up to 2 addresses, plus `writers.testnet.json`) are present, `e2e:live` auto-loads env defaults, defaults `--phase` to `preflight`, uses `.local/e2e-renewal/state/<runTag>` for state, renders pretty `@clack/prompts` terminal progress with spinners and a final summary, and always writes a scrubbed log (including errors/crashes) to `.local/e2e-renewal/output-<runTag>.log`:
+When repo `.env` (`DATABASE_URL`) and `.local/e2e-renewal/` (`e2e-account.env` with `MEMWAL_PRIVATE_KEY`, `MEMWAL_ACCOUNT_ID`, `E2E_OWNER_ADDRESSES` comma-separated up to 2 addresses, plus `writers.testnet.json`) are present, `npm --prefix tools/renewal start -- e2e` auto-loads env defaults, defaults `--phase` to `preflight`, uses `.local/e2e-renewal/state/<runTag>` for state, renders pretty `@clack/prompts` terminal progress with spinners, a mode overview, an interrupt/retry banner, and a final summary, and always writes a scrubbed log (including errors/crashes) to `.local/e2e-renewal/output-<runTag>.log`:
 
 ```sh
-# Interactive mode (default): prompts to review, enter, or confirm each param and its source
-npm --prefix tools/renewal run e2e:live
+# Interactive mode (default): shows mode overview, skips params already loaded from .env, and lets you select No at the review table to edit any value
+npm --prefix tools/renewal start -- e2e
 
 # Non-interactive CI / automated mode
-npm --prefix tools/renewal run e2e:live -- --ci --phase preflight
+npm --prefix tools/renewal start -- e2e --ci --phase preflight
 ```
 
-Individual phases: `preflight`, `seed`, `stop-resume`, `concurrency`, `expiry-verify`, `cleanup`. Use `--phase expiry-verify --run-tag <tag>` ~25 hours later (after 1 Walrus testnet epoch; waits up to `--expiry-sweep-timeout-sec`, default 420s, for the 5-minute relayer expiry sweep) to verify survival and monotonic `end_epoch` after pre-renewal `Blob` objects naturally expire.
+Individual phases: `preflight`, `seed`, `stop-resume`, `concurrency`, `expiry-verify`. `preflight` (and `stop-resume`/`concurrency`) fail fast if stale `renew-e2e-*` rows from other run tags exist for `--owner`, printing the exact `e2e-cleanup` command so old sessions cannot consume `--count` slots. Use `--phase expiry-verify --run-tag <tag>` ~25 hours later (after 1 Walrus testnet epoch; waits up to `--expiry-sweep-timeout-sec`, default 420s, for the 5-minute relayer expiry sweep) to verify survival and monotonic `end_epoch` after pre-renewal `Blob` objects naturally expire.
+
+### E2E Cleanup (`e2e-cleanup` mode)
+
+Discovers previous dev/testnet E2E run-tag sessions across Postgres `vector_entries` (`renew-e2e-<tag>-*`) and `.local/e2e-renewal/` state/logs, lets you pick one or more sessions interactively, forgets their remote namespaces via `/api/forget`, and optionally deletes local state (`--remove-local-state`):
+
+```sh
+# Interactive session picker (default on TTY; skips .env params upfront, editable via Review -> No)
+npm --prefix tools/renewal start -- e2e-cleanup
+
+# Non-interactive CI cleanup of specific tag(s) or all discovered sessions
+npm --prefix tools/renewal start -- e2e-cleanup --ci --run-tag <tag1> --run-tag <tag2>
+npm --prefix tools/renewal start -- e2e-cleanup --ci --all --remove-local-state
+```
 
 ## Offline checks
 

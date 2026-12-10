@@ -3,13 +3,16 @@ import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
+import { buildE2eCleanupCommand } from '../../src/cli-modes.js';
 import { sleepWithSignal } from '../../src/retry.js';
+import { shortIdentifier } from '../../src/ui.js';
 import { withRateLimitRetry, type E2eMemWalClient } from './client.js';
 import {
   assertExactlyOnceRenewalJournal,
   assertNoSecretOrPlaintextLeak,
   spawnRenewalCli,
   type E2eDb,
+  type E2eDbNamespaceRow,
   type TestnetGuardResult,
 } from './runner.js';
 
@@ -42,6 +45,14 @@ interface E2eNamespaces {
   short: string;
 }
 
+const E2E_NAMESPACE_RE = /^renew-e2e-(.+)-(bulk|live|forget|restore|short)$/;
+
+export function parseE2eNamespace(namespace: string): { runTag: string; suffix: string } | null {
+  const m = E2E_NAMESPACE_RE.exec(namespace.trim());
+  if (!m) return null;
+  return { runTag: m[1], suffix: m[2] };
+}
+
 export function e2eNamespaces(runTag: string): E2eNamespaces {
   const prefix = `renew-e2e-${runTag}`;
   return {
@@ -51,6 +62,95 @@ export function e2eNamespaces(runTag: string): E2eNamespaces {
     restore: `${prefix}-restore`,
     short: `${prefix}-short`,
   };
+}
+
+export interface StaleE2eSessionSummary {
+  staleNamespaces: E2eDbNamespaceRow[];
+  staleRunTags: string[];
+  totalStaleRows: number;
+}
+
+export function findStaleE2eNamespaces(
+  rows: E2eDbNamespaceRow[],
+  currentRunTag: string,
+): StaleE2eSessionSummary {
+  const ownNamespaces = new Set(Object.values(e2eNamespaces(currentRunTag)));
+  const staleNamespaces = rows.filter(
+    (row) => row.rowCount > 0 && !ownNamespaces.has(row.namespace),
+  );
+  const tagSet = new Set<string>();
+  let totalStaleRows = 0;
+  for (const row of staleNamespaces) {
+    totalStaleRows += row.rowCount;
+    const parsed = parseE2eNamespace(row.namespace);
+    if (parsed && parsed.runTag !== currentRunTag) {
+      tagSet.add(parsed.runTag);
+    }
+  }
+  return {
+    staleNamespaces,
+    staleRunTags: [...tagSet],
+    totalStaleRows,
+  };
+}
+
+export class StaleE2eSessionsError extends Error {
+  readonly staleNamespaces: E2eDbNamespaceRow[];
+  readonly staleRunTags: string[];
+  readonly totalStaleRows: number;
+  readonly cleanupCommand: string;
+
+  constructor(params: {
+    owner: string;
+    currentRunTag: string;
+    staleNamespaces: E2eDbNamespaceRow[];
+    staleRunTags: string[];
+    totalStaleRows: number;
+  }) {
+    const cleanupCommand =
+      params.staleRunTags.length > 0
+        ? buildE2eCleanupCommand({ runTags: params.staleRunTags })
+        : 'npm --prefix tools/renewal start -- e2e-cleanup';
+    const shown = params.staleNamespaces.slice(0, 8);
+    const extraCount = params.staleNamespaces.length - shown.length;
+    const nsDetails =
+      shown.map((r) => `${r.namespace} (${r.rowCount})`).join(', ') +
+      (extraCount > 0 ? `, +${extraCount} more` : '');
+    const ownerShort = shortIdentifier(normalizeSuiAddress(params.owner), 10, 6);
+    const tagSummary =
+      params.staleRunTags.length > 0 ? `tags: ${params.staleRunTags.join(', ')}` : 'untagged';
+    super(
+      `Found ${params.totalStaleRows} stale E2E row(s) in ${params.staleNamespaces.length} namespace(s) for ${ownerShort} ` +
+        `(${tagSummary}; excluding runTag=${params.currentRunTag}): ${nsDetails}. ` +
+        `Stale sessions consume --count slots during stop-resume and concurrency. ` +
+        `Clean them up first: ${cleanupCommand}`,
+    );
+    this.name = 'StaleE2eSessionsError';
+    this.staleNamespaces = params.staleNamespaces;
+    this.staleRunTags = params.staleRunTags;
+    this.totalStaleRows = params.totalStaleRows;
+    this.cleanupCommand = cleanupCommand;
+  }
+}
+
+export async function assertNoStaleE2eSessions(
+  db: Pick<E2eDb, 'listE2eNamespaces'>,
+  owner: string,
+  currentRunTag: string,
+): Promise<void> {
+  const rows = await db.listE2eNamespaces(owner);
+  const { staleNamespaces, staleRunTags, totalStaleRows } = findStaleE2eNamespaces(
+    rows,
+    currentRunTag,
+  );
+  if (staleNamespaces.length === 0) return;
+  throw new StaleE2eSessionsError({
+    owner,
+    currentRunTag,
+    staleNamespaces,
+    staleRunTags,
+    totalStaleRows,
+  });
 }
 
 export function sharedRenewalStateDir(stateDir: string): string {
@@ -69,7 +169,20 @@ async function seedNamespace(
       text: `e2e-sentinel-${ctx.runTag}-${label}-${idx}: verified memory payload #${idx}`,
     };
   });
-  const blobIds = await ctx.client.rememberBulkAndWait(namespace, items, 180_000, ctx.signal);
+  const blobIds = await ctx.client.rememberBulkAndWait(
+    namespace,
+    items,
+    180_000,
+    ctx.signal,
+    (info) => {
+      ctx.onProgress?.('seed_batch', {
+        owner: ctx.owner,
+        accountId: ctx.client.accountId,
+        namespace,
+        ...info,
+      });
+    },
+  );
   return blobIds.length;
 }
 
@@ -83,6 +196,7 @@ export async function runPreflightPhase(
 
   const lockHeld = await ctx.db.isRenewalAdvisoryLockHeld();
   assert.equal(lockHeld, false, 'Postgres renewal advisory lock is already held');
+  await assertNoStaleE2eSessions(ctx.db, ctx.owner, ctx.runTag);
   const balances = await guard.chain.getWriterBalances(guard.writers.map((w) => w.fundingAddress));
   const result = {
     relayerVersion: health.version ?? null,
@@ -108,6 +222,7 @@ export async function runStopResumePhase(
   ctx: E2eLiveContext,
   forbiddenTokens: string[],
 ): Promise<Record<string, unknown>> {
+  await assertNoStaleE2eSessions(ctx.db, ctx.owner, ctx.runTag);
   const ns = e2eNamespaces(ctx.runTag);
   const planStateDir = path.join(ctx.stateDir, 'stop-resume-plan-check');
   const runStateDir = sharedRenewalStateDir(ctx.stateDir);
@@ -337,13 +452,33 @@ export async function runExpiryVerifyPhase(
   };
 }
 
-export async function runCleanupPhase(ctx: E2eLiveContext): Promise<Record<string, unknown>> {
+export async function runCleanupPhase(
+  ctx: Pick<E2eLiveContext, 'runTag' | 'client' | 'signal' | 'onProgress'>,
+): Promise<{ deleted: Record<string, number>; totalDeleted: number }> {
   const ns = e2eNamespaces(ctx.runTag);
+  const entries = Object.entries(ns);
   const deleted: Record<string, number> = {};
-  for (const [key, name] of Object.entries(ns)) {
-    const res = await ctx.client.forget(name);
+  let totalDeleted = 0;
+  for (let idx = 0; idx < entries.length; idx++) {
+    const [key, name] = entries[idx];
+    ctx.onProgress?.('cleanup_namespace_start', {
+      key,
+      namespace: name,
+      index: idx + 1,
+      total: entries.length,
+      totalDeleted,
+    });
+    const res = await ctx.client.forget(name, ctx.signal);
     deleted[key] = res.deleted;
-    ctx.onProgress?.('cleanup_namespace', { key, namespace: name, deleted: res.deleted });
+    totalDeleted += res.deleted;
+    ctx.onProgress?.('cleanup_namespace', {
+      key,
+      namespace: name,
+      deleted: res.deleted,
+      index: idx + 1,
+      total: entries.length,
+      totalDeleted,
+    });
   }
-  return { deleted };
+  return { deleted, totalDeleted };
 }

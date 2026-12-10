@@ -118,7 +118,7 @@ Owner leases are resolved directly via single-pass Sui gRPC (`SUI_GRPC_URL`) + a
 Verify cohort size, skips, live WAL pricing, and writer set without touching Postgres or creating SQLite:
 
 ```sh
-npm --prefix tools/renewal run renewal -- plan \
+npm --prefix tools/renewal start -- plan \
   --network mainnet \
   --count 10000 \
   --renewal-epochs 15 \
@@ -140,7 +140,7 @@ Launch in a persistent `tmux` / `screen` session with `set -o pipefail` so any r
 
 ```sh
 set -o pipefail
-npm --prefix tools/renewal run renewal -- run \
+npm --prefix tools/renewal start -- run \
   --network mainnet \
   --mode blob \
   --output auto \
@@ -165,7 +165,7 @@ Pass `--new-run` only when starting the **next** batch after the previous batch 
 From a second terminal, inspect read-only SQLite progress at any time without interfering with locks:
 
 ```sh
-npm --prefix tools/renewal run renewal -- status \
+npm --prefix tools/renewal start -- status \
   --network mainnet \
   --state-dir "$MEMWAL_RENEWAL_STATE_DIR"
 ```
@@ -195,7 +195,7 @@ If the process dies abruptly, `run.lock` remains on disk and up to `chainConcurr
    Never delete `run.lock` while `<PID_FROM_LOCK>` is still alive.
 2. **Inspect read-only SQLite status** to confirm `pendingPrepared` count and last progress:
    ```sh
-   npm --prefix tools/renewal run renewal -- status \
+   npm --prefix tools/renewal start -- status \
      --network mainnet \
      --state-dir "$MEMWAL_RENEWAL_STATE_DIR"
    ```
@@ -217,7 +217,7 @@ If a run stops with `failedAfterPayment > 0` or a systemic RPC/DB error, resolve
 `run` automatically executes `verify` upon completing migration, writing sanitized `report.json` (including per-writer `balanceBefore` and `balanceAfter`) and `skips.json` under `$MEMWAL_RENEWAL_STATE_DIR/runs/<run-id>/`. You can also re-run read-only verification independently (`~20s` per 10,000 memories); archive the `run`-generated `report.json` first if you need to keep `balanceBefore`/`balanceAfter`, because standalone `verify` overwrites `report.json` without those before/after snapshots:
 
 ```sh
-npm --prefix tools/renewal run renewal -- verify \
+npm --prefix tools/renewal start -- verify \
   --network mainnet \
   --run-id <RUN_ID> \
   --state-dir "$MEMWAL_RENEWAL_STATE_DIR" \

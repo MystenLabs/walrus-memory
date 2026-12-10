@@ -17,6 +17,25 @@ export interface OutputStreamLike {
   columns?: number;
 }
 
+export interface InterruptBannerOptions {
+  title?: string;
+  message: string;
+  resumeLabel?: string;
+  resumeCommand?: string;
+  extraHints?: string[];
+}
+
+function formatInterruptBannerBody(options: InterruptBannerOptions): string {
+  const lines = [options.message];
+  if (options.resumeCommand) {
+    lines.push('', options.resumeLabel ?? 'Resume / retry:', `  ${options.resumeCommand}`);
+  }
+  for (const hint of options.extraHints ?? []) {
+    if (hint) lines.push('', hint);
+  }
+  return lines.join('\n');
+}
+
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
 const STEP_LABELS: Readonly<Record<BlobStepName, string>> = {
   fetch: 'fetch',
@@ -155,38 +174,232 @@ export function formatFrostOrMist(raw: string): string {
   }
 }
 
-export function renderTable(title: string, headers: string[], rows: string[][]): string {
+export const DEFAULT_TABLE_MAX_WIDTH = 120;
+
+const WIDE_DINGBAT_CODEPOINTS = new Set([
+  0x2705, // ✅
+  0x2728, // ✨
+  0x274c, // ❌
+  0x274e, // ❎
+  0x2753, // ❓
+  0x2754, // ❔
+  0x2755, // ❕
+  0x2757, // ❗
+  0x2795, // ➕
+  0x2796, // ➖
+  0x2797, // ➗
+  0x27b0, // ➰
+  0x27bf, // ➿
+]);
+
+function splitGraphemeClusters(text: string): Array<{ cluster: string; width: number }> {
+  const clean = stripVTControlCharacters(text);
+  const chars = [...clean];
+  const out: Array<{ cluster: string; width: number }> = [];
+  for (let i = 0; i < chars.length; i++) {
+    let cluster = chars[i];
+    const cp = cluster.codePointAt(0) ?? 0;
+    let hasVs16 = false;
+    while (i + 1 < chars.length) {
+      const nextCp = chars[i + 1].codePointAt(0) ?? 0;
+      if (nextCp === 0xfe0f) {
+        hasVs16 = true;
+        cluster += chars[++i];
+      } else if (nextCp === 0xfe0e || nextCp === 0x200d || (nextCp >= 0x0300 && nextCp <= 0x036f)) {
+        cluster += chars[++i];
+      } else {
+        break;
+      }
+    }
+    let width = 1;
+    if (cp === 0xfe0e || cp === 0xfe0f || cp === 0x200d || (cp >= 0x0300 && cp <= 0x036f)) {
+      width = 0;
+    } else if (
+      hasVs16 ||
+      cp >= 0x1f300 ||
+      WIDE_DINGBAT_CODEPOINTS.has(cp) ||
+      cp === 0x23f3 ||
+      cp === 0x26a1 ||
+      cp === 0x2b50 ||
+      (cp >= 0x1100 && cp <= 0x115f) ||
+      (cp >= 0x2e80 && cp <= 0xa4cf) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe10 && cp <= 0xfe6f) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6)
+    ) {
+      width = 2;
+    }
+    out.push({ cluster, width });
+  }
+  return out;
+}
+
+export function displayWidth(text: string): number {
+  let total = 0;
+  for (const item of splitGraphemeClusters(text)) {
+    total += item.width;
+  }
+  return total;
+}
+
+function padDisplayEnd(text: string, targetWidth: number): string {
+  const pad = Math.max(0, targetWidth - displayWidth(text));
+  return `${text}${' '.repeat(pad)}`;
+}
+
+const SOFT_BREAK_CHARS = new Set([' ', '/', ',', '·', '-']);
+
+function wrapSingleLine(line: string, maxWidth: number): string[] {
+  const limit = Math.max(1, maxWidth);
+  const clusters = splitGraphemeClusters(line);
+  if (clusters.length === 0) return [''];
+  let total = 0;
+  for (const c of clusters) total += c.width;
+  if (total <= limit) return [line];
+
+  const wrapped: string[] = [];
+  let start = 0;
+  while (start < clusters.length) {
+    let width = 0;
+    let end = start;
+    let lastBreakEnd = -1;
+    while (end < clusters.length) {
+      const nextW = clusters[end].width;
+      if (width + nextW > limit) break;
+      width += nextW;
+      end += 1;
+      if (SOFT_BREAK_CHARS.has(clusters[end - 1].cluster) && width >= Math.ceil(limit * 0.4)) {
+        lastBreakEnd = end;
+      }
+    }
+    if (end === start) {
+      // Single wide glyph exceeds limit=1; still advance by 1 cluster to prevent infinite loop.
+      end = start + 1;
+    } else if (end < clusters.length && lastBreakEnd > start) {
+      end = lastBreakEnd;
+    }
+    const segment = clusters
+      .slice(start, end)
+      .map((c) => c.cluster)
+      .join('')
+      .trimEnd();
+    wrapped.push(segment);
+    start = end;
+    while (start < clusters.length && clusters[start].cluster === ' ') {
+      start += 1;
+    }
+  }
+  return wrapped.length > 0 ? wrapped : [''];
+}
+
+export function clipDisplayText(text: string, maxWidth: number): string {
+  const limit = Math.max(1, maxWidth);
+  const clean = stripVTControlCharacters(text).replace(/\s+/g, ' ').trim();
+  if (displayWidth(clean) <= limit) return clean;
+  if (limit <= 3) {
+    let out = '';
+    let w = 0;
+    for (const c of splitGraphemeClusters(clean)) {
+      if (w + c.width > limit) break;
+      out += c.cluster;
+      w += c.width;
+    }
+    return out;
+  }
+  const budget = limit - 3;
+  let out = '';
+  let w = 0;
+  for (const c of splitGraphemeClusters(clean)) {
+    if (w + c.width > budget) break;
+    out += c.cluster;
+    w += c.width;
+  }
+  return `${out.trimEnd()}...`;
+}
+
+export function wrapDisplayText(text: string, maxWidth: number): string {
+  return text
+    .split('\n')
+    .flatMap((line) => (line === '' ? [''] : wrapSingleLine(line, maxWidth)))
+    .join('\n');
+}
+
+export function renderTable(
+  title: string,
+  headers: string[],
+  rows: string[][],
+  maxWidth = DEFAULT_TABLE_MAX_WIDTH,
+): string {
+  const cols = headers.length;
+  const overhead = 1 + cols * 3;
+  const effectiveMaxWidth = Math.max(overhead + cols, maxWidth);
+  const contentBudget = effectiveMaxWidth - overhead;
+
   const widths = headers.map((h, col) => {
-    let w = h.length;
+    let w = Math.max(1, ...h.split('\n').map((l) => displayWidth(l)));
     for (const r of rows) {
       const cell = r[col] ?? '';
-      if (cell.length > w) w = cell.length;
+      for (const line of cell.split('\n')) {
+        const lw = displayWidth(line);
+        if (lw > w) w = lw;
+      }
     }
     return w;
   });
 
+  // Water-fill shrink only the widest columns so total line width stays strictly <= maxWidth.
+  let totalContentWidth = widths.reduce((a, b) => a + b, 0);
+  while (totalContentWidth > contentBudget) {
+    const maxColWidth = Math.max(...widths);
+    if (maxColWidth <= 1) break;
+    for (let i = 0; i < widths.length && totalContentWidth > contentBudget; i++) {
+      if (widths[i] === maxColWidth) {
+        widths[i] -= 1;
+        totalContentWidth -= 1;
+      }
+    }
+  }
+
   const border = (left: string, mid: string, right: string) =>
     `${left}${widths.map((w) => '─'.repeat(w + 2)).join(mid)}${right}`;
-  const rowLine = (cells: string[]) =>
-    `│${cells.map((c, i) => ` ${(c ?? '').padEnd(widths[i])} `).join('│')}│`;
+  const renderRowLines = (cells: string[]): string[] => {
+    const wrapped = widths.map((w, i) =>
+      (cells[i] ?? '').split('\n').flatMap((l) => wrapSingleLine(l, w)),
+    );
+    const height = Math.max(1, ...wrapped.map((lines) => lines.length));
+    const out: string[] = [];
+    for (let lineIdx = 0; lineIdx < height; lineIdx++) {
+      out.push(
+        `│${widths.map((w, col) => ` ${padDisplayEnd(wrapped[col][lineIdx] ?? '', w)} `).join('│')}│`,
+      );
+    }
+    return out;
+  };
 
   const lines = [
-    title,
+    ...wrapSingleLine(title, effectiveMaxWidth),
     border('┌', '┬', '┐'),
-    rowLine(headers),
+    ...renderRowLines(headers),
     border('├', '┼', '┤'),
-    ...rows.map(rowLine),
+    ...rows.flatMap(renderRowLines),
     border('└', '┴', '┘'),
   ];
   return lines.join('\n');
 }
 
 interface ActiveBlobTracker {
+  owner: string;
+  blobId: string;
+  namespace?: string;
   index: number;
   total: number;
   currentStep?: BlobStepName;
   steps: Partial<Record<BlobStepName, { status: 'started' | 'completed' | 'skipped' | 'failed'; durationMs?: number }>>;
 }
+
+const MAX_SPINNER_DETAIL_ROWS = 6;
 
 function formatClippedSpinnerLine(
   rawFrame: string,
@@ -199,16 +412,32 @@ function formatClippedSpinnerLine(
   const plainPrefixLen = 5;
   if (limit <= plainPrefixLen) {
     const plain = `${clack.S_BAR}  ${rawFrame} ${body}`;
-    return plain.slice(0, limit);
+    return clipDisplayText(plain, limit);
   }
   const avail = limit - plainPrefixLen;
-  const clippedBody =
-    body.length > avail
-      ? avail >= 4
-        ? `${body.slice(0, avail - 3)}...`
-        : body.slice(0, avail)
-      : body;
+  const clippedBody = clipDisplayText(body, avail);
   return `${clack.S_BAR}  ${paintFrame(rawFrame)} ${clippedBody}`;
+}
+
+function formatClippedDetailLine(
+  body: string,
+  maxCols: number,
+  paintDim: (text: string) => string,
+): string {
+  const limit = Math.max(1, maxCols);
+  // Plain prefix is `${clack.S_BAR}    ` = 5 visible columns.
+  const plainPrefixLen = 5;
+  if (limit <= plainPrefixLen) {
+    return clipDisplayText(`${clack.S_BAR}    ${body}`, limit);
+  }
+  const clipped = clipDisplayText(body, limit - plainPrefixLen);
+  return `${clack.S_BAR}    ${paintDim(clipped)}`;
+}
+
+function formatSpinnerClearSequence(renderedLines: number): string {
+  if (renderedLines <= 0) return '';
+  if (renderedLines === 1) return '\r\x1b[2K';
+  return `\x1b[${renderedLines - 1}A\r\x1b[J`;
 }
 
 export class RenewalUi {
@@ -217,11 +446,13 @@ export class RenewalUi {
   private readonly clackOutput: Writable;
   private readonly animateSpinner: boolean;
   private readonly useColor: boolean;
+  private readonly scrub: (text: string) => string;
+  private logPath: string | null = null;
   private spinnerTimer: NodeJS.Timeout | null = null;
   private spinnerFrame = 0;
-  private spinnerLineVisible = false;
+  private spinnerRenderedLines = 0;
   private introShown = false;
-  private activeStep: { label: string; startedAtMs: number } | null = null;
+  private activeStep: { label: string; detail: string; detailLines: string[]; startedAtMs: number } | null = null;
   private readonly activeBlobs = new Map<string, ActiveBlobTracker>();
   private runMigrated = 0;
   private runSkipped = 0;
@@ -237,10 +468,23 @@ export class RenewalUi {
     stream?: OutputStreamLike;
     animate?: boolean;
     color?: boolean;
+    logPath?: string;
+    scrub?: (text: string) => string;
+    runHeader?: string;
   } = {}) {
     this.stream = options.stream ?? process.stdout;
-    this.clackOutput = toClackWritable(this.stream);
+    this.scrub = options.scrub ?? ((text) => text);
     this.format = resolveOutputFormat(options.format ?? 'auto', Boolean(this.stream.isTTY));
+    const teeStream: OutputStreamLike = {
+      isTTY: this.stream.isTTY,
+      columns: this.stream.columns,
+      write: (chunk: string) => {
+        this.stream.write(chunk);
+        this.appendLogRaw(chunk);
+        return true;
+      },
+    };
+    this.clackOutput = toClackWritable(teeStream);
     this.animateSpinner =
       options.animate ??
       (this.format === 'pretty' && Boolean(this.stream.isTTY) && process.env.TERM !== 'dumb');
@@ -251,21 +495,25 @@ export class RenewalUi {
         Boolean(this.stream.isTTY) &&
         process.env.NO_COLOR === undefined &&
         process.env.TERM !== 'dumb');
+    if (options.logPath) {
+      this.setLogPath(options.logPath, options.runHeader);
+    }
     if (this.format === 'pretty' && !options.stream) {
       this.detachStderr = attachStderrInterceptor((kind, line) => {
+        const clean = this.scrub(line);
         this.ensureIntro();
         if (kind === 'warning') {
-          this.warnings.push(line);
+          this.warnings.push(clean);
           this.withPausedSpinner(() => {
-            clack.log.warn(this.paint('yellow', `⚠️ Warning: ${line}`), {
+            clack.log.warn(this.paint('yellow', `⚠️ Warning: ${clean}`), {
               output: this.clackOutput,
               spacing: 1,
             });
           });
         } else {
-          this.errors.push(line);
+          this.errors.push(clean);
           this.withPausedSpinner(() => {
-            clack.log.error(this.paint('red', `❌ Error: ${line}`), {
+            clack.log.error(this.paint('red', `❌ Error: ${clean}`), {
               output: this.clackOutput,
               spacing: 1,
             });
@@ -273,6 +521,43 @@ export class RenewalUi {
         }
       });
     }
+  }
+
+  get currentLogPath(): string | null {
+    return this.logPath;
+  }
+
+  setLogPath(logPath: string, runHeader?: string): void {
+    this.logPath = logPath;
+    mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
+    this.appendLogLines(runHeader ?? `MemWal Storage Renewal log started at ${new Date().toISOString()}`);
+  }
+
+  private appendLogRaw(raw: string): void {
+    if (!this.logPath) return;
+    const clean = this.scrub(stripVTControlCharacters(raw));
+    const lines = clean.split('\n');
+    const stamped = lines
+      .map((line, i) => {
+        if (i === lines.length - 1 && line === '') return '';
+        const trimmed = line.replace(/\r/g, '');
+        return `[${new Date().toISOString()}] ${trimmed}`;
+      })
+      .filter((line, i, arr) => !(i === arr.length - 1 && line === ''))
+      .join('\n');
+    if (stamped.length > 0) {
+      appendFileSync(this.logPath, `${stamped}\n`, { mode: 0o600 });
+    }
+  }
+
+  appendLogLines(text: string): void {
+    if (!this.logPath) return;
+    const clean = this.scrub(stripVTControlCharacters(text));
+    const stamped = clean
+      .split('\n')
+      .map((line) => `[${new Date().toISOString()}] ${line}`)
+      .join('\n');
+    appendFileSync(this.logPath, `${stamped}\n`, { mode: 0o600 });
   }
 
   private get width(): number {
@@ -288,9 +573,9 @@ export class RenewalUi {
   }
 
   private clearSpinnerLine(): void {
-    if (this.animateSpinner && this.spinnerLineVisible) {
-      this.stream.write('\r\x1b[2K');
-      this.spinnerLineVisible = false;
+    if (this.animateSpinner && this.spinnerRenderedLines > 0) {
+      this.stream.write(formatSpinnerClearSequence(this.spinnerRenderedLines));
+      this.spinnerRenderedLines = 0;
     }
   }
 
@@ -343,27 +628,45 @@ export class RenewalUi {
   private redrawSpinner(): void {
     if (!this.animateSpinner) return;
     const rawFrame = SPINNER_FRAMES[this.spinnerFrame];
-    let body = '';
+    let headline = '';
+    const detailLines: string[] = [];
+
     if (this.activeBlobs.size > 0) {
-      const items = [...this.activeBlobs.values()]
-        .slice(0, 3)
-        .map((b) => `#${b.index}:${b.currentStep ? STEP_LABELS[b.currentStep] : 'init'}`);
-      const more = this.activeBlobs.size > 3 ? ` +${this.activeBlobs.size - 3}` : '';
       const prefix = this.currentAccountLabel ? `${this.currentAccountLabel} · ` : '';
-      body = `${prefix}[${this.runMigrated} ok · ${this.runSkipped} skip · ${this.runFailed} err / ${this.runTarget || '?'}] ${items.join(' | ')}${more}`;
+      headline = `${prefix}[${this.runMigrated} ok · ${this.runSkipped} skip · ${this.runFailed} err / ${this.runTarget || '?'}] active=${this.activeBlobs.size}`;
+      const activeList = [...this.activeBlobs.values()];
+      const shown = activeList.slice(0, 4);
+      for (const b of shown) {
+        const nsPart = b.namespace ? ` (${b.namespace})` : '';
+        const stepPart = b.currentStep ? STEP_LABELS[b.currentStep] : 'init';
+        detailLines.push(
+          `#${b.index}/${b.total || '?'} acct ${shortIdentifier(b.owner, 6, 4)} · blob ${shortIdentifier(b.blobId, 8, 6)}${nsPart} · ${stepPart}`,
+        );
+      }
+      if (activeList.length > shown.length) {
+        detailLines.push(`... +${activeList.length - shown.length} more active`);
+      }
     } else if (this.activeStep) {
       const elapsed = formatDurationMs(Date.now() - this.activeStep.startedAtMs);
-      body = `${this.activeStep.label} (${elapsed})`;
+      const detailSuffix = this.activeStep.detail ? ` — ${this.activeStep.detail}` : '';
+      headline = `${this.activeStep.label}${detailSuffix} (${elapsed})`;
+      for (const line of this.activeStep.detailLines.slice(0, MAX_SPINNER_DETAIL_ROWS)) {
+        if (line.trim()) detailLines.push(this.scrub(line));
+      }
     }
-    if (!body) return;
-    const clipped = formatClippedSpinnerLine(
-      rawFrame,
-      body,
-      this.spinnerMaxColumns,
-      (f) => this.paint('magenta', f),
-    );
-    this.stream.write(`\r\x1b[2K${clipped}`);
-    this.spinnerLineVisible = true;
+    if (!headline) return;
+
+    const maxCols = this.spinnerMaxColumns;
+    const rendered = [
+      formatClippedSpinnerLine(rawFrame, this.scrub(headline), maxCols, (f) => this.paint('magenta', f)),
+      ...detailLines.map((line) => formatClippedDetailLine(line, maxCols, (t) => this.paint('dim', t))),
+    ];
+    const clearSeq =
+      this.spinnerRenderedLines > 0
+        ? formatSpinnerClearSequence(this.spinnerRenderedLines)
+        : '\r\x1b[2K';
+    this.stream.write(`${clearSeq}${rendered.join('\n')}`);
+    this.spinnerRenderedLines = rendered.length;
   }
 
   close(): void {
@@ -391,6 +694,18 @@ export class RenewalUi {
     });
   }
 
+  renderInterruptBanner(options: InterruptBannerOptions): void {
+    if (this.format !== 'pretty') return;
+    this.ensureIntro();
+    this.withPausedSpinner(() => {
+      clack.note(
+        formatInterruptBannerBody(options),
+        options.title ?? '⏸️ Safe to Interrupt Anytime',
+        { output: this.clackOutput },
+      );
+    });
+  }
+
   stepSeparator(): void {
     this.clearActiveWork();
     if (this.format !== 'pretty') return;
@@ -402,14 +717,27 @@ export class RenewalUi {
     });
   }
 
-  startStep(label: string): void {
-    this.activeStep = { label, startedAtMs: Date.now() };
+  startStep(label: string, detail = '', detailLines: string[] = []): void {
+    this.activeStep = { label, detail, detailLines: [...detailLines], startedAtMs: Date.now() };
+    this.appendLogLines(`STEP_START: ${label}${detail ? ` — ${detail}` : ''}`);
     if (this.format !== 'pretty') return;
     this.ensureIntro();
     if (this.animateSpinner) {
       this.ensureSpinnerTimer();
     } else {
-      clack.log.info(`⏳ [..] ${label}`, { output: this.clackOutput, spacing: 0 });
+      const suffix = detail ? ` — ${detail}` : '';
+      clack.log.info(`[..] ${label}${suffix}`, { output: this.clackOutput, spacing: 0 });
+    }
+  }
+
+  updateStep(detail: string, detailLines?: string[]): void {
+    if (!this.activeStep) return;
+    this.activeStep.detail = detail;
+    if (detailLines !== undefined) {
+      this.activeStep.detailLines = [...detailLines];
+    }
+    if (this.animateSpinner) {
+      this.redrawSpinner();
     }
   }
 
@@ -423,7 +751,7 @@ export class RenewalUi {
     }
     this.maybeStopSpinnerTimer();
     if (this.format !== 'pretty') return;
-    const parts = [this.paint('green', `✅ [OK] ${label}`)];
+    const parts = [this.paint('green', `[OK] ${label}`)];
     if (detail) parts.push(`— ${detail}`);
     if (elapsedMs !== undefined) parts.push(this.paint('dim', `(${formatDurationMs(elapsedMs)})`));
     this.withPausedSpinner(() => {
@@ -463,6 +791,9 @@ export class RenewalUi {
   }
 
   emitEvent(event: string, data: Record<string, unknown> = {}): void {
+    if (event !== 'blob_step') {
+      this.appendLogLines(`EVENT ${event}: ${jsonStable(data)}`);
+    }
     if (this.format === 'json') {
       if (event === 'blob_step') return;
       this.stream.write(`${jsonStable({ at: new Date().toISOString(), event, ...data })}\n`);
@@ -476,7 +807,7 @@ export class RenewalUi {
         this.runMigrated = Number(data.alreadyMigrated ?? 0);
         this.withPausedSpinner(() => {
           clack.log.success(
-            `🔍 [OK] Cohort scan (${String(data.mode ?? 'blob')} mode) — ` +
+            `[OK] Cohort scan (${String(data.mode ?? 'blob')} mode) — ` +
               `${String(data.totalWork ?? 0)} queued (${String(data.resumedPending ?? 0)} resumed, ${String(data.newlyEligible ?? 0)} new) in ${formatDurationMs(Number(data.durationMs ?? 0))}`,
             { output: this.clackOutput, spacing: 0 },
           );
@@ -502,7 +833,7 @@ export class RenewalUi {
           clack.log.step(
             this.paint(
               ['bold', 'magenta'],
-              `👤 ${this.rule('━', `Account [${idx}/${total}] ${owner} (${eligibleBlobs} blobs)`)}`,
+              this.rule('━', `Account [${idx}/${total}] ${owner} (${eligibleBlobs} blobs)`),
             ),
             { output: this.clackOutput, spacing: 1 },
           );
@@ -516,7 +847,7 @@ export class RenewalUi {
         const total = Number(data.accountTotal ?? 1);
         const owner = shortIdentifier(String(data.owner ?? ''));
         const ok = Boolean(data.completed);
-        const badge = ok ? '✅ [OK]' : '⚠️ [PARTIAL]';
+        const badge = ok ? '[OK]' : '⚠️ [PARTIAL]';
         const line =
           `${badge} Account [${idx}/${total}] ${owner}: ` +
           `migrated=${String(data.migrated ?? 0)}, skipped=${String(data.skipped ?? 0)}, failed=${String(data.failedAfterPayment ?? 0)} ` +
@@ -538,6 +869,7 @@ export class RenewalUi {
       case 'blob_step': {
         const owner = String(data.owner ?? '');
         const blobId = String(data.blobId ?? '');
+        const namespace = typeof data.namespace === 'string' && data.namespace ? data.namespace : undefined;
         const key = `${owner}\0${blobId}`;
         const step = data.step as BlobStepName;
         const status = data.status as 'started' | 'completed' | 'skipped' | 'failed';
@@ -545,11 +877,16 @@ export class RenewalUi {
         if (!tracker) {
           if (status !== 'started') break;
           tracker = {
+            owner,
+            blobId,
+            namespace,
             index: Number(data.index ?? 0),
             total: Number(data.total ?? 0),
             steps: {},
           };
           this.activeBlobs.set(key, tracker);
+        } else if (namespace && !tracker.namespace) {
+          tracker.namespace = namespace;
         }
         tracker.currentStep = step;
         tracker.steps[step] = {
@@ -558,9 +895,12 @@ export class RenewalUi {
         };
         if (status === 'started') {
           this.ensureSpinnerTimer();
-          if (!this.animateSpinner) {
+          if (this.animateSpinner) {
+            this.redrawSpinner();
+          } else {
+            const nsPart = tracker.namespace ? ` (${tracker.namespace})` : '';
             clack.log.info(
-              `⏳ [..] Blob [${tracker.index}/${tracker.total}] ${shortIdentifier(blobId)} · ${STEP_LABELS[step]}...`,
+              `[..] Blob [${tracker.index}/${tracker.total}] acct ${shortIdentifier(owner, 6, 4)} · ${shortIdentifier(blobId)}${nsPart} · ${STEP_LABELS[step]}...`,
               { output: this.clackOutput, spacing: 0 },
             );
           }
@@ -589,7 +929,7 @@ export class RenewalUi {
             clack.log.info(`Steps: ${stepSummary}`, { output: this.clackOutput, spacing: 0 });
           }
           clack.log.success(
-            `📦 [OK] Migrated ${shortIdentifier(String(data.oldObjectId ?? ''))} -> ${shortIdentifier(String(data.newObjectId ?? ''))} ` +
+            `[OK] Migrated ${shortIdentifier(String(data.oldObjectId ?? ''))} -> ${shortIdentifier(String(data.newObjectId ?? ''))} ` +
               `epoch ${String(data.oldEndEpoch ?? '?')}->${String(data.newEndEpoch ?? '?')} ` +
               `writer=${shortIdentifier(String(data.writer ?? ''), 6, 4)} rows=${String(data.updatedVectorEntries ?? 0)}`,
             { output: this.clackOutput, spacing: 0 },
@@ -615,7 +955,7 @@ export class RenewalUi {
             { output: this.clackOutput, spacing: 0 },
           );
           clack.log.warn(
-            `⏭️ [-] Skipped (${String(data.reason ?? 'unknown')}): ${String(data.error ?? '')}`,
+            `[-] Skipped (${String(data.reason ?? 'unknown')}): ${String(data.error ?? '')}`,
             { output: this.clackOutput, spacing: 0 },
           );
         });
@@ -650,7 +990,7 @@ export class RenewalUi {
       case 'reconciled': {
         this.withPausedSpinner(() => {
           clack.log.success(
-            `🔄 [OK] Reconciled ${String(data.phase ?? '')} tx ${shortIdentifier(String(data.digest ?? ''))}`,
+            `[OK] Reconciled ${String(data.phase ?? '')} tx ${shortIdentifier(String(data.digest ?? ''))}`,
             { output: this.clackOutput, spacing: 0 },
           );
         });
@@ -660,7 +1000,7 @@ export class RenewalUi {
       case 'shutdown_signal_received': {
         this.withPausedSpinner(() => {
           clack.log.warn(
-            `⏸️ [!] ${String(data.signal ?? 'SIGNAL')} received — draining in-flight transactions and printing summary...`,
+            `⚠️ [!] ${String(data.signal ?? 'SIGNAL')} received — draining in-flight transactions and printing summary...`,
             { output: this.clackOutput, spacing: 1 },
           );
         });
@@ -741,7 +1081,7 @@ export class RenewalUi {
 
   renderRunSummary(
     snapshot: RunSummarySnapshot,
-    options: { reportPath?: string; stoppedMidway?: boolean } = {},
+    options: { reportPath?: string; stoppedMidway?: boolean; resumeCommand?: string } = {},
   ): void {
     this.close();
     if (this.format === 'json') {
@@ -874,10 +1214,17 @@ export class RenewalUi {
 
     const notes: string[] = [];
     if (options.reportPath) {
-      notes.push(`📄 Report: ${options.reportPath}`);
+      notes.push(`Report: ${options.reportPath}`);
+    }
+    if (this.logPath) {
+      notes.push(`Full log: ${this.logPath}`);
     }
     if (options.stoppedMidway) {
-      notes.push(`🔁 Resume: re-run with --run-id ${snapshot.runId} (without --new-run) to finish remaining items cleanly.`);
+      if (options.resumeCommand) {
+        notes.push(`Resume / retry:\n  ${options.resumeCommand}`);
+      } else {
+        notes.push(`Resume: re-run with --run-id ${snapshot.runId} (without --new-run) to finish remaining items cleanly.`);
+      }
     }
     if (notes.length > 0) {
       clack.note(notes.join('\n'), options.stoppedMidway ? 'Next Steps' : 'Artifacts', {
@@ -886,11 +1233,11 @@ export class RenewalUi {
     }
 
     if (options.stoppedMidway) {
-      clack.cancel(`🛑 Run stopped (${outcome})`, { output: this.clackOutput });
+      clack.cancel(`⚠️ Run stopped (${outcome})`, { output: this.clackOutput });
     } else if (outcome === 'FAILED') {
       clack.cancel(`❌ Run failed (${outcome})`, { output: this.clackOutput });
     } else if (outcome === 'RUNNING') {
-      clack.outro(this.paint('cyan', `⏳ Run in progress (${outcome})`), { output: this.clackOutput });
+      clack.outro(this.paint('cyan', `Run in progress (${outcome})`), { output: this.clackOutput });
     } else {
       clack.outro(this.paint('green', `✅ Run finished (${outcome})`), { output: this.clackOutput });
     }
@@ -905,6 +1252,7 @@ export interface E2eSummaryPhaseRow {
 }
 
 export interface E2eRunSummary {
+  title?: string;
   runTag: string;
   phase: string;
   network: string;
@@ -915,10 +1263,12 @@ export interface E2eRunSummary {
   logPath: string;
   phases: E2eSummaryPhaseRow[];
   errorMessage?: string;
+  retryCommand?: string;
+  cleanupCommand?: string;
 }
 
 /**
- * Interactive & non-interactive pretty-print terminal presenter for `e2e:live` backed by
+ * Interactive & non-interactive pretty-print terminal presenter for `e2e` mode backed by
  * `@clack/prompts`. Every message is simultaneously scrubbed and appended to `output-<runTag>.log`.
  */
 export class E2eTerminalUi {
@@ -930,8 +1280,8 @@ export class E2eTerminalUi {
   private readonly scrub: (text: string) => string;
   private spinnerTimer: NodeJS.Timeout | null = null;
   private spinnerFrame = 0;
-  private spinnerLineVisible = false;
-  private activeSpinner: { label: string; detail: string; startedAtMs: number } | null = null;
+  private spinnerRenderedLines = 0;
+  private activeSpinner: { label: string; detail: string; lines: string[]; startedAtMs: number } | null = null;
   private summaryRendered = false;
   private readonly warnings: string[] = [];
   private readonly errors: string[] = [];
@@ -1037,9 +1387,9 @@ export class E2eTerminalUi {
   }
 
   private clearSpinnerLine(): void {
-    if (this.animateSpinner && this.spinnerLineVisible) {
-      this.stream.write('\r\x1b[2K');
-      this.spinnerLineVisible = false;
+    if (this.animateSpinner && this.spinnerRenderedLines > 0) {
+      this.stream.write(formatSpinnerClearSequence(this.spinnerRenderedLines));
+      this.spinnerRenderedLines = 0;
     }
   }
 
@@ -1065,14 +1415,20 @@ export class E2eTerminalUi {
     const elapsed = formatDurationMs(Date.now() - this.activeSpinner.startedAtMs);
     const detail = this.activeSpinner.detail ? ` — ${this.activeSpinner.detail}` : '';
     const body = `${this.activeSpinner.label}${detail} (${elapsed})`;
-    const clipped = formatClippedSpinnerLine(
-      rawFrame,
-      body,
-      this.spinnerMaxColumns,
-      (f) => this.paint('magenta', f),
-    );
-    this.stream.write(`\r\x1b[2K${clipped}`);
-    this.spinnerLineVisible = true;
+    const maxCols = this.spinnerMaxColumns;
+    const rendered = [
+      formatClippedSpinnerLine(rawFrame, this.scrub(body), maxCols, (f) => this.paint('magenta', f)),
+      ...this.activeSpinner.lines
+        .filter((l) => l.trim().length > 0)
+        .slice(0, MAX_SPINNER_DETAIL_ROWS)
+        .map((line) => formatClippedDetailLine(this.scrub(line), maxCols, (t) => this.paint('dim', t))),
+    ];
+    const clearSeq =
+      this.spinnerRenderedLines > 0
+        ? formatSpinnerClearSequence(this.spinnerRenderedLines)
+        : '\r\x1b[2K';
+    this.stream.write(`${clearSeq}${rendered.join('\n')}`);
+    this.spinnerRenderedLines = rendered.length;
   }
 
   private stopSpinner(): void {
@@ -1091,6 +1447,7 @@ export class E2eTerminalUi {
   }
 
   intro(params: {
+    title?: string;
     runTag: string;
     phase: string;
     owners: string[];
@@ -1099,7 +1456,8 @@ export class E2eTerminalUi {
     logPath: string;
     reviewTable?: string;
   }): void {
-    clack.intro(this.paint(['bold', 'cyan'], `🚀 MemWal E2E Live · phase=${params.phase} · tag=${params.runTag}`), {
+    const introTitle = params.title ?? `🚀 MemWal E2E Live · phase=${params.phase} · tag=${params.runTag}`;
+    clack.intro(this.paint(['bold', 'cyan'], introTitle), {
       output: this.clackOutput,
     });
     if (params.reviewTable) {
@@ -1110,32 +1468,46 @@ export class E2eTerminalUi {
       return;
     }
     const meta = [
-      `🌐 Relayer:   ${params.serverUrl}`,
-      `👤 Owner(s):  ${params.owners.map((o) => shortIdentifier(o, 10, 6)).join(', ')}`,
-      `📁 State:     ${params.stateDir}`,
-      `📝 Log file:  ${params.logPath}`,
+      `Relayer:   ${params.serverUrl}`,
+      `Owner(s):  ${params.owners.map((o) => shortIdentifier(o, 10, 6)).join(', ')}`,
+      `State:     ${params.stateDir}`,
+      `Log file:  ${params.logPath}`,
     ].join('\n');
     clack.note(meta, 'Run Configuration', { output: this.clackOutput });
   }
 
-  startPhase(emoji: string, label: string, detail = ''): void {
+  renderInterruptBanner(options: InterruptBannerOptions): void {
+    this.withPausedSpinner(() => {
+      clack.note(
+        this.scrub(formatInterruptBannerBody(options)),
+        options.title ?? '⏸️ Safe to Interrupt Anytime',
+        { output: this.clackOutput },
+      );
+    });
+  }
+
+  startPhase(emoji: string, label: string, detail = '', detailLines: string[] = []): void {
     this.stopSpinner();
-    clack.log.step(this.paint(['bold', 'cyan'], `${emoji} ${label}`), {
+    const header = emoji ? `${emoji} ${label}` : label;
+    clack.log.step(this.paint(['bold', 'cyan'], header), {
       output: this.clackOutput,
       spacing: 1,
     });
-    this.activeSpinner = { label, detail, startedAtMs: Date.now() };
+    this.activeSpinner = { label, detail, lines: [...detailLines], startedAtMs: Date.now() };
     if (this.animateSpinner) {
       this.ensureSpinnerTimer();
     } else {
       const suffix = detail ? ` — ${detail}` : '';
-      clack.log.info(`⏳ ${label}${suffix}`, { output: this.clackOutput, spacing: 0 });
+      clack.log.info(`${label}${suffix}`, { output: this.clackOutput, spacing: 0 });
     }
   }
 
-  updateSpinner(detail: string): void {
+  updateSpinner(detail: string, detailLines?: string[]): void {
     if (!this.activeSpinner) return;
     this.activeSpinner.detail = detail;
+    if (detailLines !== undefined) {
+      this.activeSpinner.lines = [...detailLines];
+    }
     if (this.animateSpinner) {
       this.redrawSpinner();
     }
@@ -1180,10 +1552,10 @@ export class E2eTerminalUi {
     });
   }
 
-  completePhase(emoji: string, label: string, detail?: string): void {
+  completePhase(_emoji: string, label: string, detail?: string): void {
     const elapsedMs = this.activeSpinner ? Date.now() - this.activeSpinner.startedAtMs : undefined;
     this.stopSpinner();
-    const parts = [this.paint('green', `${emoji} ${label}`)];
+    const parts = [this.paint('green', label)];
     if (detail) parts.push(`— ${this.scrub(detail)}`);
     if (elapsedMs !== undefined) parts.push(this.paint('dim', `(${formatDurationMs(elapsedMs)})`));
     clack.log.success(parts.join(' '), { output: this.clackOutput, spacing: 0 });
@@ -1221,7 +1593,8 @@ export class E2eTerminalUi {
           ? (['bold', 'yellow'] as const)
           : (['bold', 'red'] as const);
 
-    const ruleTitle = `══ E2E SUMMARY (${summary.outcome}) `;
+    const summaryLabel = summary.title ?? 'E2E SUMMARY';
+    const ruleTitle = `══ ${summaryLabel} (${summary.outcome}) `;
     const header = `${ruleTitle}${'═'.repeat(Math.max(4, this.width - ruleTitle.length))}`;
     clack.log.step(this.paint([...titleColor], `${summary.outcome === 'PASSED' ? '📊' : '🛑'} ${header}`), {
       output: this.clackOutput,
@@ -1281,17 +1654,24 @@ export class E2eTerminalUi {
       );
     }
 
-    clack.note(`📝 Full log saved to: ${summary.logPath}`, 'Log Artifact', {
+    const footerNotes = [`Full log saved to: ${summary.logPath}`];
+    if (summary.outcome !== 'PASSED' && summary.retryCommand) {
+      footerNotes.push('', `Retry / resume:\n  ${this.scrub(summary.retryCommand)}`);
+    }
+    if (summary.outcome !== 'PASSED' && summary.cleanupCommand) {
+      footerNotes.push('', `Cleanup test namespaces:\n  ${this.scrub(summary.cleanupCommand)}`);
+    }
+    clack.note(footerNotes.join('\n'), summary.outcome === 'PASSED' ? 'Log Artifact' : 'Next Steps & Log Artifact', {
       output: this.clackOutput,
     });
 
     if (summary.outcome === 'PASSED') {
-      clack.outro(this.paint('green', `🎉 All checks passed in ${formatDurationMs(summary.durationMs)}`), {
+      clack.outro(this.paint('green', `✅ All checks passed in ${formatDurationMs(summary.durationMs)}`), {
         output: this.clackOutput,
       });
     } else {
       clack.cancel(
-        `💥 E2E ${summary.outcome.toLowerCase()} after ${formatDurationMs(summary.durationMs)} — inspect ${summary.logPath}`,
+        `❌ ${summaryLabel} ${summary.outcome.toLowerCase()} after ${formatDurationMs(summary.durationMs)} — inspect ${summary.logPath}`,
         { output: this.clackOutput },
       );
     }

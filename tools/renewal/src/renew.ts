@@ -772,7 +772,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
   };
 
   const runStep = async <T>(
-    info: { owner: string; blobId: string; seq: number; index: number; total: number; step: BlobStepName },
+    info: { owner: string; blobId: string; namespace?: string; seq: number; index: number; total: number; step: BlobStepName },
     fn: () => Promise<T>,
   ): Promise<T> => {
     const startedMs = Date.now();
@@ -804,6 +804,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
     const baseInfo = {
       owner: row.owner,
       blobId: row.blobId,
+      namespace: row.namespace,
       seq: row.seq,
       index: meta.index,
       total: meta.total,
@@ -1342,6 +1343,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
       return {
         owner: row.owner,
         blobId: row.blobId,
+        namespace: row.namespace,
         oldObjectId: row.sourceObjectId,
         newObjectId: certified!.blobObjectId,
         oldEndEpoch: plan.inputEndEpoch,
@@ -1453,6 +1455,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
       const stepInfo = {
         owner: candidate.owner,
         blobId: candidate.blobId,
+        namespace: candidate.namespace,
         seq: -1,
         index: meta.index,
         total: meta.total,

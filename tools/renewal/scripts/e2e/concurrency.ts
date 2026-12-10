@@ -7,6 +7,7 @@ import { normalizeSuiAddress } from '@mysten/sui/utils';
 import { sleepWithSignal } from '../../src/retry.js';
 import { assertMcpRecallHealthy, rememberViaMcpAndWait, withRateLimitRetry } from './client.js';
 import {
+  assertNoStaleE2eSessions,
   e2eNamespaces,
   sharedRenewalStateDir,
   type E2eLiveContext,
@@ -32,6 +33,7 @@ export async function runConcurrencyPhase(
   guard: TestnetGuardResult,
   forbiddenTokens: string[],
 ): Promise<Record<string, unknown>> {
+  await assertNoStaleE2eSessions(ctx.db, ctx.owner, ctx.runTag);
   const ns = e2eNamespaces(ctx.runTag);
   const normOwner = normalizeSuiAddress(ctx.owner);
   const runStateDir = sharedRenewalStateDir(ctx.stateDir);
@@ -67,8 +69,22 @@ export async function runConcurrencyPhase(
     }
   }
   if (seedItems.length > 0) {
-    ctx.onProgress?.('concurrency_seed', { count: seedItems.length, seeded });
-    await ctx.client.rememberBulkItemsAndWait(seedItems, { signal: ctx.signal });
+    ctx.onProgress?.('concurrency_seed', {
+      owner: normOwner,
+      accountId: ctx.client.accountId,
+      count: seedItems.length,
+      seeded,
+    });
+    await ctx.client.rememberBulkItemsAndWait(seedItems, {
+      signal: ctx.signal,
+      onBatchProgress: (info) => {
+        ctx.onProgress?.('concurrency_seed_batch', {
+          owner: normOwner,
+          accountId: ctx.client.accountId,
+          ...info,
+        });
+      },
+    });
   }
 
   const baseline = await ctx.client.listAllMemories(normOwner, { signal: ctx.signal });
@@ -145,11 +161,23 @@ export async function runConcurrencyPhase(
     );
 
     const concurrentWrite = observeBackground(
-      ctx.client.rememberAndWait(
-        ns.live,
-        `e2e-sentinel-${ctx.runTag}-concurrent-write: switched editor to Helix`,
-        { signal: phaseAbort.signal },
-      ),
+      ctx.client
+        .rememberAndWait(
+          ns.live,
+          `e2e-sentinel-${ctx.runTag}-concurrent-write: switched editor to Helix`,
+          { signal: phaseAbort.signal },
+        )
+        .then((res) => {
+          ctx.onProgress?.('concurrency_memory_created', {
+            source: 'sdk',
+            owner: normOwner,
+            accountId: ctx.client.accountId,
+            namespace: ns.live,
+            blobId: res.blobId,
+            jobId: res.jobId,
+          });
+          return res;
+        }),
     );
     backgroundTasks.push(concurrentWrite);
 
@@ -158,6 +186,16 @@ export async function runConcurrencyPhase(
         namespace: ns.live,
         text: `e2e-sentinel-${ctx.runTag}-mcp-write: prefers dark mode terminal`,
         signal: phaseAbort.signal,
+      }).then((res) => {
+        ctx.onProgress?.('concurrency_memory_created', {
+          source: 'mcp',
+          owner: normOwner,
+          accountId: ctx.client.accountId,
+          namespace: ns.live,
+          blobId: res.blobId,
+          jobId: res.jobId,
+        });
+        return res;
       }),
     );
     backgroundTasks.push(mcpWrite);

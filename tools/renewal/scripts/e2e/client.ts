@@ -166,6 +166,18 @@ export function parseEd25519Seed(raw: string): {
   return { seedHex: seed.toString('hex'), publicKeyHex: spki.subarray(-32).toString('hex'), privKey };
 }
 
+export interface RememberBulkBatchProgress {
+  batchIndex: number;
+  totalBatches: number;
+  status: 'submitted' | 'completed';
+  batchSize: number;
+  completedCount: number;
+  totalCount: number;
+  namespaces: string[];
+  jobIds: string[];
+  memories?: Array<{ jobId: string; namespace: string; blobId: string }>;
+}
+
 export class E2eMemWalClient {
   readonly serverUrl: string;
   readonly accountId: string;
@@ -250,16 +262,32 @@ export class E2eMemWalClient {
 
   async rememberBulkItemsAndWait(
     items: Array<{ namespace: string; text: string }>,
-    opts: { timeoutMs?: number; signal?: AbortSignal } = {},
+    opts: {
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      onBatchProgress?: (info: RememberBulkBatchProgress) => void;
+    } = {},
   ): Promise<string[]> {
     const timeoutMs = opts.timeoutMs ?? 180_000;
     const blobIds: string[] = [];
-    for (let offset = 0; offset < items.length; offset += MAX_BULK_BATCH) {
+    const totalBatches = Math.max(1, Math.ceil(items.length / MAX_BULK_BATCH));
+    for (let offset = 0, batchIndex = 1; offset < items.length; offset += MAX_BULK_BATCH, batchIndex += 1) {
       const batch = items.slice(offset, offset + MAX_BULK_BATCH);
+      const batchNamespaces = [...new Set(batch.map((item) => item.namespace))];
       const accepted = await withRateLimitRetry(
         () => raceWithAbort('SDK rememberBulkAsync', this.sdk.rememberBulkAsync(batch), opts.signal),
         { signal: opts.signal },
       );
+      opts.onBatchProgress?.({
+        batchIndex,
+        totalBatches,
+        status: 'submitted',
+        batchSize: batch.length,
+        completedCount: blobIds.length,
+        totalCount: items.length,
+        namespaces: batchNamespaces,
+        jobIds: accepted.job_ids,
+      });
       const result = await withRateLimitRetry(
         () =>
           raceWithAbort(
@@ -282,10 +310,28 @@ export class E2eMemWalClient {
             .join(', ')}`,
         );
       }
-      for (const item of result.results) {
+      const createdMemories: Array<{ jobId: string; namespace: string; blobId: string }> = [];
+      for (let i = 0; i < result.results.length; i++) {
+        const item = result.results[i];
         assert.ok(item.blob_id, `Bulk remember job ${item.id} completed without blob_id`);
         blobIds.push(item.blob_id);
+        createdMemories.push({
+          jobId: item.id,
+          namespace: batch[i]?.namespace ?? batchNamespaces[0] ?? '',
+          blobId: item.blob_id,
+        });
       }
+      opts.onBatchProgress?.({
+        batchIndex,
+        totalBatches,
+        status: 'completed',
+        batchSize: batch.length,
+        completedCount: blobIds.length,
+        totalCount: items.length,
+        namespaces: batchNamespaces,
+        jobIds: accepted.job_ids,
+        memories: createdMemories,
+      });
     }
     return blobIds;
   }
@@ -295,10 +341,11 @@ export class E2eMemWalClient {
     items: Array<{ text: string }>,
     timeoutMs = 180_000,
     signal?: AbortSignal,
+    onBatchProgress?: (info: RememberBulkBatchProgress) => void,
   ): Promise<string[]> {
     return this.rememberBulkItemsAndWait(
       items.map((item) => ({ namespace, text: item.text })),
-      { timeoutMs, signal },
+      { timeoutMs, signal, onBatchProgress },
     );
   }
 

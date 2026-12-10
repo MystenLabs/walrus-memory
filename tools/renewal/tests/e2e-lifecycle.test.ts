@@ -11,7 +11,13 @@ import {
   rememberViaMcpAndWait,
   withRateLimitRetry,
 } from '../scripts/e2e/client.js';
-import { runExpiryVerifyPhase } from '../scripts/e2e/phases.js';
+import {
+  assertNoStaleE2eSessions,
+  findStaleE2eNamespaces,
+  runExpiryVerifyPhase,
+  runPreflightPhase,
+  StaleE2eSessionsError,
+} from '../scripts/e2e/phases.js';
 import {
   assertExactlyOnceRenewalJournal,
   assertNoSecretOrPlaintextLeak,
@@ -515,4 +521,122 @@ test('child env stripping, AbortSignal teardown, DB password scrubbing, and leak
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('stale E2E session guard excludes current runTag, flags stale tags, and fails preflight fast', async () => {
+  const onlyOwn = findStaleE2eNamespaces(
+    [
+      { namespace: 'renew-e2e-cur123-bulk', rowCount: 100, lastUpdatedAt: '2026-12-10T10:00:00Z' },
+      { namespace: 'renew-e2e-cur123-live', rowCount: 15, lastUpdatedAt: '2026-12-10T10:01:00Z' },
+      { namespace: 'renew-e2e-zero-bulk', rowCount: 0, lastUpdatedAt: null },
+    ],
+    'cur123',
+  );
+  assert.deepEqual(onlyOwn, { staleNamespaces: [], staleRunTags: [], totalStaleRows: 0 });
+
+  // Prefix-colliding run tags (cur123 vs cur123-extra) must still be caught.
+  const mixed = findStaleE2eNamespaces(
+    [
+      { namespace: 'renew-e2e-cur123-bulk', rowCount: 100, lastUpdatedAt: '2026-12-10T10:05:00Z' },
+      { namespace: 'renew-e2e-19f39f77-bulk', rowCount: 15, lastUpdatedAt: '2026-12-10T09:00:00Z' },
+      { namespace: 'renew-e2e-19f39f77-live', rowCount: 5, lastUpdatedAt: '2026-12-10T09:01:00Z' },
+      { namespace: 'renew-e2e-cur123-extra-bulk', rowCount: 7, lastUpdatedAt: '2026-12-10T08:00:00Z' },
+      { namespace: 'renew-e2e-legacy-custom', rowCount: 2, lastUpdatedAt: '2026-12-10T07:00:00Z' },
+    ],
+    'cur123',
+  );
+  assert.equal(mixed.totalStaleRows, 29);
+  assert.equal(mixed.staleNamespaces.length, 4);
+  assert.deepEqual(mixed.staleRunTags, ['19f39f77', 'cur123-extra']);
+
+  // Untagged stale namespaces fall back to interactive e2e-cleanup hint.
+  await assert.rejects(
+    () =>
+      assertNoStaleE2eSessions(
+        {
+          listE2eNamespaces: async () => [
+            { namespace: 'renew-e2e-custom-ns', rowCount: 3, lastUpdatedAt: null },
+          ],
+        },
+        OWNER_A,
+        'cur123',
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof StaleE2eSessionsError);
+      assert.deepEqual(err.staleRunTags, []);
+      assert.equal(err.cleanupCommand, 'npm --prefix tools/renewal start -- e2e-cleanup');
+      assert.match(err.message, /Found 3 stale E2E row\(s\)/);
+      return true;
+    },
+  );
+
+  // runPreflightPhase must fail fast before checking writer balances when stale rows exist.
+  let balanceCalls = 0;
+  const fakeClient = {
+    sdk: {
+      health: async () => ({ status: 'ok', write_ready: true, version: '0.1.0-test' }),
+    },
+  };
+  const fakeGuard = {
+    relayerConfig: { network: 'testnet' },
+    graphqlShortChainId: '4c78adac',
+    writers: [makeWriter('w1'), makeWriter('w2')],
+    trustedUploaderCount: 2,
+    chain: {
+      getWriterBalances: async () => {
+        balanceCalls += 1;
+        return [];
+      },
+    },
+  };
+
+  await assert.rejects(
+    () =>
+      runPreflightPhase(
+        {
+          runTag: 'cur123',
+          owner: OWNER_A,
+          client: fakeClient as any,
+          db: {
+            isRenewalAdvisoryLockHeld: async () => false,
+            listE2eNamespaces: async () => [
+              { namespace: 'renew-e2e-19f39f77-bulk', rowCount: 15, lastUpdatedAt: null },
+              { namespace: 'renew-e2e-2cec0005-bulk', rowCount: 15, lastUpdatedAt: null },
+            ],
+          } as any,
+        } as any,
+        fakeGuard as any,
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof StaleE2eSessionsError);
+      assert.deepEqual(err.staleRunTags, ['19f39f77', '2cec0005']);
+      assert.equal(err.totalStaleRows, 30);
+      assert.equal(
+        err.cleanupCommand,
+        'npm --prefix tools/renewal start -- e2e-cleanup --ci --run-tag 19f39f77 --run-tag 2cec0005',
+      );
+      assert.match(err.message, /renew-e2e-19f39f77-bulk \(15\)/);
+      assert.match(err.message, /e2e-cleanup --ci --run-tag 19f39f77 --run-tag 2cec0005/);
+      return true;
+    },
+  );
+  assert.equal(balanceCalls, 0, 'preflight should fail fast before querying writer balances');
+
+  // When only current runTag rows exist, runPreflightPhase proceeds cleanly.
+  const okResult = await runPreflightPhase(
+    {
+      runTag: 'cur123',
+      owner: OWNER_A,
+      client: fakeClient as any,
+      db: {
+        isRenewalAdvisoryLockHeld: async () => false,
+        listE2eNamespaces: async () => [
+          { namespace: 'renew-e2e-cur123-bulk', rowCount: 100, lastUpdatedAt: null },
+        ],
+      } as any,
+    } as any,
+    fakeGuard as any,
+  );
+  assert.equal(balanceCalls, 1);
+  assert.equal(okResult.relayerNetwork, 'testnet');
 });

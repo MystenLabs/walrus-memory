@@ -7,12 +7,29 @@ import { parseArgs, promisify } from 'node:util';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
 import { LiveChainClient } from './chain.js';
 import {
+  buildParseArgsOptions,
+  buildRenewalResumeCommand,
+  formatMainUsage,
+  formatModeUsage,
+  parseOptionalNonNegInt,
+  parsePositiveInt,
+} from './cli-modes.js';
+import {
   buildLivePlan,
   loadOptOutOwners,
   loadTargetOwners,
 } from './cohort.js';
 import { PostgresAdvisoryLock, PostgresRenewalDb } from './db.js';
+import { runE2eCleanupMode } from './e2e-cleanup-mode.js';
+import { runE2eMode } from './e2e-mode.js';
 import { resolveCliEnvDefaults } from './env.js';
+import {
+  promptInteractivePlanOrRun,
+  promptInteractiveRehearsalSeed,
+  promptInteractiveStatus,
+  promptInteractiveVerify,
+  promptSelectCliMode,
+} from './interactive.js';
 import { MetadataWorkerPool } from './metadata.js';
 import {
   MAX_WALRUS_EPOCHS,
@@ -22,6 +39,7 @@ import {
   resolveNetworkConfig,
   type NetworkConfig,
 } from './network.js';
+import { executeRehearsalSeed, parseSeedArgs } from './rehearsal-seed.js';
 import { reconcilePending, runAccountPipeline, runBlobPipeline } from './renew.js';
 import { cleanError } from './retry.js';
 import {
@@ -33,6 +51,7 @@ import {
   type RunMode,
 } from './store.js';
 import { RenewalUi, type OutputFormat } from './ui.js';
+import { extractDatabasePasswordTokens, scrubSecrets } from '../scripts/e2e/runner.js';
 import { buildRunSummarySnapshot, verifyRun } from './verify.js';
 import {
   AddressBalanceLedger,
@@ -45,8 +64,12 @@ import {
 
 const exec = promisify(execFile);
 
+export { parsePositiveInt };
+
 export interface CliOptions {
   command: 'plan' | 'run' | 'verify' | 'status';
+  interactive: boolean;
+  ci: boolean;
   network: 'mainnet' | 'testnet';
   mode: RunMode;
   output: OutputFormat;
@@ -81,136 +104,88 @@ export interface CliOptions {
   walCoinType?: string;
   relayUrl?: string;
   walrusAggregatorUrl?: string;
-}
-
-export function parsePositiveInt(
-  raw: string | undefined,
-  fallback: number,
-  label: string,
-  max: number,
-): number {
-  if (raw === undefined) return fallback;
-  const trimmed = raw.trim();
-  if (!trimmed || !/^\d+$/.test(trimmed)) {
-    throw new Error(`${label} must be an integer between 1 and ${max}, got ${JSON.stringify(raw)}`);
-  }
-  const n = Number(trimmed);
-  if (!Number.isInteger(n) || n < 1 || n > max) {
-    throw new Error(`${label} must be an integer between 1 and ${max}, got ${JSON.stringify(raw)}`);
-  }
-  return n;
-}
-
-function parseOptionalNonNegInt(raw: string | undefined, label: string): number | null {
-  if (raw === undefined) return null;
-  const trimmed = raw.trim();
-  if (!trimmed || !/^\d+$/.test(trimmed)) {
-    throw new Error(`${label} must be a non-negative integer, got ${JSON.stringify(raw)}`);
-  }
-  const n = Number(trimmed);
-  if (!Number.isInteger(n) || n < 0) {
-    throw new Error(`${label} must be a non-negative integer, got ${JSON.stringify(raw)}`);
-  }
-  return n;
+  databaseUrlOverride?: string;
 }
 
 export function parseCliArgs(argv: string[]): CliOptions {
-  const { values, positionals } = parseArgs({
-    args: argv,
-    allowPositionals: true,
-    options: {
-      network: { type: 'string', default: 'testnet' },
-      mode: { type: 'string', default: 'blob' },
-      output: { type: 'string', default: 'auto' },
-      count: { type: 'string' },
-      'renewal-epochs': { type: 'string' },
-      'max-end-epoch': { type: 'string' },
-      workers: { type: 'string' },
-      'chain-concurrency': { type: 'string' },
-      'metadata-threads': { type: 'string' },
-      'verify-concurrency': { type: 'string' },
-      'max-per-minute': { type: 'string' },
-      'run-id': { type: 'string' },
-      'new-run': { type: 'boolean', default: false },
-      execute: { type: 'boolean', default: false },
-      'allow-production': { type: 'boolean', default: false },
-      'allow-single-writer': { type: 'boolean', default: false },
-      'no-advisory-lock': { type: 'boolean', default: false },
-      'skip-provenance-check': { type: 'boolean', default: false },
-      'state-dir': { type: 'string' },
-      'env-file': { type: 'string', multiple: true },
-      'no-env-files': { type: 'boolean', default: false },
-      'writers-file': { type: 'string' },
-      'funding-alias': { type: 'string', multiple: true },
-      'funding-public-key': { type: 'string', multiple: true },
-      owner: { type: 'string', multiple: true },
-      'owners-file': { type: 'string' },
-      'opt-out-file': { type: 'string' },
-      'relayer-url': { type: 'string' },
-      'sui-grpc-url': { type: 'string' },
-      'sui-graphql-url': { type: 'string' },
-      'walrus-package-id': { type: 'string' },
-      'wal-coin-type': { type: 'string' },
-      'relay-url': { type: 'string' },
-      'walrus-aggregator-url': { type: 'string' },
-      help: { type: 'boolean', short: 'h', default: false },
-    },
-  });
-
-  if (values.help || positionals.length === 0) {
-    printUsage();
+  if (argv.length === 0 || argv[0] === '-h' || argv[0] === '--help') {
+    console.log(formatMainUsage());
     process.exit(0);
   }
 
-  if (positionals.length > 1) {
+  const command = argv[0];
+  if (command !== 'plan' && command !== 'run' && command !== 'verify' && command !== 'status') {
     throw new Error(
-      `Unexpected extra positional argument(s): ${positionals.slice(1).join(' ')}. Use flags such as --network mainnet.`,
+      `Unknown command ${JSON.stringify(command)}; expected plan, run, verify, status, e2e, e2e-cleanup, or rehearsal-seed`,
     );
   }
 
-  const command = positionals[0];
-  if (command !== 'plan' && command !== 'run' && command !== 'verify' && command !== 'status') {
-    throw new Error(`Unknown command ${JSON.stringify(command)}; expected plan, run, verify, or status`);
+  const { values, positionals } = parseArgs({
+    args: argv.slice(1),
+    allowPositionals: true,
+    options: buildParseArgsOptions(command),
+  });
+
+  if (values.help) {
+    console.log(formatModeUsage(command));
+    process.exit(0);
   }
 
-  const network = values.network;
+  if (positionals.length > 0) {
+    throw new Error(
+      `Unexpected extra positional argument(s): ${positionals.join(' ')}. Use flags such as --network mainnet.`,
+    );
+  }
+
+  const network = (values.network as string | undefined) ?? 'testnet';
   if (network !== 'mainnet' && network !== 'testnet') {
     throw new Error(`--network must be mainnet or testnet, got ${JSON.stringify(network)}`);
   }
 
-  const mode = values.mode;
+  const mode = (values.mode as string | undefined) ?? 'blob';
   if (mode !== 'blob' && mode !== 'account') {
     throw new Error(`--mode must be blob or account, got ${JSON.stringify(mode)}`);
   }
 
-  const output = values.output;
+  const output = (values.output as string | undefined) ?? 'auto';
   if (output !== 'auto' && output !== 'pretty' && output !== 'json') {
     throw new Error(`--output must be auto, pretty, or json, got ${JSON.stringify(output)}`);
   }
 
-  const runId = values['run-id'] !== undefined ? validateRunId(values['run-id']) : undefined;
+  const rawRunId = values['run-id'] as string | undefined;
+  const runId = rawRunId !== undefined ? validateRunId(rawRunId) : undefined;
   if (values['new-run'] && runId) {
     throw new Error('--new-run cannot be combined with --run-id');
   }
 
   const defaultEpochs = network === 'mainnet' ? 15 : 5;
-  const workers = parsePositiveInt(values.workers, 8, '--workers', 64);
-  const chainConcurrency = parsePositiveInt(values['chain-concurrency'], 4, '--chain-concurrency', 32);
-  const metadataThreads = parsePositiveInt(values['metadata-threads'], 4, '--metadata-threads', 16);
+  const workers = parsePositiveInt(values.workers as string | undefined, 8, '--workers', 64);
+  const chainConcurrency = parsePositiveInt(
+    values['chain-concurrency'] as string | undefined,
+    4,
+    '--chain-concurrency',
+    32,
+  );
+  const metadataThreads = parsePositiveInt(
+    values['metadata-threads'] as string | undefined,
+    4,
+    '--metadata-threads',
+    16,
+  );
   const verifyConcurrency = parsePositiveInt(
-    values['verify-concurrency'],
+    values['verify-concurrency'] as string | undefined,
     Math.min(16, Math.max(4, workers)),
     '--verify-concurrency',
     32,
   );
   const maxPerMinute =
     values['max-per-minute'] !== undefined
-      ? parsePositiveInt(values['max-per-minute'], 60, '--max-per-minute', 10_000)
+      ? parsePositiveInt(values['max-per-minute'] as string, 60, '--max-per-minute', 10_000)
       : undefined;
 
   let ownersFile: string | undefined;
   if (values['owners-file'] !== undefined) {
-    ownersFile = values['owners-file'].trim();
+    ownersFile = String(values['owners-file']).trim();
     if (!ownersFile) {
       throw new Error('--owners-file must be a non-empty file path');
     }
@@ -218,17 +193,19 @@ export function parseCliArgs(argv: string[]): CliOptions {
 
   return {
     command,
+    interactive: Boolean(values.interactive),
+    ci: Boolean(values.ci),
     network,
     mode,
     output,
-    count: parsePositiveInt(values.count, 100, '--count', 500_000),
+    count: parsePositiveInt(values.count as string | undefined, 100, '--count', 500_000),
     renewalEpochs: parsePositiveInt(
-      values['renewal-epochs'],
+      values['renewal-epochs'] as string | undefined,
       defaultEpochs,
       '--renewal-epochs',
       MAX_WALRUS_EPOCHS,
     ),
-    maxEndEpoch: parseOptionalNonNegInt(values['max-end-epoch'], '--max-end-epoch'),
+    maxEndEpoch: parseOptionalNonNegInt(values['max-end-epoch'] as string | undefined, '--max-end-epoch'),
     workers,
     chainConcurrency,
     metadataThreads,
@@ -241,73 +218,23 @@ export function parseCliArgs(argv: string[]): CliOptions {
     allowSingleWriter: Boolean(values['allow-single-writer']),
     useAdvisoryLock: !values['no-advisory-lock'],
     skipProvenanceCheck: Boolean(values['skip-provenance-check']),
-    stateDir: resolveStateDir(values['state-dir']),
-    envFiles: values['env-file'] ?? [],
+    stateDir: resolveStateDir(values['state-dir'] as string | undefined),
+    envFiles: (values['env-file'] as string[] | undefined) ?? [],
     noEnvFiles: Boolean(values['no-env-files']),
-    writersFile: values['writers-file']?.trim() || undefined,
-    fundingAliases: values['funding-alias'] ?? [],
-    fundingPublicKeys: values['funding-public-key'] ?? [],
-    owners: values.owner ?? [],
+    writersFile: (values['writers-file'] as string | undefined)?.trim() || undefined,
+    fundingAliases: (values['funding-alias'] as string[] | undefined) ?? [],
+    fundingPublicKeys: (values['funding-public-key'] as string[] | undefined) ?? [],
+    owners: (values.owner as string[] | undefined) ?? [],
     ownersFile,
-    optOutFile: values['opt-out-file']?.trim() || undefined,
-    relayerUrl: values['relayer-url']?.trim() || undefined,
-    suiGrpcUrl: values['sui-grpc-url']?.trim() || undefined,
-    suiGraphqlUrl: values['sui-graphql-url']?.trim() || undefined,
-    walrusPackageId: values['walrus-package-id']?.trim() || undefined,
-    walCoinType: values['wal-coin-type']?.trim() || undefined,
-    relayUrl: values['relay-url']?.trim() || undefined,
-    walrusAggregatorUrl: values['walrus-aggregator-url']?.trim() || undefined,
+    optOutFile: (values['opt-out-file'] as string | undefined)?.trim() || undefined,
+    relayerUrl: (values['relayer-url'] as string | undefined)?.trim() || undefined,
+    suiGrpcUrl: (values['sui-grpc-url'] as string | undefined)?.trim() || undefined,
+    suiGraphqlUrl: (values['sui-graphql-url'] as string | undefined)?.trim() || undefined,
+    walrusPackageId: (values['walrus-package-id'] as string | undefined)?.trim() || undefined,
+    walCoinType: (values['wal-coin-type'] as string | undefined)?.trim() || undefined,
+    relayUrl: (values['relay-url'] as string | undefined)?.trim() || undefined,
+    walrusAggregatorUrl: (values['walrus-aggregator-url'] as string | undefined)?.trim() || undefined,
   };
-}
-
-function printUsage(): void {
-  console.log(`Usage: npm run renewal -- <plan|run|verify|status> [options]
-
-Commands:
-  plan     Read-only cohort scan, skip breakdown, live Walrus WAL cost, SUI estimate, and ETA.
-  run      Preflight, reconcile, prepare, renew, verify, and write sanitized report (--execute required).
-  verify   Re-run live DB, on-chain, and multi-writer cost verification for an existing --run-id.
-  status   Print local SQLite run progress and skip summary (no DB/chain access required).
-
-Required env:
-  DATABASE_URL        Direct Postgres URL (plan/run/verify; secrets stay in env, never written to disk)
-
-Optional env overrides:
-  MEMWAL_SERVER_URL         Override MemWal relayer URL for /config provenance checks (same as --relayer-url)
-  MEMWAL_RENEWAL_STATE_DIR  Local SQLite & scratch directory (default: .memwal-renewal)
-  SUI_GRPC_URL              Override Sui gRPC fullnode URL (same as --sui-grpc-url)
-  SUI_GRAPHQL_URL           Override Sui archival GraphQL URL (same as --sui-graphql-url)
-  WALRUS_AGGREGATOR_URL     Override Walrus aggregator URL (same as --walrus-aggregator-url)
-  WALRUS_RELAY_URL          Override Walrus upload relay URL (same as --relay-url)
-
-Key options:
-  --network <testnet|mainnet>     Target network (default: testnet)
-  --mode <blob|account>           Execution unit: blob (pipeline) or account (per owner) (default: blob)
-  --output <auto|pretty|json>     Progress format: pretty on TTY, json when piped (default: auto)
-  --count <N>                     Max unique blobs (blob mode) or eligible accounts (account mode) (default: 100)
-  --renewal-epochs <N>            Target Walrus storage epochs (default: 15 mainnet, 5 testnet; max 53)
-  --max-end-epoch <N>             Only renew blobs expiring on or before Walrus epoch N
-  --writers-file <path>           JSON array of { fundingAlias, fundingPublicKey, fundingAddress? }
-  --funding-alias <alias>         Repeatable paired with --funding-public-key
-  --funding-public-key <b64>      Repeatable canonical 33-byte flagged Ed25519 public key
-  --owner <0x...>                 Repeatable Sui owner address filter (only renew listed owners)
-  --owners-file <path>            JSON array or newline-delimited list of target Sui owner addresses
-  --opt-out-file <path>           JSON array or newline-delimited list of opted-out Sui owner addresses
-  --relayer-url <url>             Override MemWal relayer base URL (default per --network)
-  --workers <1..64>               Concurrent memory & prepare workers (default: 8)
-  --chain-concurrency <1..32>     Concurrent Sui transactions (default: 4)
-  --metadata-threads <1..16>      WASM metadata worker threads (default: 4)
-  --verify-concurrency <1..32>    Concurrent post-run on-chain audit workers (default: min(16, max(4, workers)))
-  --max-per-minute <N>            Optional rate limit on chain transactions per minute
-  --run-id <id>                   Resume or inspect an exact run ID
-  --new-run                       Start a fresh run ID instead of resuming the latest incomplete run
-  --execute                       Required to submit transactions or mutate vector_entries
-  --allow-production              Required for any non-localhost DATABASE_URL host
-  --no-advisory-lock              Disable Postgres session advisory lock (default: enabled)
-  --env-file <path>               Load additional .env file(s) before resolving env vars (repeatable)
-  --no-env-files                  Disable implicit testnet repo .env auto-loading
-  --state-dir <dir>               Local SQLite & scratch directory (default: .memwal-renewal)
-`);
 }
 
 async function resolveWritersFromCli(
@@ -430,9 +357,20 @@ function formatVerifyStepDetail(detail?: Record<string, unknown>): string | unde
   return parts.length > 0 ? parts.join(', ') : undefined;
 }
 
-async function main(): Promise<void> {
-  const opts = parseCliArgs(process.argv.slice(2));
-  const ui = new RenewalUi({ format: opts.output });
+async function executeRenewalCommand(opts: CliOptions): Promise<void> {
+  const secretTokens: string[] = [];
+  const registerDbSecrets = (url?: string) => {
+    if (!url) return;
+    for (const token of extractDatabasePasswordTokens(url)) {
+      if (!secretTokens.includes(token)) secretTokens.push(token);
+    }
+  };
+  registerDbSecrets(opts.databaseUrlOverride);
+  registerDbSecrets(process.env.DATABASE_URL);
+  const ui = new RenewalUi({
+    format: opts.output,
+    scrub: (text) => scrubSecrets(text, secretTokens),
+  });
   const emit = (event: string, data: Record<string, unknown> = {}) => ui.emitEvent(event, data);
 
   try {
@@ -497,8 +435,9 @@ async function main(): Promise<void> {
       noEnvFiles: opts.noEnvFiles,
       network: opts.network,
     });
-    const databaseUrl = process.env.DATABASE_URL?.trim();
+    const databaseUrl = opts.databaseUrlOverride?.trim() || process.env.DATABASE_URL?.trim();
     if (!databaseUrl) throw new Error('DATABASE_URL environment variable is required');
+    registerDbSecrets(databaseUrl);
 
     const networkConfig = resolveNetworkConfig(opts.network, resolveNetworkOverridesFromEnv(opts));
 
@@ -552,6 +491,10 @@ async function main(): Promise<void> {
           ui.stepSeparator();
 
           ui.section(`Plan (${opts.mode} mode)`);
+          ui.renderInterruptBanner({
+            message:
+              'Read-only scan: press Ctrl-C anytime to cancel (no Postgres or SQLite writes). Re-run the same command to retry.',
+          });
           const scanStep = 'Scan eligible cohort & estimate cost';
           ui.startStep(scanStep);
           const plan = await buildLivePlan({
@@ -586,6 +529,10 @@ async function main(): Promise<void> {
         try {
           ui.stepSeparator();
           ui.section('Verify Run');
+          ui.renderInterruptBanner({
+            message:
+              'Read-only audit: press Ctrl-C anytime to cancel. Re-run the same verify --run-id command to retry.',
+          });
           const runDir = path.join(opts.stateDir, 'runs', opts.runId);
           const reportPath = path.join(runDir, 'report.json');
           const report = await verifyRun({
@@ -682,6 +629,7 @@ async function main(): Promise<void> {
       let balancesBefore: Record<string, { suiMist: string; walFrost: string }> | undefined;
       let balancesAfter: Record<string, { suiMist: string; walFrost: string }> | undefined;
       let reportPath: string | undefined;
+      let resumeCommand: string | undefined;
       let summaryRendered = false;
       const preflightStartedAt = new Date().toISOString();
       const preflightStartMs = Date.now();
@@ -715,6 +663,10 @@ async function main(): Promise<void> {
         runCreated = true;
 
         const runDir = path.join(opts.stateDir, 'runs', activeRunId);
+        ui.setLogPath(
+          path.join(runDir, 'output.log'),
+          `=== renewal run runId=${activeRunId} network=${networkConfig.network} mode=${opts.mode} count=${opts.count} epochs=${opts.renewalEpochs} ===`,
+        );
         const dbVersion = await db.serverVersion();
         balancesBefore = await chain.getWriterBalances(writers.map((w) => w.fundingAddress));
         store.recordPhaseTiming({
@@ -736,6 +688,28 @@ async function main(): Promise<void> {
           balancesBefore,
         });
         ui.completeStep(lockStep, `run=${activeRunId} (${resumed ? 'resumed' : 'new'})`);
+        resumeCommand = buildRenewalResumeCommand({
+          network: networkConfig.network,
+          mode: opts.mode,
+          count: opts.count,
+          renewalEpochs: opts.renewalEpochs,
+          maxEndEpoch: opts.maxEndEpoch,
+          runId: activeRunId,
+          stateDir: opts.stateDir,
+          writersFile: opts.writersFile,
+          owners: opts.owners,
+          ownersFile: opts.ownersFile,
+          optOutFile: opts.optOutFile,
+          allowProduction: opts.allowProduction,
+        });
+        const statusCommand = `npm --prefix tools/renewal start -- status --network ${networkConfig.network} --state-dir ${opts.stateDir}`;
+        ui.renderInterruptBanner({
+          message:
+            'Press Ctrl-C once at any time to pause cleanly (drains in-flight TXs & releases locks with zero double-spend).',
+          resumeLabel: 'Resume / retry command:',
+          resumeCommand,
+          extraHints: [`Monitor progress from another terminal:\n  ${statusCommand}`],
+        });
         ui.stepSeparator();
 
         const signers = new Map(
@@ -796,7 +770,7 @@ async function main(): Promise<void> {
             report,
           });
           if (snapshot) {
-            ui.renderRunSummary(snapshot, { reportPath, stoppedMidway });
+            ui.renderRunSummary(snapshot, { reportPath, stoppedMidway, resumeCommand });
             summaryRendered = true;
           }
         };
@@ -965,7 +939,7 @@ async function main(): Promise<void> {
                 balancesAfter,
               });
               if (snapshot) {
-                ui.renderRunSummary(snapshot, { reportPath, stoppedMidway: true });
+                ui.renderRunSummary(snapshot, { reportPath, stoppedMidway: true, resumeCommand });
                 summaryRendered = true;
               }
             } catch {
@@ -988,6 +962,142 @@ async function main(): Promise<void> {
   } finally {
     ui.close();
   }
+}
+
+async function runModeInteractive(
+  mode: 'plan' | 'run' | 'verify' | 'status' | 'e2e' | 'e2e-cleanup' | 'rehearsal-seed',
+  subArgs: string[],
+  skipIntro: boolean,
+): Promise<void> {
+  if (mode === 'e2e') {
+    await runE2eMode(subArgs, { skipIntro });
+    return;
+  }
+  if (mode === 'e2e-cleanup') {
+    await runE2eCleanupMode(subArgs, { skipIntro });
+    return;
+  }
+  if (mode === 'rehearsal-seed') {
+    const initial = parseSeedArgs(subArgs);
+    if (initial.help) {
+      console.log(formatModeUsage('rehearsal-seed'));
+      return;
+    }
+    const configured = await promptInteractiveRehearsalSeed(initial, { skipIntro });
+    if (!configured) {
+      process.exitCode = 1;
+      return;
+    }
+    await executeRehearsalSeed(configured);
+    return;
+  }
+  const initial = parseCliArgs([mode, ...subArgs]);
+  if (mode === 'plan' || mode === 'run') {
+    const res = await promptInteractivePlanOrRun(mode, initial, { skipIntro });
+    if (!res) {
+      process.exitCode = 1;
+      return;
+    }
+    await executeRenewalCommand({ ...res.opts, databaseUrlOverride: res.databaseUrl });
+    return;
+  }
+  if (mode === 'verify') {
+    const res = await promptInteractiveVerify(initial, { skipIntro });
+    if (!res) {
+      process.exitCode = 1;
+      return;
+    }
+    await executeRenewalCommand({ ...res.opts, databaseUrlOverride: res.databaseUrl });
+    return;
+  }
+  const statusOpts = await promptInteractiveStatus(initial, { skipIntro });
+  if (!statusOpts) {
+    process.exitCode = 1;
+    return;
+  }
+  await executeRenewalCommand(statusOpts);
+}
+
+async function main(): Promise<void> {
+  const argv = process.argv.slice(2);
+  if (argv.length > 0 && (argv[0] === '-h' || argv[0] === '--help')) {
+    console.log(formatMainUsage());
+    return;
+  }
+
+  // No mode specified (or explicit `-i` / `--interactive` at top level):
+  // ask the user to choose a CLI mode first on TTY, then prompt only that mode's relevant args.
+  const bareInteractive =
+    argv.length === 0 || (argv.length === 1 && (argv[0] === '-i' || argv[0] === '--interactive'));
+  if (bareInteractive) {
+    if (!process.stdin.isTTY) {
+      if (argv.length === 1) {
+        throw new Error('Interactive mode requires a TTY stdin (pass a mode and flags for non-interactive runs)');
+      }
+      console.log(formatMainUsage());
+      return;
+    }
+    const chosenMode = await promptSelectCliMode();
+    if (!chosenMode) {
+      process.exitCode = 1;
+      return;
+    }
+    await runModeInteractive(chosenMode, [], true);
+    return;
+  }
+
+  const first = argv[0];
+  const rest = argv.slice(1);
+
+  if (first === 'e2e') {
+    await runE2eMode(rest);
+    return;
+  }
+
+  if (first === 'e2e-cleanup') {
+    await runE2eCleanupMode(rest);
+    return;
+  }
+
+  if (first === 'rehearsal-seed') {
+    const seedOpts = parseSeedArgs(rest);
+    if (seedOpts.help) {
+      console.log(formatModeUsage('rehearsal-seed'));
+      return;
+    }
+    const wantsInteractive =
+      seedOpts.interactive || (rest.length === 0 && Boolean(process.stdin.isTTY) && !seedOpts.ci);
+    if (wantsInteractive) {
+      const configured = await promptInteractiveRehearsalSeed(seedOpts);
+      if (!configured) {
+        process.exitCode = 1;
+        return;
+      }
+      await executeRehearsalSeed(configured);
+      return;
+    }
+    await executeRehearsalSeed(seedOpts);
+    return;
+  }
+
+  if (first === 'plan' || first === 'run' || first === 'verify' || first === 'status') {
+    if (rest.includes('-h') || rest.includes('--help')) {
+      console.log(formatModeUsage(first));
+      return;
+    }
+    const opts = parseCliArgs(argv);
+    const bareNeedsPrompt =
+      rest.length === 0 && first !== 'status' && Boolean(process.stdin.isTTY) && !opts.ci;
+    if (opts.interactive || bareNeedsPrompt) {
+      await runModeInteractive(first, rest, false);
+      return;
+    }
+    await executeRenewalCommand(opts);
+    return;
+  }
+
+  // Trigger standard validation error for unknown commands.
+  parseCliArgs(argv);
 }
 
 const isMain =
