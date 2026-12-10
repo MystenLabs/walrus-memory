@@ -81,10 +81,8 @@ query BlobCreationTransaction($objectId: SuiAddress!) {
   }
 }`;
 
-export const PROVENANCE_CHAIN_ID_QUERY = `query ProvenanceReadiness { chainIdentifier }`;
-
 /** Canonical Sui address form (lowercase, 0x-prefixed, 64 hex digits), matching @mysten/sui/utils. */
-export function normalizeSuiAddressHex(value: string): string {
+function normalizeSuiAddressHex(value: string): string {
   let addr = value.toLowerCase();
   if (addr.startsWith('0x')) {
     addr = addr.slice(2);
@@ -247,22 +245,13 @@ export function createGraphqlBlobHistoryClient(
 ): BlobHistoryClient {
   return {
     getTransaction: async (digest) => {
-      const fetchOnce = async () => {
-        try {
-          return await runRetry(`[query-blobs] archival transaction ${digest}`, () =>
-            graphqlClient.getTransaction({
-              digest,
-              include: { effects: true, transaction: true },
-            }),
-          );
-        } catch (error: unknown) {
-          if (options.signal?.aborted) throw error;
-          if (error instanceof Error && error.message === 'Missing response data') {
-            return null;
-          }
-          throw error;
-        }
-      };
+      const fetchOnce = async () =>
+        runRetry(`[query-blobs] archival transaction ${digest}`, () =>
+          graphqlClient.getTransaction({
+            digest,
+            include: { effects: true, transaction: true },
+          }),
+        );
 
       if (!options.txCache) {
         return fetchOnce();
@@ -302,22 +291,6 @@ export function createGraphqlBlobHistoryClient(
       };
     },
   };
-}
-
-export async function assertGraphqlChainIdentifier(
-  graphqlClient: Pick<GraphqlQueryClient, 'query'>,
-  expectedChainId: string,
-  networkLabel: string,
-  signal?: AbortSignal,
-): Promise<void> {
-  const result = await graphqlClient.query<{ chainIdentifier?: string }>({
-    query: PROVENANCE_CHAIN_ID_QUERY,
-    variables: {},
-    ...(signal ? { signal } : {}),
-  });
-  if (result.errors?.length || result.data?.chainIdentifier !== expectedChainId) {
-    throw new Error(`Sui archival GraphQL endpoint does not match ${networkLabel}`);
-  }
 }
 
 /**
@@ -369,7 +342,7 @@ function abortErrorFromSignal(signal: AbortSignal, fallbackMessage: string): Err
   return signal.reason instanceof Error ? signal.reason : new Error(fallbackMessage);
 }
 
-export async function mapConcurrentBounded<T, R>(
+async function mapConcurrentBounded<T, R>(
   items: readonly T[],
   limit: number,
   fn: (item: T, index: number, signal?: AbortSignal) => Promise<R>,
@@ -591,30 +564,34 @@ export function reduceBlobLeases(
   return map;
 }
 
-function parseLeaseFields(obj: RawBlobObj): BlobLease | null {
-  let blobId: string | null = null;
+function normalizeStorageEndEpoch(value: unknown): unknown {
+  return typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+}
+
+function parseLeaseFields(obj: RawBlobObj, ignoreMalformed: boolean): BlobLease | null {
+  let blobId: string | null;
   try {
     blobId = chainBlobIdFromRaw(obj.rawBlobId);
-  } catch {
-    return null;
+  } catch (error) {
+    if (ignoreMalformed) return null;
+    throw error;
   }
-  if (!blobId) return null;
-  const rawEpoch =
-    typeof obj.storageEndEpoch === 'string' && /^\d+$/.test(obj.storageEndEpoch)
-      ? Number(obj.storageEndEpoch)
-      : obj.storageEndEpoch;
-  if (
-    typeof rawEpoch !== 'number' ||
-    !Number.isInteger(rawEpoch) ||
-    rawEpoch < 0 ||
-    rawEpoch > 0xffff_ffff
-  ) {
-    return null;
+  if (!blobId) {
+    if (ignoreMalformed) return null;
+    throw new Error(`[query-blobs] Blob ${obj.objectId} blob_id is missing or invalid`);
+  }
+  const normalizedEpoch = normalizeStorageEndEpoch(obj.storageEndEpoch);
+  let storageEndEpoch: number;
+  try {
+    storageEndEpoch = strictWalrusEpoch(normalizedEpoch, `Blob ${obj.objectId} storage end epoch`);
+  } catch (error) {
+    if (ignoreMalformed) return null;
+    throw error;
   }
   return {
     blobId,
     objectId: obj.objectId,
-    storageEndEpoch: rawEpoch,
+    storageEndEpoch,
   };
 }
 
@@ -666,13 +643,10 @@ export async function queryTrustedOwnerBlobLeases(params: {
 
   type ParsedCandidate = RawBlobObj & { parsedLease: BlobLease };
   const parsedCandidates: ParsedCandidate[] = [];
+  const ignoreMalformed = Boolean(params.ignoreMalformed);
   for (const obj of rawCandidates) {
-    const parsedLease = parseLeaseFields(obj);
-    if (!parsedLease) {
-      if (params.ignoreMalformed) continue;
-      strictWalrusEpoch(obj.storageEndEpoch, `Blob ${obj.objectId} storage end epoch`);
-      continue;
-    }
+    const parsedLease = parseLeaseFields(obj, ignoreMalformed);
+    if (!parsedLease) continue;
     parsedCandidates.push({ ...obj, parsedLease });
   }
 

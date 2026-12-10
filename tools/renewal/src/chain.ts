@@ -18,7 +18,7 @@ import {
   type BlobLease,
 } from '../../../services/server/scripts/sidecar/walrus-leases.js';
 import type { NetworkConfig } from './network.js';
-import { SUI_COIN_TYPE } from './network.js';
+import { SUI_COIN_TYPE, isForbiddenFetchUrl } from './network.js';
 import {
   Semaphore,
   SystemicRunError,
@@ -130,8 +130,6 @@ export interface OwnerLeaseResponse {
 export interface RelayerConfig {
   network: string;
   trustedBlobUploaderAddresses: string[];
-  packageId?: string;
-  registryId?: string;
   suiGrpcUrl?: string;
 }
 
@@ -287,6 +285,14 @@ export function assertRelayerProvenance(
     throw new Error(
       `Relayer /config network=${JSON.stringify(config.network)} does not match --network ${expected.network}`,
     );
+  }
+  if (config.suiGrpcUrl !== undefined) {
+    const trimmedGrpcUrl = config.suiGrpcUrl.trim();
+    if (trimmedGrpcUrl.length > 0 && isForbiddenFetchUrl(trimmedGrpcUrl, expected.network)) {
+      throw new Error(
+        `Relayer /config suiGrpcUrl=${JSON.stringify(config.suiGrpcUrl)} conflicts with --network ${expected.network}`,
+      );
+    }
   }
   if (!Array.isArray(config.trustedBlobUploaderAddresses) || config.trustedBlobUploaderAddresses.length === 0) {
     throw new Error(
@@ -970,18 +976,35 @@ export class LiveChainClient implements ChainClient {
     relayerBaseUrl: string,
     writerAddresses: string[],
   ): Promise<RelayerConfig> {
-    const body = await withBackoffRetry('relayer.config', async () => {
-      const response = await this.fetchImpl(`${relayerBaseUrl}/config`, {
-        signal: AbortSignal.timeout(30_000),
-      });
-      if (isRetryableHttpStatus(response.status)) {
-        throw new Error(`Relayer /config returned HTTP ${response.status}`);
-      }
-      if (response.status !== 200) {
-        throw new Error(`Relayer /config failed with HTTP ${response.status}`);
-      }
-      return (await response.json()) as unknown;
-    });
+    const baseUrl = relayerBaseUrl.replace(/\/+$/, '');
+    const isRedirectError = (error: unknown, depth = 0): boolean => {
+      if (!error || depth > 5 || !(error instanceof Error)) return false;
+      if (/redirect/i.test(error.message)) return true;
+      const cause = (error as { cause?: unknown }).cause;
+      return Boolean(cause && cause !== error && isRedirectError(cause, depth + 1));
+    };
+    const body = await withBackoffRetry(
+      'relayer.config',
+      async () => {
+        const response = await this.fetchImpl(`${baseUrl}/config`, {
+          redirect: 'error',
+          signal: AbortSignal.timeout(30_000),
+        });
+        if (response.redirected) {
+          throw new Error('Relayer /config must not redirect');
+        }
+        if (isRetryableHttpStatus(response.status)) {
+          throw new Error(`Relayer /config returned HTTP ${response.status}`);
+        }
+        if (response.status !== 200) {
+          throw new Error(`Relayer /config failed with HTTP ${response.status}`);
+        }
+        return (await response.json()) as unknown;
+      },
+      {
+        shouldRetry: (error) => !isRedirectError(error) && isDefaultRetryableError(error),
+      },
+    );
     if (body === null || typeof body !== 'object' || Array.isArray(body)) {
       throw new Error('Relayer /config must return a JSON object');
     }
@@ -991,9 +1014,10 @@ export class LiveChainClient implements ChainClient {
       trustedBlobUploaderAddresses: Array.isArray(record.trustedBlobUploaderAddresses)
         ? record.trustedBlobUploaderAddresses.map((x: unknown) => String(x))
         : [],
-      packageId: typeof record.packageId === 'string' ? record.packageId : undefined,
-      registryId: typeof record.registryId === 'string' ? record.registryId : undefined,
-      suiGrpcUrl: typeof record.suiGrpcUrl === 'string' ? record.suiGrpcUrl : undefined,
+      suiGrpcUrl:
+        typeof record.suiGrpcUrl === 'string' && record.suiGrpcUrl.trim()
+          ? record.suiGrpcUrl.trim()
+          : undefined,
     };
     const trusted = assertRelayerProvenance(config, this.network, writerAddresses);
     return {
@@ -1115,6 +1139,9 @@ export class LiveChainClient implements ChainClient {
               baseDelayMs: 500,
               maxDelayMs: 10_000,
               signal: workerSignal,
+              shouldRetry: (error) =>
+                isDefaultRetryableError(error) ||
+                (error instanceof Error && error.message === 'Missing response data'),
             }),
           { signal: workerSignal, txCache },
         ),

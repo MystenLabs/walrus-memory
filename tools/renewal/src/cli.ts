@@ -19,7 +19,6 @@ import {
   assertChainIdentity,
   assertDatabaseHostAllowed,
   isForbiddenFetchUrl,
-  parseRelayerUrl,
   resolveNetworkConfig,
   type NetworkConfig,
 } from './network.js';
@@ -308,12 +307,11 @@ export const DEFAULT_FETCH_TIMEOUT_MS = 60_000;
 export function createGuardedFetch(
   nativeFetch: typeof fetch,
   network: 'mainnet' | 'testnet',
-  allowedRelayerOrigin?: string,
   defaultTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
 ): typeof fetch {
   return (async (input: any, init?: any) => {
     const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-    if (isForbiddenFetchUrl(rawUrl, network, allowedRelayerOrigin)) {
+    if (isForbiddenFetchUrl(rawUrl, network)) {
       throw new Error(`Forbidden service or cross-network request blocked: ${rawUrl}`);
     }
     if (init?.signal != null) {
@@ -330,8 +328,8 @@ export function createGuardedFetch(
   }) as typeof fetch;
 }
 
-function installFetchGuard(network: 'mainnet' | 'testnet', allowedRelayerOrigin?: string): void {
-  globalThis.fetch = createGuardedFetch(globalThis.fetch, network, allowedRelayerOrigin);
+function installFetchGuard(network: 'mainnet' | 'testnet'): void {
+  globalThis.fetch = createGuardedFetch(globalThis.fetch, network);
 }
 
 export function resolveNetworkOverridesFromEnv(
@@ -441,9 +439,8 @@ async function main(): Promise<void> {
   if (!databaseUrl) throw new Error('DATABASE_URL environment variable is required');
 
   const networkConfig = resolveNetworkConfig(opts.network, resolveNetworkOverridesFromEnv(opts));
-  const relayerOrigin = parseRelayerUrl(networkConfig.relayerUrl).origin;
 
-  installFetchGuard(networkConfig.network, relayerOrigin);
+  installFetchGuard(networkConfig.network);
 
   const requireDirectLock = opts.command === 'run' && opts.useAdvisoryLock;
   assertDatabaseHostAllowed(databaseUrl, opts.allowProduction, requireDirectLock);

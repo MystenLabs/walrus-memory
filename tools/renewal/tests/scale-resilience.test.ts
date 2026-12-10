@@ -149,7 +149,8 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
       }),
     };
 
-    let graphqlErrorMode: 'none' | 'permanent' = 'none';
+    let graphqlErrorMode: 'none' | 'permanent' | 'missing_tx_once' | 'missing_tx_always' = 'none';
+    let missingTxCount = 0;
     let graphqlTxCalls = 0;
     const mockFetch: typeof fetch = async (input, init) => {
       assert.equal(String(input), net.suiGraphqlUrl);
@@ -186,6 +187,21 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
       if (query.includes('transaction(digest:')) {
         graphqlTxCalls += 1;
         const digest = String(body.variables.digest);
+        if (digest === 'tx-create-new') {
+          if (graphqlErrorMode === 'missing_tx_always') {
+            return new Response(
+              JSON.stringify({ data: { transaction: null } }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          if (graphqlErrorMode === 'missing_tx_once' && missingTxCount === 0) {
+            missingTxCount += 1;
+            return new Response(
+              JSON.stringify({ data: { transaction: null } }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+        }
         return new Response(
           JSON.stringify({ data: { transaction: txPayloadByDigest[digest] ?? null } }),
           { status: 200, headers: { 'content-type': 'application/json' } },
@@ -324,6 +340,25 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
     assert.equal(graphqlTxCalls - graphqlBeforeFiltered, 1, 'blobIds filter must limit GraphQL calls');
     assert.equal(filteredRes.leasesByBlobId.size, 1);
     assert.equal(filteredRes.leasesByBlobId.get(blobB)?.objectId, objB);
+
+    // Transient archival transaction-index lag ({ data: { transaction: null } } -> Missing response data) retries and recovers the newer lease.
+    graphqlErrorMode = 'missing_tx_once';
+    missingTxCount = 0;
+    const recoveredLagRes = await client.listOwnerLeases({
+      owner,
+      blobIds: [blobA],
+      trustedUploaders: new Set([trustedSender]),
+    });
+    assert.equal(missingTxCount, 1);
+    assert.equal(recoveredLagRes.leasesByBlobId.get(blobA)?.objectId, objNew);
+    assert.equal(recoveredLagRes.leasesByBlobId.get(blobA)?.storageEndEpoch, 60);
+
+    // Persistent missing transaction data for an already-resolved creation digest fails closed (never falls back to older endEpoch).
+    graphqlErrorMode = 'missing_tx_always';
+    await assert.rejects(
+      () => client.listOwnerLeases({ owner, blobIds: [blobA], trustedUploaders: new Set([trustedSender]) }),
+      TransientExhaustedError,
+    );
 
     // HTTP 200 GraphQL errors[] must fail closed (never silently return null / drop blobs).
     graphqlErrorMode = 'permanent';

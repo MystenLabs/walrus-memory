@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { describe, it } from 'node:test';
 import { Transaction, coinWithBalance } from '@mysten/sui/transactions';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
@@ -104,75 +105,58 @@ describe('network config and safety guards', () => {
       resolveNetworkConfig('testnet', { relayerUrl: 'http://127.0.0.1:8000/' }).relayerUrl,
       'http://127.0.0.1:8000',
     );
+    // Mainnet requires https: for non-loopback relayerUrl, while still allowing loopback http:.
+    assert.throws(
+      () => resolveNetworkConfig('mainnet', { relayerUrl: 'http://relayer.example.com' }),
+      /relayerUrl must use https on --network mainnet/,
+    );
+    assert.equal(
+      resolveNetworkConfig('mainnet', { relayerUrl: 'https://relayer.example.com/' }).relayerUrl,
+      'https://relayer.example.com',
+    );
+    assert.equal(
+      resolveNetworkConfig('mainnet', { relayerUrl: 'http://127.0.0.1:8000/' }).relayerUrl,
+      'http://127.0.0.1:8000',
+    );
+    assert.equal(
+      resolveNetworkConfig('mainnet', { relayerUrl: 'http://localhost:8000/' }).relayerUrl,
+      'http://localhost:8000',
+    );
+    assert.equal(
+      resolveNetworkConfig('mainnet', { relayerUrl: 'http://[::1]:8000/' }).relayerUrl,
+      'http://[::1]:8000',
+    );
+    assert.equal(
+      resolveNetworkConfig('testnet', { relayerUrl: 'http://relayer.example.com/' }).relayerUrl,
+      'http://relayer.example.com',
+    );
   });
 
-  it('checks hostnames in isForbiddenFetchUrl and allows explicitly configured relayer origin', () => {
-    const relayerOrigin = 'https://memwal-relayer-prod.up.railway.app';
+  it('checks hostnames in isForbiddenFetchUrl across forbidden services and opposite networks', () => {
+    const relayerOrigin = 'https://relayer.example.com';
+    assert.equal(isForbiddenFetchUrl(`${relayerOrigin}/config`, 'mainnet'), false);
     assert.equal(
-      isForbiddenFetchUrl(`${relayerOrigin}/config`, 'mainnet', relayerOrigin),
+      isForbiddenFetchUrl('https://aggregator.example.com/v1/blobs/testnet-id', 'mainnet'),
       false,
     );
+    assert.equal(isForbiddenFetchUrl('https://api.enoki.mystenlabs.com/v1/foo', 'mainnet'), true);
+    assert.equal(isForbiddenFetchUrl('https://api.openai.com/v1/embeddings', 'testnet'), true);
     assert.equal(
-      isForbiddenFetchUrl('https://aggregator.example.com/v1/blobs/testnet-id', 'mainnet', relayerOrigin),
-      false,
-    );
-    assert.equal(
-      isForbiddenFetchUrl('https://api.enoki.mystenlabs.com/v1/foo', 'mainnet', relayerOrigin),
+      isForbiddenFetchUrl('https://aggregator.walrus-testnet.walrus.space/v1/blobs/x', 'mainnet'),
       true,
     );
     assert.equal(
-      isForbiddenFetchUrl('https://api.openai.com/v1/embeddings', 'testnet', relayerOrigin),
+      isForbiddenFetchUrl('https://aggregator.walrus-mainnet.walrus.space/v1/blobs/x', 'testnet'),
       true,
     );
-    assert.equal(
-      isForbiddenFetchUrl('https://aggregator.walrus-testnet.walrus.space/v1/blobs/x', 'mainnet', relayerOrigin),
-      true,
-    );
-    assert.equal(
-      isForbiddenFetchUrl('https://aggregator.walrus-mainnet.walrus.space/v1/blobs/x', 'testnet', relayerOrigin),
-      true,
-    );
-    // Opposite network default relayer hosts are blocked even if passed as allowedRelayerOrigin or over http/custom port.
-    assert.equal(
-      isForbiddenFetchUrl(
-        `${NETWORK_DEFAULTS.testnet.relayerUrl}/config`,
-        'mainnet',
-        new URL(NETWORK_DEFAULTS.testnet.relayerUrl).origin,
-      ),
-      true,
-    );
-    assert.equal(
-      isForbiddenFetchUrl('http://relayer.dev.memwal.ai:8443/config', 'mainnet', relayerOrigin),
-      true,
-    );
-    assert.equal(
-      isForbiddenFetchUrl(
-        `${NETWORK_DEFAULTS.mainnet.relayerUrl}/config`,
-        'testnet',
-        new URL(NETWORK_DEFAULTS.mainnet.relayerUrl).origin,
-      ),
-      true,
-    );
-    assert.equal(
-      isForbiddenFetchUrl('http://relayer.memory.walrus.xyz:8443/config', 'testnet', relayerOrigin),
-      true,
-    );
-    assert.equal(
-      isForbiddenFetchUrl(
-        `${NETWORK_DEFAULTS.mainnet.relayerUrl}/config`,
-        'mainnet',
-        new URL(NETWORK_DEFAULTS.mainnet.relayerUrl).origin,
-      ),
-      false,
-    );
-    assert.equal(
-      isForbiddenFetchUrl(
-        `${NETWORK_DEFAULTS.testnet.relayerUrl}/config`,
-        'testnet',
-        new URL(NETWORK_DEFAULTS.testnet.relayerUrl).origin,
-      ),
-      false,
-    );
+    // Opposite network default relayer hosts are blocked across schemes, ports, and trailing dots.
+    assert.equal(isForbiddenFetchUrl(`${NETWORK_DEFAULTS.testnet.relayerUrl}/config`, 'mainnet'), true);
+    assert.equal(isForbiddenFetchUrl('http://relayer.dev.memwal.ai:8443/config', 'mainnet'), true);
+    assert.equal(isForbiddenFetchUrl('https://relayer.dev.memwal.ai./config', 'mainnet'), true);
+    assert.equal(isForbiddenFetchUrl(`${NETWORK_DEFAULTS.mainnet.relayerUrl}/config`, 'testnet'), true);
+    assert.equal(isForbiddenFetchUrl('http://relayer.memory.walrus.xyz:8443/config', 'testnet'), true);
+    assert.equal(isForbiddenFetchUrl(`${NETWORK_DEFAULTS.mainnet.relayerUrl}/config`, 'mainnet'), false);
+    assert.equal(isForbiddenFetchUrl(`${NETWORK_DEFAULTS.testnet.relayerUrl}/config`, 'testnet'), false);
   });
 
   it('createGuardedFetch attaches a timeout when init.signal is null/undefined while preserving explicit and Request signals', async () => {
@@ -182,8 +166,8 @@ describe('network config and safety guards', () => {
       return new Response('ok', { status: 200 });
     }) as unknown as typeof fetch;
 
-    const relayerOrigin = 'https://memwal-relayer-prod.up.railway.app';
-    const guarded = createGuardedFetch(fakeNativeFetch, 'mainnet', relayerOrigin, 5_000);
+    const relayerOrigin = 'https://relayer.example.com';
+    const guarded = createGuardedFetch(fakeNativeFetch, 'mainnet', 5_000);
 
     // 1. @protobuf-ts/grpcweb-transport passes `signal: null` -> must attach a live AbortSignal timeout.
     await guarded('https://fullnode.mainnet.sui.io:443/sui.rpc.v2.LedgerService/GetObject', {
@@ -658,10 +642,25 @@ describe('multi-writer validation, address-balance guards, provenance, and advis
       /TRUSTED_BLOB_UPLOADER_ADDRESSES/,
     );
 
+    assert.throws(
+      () =>
+        assertRelayerProvenance(
+          {
+            network: 'mainnet',
+            trustedBlobUploaderAddresses: [w1.fundingAddress, w2.fundingAddress],
+            suiGrpcUrl: 'https://fullnode.testnet.sui.io:443',
+          },
+          mainnet,
+          [w1.fundingAddress, w2.fundingAddress],
+        ),
+      /suiGrpcUrl=.*conflicts with --network mainnet/,
+    );
+
     const trusted = assertRelayerProvenance(
       {
         network: 'mainnet',
         trustedBlobUploaderAddresses: [w1.fundingAddress, w2.fundingAddress],
+        suiGrpcUrl: 'https://fullnode.mainnet.sui.io:443',
       },
       mainnet,
       [w1.fundingAddress, w2.fundingAddress],
@@ -669,10 +668,11 @@ describe('multi-writer validation, address-balance guards, provenance, and advis
     assert.equal(trusted.has(w1.fundingAddress), true);
     assert.equal(trusted.has(w2.fundingAddress), true);
 
-    // LiveChainClient.checkRelayerConfig retries transient HTTP 503 on GET /config and returns canonical deduplicated addresses.
+    // LiveChainClient.checkRelayerConfig strips trailing slashes, sets redirect:'error', retries transient HTTP 503, and returns canonical deduplicated addresses.
     let configCalls = 0;
-    const client = new LiveChainClient(mainnet, async (input) => {
+    const client = new LiveChainClient(mainnet, async (input, init) => {
       assert.equal(String(input), `${mainnet.relayerUrl}/config`);
+      assert.equal(init?.redirect, 'error');
       configCalls += 1;
       if (configCalls === 1) {
         return new Response('warming', { status: 503 });
@@ -689,7 +689,7 @@ describe('multi-writer validation, address-balance guards, provenance, and advis
         { status: 200, headers: { 'content-type': 'application/json' } },
       );
     });
-    const cfg = await client.checkRelayerConfig(mainnet.relayerUrl, [
+    const cfg = await client.checkRelayerConfig(`${mainnet.relayerUrl}///`, [
       w1.fundingAddress,
       w2.fundingAddress,
     ]);
@@ -699,6 +699,39 @@ describe('multi-writer validation, address-balance guards, provenance, and advis
       cfg.trustedBlobUploaderAddresses.map((addr) => normalizeSuiAddress(addr)),
       [w1.fundingAddress, w2.fundingAddress],
     );
+
+    // LiveChainClient.checkRelayerConfig refuses HTTP 3xx redirects without following or retrying them.
+    let redirectHits = 0;
+    let targetHits = 0;
+    const server = createServer((req, res) => {
+      if (req.url === '/config') {
+        redirectHits += 1;
+        res.writeHead(302, { location: '/redirected-config' });
+        res.end();
+        return;
+      }
+      targetHits += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          network: 'mainnet',
+          trustedBlobUploaderAddresses: [w1.fundingAddress],
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr !== 'string');
+      const localClient = new LiveChainClient(mainnet, globalThis.fetch);
+      await assert.rejects(
+        () => localClient.checkRelayerConfig(`http://127.0.0.1:${addr.port}/`, [w1.fundingAddress]),
+      );
+      assert.equal(redirectHits, 1, 'redirect must fail fast on attempt 1 without retrying');
+      assert.equal(targetHits, 0, 'redirect target must never be followed');
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
+    }
 
     // LiveChainClient.checkRelayerConfig rejects non-object JSON bodies (null, []).
     for (const invalidBody of [null, []]) {

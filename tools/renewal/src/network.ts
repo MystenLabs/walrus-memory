@@ -76,11 +76,22 @@ function isOppositeDefaultRelayerHost(hostname: string, network: NetworkName): b
   return hostname.toLowerCase().replace(/\.+$/, '') === OPPOSITE_DEFAULT_RELAYER_HOSTS[network];
 }
 
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+function isLoopbackHost(hostname: string): boolean {
+  return LOOPBACK_HOSTS.has(hostname.trim().toLowerCase());
+}
+
 function stripTrailingSlash(url: string): string {
   return url.replace(/\/+$/, '');
 }
 
-function validateEndpointUrl(label: string, raw: string, network: NetworkName): string {
+function validateEndpointUrl(
+  label: string,
+  raw: string,
+  network: NetworkName,
+  options: { requireHttpsOnMainnet?: boolean } = {},
+): string {
   let parsed: URL;
   try {
     parsed = new URL(raw);
@@ -96,6 +107,14 @@ function validateEndpointUrl(label: string, raw: string, network: NetworkName): 
     isOppositeDefaultRelayerHost(parsed.hostname, network)
   ) {
     throw new Error(`${label} (${parsed.origin}) conflicts with --network ${network}`);
+  }
+  if (
+    options.requireHttpsOnMainnet &&
+    network === 'mainnet' &&
+    parsed.protocol !== 'https:' &&
+    !isLoopbackHost(parsed.hostname)
+  ) {
+    throw new Error(`${label} must use https on --network mainnet (got ${parsed.origin})`);
   }
   return stripTrailingSlash(parsed.href);
 }
@@ -135,6 +154,7 @@ export function resolveNetworkConfig(
     'relayerUrl',
     overrides.relayerUrl || base.relayerUrl,
     network,
+    { requireHttpsOnMainnet: true },
   );
 
   return {
@@ -174,28 +194,19 @@ export function assertChainIdentity(
   return { chainIdentifier: actualChainId, shortChainId };
 }
 
-export function isForbiddenFetchUrl(
-  rawUrl: string,
-  network: NetworkName,
-  allowedRelayerOrigin?: string | null,
-): boolean {
+export function isForbiddenFetchUrl(rawUrl: string, network: NetworkName): boolean {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
   } catch {
     return true;
   }
-  if (
+  return (
     FORBIDDEN_SERVICE_HOST_PATTERN.test(parsed.hostname) ||
-    isOppositeDefaultRelayerHost(parsed.hostname, network)
-  ) {
-    return true;
-  }
-  if (allowedRelayerOrigin && parsed.origin === allowedRelayerOrigin) return false;
-  return OTHER_NETWORK_HOST_PATTERNS[network].test(parsed.hostname);
+    isOppositeDefaultRelayerHost(parsed.hostname, network) ||
+    OTHER_NETWORK_HOST_PATTERNS[network].test(parsed.hostname)
+  );
 }
-
-const LOCAL_DB_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 
 export function parseDatabaseUrl(databaseUrl: string): URL {
   let parsed: URL;
@@ -212,7 +223,7 @@ export function parseDatabaseUrl(databaseUrl: string): URL {
 
 export function isLocalDatabaseHost(hostname: string): boolean {
   const host = hostname.trim().toLowerCase();
-  return host === '' || LOCAL_DB_HOSTS.has(host);
+  return host === '' || LOOPBACK_HOSTS.has(host);
 }
 
 export function isPooledDatabaseHost(hostname: string): boolean {
@@ -239,18 +250,4 @@ export function assertDatabaseHostAllowed(
     );
   }
   return { hostname, isLocal, isPooled };
-}
-
-export function parseRelayerUrl(rawUrl: string): { baseUrl: string; origin: string } {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw new Error('MEMWAL_SERVER_URL / --relayer-url must be a valid http(s) URL');
-  }
-  assert.ok(
-    parsed.protocol === 'https:' || parsed.protocol === 'http:',
-    'MEMWAL_SERVER_URL / --relayer-url must use http or https protocol',
-  );
-  return { baseUrl: stripTrailingSlash(parsed.href), origin: parsed.origin };
 }
