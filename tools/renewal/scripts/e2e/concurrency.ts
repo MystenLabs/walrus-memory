@@ -110,6 +110,14 @@ export async function runConcurrencyPhase(
         ],
         signal: phaseAbort.signal,
         onEvent: (ev) => {
+          const { at: childAt, event: childEvent, ...rest } = ev;
+          ctx.onProgress?.('renewal_event', {
+            phase: 'concurrency',
+            step: 'run',
+            ...(childEvent !== undefined ? { childEvent } : {}),
+            ...(childAt !== undefined ? { childAt } : {}),
+            ...rest,
+          });
           if (phaseAbort.signal.aborted) return;
           if ((ev.event === 'prepare_complete' || ev.event === 'cohort_scanned') && !forgotDuringRun) {
             forgotDuringRun = true;
@@ -179,6 +187,11 @@ export async function runConcurrencyPhase(
       );
       assertMcpRecallHealthy(mcpRecall, liveSentinelPrefix);
       mcpRecallSamples += 1;
+      ctx.onProgress?.('concurrency_sample', {
+        recallSamples,
+        mcpRecallSamples,
+        renewalDone,
+      });
 
       if (!renewalDone) {
         await Promise.race([

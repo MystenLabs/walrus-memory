@@ -145,10 +145,10 @@ npm --prefix tools/renewal run e2e:live -- \
   --phase all \
   --owner 0xE2E_OWNER \
   --writers-file ./writers.testnet.json \
-  --out ./e2e-evidence.json
+  --out ./e2e-evidence.jsonl
 ```
 
-When repo `.env` (`DATABASE_URL`) and `.local/e2e-renewal/` (`e2e-account.env` with `MEMWAL_PRIVATE_KEY`, `MEMWAL_ACCOUNT_ID`, `E2E_OWNER_ADDRESS` plus `writers.testnet.json`) are present, `e2e:live` auto-loads missing env vars, defaults `--owner`, `--writers-file`, and `--state-dir` (`.local/e2e-renewal/state`), prints periodic progress to `stderr`, and writes sanitized JSON evidence to `.local/e2e-renewal/evidence-<runTag>-<phase>.json` (unless `--out` or `--no-out` is passed):
+When repo `.env` (`DATABASE_URL`) and `.local/e2e-renewal/` (`e2e-account.env` with `MEMWAL_PRIVATE_KEY`, `MEMWAL_ACCOUNT_ID`, `E2E_OWNER_ADDRESS` plus `writers.testnet.json`) are present, `e2e:live` auto-loads missing env vars, defaults `--owner`, `--writers-file`, and `--state-dir` (`.local/e2e-renewal/state`), and streams all live progress events plus the final summary as JSONL to both `stdout` and `.local/e2e-renewal/evidence-<runTag>-<phase>.jsonl` (unless `--out` or `--no-out` is passed):
 
 ```sh
 npm --prefix tools/renewal run e2e:live -- --phase preflight

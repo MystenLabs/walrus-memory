@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -66,8 +67,8 @@ Options:
   --concurrency-max-per-minute <N>   Rate cap during concurrency phase (default: 30)
   --expiry-sweep-timeout-sec <N>     Max wait for 5-min relayer expiry sweep in expiry-verify (default: 420)
   --delete-old-blob                  Run walrus delete --object-id on 1 renewed short-lease blob
-  --out <path>                       Write sanitized JSON evidence artifact (default: <local-e2e-dir|state-dir>/evidence-<runTag>-<phase>.json)
-  --no-out                           Print JSON evidence to stdout without writing a file
+  --out <path>                       Write streaming JSONL progress + summary artifact (default: <local-e2e-dir|state-dir>/evidence-<runTag>-<phase>.jsonl)
+  --no-out                           Stream JSONL to stdout without writing a file
   --env-file <path>                  Load additional .env file(s) before resolving defaults (repeatable)
   --no-env-files                     Skip auto-loading .env and .local/e2e-renewal/e2e-account.env
 
@@ -199,7 +200,7 @@ export function resolveE2eRunConfig(
       ? path.resolve(values.out.trim())
       : path.join(
           defaults.defaultOutDir,
-          `evidence-${sanitizeTagSegment(runTag)}-${sanitizeTagSegment(phase)}.json`,
+          `evidence-${sanitizeTagSegment(runTag)}-${sanitizeTagSegment(phase)}.jsonl`,
         );
   }
 
@@ -226,6 +227,34 @@ export function resolveE2eRunConfig(
     loadedEnvFiles: defaults.loadedEnvFiles,
   };
 }
+
+export interface JsonlSink {
+  emit: (event: string, data?: Record<string, unknown>) => void;
+}
+
+export function createJsonlSink(options: {
+  outPath: string | null;
+  stream?: { write(chunk: string): boolean | void };
+  forbiddenTokens: string[];
+}): JsonlSink {
+  const stream = options.stream ?? process.stdout;
+  if (options.outPath) {
+    mkdirSync(path.dirname(options.outPath), { recursive: true, mode: 0o700 });
+    writeFileSync(options.outPath, '', { mode: 0o600 });
+  }
+  return {
+    emit(event: string, data: Record<string, unknown> = {}) {
+      const rawLine = `${jsonStable({ at: new Date().toISOString(), event, ...data })}\n`;
+      const scrubbedLine = scrubSecrets(rawLine, options.forbiddenTokens);
+      stream.write(scrubbedLine);
+      if (options.outPath) {
+        appendFileSync(options.outPath, scrubbedLine, { mode: 0o600 });
+      }
+    },
+  };
+}
+
+let activeJsonlSink: JsonlSink | null = null;
 
 async function main(): Promise<void> {
   const cfg = resolveE2eRunConfig(process.argv.slice(2));
@@ -270,9 +299,18 @@ async function main(): Promise<void> {
   });
   activeForbiddenTokens.push(client.seedHex);
 
+  const sink = createJsonlSink({
+    outPath,
+    forbiddenTokens: activeForbiddenTokens,
+  });
+  activeJsonlSink = sink;
+
   const db = new E2eDb(databaseUrl);
   const runAbort = new AbortController();
-  const onSignal = (sig: NodeJS.Signals) => runAbort.abort(new Error(`Received ${sig}`));
+  const onSignal = (sig: NodeJS.Signals) => {
+    sink.emit('e2e_signal', { signal: sig });
+    runAbort.abort(new Error(`Received ${sig}`));
+  };
   process.on('SIGINT', onSignal);
   process.on('SIGTERM', onSignal);
 
@@ -281,9 +319,26 @@ async function main(): Promise<void> {
   let currentStep = 'preflight';
   const outDisplay = outPath ? path.relative(process.cwd(), outPath) || outPath : 'stdout-only';
   process.stderr.write(`[e2e 00:00] starting phase=${phase} runTag=${runTag} out=${outDisplay}\n`);
+  sink.emit('e2e_started', {
+    runTag,
+    phase,
+    network: 'testnet',
+    serverUrl,
+    owner,
+    writersFile,
+    stateDir,
+    outPath,
+  });
+
   const ticker = setInterval(() => {
-    const elapsed = formatElapsed(Date.now() - startedAtMs);
+    const elapsedMs = Date.now() - startedAtMs;
+    const elapsed = formatElapsed(elapsedMs);
     const snap = readRenewalProgress(sqlitePath);
+    sink.emit('e2e_progress', {
+      elapsedMs,
+      phase: currentStep,
+      ...(snap ? { renewal: snap } : {}),
+    });
     if (snap && snap.total > 0) {
       const failedPart = snap.failedAfterPayment > 0 ? ` inFlightOrFailed=${snap.failedAfterPayment}` : '';
       const skippedPart = snap.skipped > 0 ? ` skipped=${snap.skipped}` : '';
@@ -335,6 +390,7 @@ async function main(): Promise<void> {
       expirySweepTimeoutSec,
       deleteOldBlobCli,
       signal: runAbort.signal,
+      onProgress: (event, data) => sink.emit(event, data),
     };
 
     const evidence: Record<string, unknown> = {
@@ -347,42 +403,48 @@ async function main(): Promise<void> {
     };
     const phases = evidence.phases as Record<string, unknown>;
 
+    const runPhase = async (
+      name: string,
+      key: string,
+      fn: () => Promise<Record<string, unknown>>,
+    ) => {
+      currentStep = name;
+      sink.emit('phase_started', { phase: name });
+      const result = await fn();
+      phases[key] = result;
+      sink.emit('phase_completed', { phase: name, result });
+    };
+
     if (phase === 'all' || phase === 'preflight') {
-      currentStep = 'preflight';
-      phases.preflight = await runPreflightPhase(ctx, guard);
+      await runPhase('preflight', 'preflight', () => runPreflightPhase(ctx, guard));
     }
     if (phase === 'all' || phase === 'seed') {
-      currentStep = 'seed';
-      phases.seed = await runSeedPhase(ctx);
+      await runPhase('seed', 'seed', () => runSeedPhase(ctx));
     }
     if (phase === 'all' || phase === 'stop-resume') {
-      currentStep = 'stop-resume';
-      phases.stopResume = await runStopResumePhase(ctx, activeForbiddenTokens);
+      await runPhase('stop-resume', 'stopResume', () => runStopResumePhase(ctx, activeForbiddenTokens));
     }
     if (phase === 'all' || phase === 'concurrency') {
-      currentStep = 'concurrency';
-      phases.concurrency = await runConcurrencyPhase(ctx, guard, activeForbiddenTokens);
+      await runPhase('concurrency', 'concurrency', () =>
+        runConcurrencyPhase(ctx, guard, activeForbiddenTokens),
+      );
     }
     if (phase === 'expiry-verify') {
-      currentStep = 'expiry-verify';
-      phases.expiryVerify = await runExpiryVerifyPhase(ctx);
+      await runPhase('expiry-verify', 'expiryVerify', () => runExpiryVerifyPhase(ctx));
     }
     if (phase === 'cleanup') {
-      currentStep = 'cleanup';
-      phases.cleanup = await runCleanupPhase(ctx);
+      await runPhase('cleanup', 'cleanup', () => runCleanupPhase(ctx));
     }
 
     evidence.completedAt = new Date().toISOString();
-    const rendered = jsonStable(evidence) + '\n';
     await assertNoSecretOrPlaintextLeak(
-      [{ label: 'evidence.json', content: rendered }],
+      [
+        { label: 'evidence.json', content: jsonStable(evidence) },
+        ...(outPath ? [{ label: path.basename(outPath), filePath: outPath }] : []),
+      ],
       activeForbiddenTokens,
     );
-    if (outPath) {
-      await mkdir(path.dirname(outPath), { recursive: true, mode: 0o700 });
-      await writeFile(outPath, rendered, { mode: 0o600 });
-    }
-    console.log(rendered);
+    sink.emit('e2e_completed', evidence);
     succeeded = true;
   } finally {
     clearInterval(ticker);
@@ -403,6 +465,9 @@ const isMain =
 if (isMain) {
   main().catch((error) => {
     const scrubbed = scrubSecrets(cleanError(error), activeForbiddenTokens);
+    if (activeJsonlSink) {
+      activeJsonlSink.emit('e2e_fatal', { error: scrubbed });
+    }
     console.error(jsonStable({ at: new Date().toISOString(), event: 'e2e_fatal', error: scrubbed }));
     process.exit(1);
   });

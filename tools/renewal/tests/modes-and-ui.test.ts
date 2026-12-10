@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -7,7 +7,7 @@ import { describe, it } from 'node:test';
 import { Transaction, coinWithBalance } from '@mysten/sui/transactions';
 import { normalizeStructTag, normalizeSuiAddress } from '@mysten/sui/utils';
 import { blobIdFromInt, blobIdToInt } from '@mysten/walrus';
-import { resolveE2eRunConfig } from '../scripts/e2e-live.js';
+import { createJsonlSink, resolveE2eRunConfig } from '../scripts/e2e-live.js';
 import type { ChainClient } from '../src/chain.js';
 import { parseCliArgs } from '../src/cli.js';
 import { buildLivePlan } from '../src/cohort.js';
@@ -951,14 +951,39 @@ describe('env file auto-loading and sensible E2E JSON output defaults', () => {
       assert.equal(cfg.owner, normalizeSuiAddress('0x2222'));
       assert.equal(cfg.writersFile, path.resolve(writersPath));
       assert.equal(cfg.stateDir, path.join(localE2e, 'state', 'demo01'));
-      assert.equal(cfg.outPath, path.join(localE2e, 'evidence-demo01-preflight.json'));
+      assert.equal(cfg.outPath, path.join(localE2e, 'evidence-demo01-preflight.jsonl'));
 
-      // --no-out disables default JSON file path while preserving stdout output.
+      // --no-out disables default JSONL file path while preserving stdout output.
       const noOutCfg = resolveE2eRunConfig(
         ['--phase', 'seed', '--run-tag', 'demo02', '--no-out'],
         { env: { ...env }, startDirs: [worktreeSub] },
       );
       assert.equal(noOutCfg.outPath, null);
+
+      // createJsonlSink streams every progress event immediately to both stdout and .jsonl file while scrubbing secrets.
+      const jsonlOutPath = path.join(localE2e, 'stream.jsonl');
+      const streamedLines: string[] = [];
+      const sink = createJsonlSink({
+        outPath: jsonlOutPath,
+        stream: { write: (chunk) => { streamedLines.push(chunk); return true; } },
+        forbiddenTokens: ['suiprivkey1secret', 'supersecretpass'],
+      });
+      sink.emit('e2e_started', { runTag: 'demo01' });
+      sink.emit('renewal_event', { phase: 'stop-resume', childEvent: 'migrated', migrated: 1 });
+      sink.emit('e2e_fatal', { error: 'failed with suiprivkey1secret and pass=supersecretpass' });
+
+      const diskLines = (await readFile(jsonlOutPath, 'utf8')).trim().split('\n');
+      assert.equal(streamedLines.length, 3);
+      assert.equal(diskLines.length, 3);
+      const parsed0 = JSON.parse(diskLines[0]);
+      const parsed1 = JSON.parse(diskLines[1]);
+      const parsed2 = JSON.parse(diskLines[2]);
+      assert.equal(parsed0.event, 'e2e_started');
+      assert.equal(parsed1.event, 'renewal_event');
+      assert.equal(parsed1.childEvent, 'migrated');
+      assert.equal(parsed2.event, 'e2e_fatal');
+      assert.equal(parsed2.error.includes('suiprivkey1secret'), false);
+      assert.equal(parsed2.error.includes('supersecretpass'), false);
 
       // --no-env-files skips workspace .env/e2e-account.env auto-loading.
       const noEnvRes = resolveE2eDefaults({ env: {}, startDirs: [worktreeSub], noEnvFiles: true });
