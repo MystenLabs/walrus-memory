@@ -12,6 +12,7 @@ import {
   loadTargetOwners,
 } from './cohort.js';
 import { PostgresAdvisoryLock, PostgresRenewalDb } from './db.js';
+import { resolveCliEnvDefaults } from './env.js';
 import { MetadataWorkerPool } from './metadata.js';
 import {
   MAX_WALRUS_EPOCHS,
@@ -65,6 +66,8 @@ export interface CliOptions {
   useAdvisoryLock: boolean;
   skipProvenanceCheck: boolean;
   stateDir: string;
+  envFiles: string[];
+  noEnvFiles: boolean;
   writersFile?: string;
   fundingAliases: string[];
   fundingPublicKeys: string[];
@@ -135,6 +138,8 @@ export function parseCliArgs(argv: string[]): CliOptions {
       'no-advisory-lock': { type: 'boolean', default: false },
       'skip-provenance-check': { type: 'boolean', default: false },
       'state-dir': { type: 'string' },
+      'env-file': { type: 'string', multiple: true },
+      'no-env-files': { type: 'boolean', default: false },
       'writers-file': { type: 'string' },
       'funding-alias': { type: 'string', multiple: true },
       'funding-public-key': { type: 'string', multiple: true },
@@ -237,6 +242,8 @@ export function parseCliArgs(argv: string[]): CliOptions {
     useAdvisoryLock: !values['no-advisory-lock'],
     skipProvenanceCheck: Boolean(values['skip-provenance-check']),
     stateDir: resolveStateDir(values['state-dir']),
+    envFiles: values['env-file'] ?? [],
+    noEnvFiles: Boolean(values['no-env-files']),
     writersFile: values['writers-file']?.trim() || undefined,
     fundingAliases: values['funding-alias'] ?? [],
     fundingPublicKeys: values['funding-public-key'] ?? [],
@@ -297,11 +304,16 @@ Key options:
   --execute                       Required to submit transactions or mutate vector_entries
   --allow-production              Required for any non-localhost DATABASE_URL host
   --no-advisory-lock              Disable Postgres session advisory lock (default: enabled)
+  --env-file <path>               Load additional .env file(s) before resolving env vars (repeatable)
+  --no-env-files                  Skip auto-loading repo .env
   --state-dir <dir>               Local SQLite & scratch directory (default: .memwal-renewal)
 `);
 }
 
-async function resolveWritersFromCli(opts: CliOptions): Promise<WriterSpec[]> {
+async function resolveWritersFromCli(
+  opts: CliOptions,
+  defaultTestnetWritersFile?: string,
+): Promise<WriterSpec[]> {
   const requireMultiple = !opts.allowSingleWriter;
   if (opts.writersFile) {
     return loadWritersFromFile(opts.writersFile, { requireMultiple });
@@ -315,6 +327,9 @@ async function resolveWritersFromCli(opts: CliOptions): Promise<WriterSpec[]> {
       fundingPublicKey: opts.fundingPublicKeys[idx],
     }));
     return validateWriters(raw, { requireMultiple });
+  }
+  if (opts.network === 'testnet' && defaultTestnetWritersFile) {
+    return loadWritersFromFile(defaultTestnetWritersFile, { requireMultiple });
   }
   throw new Error(
     'Provide writers via --writers-file <path> or repeated --funding-alias/--funding-public-key pairs',
@@ -481,6 +496,11 @@ async function main(): Promise<void> {
       throw new Error('--skip-provenance-check is not allowed on mainnet');
     }
 
+    const envDefaults = resolveCliEnvDefaults({
+      explicitEnvFiles: opts.envFiles,
+      noEnvFiles: opts.noEnvFiles,
+      network: opts.network,
+    });
     const databaseUrl = process.env.DATABASE_URL?.trim();
     if (!databaseUrl) throw new Error('DATABASE_URL environment variable is required');
 
@@ -516,7 +536,7 @@ async function main(): Promise<void> {
         try {
           const writersStep = 'Resolve writers & target filters';
           ui.startStep(writersStep);
-          const writers = await resolveWritersFromCli(opts);
+          const writers = await resolveWritersFromCli(opts, envDefaults.defaultTestnetWritersFile);
           const [targetOwners, optOutOwners] = await Promise.all([
             loadTargetOwners(opts.owners, opts.ownersFile),
             loadOptOutOwners(opts.optOutFile),
@@ -603,7 +623,7 @@ async function main(): Promise<void> {
 
       const writersStep = 'Resolve writers & target filters';
       ui.startStep(writersStep);
-      const writers = await resolveWritersFromCli(opts);
+      const writers = await resolveWritersFromCli(opts, envDefaults.defaultTestnetWritersFile);
       const [targetOwners, optOutOwners] = await Promise.all([
         loadTargetOwners(opts.owners, opts.ownersFile),
         loadOptOutOwners(opts.optOutFile),

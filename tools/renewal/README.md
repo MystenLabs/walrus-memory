@@ -148,6 +148,12 @@ npm --prefix tools/renewal run e2e:live -- \
   --out ./e2e-evidence.json
 ```
 
+When repo `.env` (`DATABASE_URL`) and `.local/e2e-renewal/` (`e2e-account.env` with `MEMWAL_PRIVATE_KEY`, `MEMWAL_ACCOUNT_ID`, `E2E_OWNER_ADDRESS` plus `writers.testnet.json`) are present, `e2e:live` auto-loads missing env vars, defaults `--owner`, `--writers-file`, and `--state-dir` (`.local/e2e-renewal/state`), prints periodic progress to `stderr`, and writes sanitized JSON evidence to `.local/e2e-renewal/evidence-<runTag>-<phase>.json` (unless `--out` or `--no-out` is passed):
+
+```sh
+npm --prefix tools/renewal run e2e:live -- --phase preflight
+```
+
 Individual phases: `preflight`, `seed`, `stop-resume`, `concurrency`, `expiry-verify`, `cleanup`. Use `--phase expiry-verify --run-tag <tag>` ~25 hours later (after 1 Walrus testnet epoch; waits up to `--expiry-sweep-timeout-sec`, default 420s, for the 5-minute relayer expiry sweep) to verify survival and monotonic `end_epoch` after pre-renewal `Blob` objects naturally expire.
 
 ## Offline checks

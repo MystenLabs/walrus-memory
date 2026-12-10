@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -7,11 +7,12 @@ import { describe, it } from 'node:test';
 import { Transaction, coinWithBalance } from '@mysten/sui/transactions';
 import { normalizeStructTag, normalizeSuiAddress } from '@mysten/sui/utils';
 import { blobIdFromInt, blobIdToInt } from '@mysten/walrus';
+import { resolveE2eRunConfig } from '../scripts/e2e-live.js';
 import type { ChainClient } from '../src/chain.js';
 import { parseCliArgs } from '../src/cli.js';
 import { buildLivePlan } from '../src/cohort.js';
 import type { RenewalDb, VectorCandidateRow, VectorVerificationRow } from '../src/db.js';
-import { ownerBlobKey } from '../src/db.js';
+import { applyEnvFiles, parseEnvFileContent, resolveCliEnvDefaults, resolveE2eDefaults } from '../src/env.js';
 import { SUI_COIN_TYPE, resolveNetworkConfig } from '../src/network.js';
 import { runAccountPipeline, runBlobPipeline } from '../src/renew.js';
 import { RenewalStore } from '../src/store.js';
@@ -894,6 +895,97 @@ describe('RenewalUi progress indicators, separators, and summary tables', () => 
       ui.close();
       store.close();
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('env file auto-loading and sensible E2E JSON output defaults', () => {
+  it('parses env files and respects priority: explicit process env > --env-file > e2e-account.env > .env', async () => {
+    const parsed = parseEnvFileContent(`
+      # comment line
+      DATABASE_URL="postgres://u:p@localhost:5432/db"
+      export MEMWAL_ACCOUNT_ID='0x1234'
+      EMPTY_VAL=
+      MEMWAL_PRIVATE_KEY=suiprivkey1abc
+    `);
+    assert.deepEqual(parsed, {
+      DATABASE_URL: 'postgres://u:p@localhost:5432/db',
+      MEMWAL_ACCOUNT_ID: '0x1234',
+      EMPTY_VAL: '',
+      MEMWAL_PRIVATE_KEY: 'suiprivkey1abc',
+    });
+
+    const root = await mkdtemp(path.join(os.tmpdir(), 'renewal-env-defaults-'));
+    try {
+      const worktreeSub = path.join(root, '.worktrees', 'feat', 'tools', 'renewal');
+      const localE2e = path.join(root, '.local', 'e2e-renewal');
+      await mkdir(worktreeSub, { recursive: true });
+      await mkdir(localE2e, { recursive: true });
+
+      const dotEnvPath = path.join(root, '.env');
+      const acctEnvPath = path.join(localE2e, 'e2e-account.env');
+      const extraEnvPath = path.join(root, 'override.env');
+      const writersPath = path.join(localE2e, 'writers.testnet.json');
+      await writeFile(
+        dotEnvPath,
+        'DATABASE_URL=postgres://dev:pass@ep-dev.aws.neon.tech/memwal\nMEMWAL_SERVER_URL=https://relayer.dev.memwal.ai\n',
+      );
+      await writeFile(
+        acctEnvPath,
+        'MEMWAL_PRIVATE_KEY=suiprivkey1test\nMEMWAL_ACCOUNT_ID=0xacct\nE2E_OWNER_ADDRESS=0x2222\nMEMWAL_SERVER_URL=https://acct-override.dev.memwal.ai\n',
+      );
+      await writeFile(extraEnvPath, 'MEMWAL_SERVER_URL=https://explicit-file.dev.memwal.ai\n');
+      await writeFile(writersPath, '[]');
+
+      const env: NodeJS.ProcessEnv = { MEMWAL_ACCOUNT_ID: '0xfrom-shell' };
+      const cfg = resolveE2eRunConfig(
+        ['--phase', 'preflight', '--run-tag', 'demo01', '--env-file', extraEnvPath],
+        { env, startDirs: [worktreeSub] },
+      );
+
+      assert.equal(cfg.phase, 'preflight');
+      assert.equal(cfg.databaseUrl, 'postgres://dev:pass@ep-dev.aws.neon.tech/memwal');
+      assert.equal(cfg.delegatePrivateKey, 'suiprivkey1test');
+      assert.equal(cfg.accountId, '0xfrom-shell', 'Already-set shell env var must take precedence');
+      assert.equal(cfg.serverUrl, 'https://explicit-file.dev.memwal.ai', '--env-file beats e2e-account.env');
+      assert.equal(cfg.owner, normalizeSuiAddress('0x2222'));
+      assert.equal(cfg.writersFile, path.resolve(writersPath));
+      assert.equal(cfg.stateDir, path.join(localE2e, 'state', 'demo01'));
+      assert.equal(cfg.outPath, path.join(localE2e, 'evidence-demo01-preflight.json'));
+
+      // --no-out disables default JSON file path while preserving stdout output.
+      const noOutCfg = resolveE2eRunConfig(
+        ['--phase', 'seed', '--run-tag', 'demo02', '--no-out'],
+        { env: { ...env }, startDirs: [worktreeSub] },
+      );
+      assert.equal(noOutCfg.outPath, null);
+
+      // --no-env-files skips workspace .env/e2e-account.env auto-loading.
+      const noEnvRes = resolveE2eDefaults({ env: {}, startDirs: [worktreeSub], noEnvFiles: true });
+      assert.deepEqual(noEnvRes.loadedEnvFiles, []);
+
+      // CLI helper loads .env and resolves testnet writers file only on testnet.
+      const cliEnv: NodeJS.ProcessEnv = {};
+      const cliTestnet = resolveCliEnvDefaults({
+        env: cliEnv,
+        startDirs: [worktreeSub],
+        network: 'testnet',
+      });
+      assert.equal(cliEnv.DATABASE_URL, 'postgres://dev:pass@ep-dev.aws.neon.tech/memwal');
+      assert.equal(cliTestnet.defaultTestnetWritersFile, writersPath);
+
+      const cliMainnet = resolveCliEnvDefaults({
+        env: {},
+        startDirs: [worktreeSub],
+        network: 'mainnet',
+      });
+      assert.equal(cliMainnet.defaultTestnetWritersFile, undefined);
+
+      // Direct applyEnvFiles handles missing files gracefully.
+      const applied = applyEnvFiles({ env: {}, filePaths: [path.join(root, 'missing.env'), dotEnvPath] });
+      assert.deepEqual(applied, [dotEnvPath]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 });
