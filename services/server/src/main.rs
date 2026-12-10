@@ -1979,6 +1979,66 @@ fn parse_env_u32(name: &str, fallback: u32, min: u32, max: u32) -> u32 {
 /// when balances fall below configured thresholds. Fetches uploader pool balances
 /// from the sidecar and sponsor wallet balance from the RPC.
 #[tracing::instrument(name = "balance_monitor", skip_all)]
+/// True when the sidecar returned at least one uploader wallet and every entry
+/// has an address and parseable WAL and SUI address balances, so every
+/// `memwal_wallet_balance{role="uploader"}` gauge was just refreshed.
+fn uploader_balance_read_is_complete(wallets: &[serde_json::Value]) -> bool {
+    let parses = |wallet: &serde_json::Value, field: &str| {
+        wallet
+            .get(field)
+            .and_then(|value| value.as_str())
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some()
+    };
+    !wallets.is_empty()
+        && wallets.iter().all(|wallet| {
+            wallet
+                .get("address")
+                .and_then(|value| value.as_str())
+                .is_some()
+                && parses(wallet, "walAddressBalanceFrost")
+                && parses(wallet, "suiAddressBalanceMist")
+        })
+}
+
+#[cfg(test)]
+mod balance_read_tests {
+    use super::uploader_balance_read_is_complete;
+    use serde_json::json;
+
+    fn wallet(address: &str) -> serde_json::Value {
+        json!({
+            "address": address,
+            "walAddressBalanceFrost": "5000000000",
+            "suiAddressBalanceMist": "2000000000",
+        })
+    }
+
+    #[test]
+    fn a_full_read_advances_freshness() {
+        assert!(uploader_balance_read_is_complete(&[
+            wallet("0xa"),
+            wallet("0xb")
+        ]));
+    }
+
+    #[test]
+    fn an_empty_read_does_not() {
+        assert!(!uploader_balance_read_is_complete(&[]));
+    }
+
+    #[test]
+    fn one_unparseable_wallet_spoils_the_read() {
+        let mut broken = wallet("0xb");
+        broken["suiAddressBalanceMist"] = json!("not a number");
+        assert!(!uploader_balance_read_is_complete(&[wallet("0xa"), broken]));
+
+        let mut no_address = wallet("0xc");
+        no_address.as_object_mut().unwrap().remove("address");
+        assert!(!uploader_balance_read_is_complete(&[no_address]));
+    }
+}
+
 async fn balance_monitor_task(state: Arc<AppState>, interval_secs: u64) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2144,7 +2204,17 @@ async fn balance_monitor_task(state: Arc<AppState>, interval_secs: u64) {
                                     ),
                                 }
                             }
-                            observability::record_balance_monitor_success();
+                            // A gauge that failed to parse keeps its old value,
+                            // so only a full read may advance the freshness
+                            // timestamp that BalanceMonitorStale watches.
+                            if uploader_balance_read_is_complete(wallets) {
+                                observability::record_balance_monitor_success();
+                            } else {
+                                tracing::warn!(
+                                    wallets = wallets.len(),
+                                    "balance_monitor: incomplete wallet metrics; freshness not advanced"
+                                );
+                            }
                         } else {
                             tracing::warn!(
                                 "balance_monitor: sidecar wallet metrics missing perWallet"
@@ -2792,6 +2862,7 @@ async fn main() {
     dotenvy::dotenv().ok();
 
     let telemetry = observability::init_tracing();
+    observability::init_wallet_job_failure_series();
 
     // Load config
     let config = Config::from_env();

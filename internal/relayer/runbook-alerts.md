@@ -45,7 +45,7 @@ and access steps are in the Notion technical design document, section
 
 **Routing.** Mainnet `critical` pages at high urgency. Testnet pages, at low
 urgency, only when an uploader wallet is critically low. Everything else posts
-to Slack `#walrus-memory-alert` only.
+to Slack `#walrus-memory-wallet-alert` only.
 
 ## The six paging scenarios
 
@@ -107,7 +107,7 @@ fail anyway and retries make it worse.
 
 Silence it in Grafana Alerting with the exact `alertname` and `namespace`,
 for the time the fix needs and no longer than 24 hours. Say in
-`#walrus-memory-alert` who silenced what and why.
+`#walrus-memory-wallet-alert` who silenced what and why.
 
 ### Escalate
 
@@ -123,19 +123,30 @@ listed in the Notion *On-call* section.
 its sidecar failed over 10 minutes. `POST /api/remember` still answers 202,
 because the upload happens in a background job. The job then fails, and the
 client polling `/api/remember/{job_id}` sees the generic infrastructure error.
-When the client sends the write again, it hits the per-key limit and gets
-**429** (`"layer":"delegate_key"`, `Retry-After: 60`). That is the 503-then-429
-pattern from GitHub issue #655.
+A job that fails on an infrastructure error refunds its rate-limit charge, so a
+client that waits for the failure and then retries is not limited. Clients that
+retry while their job is still running, or that burst, still get **429**
+(`"layer":"delegate_key"`, `Retry-After: 60`). That is the 503-then-429 pattern
+from GitHub issue #655.
 
 **Rule.** Non-2xx share of `memwal_external_request_duration_seconds_count{service="sidecar", operation="walrus_upload"}` above 50% for 10 minutes, with at least one upload a minute.
+`walrus_upload` counts every call that can submit an upload: the legacy
+`/walrus/upload` route and each step of a durable upload
+(`/walrus/upload-step-v3`, which every `POST /api/remember`, `/api/remember/bulk`
+and `/api/analyze` takes). A durable step the relayer recovers from by
+rebuilding it is counted under `walrus_upload_reset`, and reconcile-only calls
+under `walrus_upload_reconcile`, so neither moves the ratio.
 
 **First checks.**
 1. Dashboard, *Writes* row: *Wallet job failures, by classification*. The
    classification tells you which section applies: `gas_pool_exhausted` →
    [Gas pool exhausted](#gas-pool-exhausted); `walrus_balance_low` →
-   [Uploader balance low](#uploader-balance-low); `upload_slot_congestion` →
-   the sidecar queue is full.
-2. Is the upload relay up? *Upload relay* row, or `kubectl get pods -l app=walrus-upload-relay`.
+   [Uploader balance low](#uploader-balance-low). Congestion does not show
+   here at first: a congested upload is requeued for up to six rounds (about
+   25 minutes) before it counts as `upload_slot_congestion`. Look for
+   `upload slots saturated; requeued` or `durable upload congested; requeued`
+   in the logs instead.
+2. Is the upload relay up? *Upload relay* row, or `kubectl -n <namespace> get pods -l app=walrus-upload-relay`.
    If not, see [Upload relay down](#upload-relay-down).
 3. Logs: `|= "[wallet-job:upload]"`, and read the `classification=` and the
    error text.
@@ -169,11 +180,18 @@ Who pays gas depends on `DURABLE_ENOKI_REGISTER_ENABLED`:
 **First checks.**
 1. Dashboard, *Wallets* row: is any uploader's SUI near zero?
 2. Read the flag in the stack config.
-3. Logs: `|= "gas pool exhausted"`, which shows the wallet index and the error.
+3. Logs: `|= "classification=gas_pool_exhausted"` shows the failed job and
+   the error. That line has no wallet index; the job's start line
+   (`[wallet-job:upload] job_id=<id> ... key=<index>`) and the relayer's Slack
+   alert name it.
 
-**Recovery, flag off.** Send SUI to every uploader wallet below the floor.
-The addresses are in the alert's `address` label and in the Notion *On-call*
-section.
+**Recovery, flag off.** Top up every uploader wallet below the floor. The
+alert carries no address; the *Wallets* row (`memwal_wallet_balance`, which
+has an `address` label) and the Notion *On-call* section list them. The SUI
+must arrive as an **address balance**: run the `distribute-funds` workflow
+(`scripts/distribute-funds.ts`, which pays with `0x2::balance::send_funds`).
+A plain coin transfer creates a coin object the uploader cannot spend, so the
+balance gauge stays low and writes keep failing.
 
 **Recovery, flag on.** For each pool wallet (one per key in
 `SERVER_SUI_PRIVATE_KEYS`), check the total SUI, the largest coin and the
@@ -187,8 +205,11 @@ If the largest coin is smaller than the sponsored budget, merge the coins:
 
 ```bash
 sui client switch --address <POOL_ADDRESS>
-sui client merge-coin --primary-coin <BIGGEST_COIN_ID> --coin-to-merge <COIN_ID> [--coin-to-merge <COIN_ID> ...]
-# or, for many coins, one transaction:
+# two coins:
+sui client merge-coin --primary-coin <BIGGEST_COIN_ID> --coin-to-merge <COIN_ID>
+# many coins in one transaction:
+sui client ptb --merge-coins @<BIGGEST_COIN_ID> "[@<COIN_1>, @<COIN_2>]"
+# or:
 sui client pay-all-sui --input-coins <COIN_ID_1> <COIN_ID_2> ... --recipient <POOL_ADDRESS> --gas-budget 5000000
 ```
 
@@ -200,7 +221,7 @@ The relayer's own Slack alert deduplicates for `WALRUS_GAS_POOL_ALERT_DEDUP_SECS
 (600 by default).
 
 **Prevention.** A pre-upload pool health check (minimum total, minimum largest
-coin, maximum coin count) is tracked in WALM-88.
+coin, maximum coin count) is planned.
 
 ## Uploader balance low
 
@@ -212,7 +233,8 @@ uploads fail.
 minutes (warning), or below half of it for 5 minutes (critical). Mainnet floors
 are 50 WAL and 5 SUI, testnet 10 WAL and 2 SUI. They match
 `WALLET_BALANCE_LOW_THRESHOLD_WAL` and `_SUI` in the stack config, which drive
-the relayer's own Slack alert.
+the relayer's own Slack alert. Those two are in base units (FROST and MIST,
+10^9 per token), while the gauge is in whole tokens.
 
 **First checks.**
 1. The alert's `address` label names the wallet.
@@ -221,22 +243,33 @@ the relayer's own Slack alert.
 3. If it fell suddenly, check *Wallet job failures* for retries that spend
    twice.
 
-**Recovery.** Send WAL or SUI to the address from the treasury wallet named in
-the Notion *On-call* section. Top up to about one month of burn; the burn per
-wallet is on the dashboard.
+**Recovery.** Run the `distribute-funds` workflow from the treasury wallet
+named in the Notion *On-call* section. It credits each uploader's **address
+balance** (`0x2::balance::send_funds`), which is the only balance durable
+uploads spend and the gauge reads. Do not send WAL or SUI as a plain coin
+transfer: the wallet cannot spend coin objects for uploads, so it stays below
+the floor. Top up to about one month of burn; the burn per wallet is on the
+dashboard.
 
 **Silence.** Only after the transfer is on chain, until the next balance read
 (at most 15 minutes).
 
 ## Sponsor balance low
 
-**Meaning.** The sponsor wallet that pays for sponsored account creation and
-security deletes holds less SUI than its floor (5 SUI).
+**Meaning.** The security-delete sponsor wallet (`SPONSOR_PRIVATE_KEY`) holds
+less SUI than its floor (5 SUI). It pays gas for security deletes only.
+Sponsored account creation and delegate-key changes go through Enoki and do not
+use it.
 
 **Rule.** `memwal_wallet_balance{role="sponsor", coin="sui"}` below the floor for 15 minutes.
 
-**Recovery.** Send SUI to the address in the alert. Sponsored calls fail at
-zero; writes from existing accounts do not depend on it.
+**Recovery.** Top up the address in the alert's `address` label. The monitor
+reads its **address balance**, which is also what the sponsor spends, so send
+the SUI as an address balance (`0x2::coin::send_funds`), not as a plain coin
+transfer. Security deletes fail at zero; writes do not depend on it.
+
+The freshness alert below covers only the uploader read: if the sponsor read
+fails, the relayer logs it and this gauge keeps its last value.
 
 ## Balance monitor stale
 
@@ -250,8 +283,16 @@ the wallet alerts above are blind.
 1. Logs: `|= "balance_monitor"`. Look for `failed to fetch sidecar wallet metrics` or a status code.
 2. Is the sidecar up? See [Relayer restarted](#relayer-restarted).
 
+The monitor only counts a read as fresh when the sidecar returned every
+uploader wallet with parseable WAL and SUI balances, so a partial read keeps
+this alert firing.
+
 **Recovery.** [Restart the relayer](#restart-the-relayer). Until it reads again,
-check the uploader balances by hand with `sui client balance <ADDRESS>`.
+check the uploader address balances by hand. The sidecar's
+`/internal/wallet-balances` (what the monitor reads) gives
+`walAddressBalanceFrost` and `suiAddressBalanceMist` per wallet. Do not rely on
+`sui client balance <ADDRESS>`: it adds coin objects to the address balance, so
+a wallet can look funded while uploads fail.
 
 ## Relayer restarted
 
@@ -318,13 +359,16 @@ credential or quota error, the relayer also posts to Slack; rotate the key in
 ## Write latency high
 
 **Meaning.** The 95th percentile of the remember and analyze routes is above
-10 seconds for 15 minutes. These routes answer before the upload, so the
-slowness is in the relayer: embedding, Seal encryption or Postgres.
+10 seconds for 15 minutes. Neither waits for the upload. `POST /api/remember`
+answers 202 after auth, rate limiting and Postgres, and runs summarization,
+embedding and Seal encryption in a background task, so a slow `/api/remember`
+points at Postgres or the auth path. `/api/analyze` runs LLM extraction,
+embedding and Seal encryption inline, so it slows down with OpenAI and Seal.
 
-**First checks.** In Grafana Explore, the p95 of
+**First checks.** In Grafana Explore, by route: for `/api/remember`, the p95 of
+`memwal_db_query_duration_seconds`; for `/api/analyze`, the p95 of
 `memwal_external_request_duration_seconds` for `service="openai"` and for
-`service="sidecar", operation="seal_encrypt"`, and of
-`memwal_db_query_duration_seconds`.
+`service="sidecar", operation="seal_encrypt"`.
 
 **Recovery.** Usually a slow upstream; escalate to its owner if it persists.
 
@@ -454,11 +498,16 @@ New accounts and deactivations are not visible to the relayer until it catches
 up.
 
 **First checks.** Dashboard, *Indexer* row: is the lag growing or shrinking?
-Logs: `{namespace="<namespace>", container="indexer"}`. The checkpoint store
-(`checkpoints.<network>.sui.io`) may be slow.
+Logs: `{namespace="<namespace>", container="indexer"}`. The checkpoint bucket
+(`mysten-<network>-checkpoints-use4`) may be slow. A lag that grows while the
+logs repeat `Failed to decode checkpoint <n>` is not slowness: the indexer's
+pinned Sui version cannot read what the network now produces, and it retries
+that checkpoint forever.
 
 **Recovery.** A lag that shrinks needs nothing. A stuck indexer: restart it
-(`kubectl rollout restart deployment/indexer`). It resumes from its watermark.
+(`kubectl -n <namespace> rollout restart deployment/indexer`). It resumes from
+its watermark. A decode failure needs a new indexer build with a newer Sui pin;
+restarting does not help.
 
 ## Indexer commit failures
 
@@ -471,7 +520,7 @@ The indexer retries, and its watermark only moves after a commit.
 
 **Meaning.** The Cloud SQL instance's disk is above 80%. The rule is a Cloud
 Monitoring alert policy, not a Mimir rule. In the past, writes failed when the
-database hit its size cap and nothing alerted (WALM-612).
+database hit its size cap and nothing alerted.
 
 **First checks.** Cloud SQL console: disk usage trend and whether storage
 auto-resize is on. The largest table is usually `apalis.jobs`.

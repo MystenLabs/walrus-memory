@@ -417,11 +417,6 @@ async fn finish_metadata_attempt_error(
     if transitioned_upload || transitioned_uploaded {
         maybe_refund_wallet_job_rate_limit(state, &err, rate_limit_charge).await;
     }
-    crate::observability::record_wallet_job_failure(
-        "set_metadata",
-        err.kind(),
-        !err.aborts_retries(),
-    );
     tracing::error!(
         "[wallet-job:set-metadata] job_id={} {} classification={} retryable={}",
         remember_job_id.unwrap_or("-"),
@@ -1225,6 +1220,24 @@ fn wallet_job_priority(operation: &WalletOperation) -> i32 {
     }
 }
 
+/// The `operation` label of `memwal_wallet_job_failures_total`.
+fn wallet_job_metric_operation(operation: &WalletOperation) -> &'static str {
+    match operation {
+        WalletOperation::UploadAndTransfer { .. } => "upload",
+        WalletOperation::SetMetadataAndTransfer { .. } => "set_metadata",
+        WalletOperation::FinalizeUploadedBlob { .. } => "finalize",
+    }
+}
+
+/// Records a failed wallet job attempt and hands Apalis the error. Every
+/// `Err` exit of `execute_wallet_job` goes through here, so each failed
+/// attempt is counted once, under the operation that actually ran. A job that
+/// recovers (a requeue, a handoff to finalize) returns `Ok` and is not counted.
+fn wallet_job_failure(operation: &'static str, err: WalletJobError) -> Error {
+    crate::observability::record_wallet_job_failure(operation, err.kind(), !err.aborts_retries());
+    err.into_apalis_error()
+}
+
 pub(crate) fn wallet_job_request(
     job: WalletJob,
 ) -> Request<WalletJob, apalis_sql::context::SqlContext> {
@@ -1454,6 +1467,7 @@ pub(crate) async fn execute_wallet_job(
     let state: &AppState = &ctx;
     let enqueued_wallet_index = job.wallet_index;
     let congestion_requeues = job.congestion_requeues;
+    let metric_operation = wallet_job_metric_operation(&job.operation);
 
     let result = match job.operation {
         WalletOperation::UploadAndTransfer {
@@ -1503,7 +1517,7 @@ pub(crate) async fn execute_wallet_job(
                             )
                             .await;
                         }
-                        return Err(err.into_apalis_error());
+                        return Err(wallet_job_failure(metric_operation, err));
                     }
                 }
             };
@@ -1528,7 +1542,7 @@ pub(crate) async fn execute_wallet_job(
                                 rate_limit_charge.as_ref(),
                             )
                             .await;
-                            return Err(err.into_apalis_error());
+                            return Err(wallet_job_failure(metric_operation, err));
                         }
                     };
                 if pin_journal_wallet(&journal, congestion_requeues) {
@@ -1553,7 +1567,7 @@ pub(crate) async fn execute_wallet_job(
                                 rate_limit_charge.as_ref(),
                             )
                             .await;
-                            return Err(err.into_apalis_error());
+                            return Err(wallet_job_failure(metric_operation, err));
                         }
                     }
                 } else if let Some(claim) = state.key_pool.claim_least_loaded() {
@@ -1575,7 +1589,7 @@ pub(crate) async fn execute_wallet_job(
                                 rate_limit_charge.as_ref(),
                             )
                             .await;
-                            return Err(err.into_apalis_error());
+                            return Err(wallet_job_failure(metric_operation, err));
                         }
                         tracing::info!(
                                 "[wallet-job:upload] job_id={} moved uncommitted upload off wallet {} onto {}",
@@ -1635,7 +1649,7 @@ pub(crate) async fn execute_wallet_job(
                             rate_limit_charge.as_ref(),
                         )
                         .await;
-                        return Err(err.into_apalis_error());
+                        return Err(wallet_job_failure(metric_operation, err));
                     }
                 };
                 if !owns_claim {
@@ -1772,7 +1786,7 @@ pub(crate) async fn execute_wallet_job(
                                     finalize_remember_job_id.as_deref().unwrap_or("-"),
                                     classified,
                                 );
-                                return Err(classified.into_apalis_error());
+                                return Err(wallet_job_failure(metric_operation, classified));
                             }
                             tracing::warn!(
                                 "[wallet-job:set-metadata] finalization failed after transfer; enqueued index-only retry: {}",
@@ -1878,7 +1892,7 @@ pub(crate) async fn execute_wallet_job(
                 msg
             );
         }
-        err.into_apalis_error()
+        wallet_job_failure(metric_operation, err)
     })
 }
 
@@ -2033,11 +2047,6 @@ async fn insert_vector_and_mark_remember_done(
         if transitioned_upload || transitioned_uploaded {
             maybe_refund_wallet_job_rate_limit(state, &classified, rate_limit_charge).await;
         }
-        crate::observability::record_wallet_job_failure(
-            "upload",
-            classified.kind(),
-            !classified.aborts_retries(),
-        );
         tracing::error!(
             "[wallet-job:upload] job_id={} {} classification={} retryable={}",
             remember_job_id.unwrap_or("-"),
@@ -3466,7 +3475,16 @@ async fn execute_upload_and_transfer_locked(
                 // journal/state validation can already return Permanent, and
                 // reclassifying its display text would incorrectly make it
                 // retryable and leave the polling row running.
-                let mut err = err;
+                //
+                // classify_sidecar_error leaves a gas-budget failure Transient so
+                // the next attempt rotates wallets; once every candidate wallet
+                // has failed it, abort as GasPoolExhausted, as the legacy arm does.
+                let mut err = escalate_if_gas_pool_exhausted(
+                    err,
+                    attempt_info.current,
+                    attempt_info.max,
+                    state.key_pool.len(),
+                );
                 let mut msg = err.message().to_string();
                 // Park on the congestion budget instead of the 5-attempt one.
                 if matches!(err, WalletJobError::UploadSlotCongestion(_))
@@ -3538,6 +3556,16 @@ async fn execute_upload_and_transfer_locked(
                         }
                     }
                 }
+                maybe_alert_walrus_gas_pool_exhausted(
+                    state,
+                    &err,
+                    Some(jid.as_str()),
+                    Some(&owner),
+                    Some(&namespace),
+                    wallet_index,
+                    &msg,
+                )
+                .await;
                 maybe_alert_walrus_upload_exhausted(
                     state,
                     &err,
@@ -3561,11 +3589,6 @@ async fn execute_upload_and_transfer_locked(
                     maybe_refund_wallet_job_rate_limit(state, &err, rate_limit_charge.as_ref())
                         .await;
                 }
-                crate::observability::record_wallet_job_failure(
-                    "upload",
-                    err.kind(),
-                    !err.aborts_retries(),
-                );
                 tracing::error!(
                     "[wallet-job:upload] job_id={} {} classification={} retryable={}",
                     jid,
@@ -3839,11 +3862,6 @@ async fn execute_upload_and_transfer_locked(
                 maybe_refund_wallet_job_rate_limit(state, &classified, rate_limit_charge.as_ref())
                     .await;
             }
-            crate::observability::record_wallet_job_failure(
-                "upload",
-                classified.kind(),
-                !classified.aborts_retries(),
-            );
             tracing::error!(
                 "[wallet-job:upload] job_id={} {} classification={} retryable={}",
                 remember_job_id.as_deref().unwrap_or("-"),
@@ -5430,10 +5448,11 @@ mod tests {
         touch_uploaded_remember_job, update_remember_job_after_wallet_error,
         upload_journal_signer_committed, upload_lock_retry_delay, upload_lock_retry_wallet,
         upload_resume_disposition, upload_retry_backoff, wallet_index_for_upload_attempt,
-        wallet_job_request, wallet_job_uses_followup_queue, DurableUploadBudget, JobUploadLock,
-        LockDeferReason, LockOutcome, UploadResume, WalletJob, WalletJobAttemptInfo,
-        WalletJobError, WalletOperation, CONGESTION_WAIT_ERROR_PREFIX, MAX_ATTEMPTS,
-        MAX_CONGESTION_REQUEUES, WALLET_LOCK_POOL_ACQUIRE_TIMEOUT,
+        wallet_job_failure, wallet_job_metric_operation, wallet_job_request,
+        wallet_job_uses_followup_queue, DurableUploadBudget, JobUploadLock, LockDeferReason,
+        LockOutcome, UploadResume, WalletJob, WalletJobAttemptInfo, WalletJobError,
+        WalletOperation, CONGESTION_WAIT_ERROR_PREFIX, MAX_ATTEMPTS, MAX_CONGESTION_REQUEUES,
+        WALLET_LOCK_POOL_ACQUIRE_TIMEOUT,
     };
     use crate::storage::walrus::{
         PreparedRegisterTransaction, UploadExecutionIdentity, UploadJournal,
@@ -6479,6 +6498,48 @@ the checkpoint it replied about",
         let after =
             escalate_if_gas_pool_exhausted(classified, /*attempt*/ 1, /*max*/ 5, 1);
         assert!(matches!(after, WalletJobError::GasPoolExhausted(_)));
+    }
+
+    #[test]
+    fn durable_gas_pool_exhaustion_is_counted_as_an_abort() {
+        // The durable upload arm sees the sidecar's error wrapped in its own
+        // prefix. Escalated at the pool threshold, it must reach the metric as
+        // gas_pool_exhausted/retryable=false and abort the Apalis job.
+        let durable = format!(
+            "durable Walrus upload failed (500 Internal Server Error): {}",
+            BALANCE_SPLIT_ERR
+        );
+        let classified = WalletJobError::classify_sidecar_error(&durable);
+        assert!(matches!(classified, WalletJobError::Transient(_)));
+        let escalated = escalate_if_gas_pool_exhausted(classified, 3, 5, 3);
+        assert!(matches!(escalated, WalletJobError::GasPoolExhausted(_)));
+
+        let before =
+            crate::observability::wallet_job_failure_count("upload", "gas_pool_exhausted", "false");
+        let error = wallet_job_failure("upload", escalated);
+        assert_eq!(
+            crate::observability::wallet_job_failure_count("upload", "gas_pool_exhausted", "false"),
+            before + 1
+        );
+        assert!(matches!(error, apalis::prelude::Error::Abort(_)));
+    }
+
+    #[test]
+    fn wallet_job_failures_are_labelled_by_the_operation_that_ran() {
+        let finalize = super::WalletOperation::FinalizeUploadedBlob {
+            owner: "0xowner".into(),
+            namespace: "default".into(),
+            remember_job_id: None,
+            blob_id: "blob".into(),
+            vector: vec![0.0],
+            blob_size_bytes: 1,
+            importance: 0.5,
+            agent_id: None,
+            package_id: None,
+            end_epoch: None,
+            rate_limit_charge: None,
+        };
+        assert_eq!(wallet_job_metric_operation(&finalize), "finalize");
     }
 
     #[test]

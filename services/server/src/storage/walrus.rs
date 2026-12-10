@@ -738,6 +738,32 @@ pub async fn reconcile_durable_upload(
     .await
 }
 
+const DURABLE_UPLOAD_OPERATION: &str = "walrus_upload";
+const DURABLE_RECONCILE_OPERATION: &str = "walrus_upload_reconcile";
+/// A non-2xx answer the relayer resolves by rebuilding the step (or, on
+/// reconcile, by learning the register never landed). Kept out of
+/// `walrus_upload` so a routine reset never counts toward the failure ratio.
+const DURABLE_RESET_OPERATION: &str = "walrus_upload_reset";
+
+fn observe_durable_transport_error(operation: &'static str, started: std::time::Instant) {
+    crate::observability::observe_external(
+        "sidecar",
+        operation,
+        "transport_error",
+        started.elapsed(),
+    );
+    crate::observability::record_sidecar_failure(operation, "transport_error");
+}
+
+fn observe_durable_reset(status_label: &str, started: std::time::Instant) {
+    crate::observability::observe_external(
+        "sidecar",
+        DURABLE_RESET_OPERATION,
+        status_label,
+        started.elapsed(),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_durable_upload_step(
     client: &reqwest::Client,
@@ -783,11 +809,21 @@ async fn send_durable_upload_step(
     if let Some(secret) = sidecar_secret {
         req = req.header("authorization", format!("Bearer {}", secret));
     }
+    // Upload steps share `walrus_upload` with the legacy route, so the
+    // uploads-failing alert sees every write. Reconcile calls submit nothing
+    // and get their own operation.
+    let operation = if reconcile_only {
+        DURABLE_RECONCILE_OPERATION
+    } else {
+        DURABLE_UPLOAD_OPERATION
+    };
+    let started = std::time::Instant::now();
     let response = crate::observability::apply_request_id_header(req)
         .timeout(SIDECAR_WALRUS_TIMEOUT)
         .send()
         .await
         .map_err(|e| {
+            observe_durable_transport_error(operation, started);
             // reqwest's Display is only "error sending request for url (...)".
             // The reset, refusal, or timeout is on the source chain, and that
             // is what an exhausted-retry alert has to show.
@@ -798,11 +834,13 @@ async fn send_durable_upload_step(
         })?;
     let status = response.status();
     let body = response.text().await.map_err(|e| {
+        observe_durable_transport_error(operation, started);
         AppError::Internal(format!(
             "durable Walrus upload response failed for {url}: {}",
             error_chain(&e)
         ))
     })?;
+    let status_label = status.as_u16().to_string();
     if !status.is_success() {
         let error_code = serde_json::from_str::<DurableUploadErrorResponse>(&body)
             .ok()
@@ -813,6 +851,7 @@ async fn send_durable_upload_step(
                 Some("PREPARED_REGISTER_NOT_ON_CHAIN")
             )
         {
+            observe_durable_reset(&status_label, started);
             return Ok(PreparedRegisterReconciliation::Unpaid);
         }
         if should_drop_stale_encoded_resume(
@@ -820,6 +859,7 @@ async fn send_durable_upload_step(
             error_code.as_deref(),
             journal.resume_step.as_ref(),
         ) {
+            observe_durable_reset(&status_label, started);
             // The encoded checkpoint names a blob id the current bytes do not
             // hash to. The sidecar submitted nothing, so the next loop pass
             // encodes these bytes from scratch. The prepared register, if any,
@@ -838,6 +878,7 @@ async fn send_durable_upload_step(
             journal.register_transaction.as_ref(),
         );
         if reset_safe {
+            observe_durable_reset(&status_label, started);
             // Reset-safe codes mean this replica must not execute the journaled
             // bytes. NO_SIDE_EFFECT proved the digest absent. INVALID_PREPARED
             // means this replica refused the bytes before execute (mixed-version
@@ -861,11 +902,19 @@ async fn send_durable_upload_step(
                 },
             ));
         }
+        crate::observability::observe_external(
+            "sidecar",
+            operation,
+            &status_label,
+            started.elapsed(),
+        );
+        crate::observability::record_sidecar_failure(operation, "http_error");
         return Err(AppError::Internal(format!(
             "durable Walrus upload failed ({}): {}",
             status, body
         )));
     }
+    crate::observability::observe_external("sidecar", operation, &status_label, started.elapsed());
     let parsed: DurableUploadResponse = serde_json::from_str(&body).map_err(|e| {
         AppError::Internal(format!("invalid durable Walrus upload response: {}", e))
     })?;
@@ -2037,6 +2086,76 @@ mod tests {
         );
         assert_eq!(requests[1]["resumeStep"]["blobId"], "blob");
         assert!(requests[1]["registerTransaction"].is_null());
+    }
+
+    /// Durable steps feed the uploads-failing alert. A failed step must land in
+    /// `walrus_upload`, while a reset the relayer recovers from and a reconcile
+    /// call must not. Status codes no other test returns keep the counts exact
+    /// under parallel tests.
+    #[tokio::test]
+    async fn durable_upload_steps_are_observed_and_resets_kept_apart() {
+        async fn step_with(status: u16, code: &'static str, reconcile_only: bool) {
+            let app = axum::Router::new().route(
+                "/walrus/upload-step-v3",
+                axum::routing::post(move || async move {
+                    (
+                        axum::http::StatusCode::from_u16(status).unwrap(),
+                        axum::Json(serde_json::json!({ "code": code, "error": "probe" })),
+                    )
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let journal = super::UploadJournal {
+                wallet_index: 0,
+                wallet_address: Some("0xsigner".into()),
+                execution_identity: None,
+                resume_step: Some(serde_json::json!({"step":"encoded","blobId":"blob"})),
+                register_transaction: Some(super::PreparedRegisterTransaction {
+                    transaction_bytes: "bytes".into(),
+                    signature: "signature".into(),
+                    digest: "digest".into(),
+                    sponsor_digest: None,
+                    execution_started: Some(true),
+                }),
+            };
+            let _ = super::send_durable_upload_step(
+                &reqwest::Client::new(),
+                &url,
+                None,
+                b"ciphertext",
+                1,
+                "0xowner",
+                "test",
+                "0xpackage",
+                "job",
+                journal,
+                reconcile_only,
+            )
+            .await;
+            server.abort();
+        }
+        let count = |operation, status| {
+            crate::observability::external_request_count("sidecar", operation, status)
+        };
+
+        let failed_before = count("walrus_upload", "418");
+        step_with(418, "DURABLE_SIDE_EFFECT_VERIFY_FAILED", false).await;
+        assert_eq!(count("walrus_upload", "418"), failed_before + 1);
+
+        let reset_before = count("walrus_upload_reset", "422");
+        let upload_422_before = count("walrus_upload", "422");
+        step_with(422, "NO_SIDE_EFFECT", false).await;
+        assert_eq!(count("walrus_upload_reset", "422"), reset_before + 1);
+        assert_eq!(count("walrus_upload", "422"), upload_422_before);
+
+        let reconcile_before = count("walrus_upload_reconcile", "421");
+        step_with(421, "DURABLE_SIDE_EFFECT_VERIFY_FAILED", true).await;
+        assert_eq!(
+            count("walrus_upload_reconcile", "421"),
+            reconcile_before + 1
+        );
     }
 
     #[tokio::test]

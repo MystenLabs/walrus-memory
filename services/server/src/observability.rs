@@ -878,6 +878,13 @@ pub fn record_sidecar_failure(operation: &'static str, reason: &'static str) {
         .inc();
 }
 
+#[cfg(test)]
+pub(crate) fn external_request_count(service: &str, operation: &str, status: &str) -> u64 {
+    EXTERNAL_REQUEST_DURATION_SECONDS
+        .with_label_values(&[service, operation, status])
+        .get_sample_count()
+}
+
 pub fn record_wallet_job_failure(
     operation: &'static str,
     classification: &'static str,
@@ -890,6 +897,27 @@ pub fn record_wallet_job_failure(
             if retryable { "true" } else { "false" },
         ])
         .inc();
+}
+
+/// Creates the series the paging alerts watch at 0 at startup. `/metrics`
+/// carries no `_created` timestamps, so a counter first seen at 1 is a jump
+/// `increase()` cannot see, and the first gas-pool abort after a restart would
+/// not page.
+pub fn init_wallet_job_failure_series() {
+    for operation in ["upload", "set_metadata"] {
+        WALLET_JOB_FAILURES_TOTAL.with_label_values(&[operation, "gas_pool_exhausted", "false"]);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn wallet_job_failure_count(
+    operation: &str,
+    classification: &str,
+    retryable: &str,
+) -> u64 {
+    WALLET_JOB_FAILURES_TOTAL
+        .with_label_values(&[operation, classification, retryable])
+        .get()
 }
 
 /// SUI and WAL both have 9 decimals, so `base_units` is MIST or FROST.
@@ -1076,6 +1104,25 @@ mod tests {
             .with_label_values(&["uploader", "0xbalance-gauge-probe", "sui"])
             .get();
         assert_eq!(value, 1.5);
+    }
+
+    #[test]
+    fn gas_pool_series_exist_before_the_first_failure() {
+        use prometheus::Encoder;
+
+        super::init_wallet_job_failure_series();
+
+        let mut buffer = Vec::new();
+        prometheus::TextEncoder::new()
+            .encode(&prometheus::gather(), &mut buffer)
+            .unwrap();
+        let text = String::from_utf8(buffer).unwrap();
+        for operation in ["upload", "set_metadata"] {
+            let series = format!(
+                "memwal_wallet_job_failures_total{{classification=\"gas_pool_exhausted\",operation=\"{operation}\",retryable=\"false\"}}"
+            );
+            assert!(text.contains(&series), "missing {series}");
+        }
     }
 
     #[test]
