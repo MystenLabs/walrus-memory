@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -6,6 +6,11 @@ import { normalizeSuiAddress } from '@mysten/sui/utils';
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SUI_HEX_RE = /^(?:0x)?[0-9a-fA-F]{1,64}$/;
+const CLI_EXCLUDED_AUTO_ENV_KEYS = new Set([
+  'MEMWAL_PRIVATE_KEY',
+  'MEMWAL_OWNER_BEARER_TOKEN',
+  'MEMWAL_DELEGATE_KEY',
+]);
 
 export function parseEnvFileContent(content: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -68,8 +73,11 @@ export function parseOwnerAddresses(
 export function applyEnvFiles(options: {
   env?: NodeJS.ProcessEnv;
   filePaths: string[];
+  requiredFilePaths?: string[];
+  excludeKeys?: ReadonlySet<string>;
 }): { loadedFiles: string[]; keySources: Record<string, string> } {
   const env = options.env ?? process.env;
+  const requiredSet = new Set((options.requiredFilePaths ?? []).map((p) => path.resolve(p)));
   const loadedFiles: string[] = [];
   const keySources: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) {
@@ -78,9 +86,16 @@ export function applyEnvFiles(options: {
     }
   }
   for (const filePath of options.filePaths) {
-    if (!filePath || !existsSync(filePath)) continue;
+    if (!filePath) continue;
+    if (!existsSync(filePath)) {
+      if (requiredSet.has(path.resolve(filePath))) {
+        throw new Error(`Explicit --env-file does not exist: ${filePath}`);
+      }
+      continue;
+    }
     const parsed = parseEnvFileContent(readFileSync(filePath, 'utf8'));
     for (const [key, value] of Object.entries(parsed)) {
+      if (options.excludeKeys?.has(key)) continue;
       const existing = env[key];
       if (existing === undefined || existing.trim() === '') {
         env[key] = value;
@@ -92,22 +107,61 @@ export function applyEnvFiles(options: {
   return { loadedFiles, keySources };
 }
 
-function collectAncestorDirs(startDirs: string[]): string[] {
-  const seen = new Set<string>();
-  const dirs: string[] = [];
-  for (const start of startDirs) {
-    let cur = path.resolve(start);
-    while (true) {
-      if (!seen.has(cur)) {
-        seen.add(cur);
-        dirs.push(cur);
-      }
-      const parent = path.dirname(cur);
-      if (parent === cur) break;
-      cur = parent;
-    }
+function isRepoRootMarker(dir: string): boolean {
+  return existsSync(path.join(dir, '.git')) || existsSync(path.join(dir, 'pnpm-workspace.yaml'));
+}
+
+function isGitWorktreeMarker(dir: string): boolean {
+  const dotGit = path.join(dir, '.git');
+  if (!existsSync(dotGit)) return false;
+  try {
+    return statSync(dotGit).isFile();
+  } catch {
+    return false;
   }
-  return dirs;
+}
+
+function collectBoundedAncestors(startDir: string): { dirs: string[]; repoRoot: string | null } {
+  const chain: string[] = [];
+  let cur = path.resolve(startDir);
+  while (true) {
+    chain.push(cur);
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+
+  const markerIndices: number[] = [];
+  for (let i = 0; i < chain.length; i++) {
+    if (isRepoRootMarker(chain[i])) markerIndices.push(i);
+  }
+
+  if (markerIndices.length > 0) {
+    let rootIdx = markerIndices[0];
+    // When running inside `.worktrees/<branch>`, climb once to the enclosing main repo root
+    // that owns `.worktrees/`, then stop strictly at that repoRoot (never walk up to `/`).
+    for (let k = 1; k < markerIndices.length; k++) {
+      const candidateIdx = markerIndices[k];
+      const underWorktrees = chain
+        .slice(rootIdx + 1, candidateIdx)
+        .some((d) => path.basename(d) === '.worktrees');
+      if (underWorktrees || isGitWorktreeMarker(chain[rootIdx])) {
+        rootIdx = candidateIdx;
+        break;
+      }
+    }
+    return { dirs: chain.slice(0, rootIdx + 1), repoRoot: chain[rootIdx] };
+  }
+
+  // Fallback for synthetic temp worktree layouts without `.git`/`pnpm-workspace.yaml`:
+  // stop at the directory holding `.worktrees`, or stay at `startDir` itself.
+  const wtIdx = chain.findIndex((d) => path.basename(d) === '.worktrees');
+  if (wtIdx >= 0 && wtIdx + 1 < chain.length) {
+    const syntheticRoot = chain[wtIdx + 1];
+    return { dirs: chain.slice(0, wtIdx + 2), repoRoot: syntheticRoot };
+  }
+
+  return { dirs: [chain[0]], repoRoot: null };
 }
 
 export interface WorkspaceAnchors {
@@ -117,18 +171,34 @@ export interface WorkspaceAnchors {
 }
 
 /**
- * Discover `.env` and `.local/e2e-renewal` from the active checkout and (when running
- * inside `.worktrees/...`) its parent repository root.
+ * Discover `.env` and `.local/e2e-renewal` from the active checkout up to `repoRoot`
+ * (including enclosing main repo root when inside `.worktrees/...`), stopping strictly
+ * at `repoRoot` so ancestor directories above the repository are never inspected.
  */
 export function findWorkspaceAnchors(
   startDirs: string[] = [process.cwd(), PACKAGE_ROOT],
 ): WorkspaceAnchors {
-  const ancestors = collectAncestorDirs(startDirs);
+  const seen = new Set<string>();
+  const dirs: string[] = [];
   let repoRoot: string | null = null;
+
+  for (const start of startDirs) {
+    const bounded = collectBoundedAncestors(start);
+    if (!repoRoot && bounded.repoRoot) {
+      repoRoot = bounded.repoRoot;
+    }
+    for (const d of bounded.dirs) {
+      if (!seen.has(d)) {
+        seen.add(d);
+        dirs.push(d);
+      }
+    }
+  }
+
   let localE2eDir: string | null = null;
   const dotEnvPaths: string[] = [];
 
-  for (const dir of ancestors) {
+  for (const dir of dirs) {
     if (!localE2eDir) {
       const candidate = path.join(dir, '.local', 'e2e-renewal');
       if (existsSync(candidate)) localE2eDir = candidate;
@@ -136,10 +206,6 @@ export function findWorkspaceAnchors(
     const envCandidate = path.join(dir, '.env');
     if (existsSync(envCandidate)) {
       dotEnvPaths.push(envCandidate);
-    }
-    if (existsSync(path.join(dir, '.git')) || existsSync(path.join(dir, 'pnpm-workspace.yaml'))) {
-      // Keep walking so `.worktrees/<branch>` yields the main repo root if it owns `.env` / `.local`.
-      repoRoot = dir;
     }
   }
 
@@ -167,16 +233,17 @@ export function resolveE2eDefaults(options: {
     anchors.localE2eDir ??
     path.join(anchors.repoRoot ?? path.resolve(options.startDirs?.[0] ?? process.cwd()), '.local', 'e2e-renewal');
 
-  const envCandidates: string[] = [];
-  for (const explicit of options.explicitEnvFiles ?? []) {
-    envCandidates.push(path.resolve(explicit));
-  }
-  envCandidates.push(path.join(resolvedLocalE2eDir, 'e2e-account.env'));
-  envCandidates.push(...anchors.dotEnvPaths);
+  const explicitResolved = (options.explicitEnvFiles ?? []).map((explicit) => path.resolve(explicit));
+  const envCandidates: string[] = [
+    ...explicitResolved,
+    path.join(resolvedLocalE2eDir, 'e2e-account.env'),
+    ...anchors.dotEnvPaths,
+  ];
 
   const { loadedFiles: loadedEnvFiles, keySources: envSources } = applyEnvFiles({
     env,
     filePaths: envCandidates,
+    requiredFilePaths: explicitResolved,
   });
   const rawOwners = env.E2E_OWNER_ADDRESSES?.trim();
   const defaultOwners = rawOwners ? parseOwnerAddresses([rawOwners], 'E2E_OWNER_ADDRESSES', 2) : [];
@@ -211,27 +278,44 @@ export function resolveCliEnvDefaults(options: {
   env?: NodeJS.ProcessEnv;
   startDirs?: string[];
   explicitEnvFiles?: string[];
+  noEnvFiles?: boolean;
   network?: 'mainnet' | 'testnet';
 } = {}): {
   loadedEnvFiles: string[];
   defaultTestnetWritersFile?: string;
 } {
   const env = options.env ?? process.env;
-  const anchors = findWorkspaceAnchors(options.startDirs);
+  const explicitResolved = (options.explicitEnvFiles ?? []).map((explicit) => path.resolve(explicit));
+  const loadedEnvFiles: string[] = [];
 
-  const envCandidates: string[] = [];
-  for (const explicit of options.explicitEnvFiles ?? []) {
-    envCandidates.push(path.resolve(explicit));
+  // Explicit --env-file paths always fail closed if missing and apply on any network.
+  if (explicitResolved.length > 0) {
+    const explicitRes = applyEnvFiles({
+      env,
+      filePaths: explicitResolved,
+      requiredFilePaths: explicitResolved,
+    });
+    loadedEnvFiles.push(...explicitRes.loadedFiles);
   }
-  envCandidates.push(...anchors.dotEnvPaths);
 
-  const { loadedFiles: loadedEnvFiles } = applyEnvFiles({ env, filePaths: envCandidates });
-
+  // Implicit workspace .env auto-loading is strictly limited to testnet (never mainnet)
+  // and disabled when `--no-env-files` is passed (e.g. child processes spawned by e2e-live.ts).
   let defaultTestnetWritersFile: string | undefined;
-  if (options.network === 'testnet' && anchors.localE2eDir) {
-    const candidate = path.join(anchors.localE2eDir, 'writers.testnet.json');
-    if (existsSync(candidate)) {
-      defaultTestnetWritersFile = candidate;
+  if (options.network === 'testnet' && !options.noEnvFiles) {
+    const anchors = findWorkspaceAnchors(options.startDirs);
+    if (anchors.dotEnvPaths.length > 0) {
+      const autoRes = applyEnvFiles({
+        env,
+        filePaths: anchors.dotEnvPaths,
+        excludeKeys: CLI_EXCLUDED_AUTO_ENV_KEYS,
+      });
+      loadedEnvFiles.push(...autoRes.loadedFiles);
+    }
+    if (anchors.localE2eDir) {
+      const candidate = path.join(anchors.localE2eDir, 'writers.testnet.json');
+      if (existsSync(candidate)) {
+        defaultTestnetWritersFile = candidate;
+      }
     }
   }
 

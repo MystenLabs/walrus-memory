@@ -504,6 +504,59 @@ export async function listCandidateOwners(params: {
     .map(([owner, variants]) => ({ owner, rawOwners: [...variants] }));
 }
 
+/**
+ * Stream distinct candidate owners from Postgres lazily in ascending keyset pages
+ * so `--mode account --count N` stops as soon as `N` eligible accounts are found
+ * instead of draining all distinct owners upfront.
+ */
+export async function* iterateCandidateOwners(params: {
+  db: RenewalDb;
+  maxEndEpoch: number | null;
+  targetOwners?: string[];
+  pageSize?: number;
+  signal?: AbortSignal;
+}): AsyncGenerator<{ owner: string; rawOwners: string[] }> {
+  if (typeof params.db.fetchCandidateOwners === 'function') {
+    const pageSize = Math.max(1, params.pageSize ?? 500);
+    let afterOwner: string | null = null;
+    const emitted = new Set<string>();
+    while (!params.signal?.aborted) {
+      const batch = await params.db.fetchCandidateOwners({
+        afterOwner,
+        limit: pageSize,
+        maxEndEpoch: params.maxEndEpoch,
+        owners: params.targetOwners && params.targetOwners.length > 0 ? params.targetOwners : undefined,
+      });
+      if (batch.length === 0) break;
+      afterOwner = batch[batch.length - 1];
+      const byNorm = new Map<string, Set<string>>();
+      for (const raw of batch) {
+        const norm = normalizeOwnerKey(raw);
+        if (emitted.has(norm)) continue;
+        let variants = byNorm.get(norm);
+        if (!variants) {
+          variants = new Set<string>();
+          byNorm.set(norm, variants);
+        }
+        variants.add(raw);
+        variants.add(norm);
+      }
+      for (const [owner, variants] of byNorm) {
+        if (params.signal?.aborted) return;
+        emitted.add(owner);
+        yield { owner, rawOwners: [...variants] };
+      }
+      if (batch.length < pageSize) break;
+    }
+    return;
+  }
+
+  for (const entry of await listCandidateOwners(params)) {
+    if (params.signal?.aborted) return;
+    yield entry;
+  }
+}
+
 export async function scanEligibleAccounts(params: {
   db: RenewalDb;
   chain: ChainClient;
@@ -518,13 +571,6 @@ export async function scanEligibleAccounts(params: {
   signal?: AbortSignal;
   onMetric?: (event: string, data: Record<string, unknown>) => void;
 }): Promise<CohortScanResult & { accountCohorts: Array<{ owner: string; rawOwners: string[]; scan: CohortScanResult }> }> {
-  const candidateOwners = await listCandidateOwners({
-    db: params.db,
-    maxEndEpoch: params.maxEndEpoch,
-    targetOwners: params.targetOwners,
-    signal: params.signal,
-  });
-
   const eligible: EligibleBlobCandidate[] = [];
   const skips: CohortSkipItem[] = [];
   const accountCohorts: Array<{ owner: string; rawOwners: string[]; scan: CohortScanResult }> = [];
@@ -532,7 +578,12 @@ export async function scanEligibleAccounts(params: {
   let uniqueOwnersScanned = 0;
   let currentEpoch = (await params.chain.getSystemState()).epoch;
 
-  for (const entry of candidateOwners) {
+  for await (const entry of iterateCandidateOwners({
+    db: params.db,
+    maxEndEpoch: params.maxEndEpoch,
+    targetOwners: params.targetOwners,
+    signal: params.signal,
+  })) {
     if (accountCohorts.length >= params.accountLimit || params.signal?.aborted) break;
     const scan = await scanEligibleCohort({
       db: params.db,
@@ -557,6 +608,7 @@ export async function scanEligibleAccounts(params: {
       eligible.push(...scan.eligible);
       accountCohorts.push({ owner: entry.owner, rawOwners: entry.rawOwners, scan });
     }
+    if (accountCohorts.length >= params.accountLimit) break;
   }
 
   return {
@@ -706,7 +758,7 @@ export function recordScanSkips(
 }
 
 export type StageCandidateResult =
-  | { status: 'staged'; memory: MemoryRecord; inserted: boolean }
+  | { status: 'staged'; memory: MemoryRecord; inserted: boolean; bytes: Uint8Array }
   | { status: 'unavailable'; httpStatus: number };
 
 /**
@@ -727,6 +779,7 @@ export async function stageCandidateForBlob(params: {
   signal?: AbortSignal;
 }): Promise<StageCandidateResult> {
   const { candidate } = params;
+  params.signal?.throwIfAborted();
   const fetched = await fetchBlobWithRetry(
     `${params.chain.network.walrusAggregatorUrl}/v1/blobs/${candidate.blobId}`,
     {
@@ -734,6 +787,7 @@ export async function stageCandidateForBlob(params: {
       signal: params.signal,
     },
   );
+  params.signal?.throwIfAborted();
   if (fetched.status === 'not_found') {
     for (const vid of candidate.vectorEntryIds) {
       params.store.recordSkip({
@@ -753,12 +807,14 @@ export async function stageCandidateForBlob(params: {
   const sourceMetadata = await params.chain.fetchBlobMetadata(candidate.sourceObjectId, {
     signal: params.signal,
   });
+  params.signal?.throwIfAborted();
 
   const seq = params.allocateSeq();
   const writer = params.writers[seq % params.writers.length];
 
   // Write ciphertext atomically BEFORE recording the seeded row in SQLite.
   await atomicWriteFile(path.join(params.cipherDir, `${seq}.bin`), bytes);
+  params.signal?.throwIfAborted();
 
   const inserted = params.store.seedMemory({
     runId: params.runId,
@@ -779,7 +835,7 @@ export async function stageCandidateForBlob(params: {
   if (!memory) {
     throw new Error(`Seeded memory ${candidate.owner}/${candidate.blobId} missing from SQLite store`);
   }
-  return { status: 'staged', memory, inserted };
+  return { status: 'staged', memory, inserted, bytes };
 }
 
 /**

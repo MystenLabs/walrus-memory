@@ -143,8 +143,10 @@ export async function runStopResumePhase(
 
   // 1. Read-only plan must not create SQLite or mutate Postgres.
   ctx.onProgress?.('stop_resume_step', { step: 'plan', status: 'started' });
+  const childEnv = { DATABASE_URL: ctx.databaseUrl };
   const planRes = await spawnRenewalCli({
     args: ['plan', ...common, '--state-dir', planStateDir],
+    env: childEnv,
     onEvent: (ev) => emitChildEvent('plan', ev),
     signal: ctx.signal,
   });
@@ -158,6 +160,7 @@ export async function runStopResumePhase(
   ctx.onProgress?.('stop_resume_step', { step: 'stop', status: 'started', stopAfter: ctx.stopAfter });
   const stoppedRes = await spawnRenewalCli({
     args: ['run', ...common, '--state-dir', runStateDir, '--workers', '8', '--chain-concurrency', '4', '--execute'],
+    env: childEnv,
     stopAfterMigrated: ctx.stopAfter,
     stopSignal: 'SIGINT',
     onEvent: (ev) => emitChildEvent('stop', ev),
@@ -186,6 +189,7 @@ export async function runStopResumePhase(
   ctx.onProgress?.('stop_resume_step', { step: 'resume', status: 'started', runId: midJson.runId });
   const resumedRes = await spawnRenewalCli({
     args: ['run', ...common, '--state-dir', runStateDir, '--workers', '8', '--chain-concurrency', '4', '--execute'],
+    env: childEnv,
     onEvent: (ev) => emitChildEvent('resume', ev),
     signal: ctx.signal,
   });

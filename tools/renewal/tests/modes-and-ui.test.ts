@@ -5,6 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PassThrough } from 'node:stream';
 import { describe, it } from 'node:test';
+import { stripVTControlCharacters } from 'node:util';
 import { Transaction, coinWithBalance } from '@mysten/sui/transactions';
 import { normalizeStructTag, normalizeSuiAddress } from '@mysten/sui/utils';
 import { blobIdFromInt, blobIdToInt } from '@mysten/walrus';
@@ -17,10 +18,11 @@ import {
 } from '../scripts/e2e-live.js';
 import type { ChainClient } from '../src/chain.js';
 import { parseCliArgs } from '../src/cli.js';
-import { buildLivePlan } from '../src/cohort.js';
+import { buildLivePlan, iterateCandidateOwners } from '../src/cohort.js';
 import type { RenewalDb, VectorCandidateRow, VectorVerificationRow } from '../src/db.js';
 import {
   applyEnvFiles,
+  findWorkspaceAnchors,
   parseEnvFileContent,
   parseOwnerAddresses,
   resolveCliEnvDefaults,
@@ -67,6 +69,10 @@ function makePipelineTestHarness(params: {
   writers: ReturnType<typeof makeSigner>[];
   onFetchBlob?: (blobId: string) => void;
   onExecuteRegister?: (blobId: string, owner: string) => void;
+  onListOwnerLeases?: (owner: string) => Promise<void> | void;
+  onFetchCandidateBatch?: (ownerFilter?: string[]) => void;
+  onFetchCandidateOwnersPage?: (afterOwner: string | null) => void;
+  tamperCertifyBlobId?: string;
 }) {
   const net = resolveNetworkConfig('mainnet');
   const dbState = new Map<string, VectorVerificationRow>();
@@ -115,6 +121,7 @@ function makePipelineTestHarness(params: {
       return new Set();
     },
     async fetchCandidateOwners({ afterOwner, limit, maxEndEpoch, owners }) {
+      params.onFetchCandidateOwnersPage?.(afterOwner);
       const ownerSet = owners && owners.length > 0 ? new Set(owners.map((o) => normalizeSuiAddress(o))) : null;
       const matching = [
         ...new Set(
@@ -127,6 +134,7 @@ function makePipelineTestHarness(params: {
       return matching.filter((o) => afterOwner === null || o > afterOwner).slice(0, limit);
     },
     async fetchCandidateBatch({ afterId, limit, maxEndEpoch, owners }) {
+      params.onFetchCandidateBatch?.(owners);
       const ownerSet = owners && owners.length > 0 ? new Set(owners.map((o) => normalizeSuiAddress(o))) : null;
       return params.rows
         .filter((r) => afterId === null || r.id > afterId)
@@ -264,6 +272,10 @@ function makePipelineTestHarness(params: {
         const obj = onChainObjects.get(meta.blobObjectId!);
         obj.json.certified_epoch = 50;
         obj.owner = { AddressOwner: expectedOwner };
+        if (params.tamperCertifyBlobId && meta.blobId === params.tamperCertifyBlobId) {
+          // Force a post-payment verify_db assertion failure without triggering systemic stop.
+          obj.json.storage.end_epoch = 51;
+        }
       }
       const wrapped = {
         Transaction: {
@@ -293,6 +305,7 @@ function makePipelineTestHarness(params: {
       return { network: 'mainnet', trustedBlobUploaderAddresses: writerAddrs };
     },
     async listOwnerLeases({ owner, blobIds }) {
+      await params.onListOwnerLeases?.(owner);
       const normOwner = normalizeSuiAddress(owner);
       const map = new Map();
       const filter = blobIds ? new Set(blobIds) : null;
@@ -332,8 +345,9 @@ describe('CLI --mode and --output flags & format resolution', () => {
     assert.equal(acc.output, 'pretty');
     assert.equal(acc.count, 5);
 
-    const jsonOut = parseCliArgs(['status', '--output', 'json']);
+    const jsonOut = parseCliArgs(['status', '--output', 'json', '--no-env-files']);
     assert.equal(jsonOut.output, 'json');
+    assert.equal(jsonOut.noEnvFiles, true);
 
     assert.throws(() => parseCliArgs(['run', '--mode', 'invalid']), /--mode must be blob or account/);
     assert.throws(() => parseCliArgs(['run', '--output', 'xml']), /--output must be auto, pretty, or json/);
@@ -474,7 +488,8 @@ describe('blob and account execution pipelines', () => {
 
       const registerCalls: string[] = [];
       const abort1 = new AbortController();
-      const h1 = makePipelineTestHarness({
+      // Share a single harness across abort + resume so verifyRun audits every minted object and DB row.
+      const h = makePipelineTestHarness({
         rows,
         blobBytes,
         leases,
@@ -485,22 +500,22 @@ describe('blob and account execution pipelines', () => {
       const events1: Array<{ event: string; data: Record<string, unknown> }> = [];
       const res1 = await runBlobPipeline(
         {
-          db: h1.db,
-          chain: h1.chain,
+          db: h.db,
+          chain: h.chain,
           store,
           metadataPool: makeStubMetadataPool(9),
           signers: new Map([
             [w1.spec.fundingAddress, w1.signer],
             [w2.spec.fundingAddress, w2.signer],
           ]),
-          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h1.chain),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h.chain),
           runId,
           runDir,
           renewalEpochs: 15,
           workers: 1,
           chainConcurrency: 1,
           execute: true,
-          retryOptions: { fetchImpl: h1.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1, signal: abort1.signal },
+          retryOptions: { fetchImpl: h.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1, signal: abort1.signal },
           signal: abort1.signal,
           onMetric: (event, data) => {
             events1.push({ event, data });
@@ -520,6 +535,7 @@ describe('blob and account execution pipelines', () => {
 
       assert.equal(res1.migrated, 1);
       assert.equal(abort1.signal.aborted, true);
+      assert.equal(store.getRun(runId)?.pipelineCompleted, false);
       assert.ok(events1.some((e) => e.event === 'cohort_scanned'));
       const stepNames = new Set(
         events1.filter((e) => e.event === 'blob_step').map((e) => String(e.data.step)),
@@ -527,36 +543,55 @@ describe('blob and account execution pipelines', () => {
       for (const s of ['fetch', 'verify_source', 'encode', 'register', 'upload', 'certify', 'verify_db']) {
         assert.ok(stepNames.has(s), `Expected blob_step event for ${s}`);
       }
+      // Verify fetch is emitted ONCE per candidate (not duplicated with 0ms) and verify_db completes BEFORE migrated!
+      const fetchStarts = events1.filter((e) => e.event === 'blob_step' && e.data.step === 'fetch' && e.data.status === 'started');
+      assert.equal(fetchStarts.length, 1, 'Candidate must emit fetch step only once');
+      const verifyDbDoneIdx = events1.findIndex(
+        (e) => e.event === 'blob_step' && e.data.step === 'verify_db' && e.data.status === 'completed',
+      );
+      const migratedIdx = events1.findIndex((e) => e.event === 'migrated');
+      assert.ok(verifyDbDoneIdx >= 0 && migratedIdx > verifyDbDoneIdx, 'migrated must fire after verify_db completed');
+
+      // Incomplete pipelined run MUST NOT pass verifyRun even when pendingSeeded === 0!
+      const incompleteReport = await verifyRun({
+        db: h.db,
+        chain: h.chain,
+        store,
+        runId,
+        runDir,
+      });
+      assert.equal(incompleteReport.passed, false, 'Interrupted pipelined run must fail verifyRun');
+      assert.equal(incompleteReport.pipelineCompleted, false);
 
       // Resume pass finishes the remaining 2 blobs without re-registering b1!
-      const h2 = makePipelineTestHarness({
-        rows,
-        blobBytes,
-        leases,
-        writers: [w1, w2],
-        onExecuteRegister: (blobId) => registerCalls.push(blobId),
-      });
-      // Carry forward existing newly created on-chain objects from h1 by syncing migrated objectIds
       const migratedSoFar = store.listMemories(runId).filter((m) => m.stage === 'migrated');
       assert.equal(migratedSoFar.length, 1);
+      const uiChunks: string[] = [];
+      const wiredUi = new RenewalUi({
+        format: 'pretty',
+        stream: { isTTY: true, columns: 80, write: (c) => { uiChunks.push(c); return true; } },
+        animate: true,
+        color: false,
+      });
       const res2 = await runBlobPipeline(
         {
-          db: h2.db,
-          chain: h2.chain,
+          db: h.db,
+          chain: h.chain,
           store,
           metadataPool: makeStubMetadataPool(9),
           signers: new Map([
             [w1.spec.fundingAddress, w1.signer],
             [w2.spec.fundingAddress, w2.signer],
           ]),
-          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h2.chain),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h.chain),
           runId,
           runDir,
           renewalEpochs: 15,
           workers: 2,
           chainConcurrency: 2,
           execute: true,
-          retryOptions: { fetchImpl: h2.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1 },
+          retryOptions: { fetchImpl: h.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1 },
+          onMetric: (event, data) => wiredUi.emitEvent(event, data),
         },
         {
           trustedUploaders: new Set(writers.map((w) => w.fundingAddress)),
@@ -566,16 +601,38 @@ describe('blob and account execution pipelines', () => {
           writers,
         },
       );
+      wiredUi.section('Verify Run');
+      wiredUi.close();
 
       assert.equal(res2.migrated, 3);
+      assert.equal(store.getRun(runId)?.pipelineCompleted, true);
       assert.equal(registerCalls.length, 3, 'Each unique blob registered exactly once across abort+resume');
       assert.equal(new Set(registerCalls).size, 3);
-      assert.equal(h2.dbState.get('v3')?.end_epoch, 65);
-      assert.equal(h2.dbState.get('v4')?.end_epoch, 65);
+      assert.equal(h.dbState.get('v1')?.end_epoch, 65);
+      assert.equal(h.dbState.get('v2')?.end_epoch, 65);
+      assert.equal(h.dbState.get('v3')?.end_epoch, 65);
+      assert.equal(h.dbState.get('v4')?.end_epoch, 65);
 
-      const snapshot = buildRunSummarySnapshot({ store, runId });
+      const wiredOut = uiChunks.join('');
+      assert.match(wiredOut, /verify\+db ✓/, 'RenewalUi must render completed verify+db duration');
+      assert.equal(wiredOut.includes('verify+db ..'), false, 'RenewalUi must not print incomplete verify+db ..');
+
+      const report = await verifyRun({
+        db: h.db,
+        chain: h.chain,
+        store,
+        runId,
+        runDir,
+      });
+      assert.equal(report.passed, true, 'Completed blob pipeline run must pass verifyRun on shared state');
+      assert.equal(report.pipelineCompleted, true);
+      assert.equal(report.counts.migrated, 3);
+
+      const snapshot = buildRunSummarySnapshot({ store, runId, report });
       assert.equal(snapshot?.runMode, 'blob');
       assert.equal(snapshot?.counts.migrated, 3);
+      assert.equal(snapshot?.accounts, undefined, 'Blob mode must not emit account completion counts');
+      assert.equal(snapshot?.ownersTouched, 2);
     } finally {
       store.close();
       await rm(dir, { recursive: true, force: true });
@@ -663,7 +720,8 @@ describe('blob and account execution pipelines', () => {
 
       const executionLog: string[] = [];
       const abort1 = new AbortController();
-      const h1 = makePipelineTestHarness({
+      // Share one harness across pass 1 (abort) + pass 2 (resume) so verifyRun checks all 4 minted blobs.
+      const h = makePipelineTestHarness({
         rows,
         blobBytes,
         leases,
@@ -674,22 +732,22 @@ describe('blob and account execution pipelines', () => {
       const events1: Array<{ event: string; data: Record<string, unknown> }> = [];
       const res1 = await runAccountPipeline(
         {
-          db: h1.db,
-          chain: h1.chain,
+          db: h.db,
+          chain: h.chain,
           store,
           metadataPool: makeStubMetadataPool(5),
           signers: new Map([
             [w1.spec.fundingAddress, w1.signer],
             [w2.spec.fundingAddress, w2.signer],
           ]),
-          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h1.chain),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h.chain),
           runId,
           runDir,
           renewalEpochs: 15,
           workers: 1,
           chainConcurrency: 1,
           execute: true,
-          retryOptions: { fetchImpl: h1.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1, signal: abort1.signal },
+          retryOptions: { fetchImpl: h.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1, signal: abort1.signal },
           signal: abort1.signal,
           onMetric: (event, data) => {
             events1.push({ event, data });
@@ -715,32 +773,37 @@ describe('blob and account execution pipelines', () => {
       assert.equal(store.getRunAccount(runId, ownerA)?.status, 'running');
       assert.equal(store.getRunAccount(runId, ownerB), null, 'Account B must NOT start while Account A is incomplete');
 
-      // 3. Resume account pipeline: MUST finish remaining blob (a2) of ownerA BEFORE starting ownerB, and MUST NOT touch ownerC!
-      const h2 = makePipelineTestHarness({
-        rows,
-        blobBytes,
-        leases,
-        writers: [w1, w2],
-        onExecuteRegister: (blobId, owner) => executionLog.push(`reg:${owner}:${blobId}`),
+      // Incomplete account run MUST fail verifyRun even though pendingSeeded === 0!
+      const midReport = await verifyRun({
+        db: h.db,
+        chain: h.chain,
+        store,
+        runId,
+        runDir,
       });
+      assert.equal(midReport.passed, false, 'Interrupted account run with running run_accounts must fail verifyRun');
+      assert.equal(midReport.counts.incompleteAccounts, 1);
+      assert.equal(midReport.pipelineCompleted, false);
+
+      // 3. Resume account pipeline: MUST finish remaining blob (a2) of ownerA BEFORE starting ownerB, and MUST NOT touch ownerC!
       const res2 = await runAccountPipeline(
         {
-          db: h2.db,
-          chain: h2.chain,
+          db: h.db,
+          chain: h.chain,
           store,
           metadataPool: makeStubMetadataPool(5),
           signers: new Map([
             [w1.spec.fundingAddress, w1.signer],
             [w2.spec.fundingAddress, w2.signer],
           ]),
-          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h2.chain),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h.chain),
           runId,
           runDir,
           renewalEpochs: 15,
           workers: 2,
           chainConcurrency: 2,
           execute: true,
-          retryOptions: { fetchImpl: h2.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1 },
+          retryOptions: { fetchImpl: h.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1 },
           onMetric: (event, data) => {
             if (event === 'account_started' || event === 'account_completed') {
               executionLog.push(`${event}:${String(data.owner)}`);
@@ -757,6 +820,7 @@ describe('blob and account execution pipelines', () => {
       );
 
       assert.equal(res2.migrated, 4);
+      assert.equal(store.getRun(runId)?.pipelineCompleted, true);
       assert.equal(store.getRunAccount(runId, ownerA)?.status, 'complete');
       assert.equal(store.getRunAccount(runId, ownerB)?.status, 'complete');
       assert.equal(store.getRunAccount(runId, ownerC), null, 'Account C must remain untouched when --count=2');
@@ -765,24 +829,325 @@ describe('blob and account execution pipelines', () => {
       const startedBIdx = executionLog.indexOf(`account_started:${ownerB}`);
       assert.ok(completedAIdx >= 0 && startedBIdx > completedAIdx, `Expected Account A completion before Account B start, log=${JSON.stringify(executionLog)}`);
 
-      // Verify on-chain + DB consistency using verifyRun
-      // Mirror migrated objects into h2 so verifyRun's chain audit sees all 4 newly minted blobs:
+      // Verify full on-chain + DB consistency across ALL 4 migrated blobs on shared state.
       const migratedMemories = store.listMemories(runId).filter((m) => m.stage === 'migrated');
       assert.equal(migratedMemories.length, 4);
       const report = await verifyRun({
-        db: h2.db,
-        chain: h2.chain,
+        db: h.db,
+        chain: h.chain,
         store,
         runId,
         runDir,
       });
-      // Since h1 created ownerA's first blob in h1's chain map, h2 only holds the 3 blobs minted in pass 2; confirm snapshot summary fields!
+      assert.equal(report.passed, true, 'Completed account pipeline run must pass verifyRun on shared state');
+      assert.equal(report.counts.incompleteAccounts, 0);
+      assert.equal(report.pipelineCompleted, true);
       const snap = buildRunSummarySnapshot({ store, runId, report });
-      assert.equal(snap?.accounts.completed, 2);
-      assert.equal(snap?.accounts.total, 2);
+      assert.equal(snap?.accounts?.completed, 2);
+      assert.equal(snap?.accounts?.total, 2);
       assert.equal(snap?.counts.migrated, 4);
     } finally {
       store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles mid-scan abort without phantom run_accounts or unhandled AbortError, and halts account pipeline on failed_after_payment', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-acct-guards-'));
+    const openCaseStore = async (name: string) => {
+      const caseDir = path.join(dir, name);
+      await mkdir(caseDir, { recursive: true });
+      return { caseDir, store: new RenewalStore(caseDir) };
+    };
+    const stores: RenewalStore[] = [];
+    try {
+      const w1 = makeSigner('w1');
+      const w2 = makeSigner('w2');
+      const writers = [w1.spec, w2.spec];
+      const ownerA = normalizeSuiAddress('0x0011');
+      const ownerB = normalizeSuiAddress('0x0022');
+      const a1 = blobIdFromInt(5001n);
+      const b1 = blobIdFromInt(5002n);
+
+      const rows: VectorCandidateRow[] = [
+        { id: 'ga1', owner: ownerA, namespace: 'default', blob_id: a1, end_epoch: 52, blob_size_bytes: 4 },
+        { id: 'gb1', owner: ownerB, namespace: 'default', blob_id: b1, end_epoch: 52, blob_size_bytes: 4 },
+      ];
+      const blobBytes = new Map([
+        [a1, new Uint8Array([1, 2, 3, 4])],
+        [b1, new Uint8Array([5, 6, 7, 8])],
+      ]);
+      const leases = [
+        { owner: ownerA, blobId: a1, objectId: normalizeSuiAddress('0x501'), storageEndEpoch: 52 },
+        { owner: ownerB, blobId: b1, objectId: normalizeSuiAddress('0x502'), storageEndEpoch: 52 },
+      ];
+
+      // Case 1: Mid-scan abort between DB batch and listOwnerLeases on ownerB after ownerA migrates.
+      const c1 = await openCaseStore('case1');
+      stores.push(c1.store);
+      const runId1 = 'acct-midscan-abort-1';
+      const runDir1 = path.join(c1.caseDir, 'runs', runId1);
+      await mkdir(path.join(runDir1, 'ciphertext'), { recursive: true });
+      c1.store.createOrResumeRun({
+        runId: runId1,
+        network: 'mainnet',
+        runMode: 'account',
+        renewalEpochs: 15,
+        maxEndEpoch: 60,
+        targetCount: 2,
+        writersFingerprint: writersFingerprint(writers),
+        writers,
+      });
+
+      const ac1 = new AbortController();
+      const events1: string[] = [];
+      const h1 = makePipelineTestHarness({
+        rows,
+        blobBytes,
+        leases,
+        writers: [w1, w2],
+        onFetchCandidateBatch: (owners) => {
+          if (owners?.some((o) => normalizeSuiAddress(o) === ownerB)) {
+            ac1.abort(new Error('SIGINT mid-scan'));
+          }
+        },
+      });
+      const res1 = await runAccountPipeline(
+        {
+          db: h1.db,
+          chain: h1.chain,
+          store: c1.store,
+          metadataPool: makeStubMetadataPool(5),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h1.chain),
+          runId: runId1,
+          runDir: runDir1,
+          renewalEpochs: 15,
+          workers: 1,
+          chainConcurrency: 1,
+          execute: true,
+          retryOptions: { fetchImpl: h1.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1, signal: ac1.signal },
+          signal: ac1.signal,
+          onMetric: (ev, data) => {
+            if (ev === 'account_started' || ev === 'account_completed') {
+              events1.push(`${ev}:${String(data.owner)}`);
+            }
+          },
+        },
+        {
+          trustedUploaders: new Set(writers.map((w) => w.fundingAddress)),
+          limit: 2,
+          maxEndEpoch: 60,
+          optOutOwners: new Set(),
+          writers,
+        },
+      );
+      assert.equal(res1.migrated, 1, 'Migrated count from ownerA must be preserved');
+      assert.equal(c1.store.getRunAccount(runId1, ownerA)?.status, 'complete');
+      assert.equal(c1.store.getRunAccount(runId1, ownerB), null, 'Mid-scan abort must NOT persist phantom run_accounts row for ownerB');
+      assert.equal(events1.some((e) => e.includes(ownerB)), false, 'ownerB must not emit account_started/completed on mid-scan abort');
+      assert.equal(c1.store.getRun(runId1)?.pipelineCompleted, false);
+
+      // Case 2: AbortError thrown inside listOwnerLeases on ownerB must be caught gracefully without crashing.
+      const c2 = await openCaseStore('case2');
+      stores.push(c2.store);
+      const runId2 = 'acct-midscan-rpc-abort-2';
+      const runDir2 = path.join(c2.caseDir, 'runs', runId2);
+      await mkdir(path.join(runDir2, 'ciphertext'), { recursive: true });
+      c2.store.createOrResumeRun({
+        runId: runId2,
+        network: 'mainnet',
+        runMode: 'account',
+        renewalEpochs: 15,
+        maxEndEpoch: 60,
+        targetCount: 2,
+        writersFingerprint: writersFingerprint(writers),
+        writers,
+      });
+      const ac2 = new AbortController();
+      const h2 = makePipelineTestHarness({
+        rows,
+        blobBytes,
+        leases,
+        writers: [w1, w2],
+        onListOwnerLeases: async (owner) => {
+          if (normalizeSuiAddress(owner) === ownerB) {
+            ac2.abort(new Error('SIGINT during RPC'));
+            throw new DOMException('Aborted', 'AbortError');
+          }
+        },
+      });
+      const res2 = await runAccountPipeline(
+        {
+          db: h2.db,
+          chain: h2.chain,
+          store: c2.store,
+          metadataPool: makeStubMetadataPool(5),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h2.chain),
+          runId: runId2,
+          runDir: runDir2,
+          renewalEpochs: 15,
+          workers: 1,
+          chainConcurrency: 1,
+          execute: true,
+          retryOptions: { fetchImpl: h2.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1, signal: ac2.signal },
+          signal: ac2.signal,
+        },
+        {
+          trustedUploaders: new Set(writers.map((w) => w.fundingAddress)),
+          limit: 2,
+          maxEndEpoch: 60,
+          optOutOwners: new Set(),
+          writers,
+        },
+      );
+      assert.equal(res2.migrated, 1, 'AbortError during ownerB RPC must not discard ownerA migrated count');
+      assert.equal(c2.store.getRunAccount(runId2, ownerB), null);
+      assert.equal(c2.store.getRun(runId2)?.pipelineCompleted, false);
+
+      // Case 3: failed_after_payment in ownerA (non-systemic verify_db failure) MUST halt before starting ownerB!
+      const c3 = await openCaseStore('case3');
+      stores.push(c3.store);
+      const runId3 = 'acct-failed-after-pay-3';
+      const runDir3 = path.join(c3.caseDir, 'runs', runId3);
+      await mkdir(path.join(runDir3, 'ciphertext'), { recursive: true });
+      c3.store.createOrResumeRun({
+        runId: runId3,
+        network: 'mainnet',
+        runMode: 'account',
+        renewalEpochs: 15,
+        maxEndEpoch: 60,
+        targetCount: 2,
+        writersFingerprint: writersFingerprint(writers),
+        writers,
+      });
+      const h3 = makePipelineTestHarness({
+        rows,
+        blobBytes,
+        leases,
+        writers: [w1, w2],
+        tamperCertifyBlobId: a1,
+      });
+      const res3 = await runAccountPipeline(
+        {
+          db: h3.db,
+          chain: h3.chain,
+          store: c3.store,
+          metadataPool: makeStubMetadataPool(5),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h3.chain),
+          runId: runId3,
+          runDir: runDir3,
+          renewalEpochs: 15,
+          workers: 1,
+          chainConcurrency: 1,
+          execute: true,
+          retryOptions: { fetchImpl: h3.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1 },
+        },
+        {
+          trustedUploaders: new Set(writers.map((w) => w.fundingAddress)),
+          limit: 2,
+          maxEndEpoch: 60,
+          optOutOwners: new Set(),
+          writers,
+        },
+      );
+      assert.equal(res3.failedAfterPayment, 1);
+      assert.equal(c3.store.getRunAccount(runId3, ownerA)?.status, 'running');
+      assert.equal(c3.store.getRunAccount(runId3, ownerB), null, 'Must halt before starting ownerB after failed_after_payment in ownerA');
+      assert.equal(c3.store.getRun(runId3)?.pipelineCompleted, false);
+      const failedVerify = await verifyRun({ db: h3.db, chain: h3.chain, store: c3.store, runId: runId3, runDir: runDir3 });
+      assert.equal(failedVerify.passed, false);
+
+      // Case 4: Systemic error during blob #2 staging leaves pendingSeeded === 0 yet MUST fail verifyRun.
+      const c4 = await openCaseStore('case4');
+      stores.push(c4.store);
+      const runId4 = 'blob-stage-err-4';
+      const runDir4 = path.join(c4.caseDir, 'runs', runId4);
+      await mkdir(path.join(runDir4, 'ciphertext'), { recursive: true });
+      c4.store.createOrResumeRun({
+        runId: runId4,
+        network: 'mainnet',
+        runMode: 'blob',
+        renewalEpochs: 15,
+        maxEndEpoch: 60,
+        targetCount: 2,
+        writersFingerprint: writersFingerprint(writers),
+        writers,
+      });
+      const h4 = makePipelineTestHarness({
+        rows,
+        blobBytes,
+        leases,
+        writers: [w1, w2],
+        onFetchBlob: (blobId) => {
+          if (blobId === b1) throw new Error('Simulated 500 aggregator outage during stageCandidateForBlob');
+        },
+      });
+      const res4 = await runBlobPipeline(
+        {
+          db: h4.db,
+          chain: h4.chain,
+          store: c4.store,
+          metadataPool: makeStubMetadataPool(5),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h4.chain),
+          runId: runId4,
+          runDir: runDir4,
+          renewalEpochs: 15,
+          workers: 1,
+          chainConcurrency: 1,
+          execute: true,
+          retryOptions: { fetchImpl: h4.fetchImpl, sleep: async () => {}, maxAttempts: 1, baseDelayMs: 1 },
+        },
+        {
+          trustedUploaders: new Set(writers.map((w) => w.fundingAddress)),
+          limit: 2,
+          maxEndEpoch: 60,
+          optOutOwners: new Set(),
+          writers,
+        },
+      );
+      assert.equal(res4.migrated, 1);
+      assert.ok(res4.stoppedBySystemicError, 'Stage error must trigger systemic stop');
+      const v4 = await verifyRun({ db: h4.db, chain: h4.chain, store: c4.store, runId: runId4, runDir: runDir4 });
+      assert.equal(v4.counts.pendingSeeded, 0);
+      assert.equal(v4.pipelineCompleted, false);
+      assert.equal(v4.passed, false, 'Blob pipeline stopped during staging must fail verifyRun even when pendingSeeded === 0');
+
+      // Case 5: iterateCandidateOwners streams pages lazily and stops without draining remaining DB pages.
+      let ownerPagesFetched = 0;
+      const h5 = makePipelineTestHarness({
+        rows,
+        blobBytes,
+        leases,
+        writers: [w1, w2],
+        onFetchCandidateOwnersPage: () => {
+          ownerPagesFetched += 1;
+        },
+      });
+      const collected: string[] = [];
+      for await (const entry of iterateCandidateOwners({ db: h5.db, maxEndEpoch: 60, pageSize: 1 })) {
+        collected.push(entry.owner);
+        if (collected.length >= 1) break;
+      }
+      assert.deepEqual(collected, [ownerA]);
+      assert.equal(ownerPagesFetched, 1, 'Lazy owner generator must stop after first page once limit is satisfied');
+    } finally {
+      for (const s of stores) s.close();
       await rm(dir, { recursive: true, force: true });
     }
   });
@@ -903,6 +1268,115 @@ describe('RenewalUi progress indicators, separators, and summary tables', () => 
       assert.equal(parsed.runId, 'ui-stop-1');
       assert.equal(parsed.runMode, 'account');
       assert.equal(parsed.counts.migrated, 1);
+
+      // Blob-mode complete summary shows Owners Touched (never 0/N complete), live running shows RUNNING,
+      // and complete run with failed audit shows FAILED without suggesting invalid resume.
+      store.createOrResumeRun({
+        runId: 'ui-blob-done',
+        network: 'mainnet',
+        runMode: 'blob',
+        renewalEpochs: 15,
+        maxEndEpoch: 60,
+        targetCount: 1,
+        writersFingerprint: writersFingerprint([w1, w2]),
+        writers: [w1, w2],
+      });
+      store.seedMemory({
+        runId: 'ui-blob-done',
+        seq: 1,
+        owner: ownerA,
+        blobId: blob1,
+        vectorEntryIds: ['v1'],
+        namespace: 'default',
+        sourceObjectId: normalizeSuiAddress('0x101'),
+        sourceEndEpoch: 52,
+        ciphertextSha256: 'abc',
+        ciphertextBytes: 12,
+        sourceMetadata: {},
+        writerAddress: w1.fundingAddress,
+      });
+      const liveBlobSnap = buildRunSummarySnapshot({ store, runId: 'ui-blob-done' })!;
+      const liveChunks: string[] = [];
+      const liveUi = new RenewalUi({
+        format: 'pretty',
+        stream: { isTTY: true, columns: 80, write: (c) => { liveChunks.push(c); return true; } },
+        animate: false,
+        color: false,
+      });
+      liveUi.renderRunSummary(liveBlobSnap, { stoppedMidway: false });
+      const liveOut = liveChunks.join('');
+      assert.match(liveOut, /RUN SUMMARY \(RUNNING\)/);
+      assert.equal(liveOut.includes('STOPPED MIDWAY'), false);
+      assert.match(liveOut, /Owners Touched\s+│\s+1/);
+      assert.equal(liveOut.includes('in-progress'), false);
+
+      store.markRunStatus('ui-blob-done', 'complete', null);
+      const failedAuditSnap = buildRunSummarySnapshot({ store, runId: 'ui-blob-done' })!;
+      failedAuditSnap.audit = {
+        passed: false,
+        dbChecked: 1,
+        dbFailures: 1,
+        chainChecked: 1,
+        chainFailures: 0,
+        deletedTolerated: 0,
+      };
+      const auditChunks: string[] = [];
+      const auditUi = new RenewalUi({
+        format: 'pretty',
+        stream: { isTTY: true, columns: 80, write: (c) => { auditChunks.push(c); return true; } },
+        animate: false,
+        color: false,
+      });
+      auditUi.renderRunSummary(failedAuditSnap, { stoppedMidway: false });
+      const auditOut = auditChunks.join('');
+      assert.match(auditOut, /RUN SUMMARY \(FAILED\)/);
+      assert.equal(auditOut.includes('Resume: re-run'), false, 'Must not suggest resuming an already-complete run');
+
+      // Narrow TTY spinner clamping, TERM=dumb animation guard, and unconditional failStep cleanup.
+      const narrowChunks: string[] = [];
+      const narrowStream = {
+        isTTY: true,
+        columns: 32,
+        write(c: string) {
+          narrowChunks.push(c);
+          return true;
+        },
+      };
+      const narrowUi = new RenewalUi({ format: 'pretty', stream: narrowStream, animate: true, color: true });
+      narrowUi.startStep('A very long step label that would otherwise wrap on narrow terminals');
+      narrowUi.emitEvent('blob_step', { owner: ownerA, blobId: blob1, index: 1, total: 10, step: 'encode', status: 'started' });
+      await new Promise((r) => setTimeout(r, 110));
+      for (const chunk of narrowChunks) {
+        if (chunk.startsWith('\r\x1b[2K')) {
+          const visible = stripVTControlCharacters(chunk.slice('\r\x1b[2K'.length));
+          assert.ok(visible.length <= 31, `Spinner line exceeded cols-1 (31): len=${visible.length} "${visible}"`);
+        }
+      }
+      narrowChunks.length = 0;
+      narrowUi.failStep('Run aborted', 'unexpected failure');
+      await new Promise((r) => setTimeout(r, 110));
+      const failOut = stripVTControlCharacters(narrowChunks.join(''));
+      assert.match(failOut, /❌ \[ERR\] Run aborted \(\d+(?:ms|s)\): unexpected failure/);
+      assert.equal(failOut.includes('#1:encode'), false, 'failStep must unconditionally clear activeBlobs and stop repainting spinner');
+      narrowUi.close();
+
+      const prevTerm = process.env.TERM;
+      try {
+        process.env.TERM = 'dumb';
+        const dumbChunks: string[] = [];
+        const dumbUi = new RenewalUi({
+          format: 'pretty',
+          stream: { isTTY: true, columns: 80, write: (c) => { dumbChunks.push(c); return true; } },
+        });
+        dumbUi.startStep('Dumb term step');
+        await new Promise((r) => setTimeout(r, 110));
+        dumbUi.completeStep('Dumb term step');
+        dumbUi.close();
+        assert.equal(dumbChunks.some((c) => c.includes('\r\x1b[2K')), false, 'TERM=dumb must disable spinner animation');
+      } finally {
+        if (prevTerm === undefined) delete process.env.TERM;
+        else process.env.TERM = prevTerm;
+      }
     } finally {
       ui.close();
       store.close();
@@ -1173,7 +1647,26 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + output-<
       assert.match(diskLog, /\[REDACTED\]/);
       assert.equal(diskLog.includes('suiprivkey1secret'), false);
 
-      // CLI helper loads .env and resolves testnet writers file only on testnet.
+      // CLI helper loads .env on testnet (excluding E2E client secrets), never auto-loads on mainnet,
+      // stops ancestor discovery at repoRoot, respects --no-env-files, and fails closed on missing --env-file.
+      const outerHost = await mkdtemp(path.join(os.tmpdir(), 'renewal-outer-env-'));
+      try {
+        const innerRepo = path.join(outerHost, 'repo');
+        const innerPkg = path.join(innerRepo, 'tools', 'renewal');
+        await mkdir(innerPkg, { recursive: true });
+        await writeFile(path.join(outerHost, '.env'), 'DATABASE_URL=postgres://leaked:ancestor@bad/db\n');
+        await writeFile(path.join(innerRepo, 'pnpm-workspace.yaml'), 'packages:\n  - tools/*\n');
+        const anchors = findWorkspaceAnchors([innerPkg]);
+        assert.equal(anchors.repoRoot, innerRepo);
+        assert.deepEqual(anchors.dotEnvPaths, [], 'Discovery must stop strictly at repoRoot and ignore ancestor .env');
+      } finally {
+        await rm(outerHost, { recursive: true, force: true });
+      }
+
+      await writeFile(
+        dotEnvPath,
+        'DATABASE_URL=postgres://dev:pass@ep-dev.aws.neon.tech/memwal\nMEMWAL_SERVER_URL=https://relayer.dev.memwal.ai\nMEMWAL_PRIVATE_KEY=suiprivkey1shouldnotload\n',
+      );
       const cliEnv: NodeJS.ProcessEnv = {};
       const cliTestnet = resolveCliEnvDefaults({
         env: cliEnv,
@@ -1181,16 +1674,41 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + output-<
         network: 'testnet',
       });
       assert.equal(cliEnv.DATABASE_URL, 'postgres://dev:pass@ep-dev.aws.neon.tech/memwal');
+      assert.equal(cliEnv.MEMWAL_PRIVATE_KEY, undefined, 'Implicit CLI .env loading must never load E2E client secrets');
       assert.equal(cliTestnet.defaultTestnetWritersFile, writersPath);
 
+      const cliNoEnv: NodeJS.ProcessEnv = {};
+      const cliDisabled = resolveCliEnvDefaults({
+        env: cliNoEnv,
+        startDirs: [worktreeSub],
+        network: 'testnet',
+        noEnvFiles: true,
+      });
+      assert.equal(cliNoEnv.DATABASE_URL, undefined, '--no-env-files must skip implicit testnet .env auto-loading');
+      assert.equal(cliDisabled.defaultTestnetWritersFile, undefined);
+
+      const cliMainnetEnv: NodeJS.ProcessEnv = {};
       const cliMainnet = resolveCliEnvDefaults({
-        env: {},
+        env: cliMainnetEnv,
         startDirs: [worktreeSub],
         network: 'mainnet',
       });
+      assert.equal(cliMainnetEnv.DATABASE_URL, undefined, 'Mainnet must never auto-load implicit workspace .env');
+      assert.deepEqual(cliMainnet.loadedEnvFiles, []);
       assert.equal(cliMainnet.defaultTestnetWritersFile, undefined);
 
-      // Direct applyEnvFiles handles missing files gracefully.
+      // Missing explicit --env-file must fail closed on both CLI and E2E resolvers.
+      const missingExplicit = path.join(root, 'does-not-exist.env');
+      assert.throws(
+        () => resolveCliEnvDefaults({ env: {}, startDirs: [worktreeSub], network: 'mainnet', explicitEnvFiles: [missingExplicit] }),
+        /Explicit --env-file does not exist/,
+      );
+      assert.throws(
+        () => resolveE2eRunConfig(['--ci', '--env-file', missingExplicit], { env: {}, startDirs: [worktreeSub] }),
+        /Explicit --env-file does not exist/,
+      );
+
+      // Direct applyEnvFiles handles optional missing files gracefully.
       const applied = applyEnvFiles({ env: {}, filePaths: [path.join(root, 'missing.env'), dotEnvPath] });
       assert.deepEqual(applied.loadedFiles, [dotEnvPath]);
       assert.equal(applied.keySources.DATABASE_URL, dotEnvPath);

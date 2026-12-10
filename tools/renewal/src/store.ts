@@ -41,6 +41,7 @@ export interface RunRecord {
   writersFingerprint: string;
   writers: WriterSpec[];
   status: 'running' | 'complete' | 'failed';
+  pipelineCompleted: boolean | null;
   createdAt: string;
   completedAt: string | null;
   lastError: string | null;
@@ -133,6 +134,7 @@ CREATE TABLE IF NOT EXISTS runs (
   writers_fingerprint TEXT NOT NULL,
   writers_json TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'running',
+  pipeline_completed INTEGER NULL,
   created_at TEXT NOT NULL,
   completed_at TEXT NULL,
   last_error TEXT NULL
@@ -349,6 +351,9 @@ export class RenewalStore {
     if (!runCols.some((c) => c.name === 'run_mode')) {
       this.db.exec(`ALTER TABLE runs ADD COLUMN run_mode TEXT NOT NULL DEFAULT 'blob';`);
     }
+    if (!runCols.some((c) => c.name === 'pipeline_completed')) {
+      this.db.exec(`ALTER TABLE runs ADD COLUMN pipeline_completed INTEGER NULL;`);
+    }
   }
 
   private writableDb(): DatabaseSync {
@@ -380,6 +385,7 @@ export class RenewalStore {
     targetOwners?: string[];
     writersFingerprint: string;
     writers: WriterSpec[];
+    pipelined?: boolean;
   }): { run: RunRecord; resumed: boolean } {
     const db = this.writableDb();
     validateRunId(params.runId);
@@ -434,13 +440,18 @@ export class RenewalStore {
         existing.status = 'running';
         existing.lastError = null;
       }
+      if (params.pipelined) {
+        db.prepare(`UPDATE runs SET pipeline_completed = 0 WHERE run_id = ?`).run(params.runId);
+        existing.pipelineCompleted = false;
+      }
       return { run: existing, resumed: true };
     }
 
     const createdAt = nowIso();
+    const initialPipelineCompleted = params.pipelined ? 0 : null;
     db.prepare(
-      `INSERT INTO runs (run_id, network, run_mode, renewal_epochs, max_end_epoch, target_count, target_owners_json, writers_fingerprint, writers_json, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)`,
+      `INSERT INTO runs (run_id, network, run_mode, renewal_epochs, max_end_epoch, target_count, target_owners_json, writers_fingerprint, writers_json, status, pipeline_completed, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)`,
     ).run(
       params.runId,
       params.network,
@@ -451,6 +462,7 @@ export class RenewalStore {
       canonicalOwners.length > 0 ? jsonStable(canonicalOwners) : null,
       params.writersFingerprint,
       jsonStable(params.writers),
+      initialPipelineCompleted,
       createdAt,
     );
     return { run: this.getRun(params.runId)!, resumed: false };
@@ -467,6 +479,10 @@ export class RenewalStore {
         ? (JSON.parse(row.target_owners_json) as string[])
         : [];
     const runMode = row.run_mode === 'account' ? 'account' : 'blob';
+    const pipelineCompleted =
+      row.pipeline_completed === undefined || row.pipeline_completed === null
+        ? null
+        : Number(row.pipeline_completed) === 1;
     return {
       runId: String(row.run_id),
       network: row.network as NetworkName,
@@ -478,6 +494,7 @@ export class RenewalStore {
       writersFingerprint: String(row.writers_fingerprint),
       writers: JSON.parse(String(row.writers_json)) as WriterSpec[],
       status: row.status as RunRecord['status'],
+      pipelineCompleted,
       createdAt: String(row.created_at),
       completedAt: row.completed_at ? String(row.completed_at) : null,
       lastError: row.last_error ? String(row.last_error) : null,
@@ -508,6 +525,14 @@ export class RenewalStore {
     db.prepare(
       `UPDATE runs SET status = ?, completed_at = COALESCE(?, completed_at), last_error = ? WHERE run_id = ?`,
     ).run(status, completedAt, lastError, runId);
+  }
+
+  markPipelineCompleted(runId: string, completed: boolean): void {
+    const db = this.writableDb();
+    db.prepare(`UPDATE runs SET pipeline_completed = ? WHERE run_id = ?`).run(
+      completed ? 1 : 0,
+      runId,
+    );
   }
 
   priorRenewedEndEpoch(network: NetworkName, owner: string, blobId: string): number | null {

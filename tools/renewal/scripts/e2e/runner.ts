@@ -267,13 +267,16 @@ export async function spawnRenewalCli(opts: SpawnRenewalOptions): Promise<CliRun
   }
 
   return new Promise((resolve, reject) => {
+    const cliArgs = opts.args.includes('--no-env-files')
+      ? opts.args
+      : [...opts.args, '--no-env-files'];
     const cmd = opts.commandOverride?.command ?? process.execPath;
     const cmdArgs = opts.commandOverride?.args ?? [
       '--no-deprecation',
       '--import',
       TSX_LOADER,
       CLI_ENTRY,
-      ...opts.args,
+      ...cliArgs,
     ];
     const child = spawn(cmd, cmdArgs, {
       cwd: opts.commandOverride?.cwd ?? PACKAGE_ROOT,

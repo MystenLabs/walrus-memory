@@ -67,6 +67,7 @@ export interface CliOptions {
   skipProvenanceCheck: boolean;
   stateDir: string;
   envFiles: string[];
+  noEnvFiles: boolean;
   writersFile?: string;
   fundingAliases: string[];
   fundingPublicKeys: string[];
@@ -138,6 +139,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
       'skip-provenance-check': { type: 'boolean', default: false },
       'state-dir': { type: 'string' },
       'env-file': { type: 'string', multiple: true },
+      'no-env-files': { type: 'boolean', default: false },
       'writers-file': { type: 'string' },
       'funding-alias': { type: 'string', multiple: true },
       'funding-public-key': { type: 'string', multiple: true },
@@ -241,6 +243,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
     skipProvenanceCheck: Boolean(values['skip-provenance-check']),
     stateDir: resolveStateDir(values['state-dir']),
     envFiles: values['env-file'] ?? [],
+    noEnvFiles: Boolean(values['no-env-files']),
     writersFile: values['writers-file']?.trim() || undefined,
     fundingAliases: values['funding-alias'] ?? [],
     fundingPublicKeys: values['funding-public-key'] ?? [],
@@ -302,6 +305,7 @@ Key options:
   --allow-production              Required for any non-localhost DATABASE_URL host
   --no-advisory-lock              Disable Postgres session advisory lock (default: enabled)
   --env-file <path>               Load additional .env file(s) before resolving env vars (repeatable)
+  --no-env-files                  Disable implicit testnet repo .env auto-loading
   --state-dir <dir>               Local SQLite & scratch directory (default: .memwal-renewal)
 `);
 }
@@ -387,16 +391,12 @@ export function resolveNetworkOverridesFromEnv(
   };
 }
 
-function logEvent(event: string, data: Record<string, unknown> = {}): void {
-  console.log(jsonStable({ at: new Date().toISOString(), event, ...data }));
-}
-
 async function verifyRelayerAndGraphqlProvenance(
   chain: LiveChainClient,
   networkConfig: NetworkConfig,
   writers: WriterSpec[],
   skipProvenanceCheck: boolean,
-  emit: (event: string, data?: Record<string, unknown>) => void = logEvent,
+  emit: (event: string, data?: Record<string, unknown>) => void,
 ): Promise<Set<string> | undefined> {
   if (skipProvenanceCheck) return undefined;
   const relayerConfig = await chain.checkRelayerConfig(
@@ -449,13 +449,12 @@ async function main(): Promise<void> {
           return;
         }
         const snapshot = buildRunSummarySnapshot({ store, runId: run.runId });
-        if (ui.format === 'pretty' && snapshot) {
-          ui.renderRunSummary(snapshot, { stoppedMidway: run.status !== 'complete' });
+        if (!snapshot) return;
+        if (ui.format === 'pretty') {
+          ui.renderRunSummary(snapshot, { stoppedMidway: run.status === 'failed' });
           return;
         }
-        const memories = store.listMemories(run.runId);
-        const skips = store.listSkips(run.runId);
-        const pendingPrepared = store.listPendingPrepared(run.runId);
+        const skipsTotal = Object.values(snapshot.skipsByReason).reduce((a, b) => a + b, 0);
         console.log(
           jsonStable({
             runId: run.runId,
@@ -467,15 +466,16 @@ async function main(): Promise<void> {
             targetCount: run.targetCount,
             writerCount: run.writers.length,
             counts: {
-              total: memories.length,
-              seeded: memories.filter((m) => m.stage === 'seeded').length,
-              migrated: memories.filter((m) => m.stage === 'migrated').length,
-              skipped: memories.filter((m) => m.stage === 'skipped').length,
-              failedAfterPayment: memories.filter((m) => m.stage === 'failed_after_payment').length,
+              total: snapshot.counts.totalSeeded,
+              seeded: snapshot.counts.pendingSeeded,
+              migrated: snapshot.counts.migrated,
+              skipped: snapshot.counts.skipped,
+              failedAfterPayment: snapshot.counts.failedAfterPayment,
             },
-            accounts: snapshot?.accounts ?? { total: 0, completed: 0, running: 0 },
-            pendingPrepared: pendingPrepared.length,
-            skipsTotal: skips.length,
+            ownersTouched: snapshot.ownersTouched,
+            ...(snapshot.accounts ? { accounts: snapshot.accounts } : {}),
+            pendingPrepared: snapshot.counts.pendingPrepared,
+            skipsTotal,
             lastError: run.lastError,
           }),
         );
@@ -494,6 +494,7 @@ async function main(): Promise<void> {
 
     const envDefaults = resolveCliEnvDefaults({
       explicitEnvFiles: opts.envFiles,
+      noEnvFiles: opts.noEnvFiles,
       network: opts.network,
     });
     const databaseUrl = process.env.DATABASE_URL?.trim();
@@ -603,7 +604,10 @@ async function main(): Promise<void> {
           if (ui.format === 'pretty') {
             const snapshot = buildRunSummarySnapshot({ store, runId: opts.runId, report });
             if (snapshot) {
-              ui.renderRunSummary(snapshot, { reportPath, stoppedMidway: !report.passed });
+              ui.renderRunSummary(snapshot, {
+                reportPath,
+                stoppedMidway: snapshot.status === 'failed',
+              });
             }
           } else {
             const { records: _records, ...summary } = report;
@@ -706,6 +710,7 @@ async function main(): Promise<void> {
           targetOwners,
           writersFingerprint: fp,
           writers,
+          pipelined: true,
         });
         runCreated = true;
 
@@ -796,15 +801,20 @@ async function main(): Promise<void> {
           }
         };
 
-        if (stoppedEarly()) {
+        const handleStoppedEarly = (fallbackReason: string, systemicReason?: string | null): void => {
           const reason =
             advisoryLockLossReason ??
             (advisoryLock?.isLost ? 'Postgres session advisory lock lost' : null) ??
-            'Interrupted by signal during reconcile; re-run to resume cleanly';
-          store.markRunStatus(activeRunId, 'failed', reason);
+            systemicReason ??
+            fallbackReason;
+          store!.markRunStatus(activeRunId!, 'failed', reason);
           emit('run_stopped', { runId: activeRunId, reason });
           renderSummaryNow(true);
           process.exitCode = 1;
+        };
+
+        if (stoppedEarly()) {
+          handleStoppedEarly('Interrupted by signal during reconcile; re-run to resume cleanly');
           return;
         }
 
@@ -873,30 +883,19 @@ async function main(): Promise<void> {
         ui.stepSeparator();
 
         if (stoppedEarly()) {
-          const reason =
-            advisoryLockLossReason ??
-            (advisoryLock?.isLost ? 'Postgres session advisory lock lost' : null) ??
-            pipelineRes.stoppedBySystemicError ??
-            'Interrupted by signal; re-run to resume cleanly';
-          store.markRunStatus(activeRunId, 'failed', reason);
-          emit('run_stopped', { runId: activeRunId, reason });
-          renderSummaryNow(true);
-          process.exitCode = 1;
+          handleStoppedEarly(
+            'Interrupted by signal; re-run to resume cleanly',
+            pipelineRes.stoppedBySystemicError,
+          );
         } else {
           balancesAfter = await chain.getWriterBalances(writers.map((w) => w.fundingAddress));
           if (stoppedEarly()) {
-            const reason =
-              advisoryLockLossReason ??
-              (advisoryLock?.isLost ? 'Postgres session advisory lock lost' : null) ??
-              pipelineRes.stoppedBySystemicError ??
-              'Interrupted by signal; re-run to resume cleanly';
-            store.markRunStatus(activeRunId, 'failed', reason);
-            emit('run_stopped', { runId: activeRunId, reason });
-            renderSummaryNow(true);
-            process.exitCode = 1;
+            handleStoppedEarly(
+              'Interrupted by signal; re-run to resume cleanly',
+              pipelineRes.stoppedBySystemicError,
+            );
           } else {
             ui.section('Verify Run');
-            reportPath = path.join(runDir, 'report.json');
             const report = await verifyRun({
               db,
               chain,
@@ -914,11 +913,12 @@ async function main(): Promise<void> {
                 else ui.completeStep(label, formatVerifyStepDetail(detail));
               },
             });
+            reportPath = path.join(runDir, 'report.json');
 
             if (pipelineRes.stoppedBySystemicError || !report.passed) {
               const reason =
                 pipelineRes.stoppedBySystemicError ??
-                `Verification incomplete (pending=${report.counts.pendingSeeded}, pendingPrepared=${report.counts.pendingPrepared}, failedAfterPayment=${report.counts.failedAfterPayment}, dbFailures=${report.dbAudit.failures.length}, chainFailures=${report.chainAudit.failures.length})`;
+                `Verification incomplete (pipelineCompleted=${String(report.pipelineCompleted)}, incompleteAccounts=${report.counts.incompleteAccounts}, pending=${report.counts.pendingSeeded}, pendingPrepared=${report.counts.pendingPrepared}, failedAfterPayment=${report.counts.failedAfterPayment}, dbFailures=${report.dbAudit.failures.length}, chainFailures=${report.chainAudit.failures.length})`;
               store.markRunStatus(activeRunId, 'failed', reason);
               emit('run_stopped', {
                 runId: activeRunId,

@@ -109,6 +109,7 @@ export async function runConcurrencyPhase(
           '--max-per-minute', String(ctx.concurrencyMaxPerMinute),
           '--allow-production', '--new-run', '--execute',
         ],
+        env: { DATABASE_URL: ctx.databaseUrl },
         signal: phaseAbort.signal,
         onEvent: (ev) => {
           const { at: childAt, event: childEvent, ...rest } = ev;

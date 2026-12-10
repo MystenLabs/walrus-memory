@@ -54,6 +54,7 @@ export interface VerificationReport {
   network: string;
   verifiedAt: string;
   passed: boolean;
+  pipelineCompleted: boolean | null;
   counts: {
     totalSeeded: number;
     migrated: number;
@@ -61,6 +62,7 @@ export interface VerificationReport {
     failedAfterPayment: number;
     pendingSeeded: number;
     pendingPrepared: number;
+    incompleteAccounts: number;
   };
   dbAudit: {
     checkedVectorEntries: number;
@@ -247,8 +249,10 @@ export interface RunSummarySnapshot {
     failedAfterPayment: number;
     pendingSeeded: number;
     pendingPrepared: number;
+    incompleteAccounts: number;
   };
-  accounts: {
+  ownersTouched: number;
+  accounts?: {
     total: number;
     completed: number;
     running: number;
@@ -390,9 +394,17 @@ export function buildRunSummarySnapshot(params: {
   }
 
   const fallbackOwners = new Set(memories.map((m) => normalizeOwnerKey(m.owner)));
-  const totalAccounts = accountsList.length > 0 ? accountsList.length : fallbackOwners.size;
-  const completedAccounts =
-    accountsList.length > 0 ? accountsList.filter((a) => a.status === 'complete').length : 0;
+  const isAccountMode = run.runMode === 'account';
+  const totalAccounts = isAccountMode
+    ? accountsList.length > 0
+      ? accountsList.length
+      : fallbackOwners.size
+    : 0;
+  const completedAccounts = isAccountMode
+    ? accountsList.filter((a) => a.status === 'complete').length
+    : 0;
+  const runningAccounts = isAccountMode ? Math.max(0, totalAccounts - completedAccounts) : 0;
+  const ownersTouched = isAccountMode ? totalAccounts : fallbackOwners.size;
 
   return {
     runId: run.runId,
@@ -408,12 +420,18 @@ export function buildRunSummarySnapshot(params: {
       failedAfterPayment: failedAfterPayment.length,
       pendingSeeded: pendingSeeded.length,
       pendingPrepared: pendingPrepared.length,
+      incompleteAccounts: runningAccounts,
     },
-    accounts: {
-      total: totalAccounts,
-      completed: completedAccounts,
-      running: Math.max(0, totalAccounts - completedAccounts),
-    },
+    ownersTouched,
+    ...(isAccountMode
+      ? {
+          accounts: {
+            total: totalAccounts,
+            completed: completedAccounts,
+            running: runningAccounts,
+          },
+        }
+      : {}),
     costAudit:
       params.report?.costAudit ??
       summarizeWriterCosts({
@@ -769,7 +787,13 @@ export async function verifyRun(params: {
     throw new SystemicRunError('Verification aborted by signal before writing report');
   }
 
+  const runAccounts = run.runMode === 'account' ? params.store.listRunAccounts(params.runId) : [];
+  const incompleteAccounts = runAccounts.filter((a) => a.status !== 'complete').length;
+  const pipelineIncomplete = run.pipelineCompleted === false;
+
   const passed =
+    !pipelineIncomplete &&
+    incompleteAccounts === 0 &&
     pendingSeeded.length === 0 &&
     failedAfterPayment.length === 0 &&
     pendingPrepared.length === 0 &&
@@ -799,6 +823,7 @@ export async function verifyRun(params: {
     network: run.network,
     verifiedAt: new Date().toISOString(),
     passed,
+    pipelineCompleted: run.pipelineCompleted,
     counts: {
       totalSeeded: memories.length,
       migrated: migrated.length,
@@ -806,6 +831,7 @@ export async function verifyRun(params: {
       failedAfterPayment: failedAfterPayment.length,
       pendingSeeded: pendingSeeded.length,
       pendingPrepared: pendingPrepared.length,
+      incompleteAccounts,
     },
     dbAudit: {
       checkedVectorEntries: allMigratedVectorIds.length,

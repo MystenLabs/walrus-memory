@@ -17,7 +17,7 @@ import {
 } from './chain.js';
 import {
   computeRequestedEpochs,
-  listCandidateOwners,
+  iterateCandidateOwners,
   recordScanSkips,
   scanEligibleCohort,
   stageCandidateForBlob,
@@ -812,45 +812,47 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
     const existingCert = getFinalized(row, 'renew.certify_transfer');
     if (!existingReg) assertActive();
 
-    // Load ciphertext from preloaded bytes or local run scratch; re-fetch if missing/corrupted.
-    const bytes = await runStep({ ...baseInfo, step: 'fetch' }, async () => {
-      if (preloadedBytes) return preloadedBytes;
-      const cipherFile = path.join(deps.runDir, 'ciphertext', `${row.seq}.bin`);
-      let loaded: Uint8Array | null = null;
-      try {
-        const candidate = new Uint8Array(await readFile(cipherFile));
-        if (createHash('sha256').update(candidate).digest('hex') === row.ciphertextSha256) {
-          loaded = candidate;
-        }
-      } catch {
-        // Missing local scratch file; will re-download below.
-      }
-      if (!loaded) {
-        const fetched = await fetchBlobWithRetry(
-          `${deps.chain.network.walrusAggregatorUrl}/v1/blobs/${row.blobId}`,
-          { ...deps.retryOptions, signal: runAbort.signal },
-        );
-        if (fetched.status === 'not_found') {
-          if (!existingReg) {
-            throw new PerMemorySkipError(
-              'unavailable',
-              `Source blob ${row.blobId} returned HTTP ${fetched.httpStatus} before registration`,
-              { httpStatus: fetched.httpStatus },
+    // Load ciphertext from preloaded bytes (already fetched & timed during candidate staging)
+    // or from local run scratch / aggregator when resuming a previously seeded memory.
+    const bytes = preloadedBytes
+      ? preloadedBytes
+      : await runStep({ ...baseInfo, step: 'fetch' }, async () => {
+          const cipherFile = path.join(deps.runDir, 'ciphertext', `${row.seq}.bin`);
+          let loaded: Uint8Array | null = null;
+          try {
+            const candidate = new Uint8Array(await readFile(cipherFile));
+            if (createHash('sha256').update(candidate).digest('hex') === row.ciphertextSha256) {
+              loaded = candidate;
+            }
+          } catch {
+            // Missing local scratch file; will re-download below.
+          }
+          if (!loaded) {
+            const fetched = await fetchBlobWithRetry(
+              `${deps.chain.network.walrusAggregatorUrl}/v1/blobs/${row.blobId}`,
+              { ...deps.retryOptions, signal: runAbort.signal },
+            );
+            if (fetched.status === 'not_found') {
+              if (!existingReg) {
+                throw new PerMemorySkipError(
+                  'unavailable',
+                  `Source blob ${row.blobId} returned HTTP ${fetched.httpStatus} before registration`,
+                  { httpStatus: fetched.httpStatus },
+                );
+              }
+              throw new Error(`Ciphertext unavailable after registration for ${row.blobId}`);
+            }
+            loaded = fetched.bytes;
+          }
+
+          const bytesSha = createHash('sha256').update(loaded).digest('hex');
+          if (bytesSha !== row.ciphertextSha256) {
+            throw new SystemicRunError(
+              `Ciphertext SHA-256 mismatch for ${row.owner}/${row.blobId} (expected ${row.ciphertextSha256}, got ${bytesSha})`,
             );
           }
-          throw new Error(`Ciphertext unavailable after registration for ${row.blobId}`);
-        }
-        loaded = fetched.bytes;
-      }
-
-      const bytesSha = createHash('sha256').update(loaded).digest('hex');
-      if (bytesSha !== row.ciphertextSha256) {
-        throw new SystemicRunError(
-          `Ciphertext SHA-256 mismatch for ${row.owner}/${row.blobId} (expected ${row.ciphertextSha256}, got ${bytesSha})`,
-        );
-      }
-      return loaded;
-    });
+          return loaded;
+        });
 
     // Step 2: Re-read authoritative on-chain source object & metadata before payment + lease plan.
     let plan!: {
@@ -1253,7 +1255,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
     assert.ok(certified, 'Certified checkpoint missing after certification');
 
     // Step 7: Post-certify on-chain + aggregator readback verification and monotonic Postgres commit.
-    await runStep({ ...baseInfo, step: 'verify_db' }, async () => {
+    const migratedMetric = await runStep({ ...baseInfo, step: 'verify_db' }, async () => {
       const [newObject, newMetadata, schedule, readback] = await Promise.all([
         deps.chain.getObject(certified!.blobObjectId, { retryNotFound: true, signal: deps.signal }),
         deps.chain.fetchBlobMetadata(certified!.blobObjectId, {
@@ -1337,7 +1339,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
         walCostFrost: walFrost,
       });
 
-      deps.onMetric?.('migrated', {
+      return {
         owner: row.owner,
         blobId: row.blobId,
         oldObjectId: row.sourceObjectId,
@@ -1351,8 +1353,12 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
         writer: row.writerAddress,
         index: meta.index,
         total: meta.total,
-      });
+      };
     });
+
+    // Emit terminal `migrated` event strictly AFTER `blob_step('verify_db', 'completed')`
+    // so terminal UIs record the completed verify+db duration and never re-insert zombie trackers.
+    deps.onMetric?.('migrated', migratedMetric);
   };
 
   const handleFailure = (row: MemoryRecord, error: unknown): 'skipped' | 'failed_after_payment' | 'aborted' => {
@@ -1443,6 +1449,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
 
       const { candidate } = unit;
       let stagedRow: MemoryRecord | null = null;
+      let stagedBytes: Uint8Array | null = null;
       const stepInfo = {
         owner: candidate.owner,
         blobId: candidate.blobId,
@@ -1482,6 +1489,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
           return 'skipped';
         }
         stagedRow = staged.memory;
+        stagedBytes = staged.bytes;
         deps.onMetric?.('blob_step', {
           ...stepInfo,
           seq: stagedRow.seq,
@@ -1511,14 +1519,67 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
       }
 
       try {
-        const scratch = new Uint8Array(await readFile(path.join(unit.cipherDir, `${stagedRow.seq}.bin`)));
-        await renewSingleMemory(stagedRow, meta, scratch);
+        await renewSingleMemory(stagedRow, meta, stagedBytes);
         return 'migrated';
       } catch (error) {
         return handleFailure(stagedRow, error);
       }
     },
   };
+}
+
+type WorkItemOutcome = 'migrated' | 'skipped' | 'failed_after_payment' | 'aborted';
+
+interface WorkQueueCounts {
+  migrated: number;
+  skipped: number;
+  failedAfterPayment: number;
+  aborted: number;
+}
+
+/** Shared bounded-concurrency worker loop used by `migrateCohort`, `runBlobPipeline`, and `runAccountPipeline`. */
+async function runWorkQueue<T>(params: {
+  items: readonly T[];
+  workers: number;
+  shouldStop: () => boolean;
+  processItem: (item: T, index: number, total: number) => Promise<WorkItemOutcome>;
+  onMigrated?: (counts: WorkQueueCounts) => void;
+}): Promise<WorkQueueCounts> {
+  const counts: WorkQueueCounts = {
+    migrated: 0,
+    skipped: 0,
+    failedAfterPayment: 0,
+    aborted: 0,
+  };
+  if (params.items.length === 0 || params.shouldStop()) {
+    return counts;
+  }
+
+  let cursor = 0;
+  const workerCount = Math.max(1, Math.min(params.workers, params.items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (!params.shouldStop() && cursor < params.items.length) {
+        const itemIdx = cursor++;
+        const outcome = await params.processItem(
+          params.items[itemIdx],
+          itemIdx + 1,
+          params.items.length,
+        );
+        if (outcome === 'migrated') {
+          counts.migrated += 1;
+          params.onMigrated?.(counts);
+        } else if (outcome === 'skipped') {
+          counts.skipped += 1;
+        } else if (outcome === 'failed_after_payment') {
+          counts.failedAfterPayment += 1;
+        } else {
+          counts.aborted += 1;
+        }
+      }
+    }),
+  );
+  return counts;
 }
 
 /**
@@ -1537,60 +1598,46 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
   const initiallySkipped = memories.filter((m) => m.stage === 'skipped').length;
 
   const execCtx = createRenewalExecutionContext(deps);
-  let cursor = 0;
-  let migratedNow = 0;
-  let skippedNow = 0;
-  let failedAfterPaymentNow = 0;
   const batchStartedAtMs = Date.now();
   let lastProgressAtMs = batchStartedAtMs;
   const progressEvery = workQueue.length >= 1_000 ? 100 : 25;
 
+  let counts: WorkQueueCounts;
   try {
-    await Promise.all(
-      Array.from({ length: Math.min(deps.workers, Math.max(1, workQueue.length)) }, async () => {
-        while (!execCtx.shouldStop() && cursor < workQueue.length) {
-          const itemIdx = cursor++;
-          const row = workQueue[itemIdx];
-          const outcome = await execCtx.runSingleItem(
-            { kind: 'memory', row },
-            { index: itemIdx + 1, total: workQueue.length },
-          );
-          if (outcome === 'migrated') {
-            migratedNow += 1;
-            const nowMs = Date.now();
-            if (migratedNow % progressEvery === 0 || nowMs - lastProgressAtMs >= 30_000) {
-              lastProgressAtMs = nowMs;
-              const elapsedMs = Math.max(1, nowMs - batchStartedAtMs);
-              deps.onMetric?.('migrate_progress', {
-                runId: deps.runId,
-                migrated: alreadyMigrated + migratedNow,
-                migratedThisAttempt: migratedNow,
-                total: memories.length,
-                remaining: Math.max(0, workQueue.length - migratedNow - skippedNow - failedAfterPaymentNow),
-                skipped: initiallySkipped + skippedNow,
-                failedAfterPayment: failedAfterPaymentNow,
-                elapsedMs,
-                memoriesPerMinute: Math.round((migratedNow / (elapsedMs / 60_000)) * 10) / 10,
-              });
-            }
-          } else if (outcome === 'skipped') {
-            skippedNow += 1;
-          } else if (outcome === 'failed_after_payment') {
-            failedAfterPaymentNow += 1;
-          }
+    counts = await runWorkQueue({
+      items: workQueue,
+      workers: deps.workers,
+      shouldStop: execCtx.shouldStop,
+      processItem: (row, index, total) => execCtx.runSingleItem({ kind: 'memory', row }, { index, total }),
+      onMigrated: (c) => {
+        const nowMs = Date.now();
+        if (c.migrated % progressEvery === 0 || nowMs - lastProgressAtMs >= 30_000) {
+          lastProgressAtMs = nowMs;
+          const elapsedMs = Math.max(1, nowMs - batchStartedAtMs);
+          deps.onMetric?.('migrate_progress', {
+            runId: deps.runId,
+            migrated: alreadyMigrated + c.migrated,
+            migratedThisAttempt: c.migrated,
+            total: memories.length,
+            remaining: Math.max(0, workQueue.length - c.migrated - c.skipped - c.failedAfterPayment),
+            skipped: initiallySkipped + c.skipped,
+            failedAfterPayment: c.failedAfterPayment,
+            elapsedMs,
+            memoriesPerMinute: Math.round((c.migrated / (elapsedMs / 60_000)) * 10) / 10,
+          });
         }
-      }),
-    );
+      },
+    });
   } finally {
     execCtx.cleanup();
   }
 
   return {
     total: memories.length,
-    migrated: alreadyMigrated + migratedNow,
+    migrated: alreadyMigrated + counts.migrated,
     alreadyMigrated,
-    skipped: initiallySkipped + skippedNow,
-    failedAfterPayment: failedAfterPaymentNow,
+    skipped: initiallySkipped + counts.skipped,
+    failedAfterPayment: counts.failedAfterPayment,
     stoppedBySystemicError: execCtx.systemicError() ? cleanError(execCtx.systemicError()) : null,
   };
 }
@@ -1615,6 +1662,7 @@ export async function runBlobPipeline(
   params: PipelineRunParams,
 ): Promise<MigrateBatchSummary & { scannedRows: number; scanDurationMs: number; newlyStaged: number }> {
   assert.ok(deps.execute, 'runBlobPipeline requires --execute');
+  deps.store.markPipelineCompleted(deps.runId, false);
   const cipherDir = path.join(deps.runDir, 'ciphertext');
   await mkdir(cipherDir, { recursive: true, mode: 0o700 });
 
@@ -1628,134 +1676,162 @@ export async function runBlobPipeline(
   let nextSeq = deps.store.maxRunSeq(deps.runId) + 1;
   const allocateSeq = () => nextSeq++;
 
+  const execCtx = createRenewalExecutionContext(deps);
   const scanStartedAtMs = Date.now();
   let newlyEligible: EligibleBlobCandidate[] = [];
   let scannedRows = 0;
-
-  if (existingTotal < params.limit && !deps.signal?.aborted) {
-    const scan = await scanEligibleCohort({
-      db: deps.db,
-      chain: deps.chain,
-      store: deps.store,
-      runId: deps.runId,
-      trustedUploaders: params.trustedUploaders,
-      limit: params.limit,
-      renewalEpochs: deps.renewalEpochs,
-      maxEndEpoch: params.maxEndEpoch,
-      targetOwners: params.targetOwners,
-      optOutOwners: params.optOutOwners,
-      existingCount: existingTotal,
-      signal: deps.signal,
-      onMetric: deps.onMetric,
-    });
-    recordScanSkips(deps.store, deps.runId, scan.skips);
-    newlyEligible = scan.eligible;
-    scannedRows = scan.scannedRows;
-  }
-
-  const scanDurationMs = Date.now() - scanStartedAtMs;
-  const workQueue: Array<
-    | { kind: 'memory'; row: MemoryRecord }
-    | { kind: 'candidate'; candidate: EligibleBlobCandidate }
-  > = [
-    ...pendingExisting.map((row) => ({ kind: 'memory' as const, row })),
-    ...newlyEligible.map((candidate) => ({ kind: 'candidate' as const, candidate })),
-  ];
-
-  deps.onMetric?.('cohort_scanned', {
-    runId: deps.runId,
-    mode: 'blob',
-    resumedPending: pendingExisting.length,
-    newlyEligible: newlyEligible.length,
-    totalWork: workQueue.length,
-    alreadyMigrated,
-    scannedRows,
-    durationMs: scanDurationMs,
-  });
-
-  if (workQueue.length === 0) {
-    return {
-      total: existingTotal,
-      migrated: alreadyMigrated,
-      alreadyMigrated,
-      skipped: initiallySkipped,
-      failedAfterPayment: 0,
-      stoppedBySystemicError: null,
-      scannedRows,
-      scanDurationMs,
-      newlyStaged: 0,
-    };
-  }
-
-  const execCtx = createRenewalExecutionContext(deps);
-  let cursor = 0;
-  let migratedNow = 0;
-  let skippedNow = 0;
-  let failedAfterPaymentNow = 0;
-  const batchStartedAtMs = Date.now();
-  let lastProgressAtMs = batchStartedAtMs;
-  const progressEvery = workQueue.length >= 1_000 ? 100 : 25;
+  let scanAborted = false;
 
   try {
-    await Promise.all(
-      Array.from({ length: Math.min(deps.workers, workQueue.length) }, async () => {
-        while (!execCtx.shouldStop() && cursor < workQueue.length) {
-          const itemIdx = cursor++;
-          const entry = workQueue[itemIdx];
-          const outcome = await execCtx.runSingleItem(
-            entry.kind === 'memory'
-              ? entry
-              : {
-                  kind: 'candidate',
-                  candidate: entry.candidate,
-                  allocateSeq,
-                  cipherDir,
-                  writers: params.writers,
-                },
-            { index: itemIdx + 1, total: workQueue.length },
-          );
-          if (outcome === 'migrated') {
-            migratedNow += 1;
-            const nowMs = Date.now();
-            if (migratedNow % progressEvery === 0 || nowMs - lastProgressAtMs >= 30_000) {
-              lastProgressAtMs = nowMs;
-              const elapsedMs = Math.max(1, nowMs - batchStartedAtMs);
-              deps.onMetric?.('migrate_progress', {
-                runId: deps.runId,
-                migrated: alreadyMigrated + migratedNow,
-                migratedThisAttempt: migratedNow,
-                total: alreadyMigrated + initiallySkipped + workQueue.length,
-                remaining: Math.max(0, workQueue.length - migratedNow - skippedNow - failedAfterPaymentNow),
-                skipped: initiallySkipped + skippedNow,
-                failedAfterPayment: failedAfterPaymentNow,
-                elapsedMs,
-                memoriesPerMinute: Math.round((migratedNow / (elapsedMs / 60_000)) * 10) / 10,
-              });
-            }
-          } else if (outcome === 'skipped') {
-            skippedNow += 1;
-          } else if (outcome === 'failed_after_payment') {
-            failedAfterPaymentNow += 1;
-          }
+    if (existingTotal < params.limit && !execCtx.shouldStop()) {
+      try {
+        const scan = await scanEligibleCohort({
+          db: deps.db,
+          chain: deps.chain,
+          store: deps.store,
+          runId: deps.runId,
+          trustedUploaders: params.trustedUploaders,
+          limit: params.limit,
+          renewalEpochs: deps.renewalEpochs,
+          maxEndEpoch: params.maxEndEpoch,
+          targetOwners: params.targetOwners,
+          optOutOwners: params.optOutOwners,
+          existingCount: existingTotal,
+          signal: deps.signal,
+          onMetric: deps.onMetric,
+        });
+        if (execCtx.shouldStop()) {
+          scanAborted = true;
+        } else {
+          recordScanSkips(deps.store, deps.runId, scan.skips);
+          newlyEligible = scan.eligible;
+          scannedRows = scan.scannedRows;
         }
-      }),
-    );
+      } catch (error) {
+        if (execCtx.shouldStop() || deps.signal?.aborted || error instanceof RunAbortedError) {
+          scanAborted = true;
+        } else {
+          throw error;
+        }
+      }
+    } else if (existingTotal < params.limit && execCtx.shouldStop()) {
+      scanAborted = true;
+    }
+
+    const scanDurationMs = Date.now() - scanStartedAtMs;
+    if (scanAborted || execCtx.shouldStop()) {
+      return {
+        total: existingTotal,
+        migrated: alreadyMigrated,
+        alreadyMigrated,
+        skipped: initiallySkipped,
+        failedAfterPayment: 0,
+        stoppedBySystemicError: execCtx.systemicError() ? cleanError(execCtx.systemicError()) : null,
+        scannedRows,
+        scanDurationMs,
+        newlyStaged: 0,
+      };
+    }
+
+    const workQueue: Array<
+      | { kind: 'memory'; row: MemoryRecord }
+      | { kind: 'candidate'; candidate: EligibleBlobCandidate }
+    > = [
+      ...pendingExisting.map((row) => ({ kind: 'memory' as const, row })),
+      ...newlyEligible.map((candidate) => ({ kind: 'candidate' as const, candidate })),
+    ];
+
+    deps.onMetric?.('cohort_scanned', {
+      runId: deps.runId,
+      mode: 'blob',
+      resumedPending: pendingExisting.length,
+      newlyEligible: newlyEligible.length,
+      totalWork: workQueue.length,
+      alreadyMigrated,
+      scannedRows,
+      durationMs: scanDurationMs,
+    });
+
+    if (workQueue.length === 0) {
+      deps.store.markPipelineCompleted(deps.runId, true);
+      return {
+        total: existingTotal,
+        migrated: alreadyMigrated,
+        alreadyMigrated,
+        skipped: initiallySkipped,
+        failedAfterPayment: 0,
+        stoppedBySystemicError: null,
+        scannedRows,
+        scanDurationMs,
+        newlyStaged: 0,
+      };
+    }
+
+    const batchStartedAtMs = Date.now();
+    let lastProgressAtMs = batchStartedAtMs;
+    const progressEvery = workQueue.length >= 1_000 ? 100 : 25;
+
+    const counts = await runWorkQueue({
+      items: workQueue,
+      workers: deps.workers,
+      shouldStop: execCtx.shouldStop,
+      processItem: (entry, index, total) =>
+        execCtx.runSingleItem(
+          entry.kind === 'memory'
+            ? entry
+            : {
+                kind: 'candidate',
+                candidate: entry.candidate,
+                allocateSeq,
+                cipherDir,
+                writers: params.writers,
+              },
+          { index, total },
+        ),
+      onMigrated: (c) => {
+        const nowMs = Date.now();
+        if (c.migrated % progressEvery === 0 || nowMs - lastProgressAtMs >= 30_000) {
+          lastProgressAtMs = nowMs;
+          const elapsedMs = Math.max(1, nowMs - batchStartedAtMs);
+          deps.onMetric?.('migrate_progress', {
+            runId: deps.runId,
+            migrated: alreadyMigrated + c.migrated,
+            migratedThisAttempt: c.migrated,
+            total: alreadyMigrated + initiallySkipped + workQueue.length,
+            remaining: Math.max(0, workQueue.length - c.migrated - c.skipped - c.failedAfterPayment),
+            skipped: initiallySkipped + c.skipped,
+            failedAfterPayment: c.failedAfterPayment,
+            elapsedMs,
+            memoriesPerMinute: Math.round((c.migrated / (elapsedMs / 60_000)) * 10) / 10,
+          });
+        }
+      },
+    });
+
+    const completedCleanly =
+      !execCtx.shouldStop() &&
+      counts.failedAfterPayment === 0 &&
+      counts.aborted === 0 &&
+      counts.migrated + counts.skipped === workQueue.length;
+    if (completedCleanly) {
+      deps.store.markPipelineCompleted(deps.runId, true);
+    }
+
+    const finalMemories = deps.store.listMemories(deps.runId);
+    return {
+      total: finalMemories.length,
+      migrated: alreadyMigrated + counts.migrated,
+      alreadyMigrated,
+      skipped: initiallySkipped + counts.skipped,
+      failedAfterPayment: counts.failedAfterPayment,
+      stoppedBySystemicError: execCtx.systemicError() ? cleanError(execCtx.systemicError()) : null,
+      scannedRows,
+      scanDurationMs,
+      newlyStaged: newlyEligible.length,
+    };
   } finally {
     execCtx.cleanup();
   }
-
-  const finalMemories = deps.store.listMemories(deps.runId);
-  return {
-    total: finalMemories.length,
-    migrated: alreadyMigrated + migratedNow,
-    alreadyMigrated,
-    skipped: initiallySkipped + skippedNow,
-    failedAfterPayment: failedAfterPaymentNow,
-    stoppedBySystemicError: execCtx.systemicError() ? cleanError(execCtx.systemicError()) : null,
-    scannedRows,
-    scanDurationMs,
-    newlyStaged: newlyEligible.length,
-  };
 }
 
 /**
@@ -1769,6 +1845,7 @@ export async function runAccountPipeline(
   params: PipelineRunParams,
 ): Promise<MigrateBatchSummary & { scannedRows: number; scanDurationMs: number; accountsCompleted: number }> {
   assert.ok(deps.execute, 'runAccountPipeline requires --execute');
+  deps.store.markPipelineCompleted(deps.runId, false);
   const cipherDir = path.join(deps.runDir, 'ciphertext');
   await mkdir(cipherDir, { recursive: true, mode: 0o700 });
 
@@ -1795,49 +1872,68 @@ export async function runAccountPipeline(
   const startedOrDoneOwners = new Set(runAccounts.map((a) => normalizeOwnerKey(a.owner)));
   const incompleteAccounts = runAccounts.filter((a) => a.status !== 'complete');
 
-  const scanStartedAtMs = Date.now();
-  const dbOwners = await listCandidateOwners({
-    db: deps.db,
-    maxEndEpoch: params.maxEndEpoch,
-    targetOwners: params.targetOwners,
-    signal: deps.signal,
-  });
-  const scanDurationMs = Date.now() - scanStartedAtMs;
-
   const execCtx = createRenewalExecutionContext(deps);
   let migratedNow = 0;
   let skippedNow = 0;
   let failedAfterPaymentNow = 0;
   let scannedRows = 0;
+  let scanDurationMs = 0;
   let accountsCompletedNow = 0;
-  let systemicError: unknown = null;
+  let haltedByIncompleteAccount = false;
+  let scanAborted = false;
 
   const processSingleAccount = async (
     owner: string,
     rawOwners: string[],
     accountIndex: number,
     accountTargetTotal: number,
-  ): Promise<boolean> => {
+  ): Promise<{ started: boolean; completed: boolean }> => {
+    if (execCtx.shouldStop()) {
+      return { started: false, completed: false };
+    }
     const normOwner = normalizeOwnerKey(owner);
     const pendingMemories = deps.store
       .listMemories(deps.runId)
-      .filter((m) => normalizeOwnerKey(m.owner) === normOwner && (m.stage === 'seeded' || m.stage === 'failed_after_payment'));
+      .filter(
+        (m) =>
+          normalizeOwnerKey(m.owner) === normOwner &&
+          (m.stage === 'seeded' || m.stage === 'failed_after_payment'),
+      );
 
-    const ownerScan = await scanEligibleCohort({
-      db: deps.db,
-      chain: deps.chain,
-      store: deps.store,
-      runId: deps.runId,
-      trustedUploaders: params.trustedUploaders,
-      limit: Number.POSITIVE_INFINITY,
-      renewalEpochs: deps.renewalEpochs,
-      maxEndEpoch: params.maxEndEpoch,
-      targetOwners: rawOwners,
-      optOutOwners: params.optOutOwners,
-      existingCount: 0,
-      signal: deps.signal,
-      onMetric: deps.onMetric,
-    });
+    const ownerScanStartMs = Date.now();
+    let ownerScan: Awaited<ReturnType<typeof scanEligibleCohort>>;
+    try {
+      ownerScan = await scanEligibleCohort({
+        db: deps.db,
+        chain: deps.chain,
+        store: deps.store,
+        runId: deps.runId,
+        trustedUploaders: params.trustedUploaders,
+        limit: Number.POSITIVE_INFINITY,
+        renewalEpochs: deps.renewalEpochs,
+        maxEndEpoch: params.maxEndEpoch,
+        targetOwners: rawOwners,
+        optOutOwners: params.optOutOwners,
+        existingCount: 0,
+        signal: deps.signal,
+        onMetric: deps.onMetric,
+      });
+    } catch (error) {
+      scanDurationMs += Date.now() - ownerScanStartMs;
+      if (execCtx.shouldStop() || deps.signal?.aborted || error instanceof RunAbortedError) {
+        scanAborted = true;
+        return { started: false, completed: false };
+      }
+      throw error;
+    }
+    scanDurationMs += Date.now() - ownerScanStartMs;
+
+    // Never persist partial skips or phantom `run_accounts` rows if aborted/lock-lost mid-scan.
+    if (execCtx.shouldStop()) {
+      scanAborted = true;
+      return { started: false, completed: false };
+    }
+
     scannedRows += ownerScan.scannedRows;
     recordScanSkips(deps.store, deps.runId, ownerScan.skips);
 
@@ -1851,7 +1947,7 @@ export async function runAccountPipeline(
 
     const alreadyStarted = startedOrDoneOwners.has(normOwner);
     if (!alreadyStarted && workQueue.length === 0) {
-      return false;
+      return { started: false, completed: true };
     }
 
     deps.store.createOrResumeAccount({
@@ -1872,51 +1968,39 @@ export async function runAccountPipeline(
       newlyEligible: ownerScan.eligible.length,
     });
 
-    let accountMigrated = 0;
-    let accountSkipped = 0;
-    let accountFailed = 0;
-    let cursor = 0;
-
-    if (workQueue.length > 0 && !execCtx.shouldStop()) {
-      await Promise.all(
-        Array.from({ length: Math.min(deps.workers, workQueue.length) }, async () => {
-          while (!execCtx.shouldStop() && cursor < workQueue.length) {
-            const itemIdx = cursor++;
-            const entry = workQueue[itemIdx];
-            const outcome = await execCtx.runSingleItem(
-              entry.kind === 'memory'
-                ? entry
-                : {
-                    kind: 'candidate',
-                    candidate: entry.candidate,
-                    allocateSeq,
-                    cipherDir,
-                    writers: params.writers,
-                  },
-              {
-                index: itemIdx + 1,
-                total: workQueue.length,
-                ownerIndex: accountIndex,
-                ownerTotal: accountTargetTotal,
+    const accountCounts = await runWorkQueue({
+      items: workQueue,
+      workers: deps.workers,
+      shouldStop: execCtx.shouldStop,
+      processItem: (entry, index, total) =>
+        execCtx.runSingleItem(
+          entry.kind === 'memory'
+            ? entry
+            : {
+                kind: 'candidate',
+                candidate: entry.candidate,
+                allocateSeq,
+                cipherDir,
+                writers: params.writers,
               },
-            );
-            if (outcome === 'migrated') {
-              migratedNow += 1;
-              accountMigrated += 1;
-            } else if (outcome === 'skipped') {
-              skippedNow += 1;
-              accountSkipped += 1;
-            } else if (outcome === 'failed_after_payment') {
-              failedAfterPaymentNow += 1;
-              accountFailed += 1;
-            }
-          }
-        }),
-      );
-    }
+          {
+            index,
+            total,
+            ownerIndex: accountIndex,
+            ownerTotal: accountTargetTotal,
+          },
+        ),
+    });
+
+    migratedNow += accountCounts.migrated;
+    skippedNow += accountCounts.skipped;
+    failedAfterPaymentNow += accountCounts.failedAfterPayment;
 
     const finishedCleanly =
-      !execCtx.shouldStop() && accountMigrated + accountSkipped === workQueue.length && accountFailed === 0;
+      !execCtx.shouldStop() &&
+      accountCounts.aborted === 0 &&
+      accountCounts.migrated + accountCounts.skipped === workQueue.length &&
+      accountCounts.failedAfterPayment === 0;
     if (finishedCleanly) {
       deps.store.markAccountCompleted(deps.runId, normOwner);
       accountsCompletedNow += 1;
@@ -1928,45 +2012,78 @@ export async function runAccountPipeline(
       accountIndex,
       accountTotal: accountTargetTotal,
       completed: finishedCleanly,
-      migrated: accountMigrated,
-      skipped: accountSkipped,
-      failedAfterPayment: accountFailed,
+      migrated: accountCounts.migrated,
+      skipped: accountCounts.skipped,
+      failedAfterPayment: accountCounts.failedAfterPayment,
       durationMs: Date.now() - accountStartMs,
     });
 
-    return true;
+    return { started: true, completed: finishedCleanly };
   };
 
   try {
-    const dbVariantsByNorm = new Map(dbOwners.map((d) => [d.owner, d.rawOwners]));
     let accountCursor = 0;
 
     // 1. Finish any previously started incomplete accounts first.
     for (const acc of incompleteAccounts) {
-      if (execCtx.shouldStop()) break;
+      if (execCtx.shouldStop() || haltedByIncompleteAccount) break;
       accountCursor += 1;
       const normOwner = normalizeOwnerKey(acc.owner);
-      const rawOwners = dbVariantsByNorm.get(normOwner) ?? [normOwner];
-      await processSingleAccount(normOwner, rawOwners, accountCursor, params.limit);
-    }
-
-    // 2. Process remaining accounts sequentially up to `--count` (`params.limit`).
-    for (const candidateOwner of dbOwners) {
-      if (execCtx.shouldStop()) break;
-      if (startedOrDoneOwners.size >= params.limit) break;
-      if (startedOrDoneOwners.has(candidateOwner.owner)) continue;
-
-      const didStart = await processSingleAccount(
-        candidateOwner.owner,
-        candidateOwner.rawOwners,
-        startedOrDoneOwners.size + 1,
-        params.limit,
-      );
-      if (didStart) {
-        accountCursor += 1;
+      const accRes = await processSingleAccount(normOwner, [normOwner], accountCursor, params.limit);
+      if (accRes.started && !accRes.completed) {
+        haltedByIncompleteAccount = true;
+        break;
       }
     }
-    systemicError = execCtx.systemicError();
+
+    // 2. Stream remaining candidate owners lazily until `--count` (`params.limit`) accounts are started.
+    if (!execCtx.shouldStop() && !haltedByIncompleteAccount && startedOrDoneOwners.size < params.limit) {
+      try {
+        for await (const candidateOwner of iterateCandidateOwners({
+          db: deps.db,
+          maxEndEpoch: params.maxEndEpoch,
+          targetOwners: params.targetOwners,
+          signal: deps.signal,
+        })) {
+          if (execCtx.shouldStop() || haltedByIncompleteAccount) break;
+          if (startedOrDoneOwners.size >= params.limit) break;
+          if (startedOrDoneOwners.has(candidateOwner.owner)) continue;
+
+          const accRes = await processSingleAccount(
+            candidateOwner.owner,
+            candidateOwner.rawOwners,
+            startedOrDoneOwners.size + 1,
+            params.limit,
+          );
+          if (accRes.started) {
+            accountCursor += 1;
+            if (!accRes.completed) {
+              haltedByIncompleteAccount = true;
+              break;
+            }
+          }
+        }
+      } catch (error) {
+        if (execCtx.shouldStop() || deps.signal?.aborted || error instanceof RunAbortedError) {
+          scanAborted = true;
+        } else {
+          throw error;
+        }
+      }
+    }
+
+    const allAccountsComplete = deps.store
+      .listRunAccounts(deps.runId)
+      .every((a) => a.status === 'complete');
+    if (
+      !execCtx.shouldStop() &&
+      !scanAborted &&
+      !haltedByIncompleteAccount &&
+      failedAfterPaymentNow === 0 &&
+      allAccountsComplete
+    ) {
+      deps.store.markPipelineCompleted(deps.runId, true);
+    }
   } finally {
     execCtx.cleanup();
   }
@@ -1978,7 +2095,7 @@ export async function runAccountPipeline(
     alreadyMigrated,
     skipped: initiallySkipped + skippedNow,
     failedAfterPayment: failedAfterPaymentNow,
-    stoppedBySystemicError: systemicError ? cleanError(systemicError) : null,
+    stoppedBySystemicError: execCtx.systemicError() ? cleanError(execCtx.systemicError()) : null,
     scannedRows,
     scanDurationMs,
     accountsCompleted: accountsCompletedNow,
