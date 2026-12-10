@@ -367,8 +367,23 @@ function makePipelineTestHarness(params: {
   };
 
   const fetchImpl: typeof fetch = async (input) => {
-    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-    const blobId = decodeURIComponent(url.split('/').pop() ?? '');
+    const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const parsed = new URL(rawUrl);
+    const byObjMatch = parsed.pathname.match(/\/v1\/blobs\/by-object-id\/([^/]+)$/);
+    let blobId: string;
+    if (byObjMatch) {
+      assert.equal(
+        parsed.searchParams.get('strict_consistency_check'),
+        'true',
+        'Post-certify readback must pass strict_consistency_check=true',
+      );
+      const objId = decodeURIComponent(byObjMatch[1]);
+      const obj = onChainObjects.get(objId);
+      if (!obj?.json?.blob_id) return new Response('not found', { status: 404 });
+      blobId = blobIdFromInt(BigInt(obj.json.blob_id));
+    } else {
+      blobId = decodeURIComponent(parsed.pathname.split('/').pop() ?? '');
+    }
     params.onFetchBlob?.(blobId);
     const bytes = params.blobBytes.get(blobId);
     if (!bytes) return new Response('not found', { status: 404 });

@@ -365,6 +365,114 @@ describe('opt-out loader, read-only SQLite, and aggregator retry behavior', () =
       TransientExhaustedError,
     );
   });
+
+  it('retries transient 404s only when retryNotFound is true, exhausts persistent 404s, and never retries 410', async () => {
+    // 1. retryNotFound: true retries transient 404s with backoff and succeeds on 200.
+    let transientCalls = 0;
+    const retryEvents: Array<{ attempt: number; maxAttempts: number; delayMs: number; error: string }> = [];
+    const sleepDelays: number[] = [];
+    const recovered = await fetchBlobWithRetry('https://example.invalid/v1/blobs/by-object-id/0x1', {
+      maxAttempts: 4,
+      baseDelayMs: 10,
+      maxDelayMs: 5_000,
+      retryNotFound: true,
+      sleep: async (ms) => {
+        sleepDelays.push(ms);
+      },
+      onRetry: (info) => retryEvents.push(info),
+      fetchImpl: async () => {
+        transientCalls += 1;
+        if (transientCalls === 1) {
+          return new Response('not indexed yet', { status: 404, headers: { 'retry-after': '1' } });
+        }
+        if (transientCalls === 2) {
+          return new Response('still catching up', { status: 404 });
+        }
+        return new Response(new Uint8Array([9, 8, 7]), { status: 200 });
+      },
+    });
+    assert.equal(recovered.status, 'ok');
+    assert.equal(recovered.httpStatus, 200);
+    assert.equal(recovered.attempts, 3);
+    assert.deepEqual([...recovered.bytes], [9, 8, 7]);
+    assert.equal(retryEvents.length, 2);
+    assert.deepEqual(
+      retryEvents.map((e) => ({ attempt: e.attempt, maxAttempts: e.maxAttempts, error: e.error })),
+      [
+        { attempt: 1, maxAttempts: 4, error: 'HTTP 404' },
+        { attempt: 2, maxAttempts: 4, error: 'HTTP 404' },
+      ],
+    );
+    assert.equal(retryEvents[0].delayMs, 1000, 'Retry-After header must be honored on 404 retry');
+    assert.deepEqual(
+      sleepDelays,
+      retryEvents.map((e) => e.delayMs),
+    );
+
+    // 2. retryNotFound: true exhausts maxAttempts on persistent 404 and returns not_found (never throws).
+    let persistentCalls = 0;
+    const persistentRetries: number[] = [];
+    const persistent = await fetchBlobWithRetry('https://example.invalid/v1/blobs/by-object-id/0x2', {
+      maxAttempts: 3,
+      baseDelayMs: 1,
+      retryNotFound: true,
+      sleep: async () => {},
+      onRetry: (info) => persistentRetries.push(info.attempt),
+      fetchImpl: async () => {
+        persistentCalls += 1;
+        return new Response('missing', { status: 404 });
+      },
+    });
+    assert.deepEqual(persistent, { status: 'not_found', httpStatus: 404, attempts: 3 });
+    assert.equal(persistentCalls, 3);
+    assert.deepEqual(persistentRetries, [1, 2]);
+
+    // 3. HTTP 410 is never retried even when retryNotFound: true.
+    let goneCalls = 0;
+    let goneRetries = 0;
+    const gone = await fetchBlobWithRetry('https://example.invalid/v1/blobs/by-object-id/0x3', {
+      maxAttempts: 4,
+      baseDelayMs: 1,
+      retryNotFound: true,
+      sleep: async () => {
+        goneRetries += 1;
+      },
+      onRetry: () => {
+        goneRetries += 1;
+      },
+      fetchImpl: async () => {
+        goneCalls += 1;
+        return new Response('gone', { status: 410 });
+      },
+    });
+    assert.deepEqual(gone, { status: 'not_found', httpStatus: 410, attempts: 1 });
+    assert.equal(goneCalls, 1);
+    assert.equal(goneRetries, 0);
+
+    // 4. Default (omitted) and explicit retryNotFound: false immediately return not_found on 404 in 1 attempt.
+    for (const retryNotFound of [undefined, false] as const) {
+      let calls = 0;
+      let retries = 0;
+      const res = await fetchBlobWithRetry('https://example.invalid/v1/blobs/missing', {
+        maxAttempts: 4,
+        baseDelayMs: 1,
+        ...(retryNotFound === undefined ? {} : { retryNotFound }),
+        sleep: async () => {
+          retries += 1;
+        },
+        onRetry: () => {
+          retries += 1;
+        },
+        fetchImpl: async () => {
+          calls += 1;
+          return new Response('not found', { status: 404 });
+        },
+      });
+      assert.deepEqual(res, { status: 'not_found', httpStatus: 404, attempts: 1 });
+      assert.equal(calls, 1);
+      assert.equal(retries, 0);
+    }
+  });
 });
 
 describe('live plan and resume-safe cohort preparation', () => {
