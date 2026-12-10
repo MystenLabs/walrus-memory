@@ -31,8 +31,8 @@ tracing = "0.1"
 # checkpoint carrying one with `invalid value: integer 3, expected variant index
 # 0 <= i < 3`, stalling `accounts_v1` behind a growing watermark backlog (WALM-668).
 # tests/ guards that variant and decodes an affected checkpoint; run them after any bump.
-sui-indexer-alt-framework = { git = "https://github.com/MystenLabs/sui.git", rev = "ceaaff1cc84c1ba2f12c4e7928914ece81fbdd0f" }
-move-core-types = { git = "https://github.com/MystenLabs/sui.git", rev = "ceaaff1cc84c1ba2f12c4e7928914ece81fbdd0f" }
+sui-indexer-alt-framework = { git = "https://github.com/MystenLabs/sui.git", rev = "dea419e6261ad8acfa94b580d45069d88f2fba07" }
+move-core-types = { git = "https://github.com/MystenLabs/sui.git", rev = "dea419e6261ad8acfa94b580d45069d88f2fba07" }
 diesel = { version = "2.3", features = ["postgres"] }
 diesel-async = { version = "0.9", features = ["bb8", "postgres"] }
 diesel_migrations = "2.3"
