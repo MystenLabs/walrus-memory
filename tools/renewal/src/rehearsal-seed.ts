@@ -1171,7 +1171,7 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
           `${stopped ? 'interrupted' : 'completed with failures'} (${doneSeqs.size + newlySeeded}/${cohort.count} memories across ${seenAccounts.size} accounts, ${failures} failed in ${formatDurationMs(elapsedMs)}; log: ${seedLogPath})`,
         );
         ui.renderInterruptBanner({
-          title: '🔁 Resume / Retry Rehearsal Seed',
+          title: '🩹 Resume / Retry Rehearsal Seed',
           message: `Progress is saved in ${path.join(opts.stateDir, 'seed.sqlite')} (full log: ${seedLogPath}). Re-run without --truncate-existing to resume remaining items:`,
           resumeCommand,
         });

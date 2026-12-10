@@ -1122,7 +1122,7 @@ export async function runE2eMode(
       'Press Ctrl-C once at any time to stop cleanly, drain child processes, and save a full scrubbed log.',
     resumeLabel: 'Retry / resume with the same run tag:',
     resumeCommand: retryCommand,
-    extraHints: [`Cleanup E2E namespaces later:\n  ${cleanupCommand}`],
+    extraCommands: [{ label: 'Cleanup E2E namespaces later:', command: cleanupCommand }],
   });
 
   const sqlitePath = path.join(stateDir, 'renewal-state', 'renewal.sqlite');

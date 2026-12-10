@@ -839,6 +839,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
       detail?: string;
       objectId?: string;
       relay?: string;
+      reusedCheckpoint?: boolean;
       seq: number;
       index: number;
       total: number;
@@ -939,7 +940,9 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
     let sysState: { epoch: number; numShards: number } | null = null;
     let metadata = row.sourceMetadata;
 
-    await runStep({ ...baseInfo, step: 'verify_source' }, async () => {
+    await runStep(
+      { ...baseInfo, step: 'verify_source', ...(existingReg ? { reusedCheckpoint: true } : {}) },
+      async () => {
       sysState = !existingReg ? await deps.chain.getSystemState() : null;
       let liveSourceEnd = row.sourceEndEpoch;
       if (!existingReg) {
@@ -1023,12 +1026,14 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
     });
 
     // Step 3: Encode metadata + generate durable nonce.
+    const hasEncodedCheckpoint = Boolean(getFlowStep(row, 'encoded'));
     const encoded = await runStep(
       {
         ...baseInfo,
         bytes: bytes.length,
         step: 'encode',
         detail: `RS2 (${plan.numShards} shards)`,
+        ...(hasEncodedCheckpoint ? { reusedCheckpoint: true } : {}),
       },
       async () => {
       let current = getFlowStep(row, 'encoded') as
@@ -1086,6 +1091,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
         bytes: bytes.length,
         step: 'register',
         detail: `writer ${shortAddr(row.writerAddress)} · +${plan.requestedEpochs} ep`,
+        ...(regReceipt ? { reusedCheckpoint: true } : {}),
       },
       async () => {
       let current = getFlowStep(row, 'registered') as
@@ -1187,6 +1193,47 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
           payload: certified,
         });
       }
+      if (getFlowStep(row, 'uploaded')) {
+        deps.onMetric?.('blob_step', {
+          ...baseInfo,
+          bytes: bytes.length,
+          objectId: registered.blobObjectId,
+          step: 'upload',
+          status: 'completed',
+          reusedCheckpoint: true,
+          durationMs: 0,
+        });
+      }
+      deps.onMetric?.('blob_step', {
+        ...baseInfo,
+        bytes: bytes.length,
+        objectId: registered.blobObjectId,
+        step: 'certify',
+        status: 'completed',
+        reusedCheckpoint: true,
+        durationMs: 0,
+      });
+    } else if (certified) {
+      if (getFlowStep(row, 'uploaded')) {
+        deps.onMetric?.('blob_step', {
+          ...baseInfo,
+          bytes: bytes.length,
+          objectId: registered.blobObjectId,
+          step: 'upload',
+          status: 'completed',
+          reusedCheckpoint: true,
+          durationMs: 0,
+        });
+      }
+      deps.onMetric?.('blob_step', {
+        ...baseInfo,
+        bytes: bytes.length,
+        objectId: registered.blobObjectId,
+        step: 'certify',
+        status: 'completed',
+        reusedCheckpoint: true,
+        durationMs: 0,
+      });
     } else if (!certified) {
       let isAlreadyTransferredAndCertified = false;
       if (!justRegistered) {
@@ -1263,6 +1310,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
       }
 
       if (!isAlreadyTransferredAndCertified) {
+        const hasUploadCheckpoint = Boolean(getFlowStep(row, 'uploaded'));
         const uploadStepInfo = {
           ...baseInfo,
           bytes: bytes.length,
@@ -1270,6 +1318,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
           relay: relayHost,
           step: 'upload' as const,
           detail: `obj ${shortAddr(registered.blobObjectId)} -> ${relayHost}`,
+          ...(hasUploadCheckpoint ? { reusedCheckpoint: true } : {}),
         };
         const uploaded = await runStep(uploadStepInfo, async () => {
           let current = getFlowStep(row, 'uploaded') as
@@ -1875,6 +1924,7 @@ export async function runBlobPipeline(
       newlyEligible: newlyEligible.length,
       totalWork: workQueue.length,
       alreadyMigrated,
+      alreadySkipped: initiallySkipped,
       scannedRows,
       durationMs: scanDurationMs,
     });
@@ -1897,12 +1947,14 @@ export async function runBlobPipeline(
     const batchStartedAtMs = Date.now();
     let lastProgressAtMs = batchStartedAtMs;
     const progressEvery = workQueue.length >= 1_000 ? 100 : 25;
+    const priorProcessed = alreadyMigrated + initiallySkipped;
+    const totalBlobs = priorProcessed + workQueue.length;
 
     const counts = await runWorkQueue({
       items: workQueue,
       workers: deps.workers,
       shouldStop: execCtx.shouldStop,
-      processItem: (entry, index, total) =>
+      processItem: (entry, index) =>
         execCtx.runSingleItem(
           entry.kind === 'memory'
             ? entry
@@ -1913,7 +1965,7 @@ export async function runBlobPipeline(
                 cipherDir,
                 writers: params.writers,
               },
-          { index, total },
+          { index: priorProcessed + index, total: totalBlobs },
         ),
       onMigrated: (c) => {
         const nowMs = Date.now();
@@ -1997,6 +2049,7 @@ export async function runAccountPipeline(
   }
 
   const startedOrDoneOwners = new Set(runAccounts.map((a) => normalizeOwnerKey(a.owner)));
+  const completedAccounts = runAccounts.filter((a) => a.status === 'complete');
   const incompleteAccounts = runAccounts.filter((a) => a.status !== 'complete');
 
   const execCtx = createRenewalExecutionContext(deps);
@@ -2019,13 +2072,14 @@ export async function runAccountPipeline(
       return { started: false, completed: false };
     }
     const normOwner = normalizeOwnerKey(owner);
-    const pendingMemories = deps.store
+    const ownerMemories = deps.store
       .listMemories(deps.runId)
-      .filter(
-        (m) =>
-          normalizeOwnerKey(m.owner) === normOwner &&
-          (m.stage === 'seeded' || m.stage === 'failed_after_payment'),
-      );
+      .filter((m) => normalizeOwnerKey(m.owner) === normOwner);
+    const alreadyMigratedForOwner = ownerMemories.filter((m) => m.stage === 'migrated').length;
+    const alreadySkippedForOwner = ownerMemories.filter((m) => m.stage === 'skipped').length;
+    const pendingMemories = ownerMemories.filter(
+      (m) => m.stage === 'seeded' || m.stage === 'failed_after_payment',
+    );
 
     const ownerScanStartMs = Date.now();
     let ownerScan: Awaited<ReturnType<typeof scanEligibleCohort>>;
@@ -2085,10 +2139,13 @@ export async function runAccountPipeline(
       return { started: false, completed: true };
     }
 
+    const priorProcessedForOwner = alreadyMigratedForOwner + alreadySkippedForOwner;
+    const totalBlobsForOwner = priorProcessedForOwner + workQueue.length;
+
     deps.store.createOrResumeAccount({
       runId: deps.runId,
       owner: normOwner,
-      eligibleBlobs: workQueue.length,
+      eligibleBlobs: totalBlobsForOwner,
     });
     startedOrDoneOwners.add(normOwner);
 
@@ -2098,7 +2155,10 @@ export async function runAccountPipeline(
       owner: normOwner,
       accountIndex,
       accountTotal: accountTargetTotal,
-      eligibleBlobs: workQueue.length,
+      eligibleBlobs: totalBlobsForOwner,
+      remainingBlobs: workQueue.length,
+      alreadyMigrated: alreadyMigratedForOwner,
+      alreadySkipped: alreadySkippedForOwner,
       resumedPending: pendingMemories.length,
       newlyEligible: ownerScan.eligible.length,
     });
@@ -2107,7 +2167,7 @@ export async function runAccountPipeline(
       items: workQueue,
       workers: deps.workers,
       shouldStop: execCtx.shouldStop,
-      processItem: (entry, index, total) =>
+      processItem: (entry, index) =>
         execCtx.runSingleItem(
           entry.kind === 'memory'
             ? entry
@@ -2119,8 +2179,8 @@ export async function runAccountPipeline(
                 writers: params.writers,
               },
           {
-            index,
-            total,
+            index: priorProcessedForOwner + index,
+            total: totalBlobsForOwner,
             ownerIndex: accountIndex,
             ownerTotal: accountTargetTotal,
           },
@@ -2150,6 +2210,11 @@ export async function runAccountPipeline(
       migrated: accountCounts.migrated,
       skipped: accountCounts.skipped,
       failedAfterPayment: accountCounts.failedAfterPayment,
+      alreadyMigrated: alreadyMigratedForOwner,
+      alreadySkipped: alreadySkippedForOwner,
+      totalMigrated: alreadyMigratedForOwner + accountCounts.migrated,
+      totalSkipped: alreadySkippedForOwner + accountCounts.skipped,
+      totalBlobs: totalBlobsForOwner,
       durationMs: Date.now() - accountStartMs,
     });
 
@@ -2157,14 +2222,22 @@ export async function runAccountPipeline(
   };
 
   try {
-    let accountCursor = 0;
+    if (completedAccounts.length > 0) {
+      deps.onMetric?.('accounts_resumed', {
+        runId: deps.runId,
+        completedAccounts: completedAccounts.length,
+        completedOwners: completedAccounts.map((a) => normalizeOwnerKey(a.owner)),
+        inProgressAccounts: incompleteAccounts.length,
+        alreadyMigrated,
+        alreadySkipped: initiallySkipped,
+      });
+    }
 
     // 1. Finish any previously started incomplete accounts first.
     for (const acc of incompleteAccounts) {
       if (execCtx.shouldStop()) break;
-      accountCursor += 1;
       const normOwner = normalizeOwnerKey(acc.owner);
-      const accRes = await processSingleAccount(normOwner, [normOwner], accountCursor, params.limit);
+      const accRes = await processSingleAccount(normOwner, [normOwner], acc.accountSeq, params.limit);
       if (accRes.started && !accRes.completed) {
         haltedByIncompleteAccount = true;
         break;
@@ -2191,7 +2264,6 @@ export async function runAccountPipeline(
             params.limit,
           );
           if (accRes.started) {
-            accountCursor += 1;
             if (!accRes.completed) {
               haltedByIncompleteAccount = true;
               break;

@@ -17,23 +17,40 @@ export interface OutputStreamLike {
   columns?: number;
 }
 
+export interface CopyableCommand {
+  label: string;
+  command: string;
+}
+
 export interface InterruptBannerOptions {
   title?: string;
   message: string;
   resumeLabel?: string;
   resumeCommand?: string;
   extraHints?: string[];
+  extraCommands?: CopyableCommand[];
 }
 
 function formatInterruptBannerBody(options: InterruptBannerOptions): string {
   const lines = [options.message];
-  if (options.resumeCommand) {
-    lines.push('', options.resumeLabel ?? 'Resume / retry:', `  ${options.resumeCommand}`);
-  }
   for (const hint of options.extraHints ?? []) {
     if (hint) lines.push('', hint);
   }
   return lines.join('\n');
+}
+
+function collectInterruptCommands(options: InterruptBannerOptions): CopyableCommand[] {
+  const commands: CopyableCommand[] = [];
+  if (options.resumeCommand) {
+    commands.push({
+      label: options.resumeLabel ?? 'Resume / retry:',
+      command: options.resumeCommand,
+    });
+  }
+  for (const extra of options.extraCommands ?? []) {
+    if (extra.command.trim()) commands.push(extra);
+  }
+  return commands;
 }
 
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
@@ -406,7 +423,16 @@ interface ActiveBlobTracker {
   currentStep?: BlobStepName;
   currentDetail?: string;
   stepStartedAtMs?: number;
-  steps: Partial<Record<BlobStepName, { status: 'started' | 'completed' | 'skipped' | 'failed'; durationMs?: number }>>;
+  steps: Partial<
+    Record<
+      BlobStepName,
+      {
+        status: 'started' | 'completed' | 'skipped' | 'failed';
+        durationMs?: number;
+        reusedCheckpoint?: boolean;
+      }
+    >
+  >;
 }
 
 const MAX_SPINNER_DETAIL_ROWS = 6;
@@ -998,15 +1024,33 @@ export class RenewalUi {
     });
   }
 
+  private writeTee(chunk: string): void {
+    this.stream.write(chunk);
+    this.appendLogRaw(chunk);
+  }
+
+  private writeCopyableCommands(commands: CopyableCommand[]): void {
+    const items = commands.filter((c) => c.command.trim().length > 0);
+    if (items.length === 0) return;
+    const blocks = items.map((item) => {
+      const label = this.paint('dim', this.scrub(item.label));
+      const cmd = this.scrub(item.command.trim());
+      return `\n${label}\n${cmd}\n`;
+    });
+    this.writeTee(blocks.join(''));
+  }
+
   renderInterruptBanner(options: InterruptBannerOptions): void {
     if (this.format !== 'pretty') return;
     this.ensureIntro();
+    const commands = collectInterruptCommands(options);
     this.withPausedSpinner(() => {
       clack.note(
         formatInterruptBannerBody(options),
         options.title ?? '🛡️ Safe to Interrupt Anytime',
         { output: this.clackOutput },
       );
+      this.writeCopyableCommands(commands);
     });
   }
 
@@ -1135,24 +1179,82 @@ export class RenewalUi {
         break;
       }
 
+      case 'run_resumed': {
+        const migrated = Number(data.alreadyMigrated ?? 0);
+        const skipped = Number(data.alreadySkipped ?? 0);
+        const pending = Number(data.pendingCheckpoints ?? 0);
+        const parts: string[] = [];
+        parts.push(`${migrated} blob(s) already migrated`);
+        if (skipped > 0) parts.push(`${skipped} already skipped`);
+        if (pending > 0) parts.push(`${pending} resuming from saved checkpoint(s)`);
+        let acctSuffix = '';
+        if (data.runMode === 'account') {
+          const doneAccts = Number(data.completedAccounts ?? 0);
+          const activeAccts = Number(data.inProgressAccounts ?? 0);
+          acctSuffix = ` · accounts: ${doneAccts} complete, ${activeAccts} in-progress`;
+        }
+        this.withPausedSpinner(() => {
+          clack.log.info(
+            this.paint('cyan', `🩹 [RESUME] Prior progress acknowledged: ${parts.join(', ')}${acctSuffix}`),
+            { output: this.clackOutput, spacing: 0 },
+          );
+        });
+        break;
+      }
+
       case 'cohort_scanned': {
         if (this.activeStep?.label === 'Scan eligible cohort') {
           this.activeStep = null;
           this.maybeStopSpinnerTimer();
         }
         this.scanFormatter = null;
-        this.runTarget = Number(data.totalWork ?? 0) + Number(data.alreadyMigrated ?? 0);
-        this.runMigrated = Number(data.alreadyMigrated ?? 0);
+        const alreadyMigrated = Number(data.alreadyMigrated ?? 0);
+        const alreadySkipped = Number(data.alreadySkipped ?? 0);
+        const totalWork = Number(data.totalWork ?? 0);
+        const resumedPending = Number(data.resumedPending ?? 0);
+        const newlyEligible = Number(data.newlyEligible ?? 0);
+        this.runTarget = totalWork + alreadyMigrated + alreadySkipped;
+        this.runMigrated = alreadyMigrated;
+        this.runSkipped = alreadySkipped;
+        const alreadyParts: string[] = [];
+        if (alreadyMigrated > 0) alreadyParts.push(`${alreadyMigrated} migrated`);
+        if (alreadySkipped > 0) alreadyParts.push(`${alreadySkipped} skipped`);
+        const priorSuffix =
+          alreadyParts.length > 0
+            ? ` · already processed: ${alreadyParts.join(', ')} (${this.runTarget} total)`
+            : '';
+        const resumeBadge = alreadyParts.length > 0 || resumedPending > 0 ? '🩹 ' : '';
         this.withPausedSpinner(() => {
           clack.log.success(
-            `[OK] Cohort scan (${String(data.mode ?? 'blob')} mode) — ` +
-              `${String(data.totalWork ?? 0)} queued (${String(data.resumedPending ?? 0)} resumed, ${String(data.newlyEligible ?? 0)} new) in ${formatDurationMs(Number(data.durationMs ?? 0))}`,
+            `${resumeBadge}[OK] Cohort scan (${String(data.mode ?? 'blob')} mode) — ` +
+              `${totalWork} queued (${resumedPending} resumed, ${newlyEligible} new)${priorSuffix} in ${formatDurationMs(Number(data.durationMs ?? 0))}`,
             { output: this.clackOutput, spacing: 0 },
           );
           clack.log.message(this.paint('dim', this.rule('─')), {
             output: this.clackOutput,
             spacing: 0,
           });
+        });
+        break;
+      }
+
+      case 'accounts_resumed': {
+        const doneCount = Number(data.completedAccounts ?? 0);
+        const owners = Array.isArray(data.completedOwners)
+          ? data.completedOwners.map((o) => shortIdentifier(String(o), 6, 4))
+          : [];
+        const ownerPreview =
+          owners.length > 0
+            ? ` (${owners.slice(0, 3).join(', ')}${owners.length > 3 ? `, +${owners.length - 3} more` : ''})`
+            : '';
+        this.withPausedSpinner(() => {
+          clack.log.info(
+            this.paint(
+              'cyan',
+              `🩹 [RESUME] Skipping ${doneCount} already-completed account(s)${ownerPreview}`,
+            ),
+            { output: this.clackOutput, spacing: 0 },
+          );
         });
         break;
       }
@@ -1166,20 +1268,50 @@ export class RenewalUi {
         const idx = Number(data.accountIndex ?? 1);
         const total = Number(data.accountTotal ?? 1);
         const owner = String(data.owner ?? '');
-        const eligibleBlobs = Number(data.eligibleBlobs ?? 0);
+        const totalBlobs = Number(data.eligibleBlobs ?? 0);
+        const alreadyMigrated = Number(data.alreadyMigrated ?? 0);
+        const alreadySkipped = Number(data.alreadySkipped ?? 0);
+        const resumedPending = Number(data.resumedPending ?? 0);
+        const priorDone = alreadyMigrated + alreadySkipped;
+        const remainingBlobs =
+          data.remainingBlobs !== undefined
+            ? Number(data.remainingBlobs)
+            : Math.max(0, totalBlobs - priorDone);
+        const newlyEligible =
+          data.newlyEligible !== undefined
+            ? Number(data.newlyEligible)
+            : Math.max(0, remainingBlobs - resumedPending);
+        const isResumingAccount = priorDone > 0 || resumedPending > 0;
         this.currentAccountLabel = `Acct ${idx}/${total} ${shortIdentifier(owner, 6, 4)}`;
-        this.runTarget = eligibleBlobs;
-        this.runMigrated = 0;
-        this.runSkipped = 0;
+        this.runTarget = totalBlobs;
+        this.runMigrated = alreadyMigrated;
+        this.runSkipped = alreadySkipped;
         this.runFailed = 0;
+        const headerSummary = isResumingAccount
+          ? `${totalBlobs} blobs · ${priorDone} done, ${remainingBlobs} remaining`
+          : `${totalBlobs} blobs`;
         this.withPausedSpinner(() => {
           clack.log.step(
             this.paint(
               ['bold', 'magenta'],
-              this.rule('━', `Account [${idx}/${total}] ${owner} (${eligibleBlobs} blobs)`),
+              this.rule('━', `Account [${idx}/${total}] ${owner} (${headerSummary})`),
             ),
             { output: this.clackOutput, spacing: 1 },
           );
+          if (isResumingAccount) {
+            const ackParts: string[] = [];
+            if (alreadyMigrated > 0) ackParts.push(`${alreadyMigrated} already migrated`);
+            if (alreadySkipped > 0) ackParts.push(`${alreadySkipped} already skipped`);
+            if (resumedPending > 0) ackParts.push(`${resumedPending} resuming from checkpoint`);
+            if (newlyEligible > 0) ackParts.push(`${newlyEligible} remaining to renew`);
+            clack.log.info(
+              this.paint(
+                'cyan',
+                `🩹 [RESUME] Account ${shortIdentifier(owner, 6, 4)}: ${ackParts.join(' · ')} (${totalBlobs} total)`,
+              ),
+              { output: this.clackOutput, spacing: 0 },
+            );
+          }
         });
         break;
       }
@@ -1191,9 +1323,22 @@ export class RenewalUi {
         const owner = shortIdentifier(String(data.owner ?? ''));
         const ok = Boolean(data.completed);
         const badge = ok ? '[OK]' : '⚠️ [PARTIAL]';
+        const migratedThisRun = Number(data.migrated ?? 0);
+        const alreadyMigrated = Number(data.alreadyMigrated ?? 0);
+        const alreadySkipped = Number(data.alreadySkipped ?? 0);
+        const totalMigrated =
+          data.totalMigrated !== undefined ? Number(data.totalMigrated) : alreadyMigrated + migratedThisRun;
+        const totalBlobs =
+          data.totalBlobs !== undefined
+            ? Number(data.totalBlobs)
+            : totalMigrated + alreadySkipped + Number(data.skipped ?? 0) + Number(data.failedAfterPayment ?? 0);
+        const migratedLabel =
+          alreadyMigrated > 0 || alreadySkipped > 0
+            ? `${migratedThisRun} (${totalMigrated}/${totalBlobs} total)`
+            : String(migratedThisRun);
         const line =
           `${badge} Account [${idx}/${total}] ${owner}: ` +
-          `migrated=${String(data.migrated ?? 0)}, skipped=${String(data.skipped ?? 0)}, failed=${String(data.failedAfterPayment ?? 0)} ` +
+          `migrated=${migratedLabel}, skipped=${String(data.skipped ?? 0)}, failed=${String(data.failedAfterPayment ?? 0)} ` +
           `(${formatDurationMs(Number(data.durationMs ?? 0))})`;
         this.withPausedSpinner(() => {
           if (ok) {
@@ -1215,6 +1360,7 @@ export class RenewalUi {
         const namespace = typeof data.namespace === 'string' && data.namespace ? data.namespace : undefined;
         const bytes = typeof data.bytes === 'number' && data.bytes > 0 ? data.bytes : undefined;
         const detail = typeof data.detail === 'string' && data.detail ? data.detail : undefined;
+        const reusedCheckpoint = Boolean(data.reusedCheckpoint);
         const key = `${owner}\0${blobId}`;
         const step = data.step as BlobStepName;
         const status = data.status as 'started' | 'progress' | 'completed' | 'skipped' | 'failed';
@@ -1224,13 +1370,21 @@ export class RenewalUi {
           const bytesPart = bytes !== undefined ? ` bytes=${bytes}` : '';
           const durPart = typeof data.durationMs === 'number' ? ` durationMs=${data.durationMs}` : '';
           const detailPart = detail ? ` detail=${detail}` : '';
-          this.appendLogLines(
-            `BLOB_UPLOAD_${status.toUpperCase()}: owner=${owner} blobId=${blobId} ns=${namespace ?? ''}${bytesPart}${objPart}${relayPart}${durPart}${detailPart}`,
-          );
+          if (reusedCheckpoint) {
+            if (status === 'completed') {
+              this.appendLogLines(
+                `BLOB_UPLOAD_CACHED: owner=${owner} blobId=${blobId} ns=${namespace ?? ''}${bytesPart}${objPart}`,
+              );
+            }
+          } else {
+            this.appendLogLines(
+              `BLOB_UPLOAD_${status.toUpperCase()}: owner=${owner} blobId=${blobId} ns=${namespace ?? ''}${bytesPart}${objPart}${relayPart}${durPart}${detailPart}`,
+            );
+          }
         }
         let tracker = this.activeBlobs.get(key);
         if (!tracker) {
-          if (status !== 'started' && status !== 'progress') break;
+          if (status !== 'started' && status !== 'progress' && !reusedCheckpoint) break;
           tracker = {
             owner,
             blobId,
@@ -1249,7 +1403,7 @@ export class RenewalUi {
         if (status === 'started') {
           tracker.currentDetail = detail;
           tracker.stepStartedAtMs = Date.now();
-          tracker.steps[step] = { status: 'started' };
+          tracker.steps[step] = { status: 'started', ...(reusedCheckpoint ? { reusedCheckpoint: true } : {}) };
         } else if (status === 'progress') {
           if (detail) tracker.currentDetail = detail;
         } else {
@@ -1257,6 +1411,7 @@ export class RenewalUi {
           tracker.steps[step] = {
             status,
             durationMs: typeof data.durationMs === 'number' ? data.durationMs : undefined,
+            ...(reusedCheckpoint ? { reusedCheckpoint: true } : {}),
           };
         }
         if (status === 'started' || status === 'progress') {
@@ -1358,7 +1513,7 @@ export class RenewalUi {
       case 'reconciled': {
         this.withPausedSpinner(() => {
           clack.log.success(
-            `[OK] Reconciled ${String(data.phase ?? '')} tx ${shortIdentifier(String(data.digest ?? ''))}`,
+            `🩹 [OK] Reconciled ${String(data.phase ?? '')} tx ${shortIdentifier(String(data.digest ?? ''))}`,
             { output: this.clackOutput, spacing: 0 },
           );
         });
@@ -1393,7 +1548,11 @@ export class RenewalUi {
             : entry.status === 'failed'
               ? '✗'
               : '..';
-      const dur = entry.durationMs !== undefined ? ` ${formatDurationMs(entry.durationMs)}` : '';
+      const dur = entry.reusedCheckpoint
+        ? ' cached'
+        : entry.durationMs !== undefined
+          ? ` ${formatDurationMs(entry.durationMs)}`
+          : '';
       parts.push(`${STEP_LABELS[step]} ${mark}${dur}`);
     }
     return parts.join(' | ');
@@ -1488,13 +1647,15 @@ export class RenewalUi {
     if (this.logPath) {
       noteLines.push(`Full log saved to: ${this.logPath}`);
     }
-    if (options.retryCommand) {
-      noteLines.push('', options.retryLabel ?? 'Retry command:', `  ${options.retryCommand}`);
-    }
     if (noteLines.length > 0) {
       clack.note(noteLines.join('\n'), 'Cancelled Summary', { output: this.clackOutput });
     }
     clack.cancel(`⚠️ ${options.title}`, { output: this.clackOutput });
+    if (options.retryCommand) {
+      this.writeCopyableCommands([
+        { label: options.retryLabel ?? 'Retry command:', command: options.retryCommand },
+      ]);
+    }
   }
 
   renderRunSummary(
@@ -1637,15 +1798,11 @@ export class RenewalUi {
     if (this.logPath) {
       notes.push(`Full log: ${this.logPath}`);
     }
-    if (options.stoppedMidway) {
-      if (options.resumeCommand) {
-        notes.push(`Resume / retry:\n  ${options.resumeCommand}`);
-      } else {
-        notes.push(`Resume: re-run with --run-id ${snapshot.runId} (without --new-run) to finish remaining items cleanly.`);
-      }
+    if (options.stoppedMidway && !options.resumeCommand) {
+      notes.push(`Resume: re-run with --run-id ${snapshot.runId} (without --new-run) to finish remaining items cleanly.`);
     }
     if (notes.length > 0) {
-      clack.note(notes.join('\n'), options.stoppedMidway ? 'Next Steps' : 'Artifacts', {
+      clack.note(notes.join('\n'), options.stoppedMidway && !options.resumeCommand ? 'Next Steps' : 'Artifacts', {
         output: this.clackOutput,
       });
     }
@@ -1658,6 +1815,11 @@ export class RenewalUi {
       clack.outro(this.paint('cyan', `Run in progress (${outcome})`), { output: this.clackOutput });
     } else {
       clack.outro(this.paint('green', `✅ Run finished (${outcome})`), { output: this.clackOutput });
+    }
+    if (options.stoppedMidway && options.resumeCommand) {
+      this.writeCopyableCommands([
+        { label: 'Resume / retry command:', command: options.resumeCommand },
+      ]);
     }
   }
 }
@@ -1894,13 +2056,31 @@ export class E2eTerminalUi {
     clack.note(meta, 'Run Configuration', { output: this.clackOutput });
   }
 
+  private writeTee(chunk: string): void {
+    this.stream.write(chunk);
+    this.appendLogRaw(chunk);
+  }
+
+  private writeCopyableCommands(commands: CopyableCommand[]): void {
+    const items = commands.filter((c) => c.command.trim().length > 0);
+    if (items.length === 0) return;
+    const blocks = items.map((item) => {
+      const label = this.paint('dim', this.scrub(item.label));
+      const cmd = this.scrub(item.command.trim());
+      return `\n${label}\n${cmd}\n`;
+    });
+    this.writeTee(blocks.join(''));
+  }
+
   renderInterruptBanner(options: InterruptBannerOptions): void {
+    const commands = collectInterruptCommands(options);
     this.withPausedSpinner(() => {
       clack.note(
         this.scrub(formatInterruptBannerBody(options)),
         options.title ?? '🛡️ Safe to Interrupt Anytime',
         { output: this.clackOutput },
       );
+      this.writeCopyableCommands(commands);
     });
   }
 
@@ -2073,13 +2253,14 @@ export class E2eTerminalUi {
     }
 
     const footerNotes = [`Full log saved to: ${summary.logPath}`];
+    const footerCommands: CopyableCommand[] = [];
     if (summary.outcome !== 'PASSED' && summary.retryCommand) {
-      footerNotes.push('', `Retry / resume:\n  ${this.scrub(summary.retryCommand)}`);
+      footerCommands.push({ label: 'Retry / resume command:', command: summary.retryCommand });
     }
     if (summary.outcome !== 'PASSED' && summary.cleanupCommand) {
-      footerNotes.push('', `Cleanup test namespaces:\n  ${this.scrub(summary.cleanupCommand)}`);
+      footerCommands.push({ label: 'Cleanup test namespaces:', command: summary.cleanupCommand });
     }
-    clack.note(footerNotes.join('\n'), summary.outcome === 'PASSED' ? 'Log Artifact' : 'Next Steps & Log Artifact', {
+    clack.note(footerNotes.join('\n'), 'Log Artifact', {
       output: this.clackOutput,
     });
 
@@ -2092,6 +2273,9 @@ export class E2eTerminalUi {
         `❌ ${summaryLabel} ${summary.outcome.toLowerCase()} after ${formatDurationMs(summary.durationMs)} — inspect ${summary.logPath}`,
         { output: this.clackOutput },
       );
+    }
+    if (footerCommands.length > 0) {
+      this.writeCopyableCommands(footerCommands);
     }
   }
 }

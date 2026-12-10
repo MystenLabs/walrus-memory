@@ -657,7 +657,10 @@ describe('blob and account execution pipelines', () => {
       assert.equal(h.dbState.get('v3')?.end_epoch, 65);
       assert.equal(h.dbState.get('v4')?.end_epoch, 65);
 
-      const wiredOut = uiChunks.join('');
+      const wiredOut = stripVTControlCharacters(uiChunks.join(''));
+      assert.match(wiredOut, /🩹 \[OK\] Cohort scan .*already processed: 1 migrated \(3 total\)/, 'Blob resume must acknowledge already-migrated blobs with patch emoji');
+      assert.match(wiredOut, /Blob \[2\/3\]/, 'Blob resume must continue cumulative numbering after already-migrated blobs');
+      assert.match(wiredOut, /Blob \[3\/3\]/);
       assert.match(wiredOut, /verify\+db ✓/, 'RenewalUi must render completed verify+db duration');
       assert.equal(wiredOut.includes('verify+db ..'), false, 'RenewalUi must not print incomplete verify+db ..');
 
@@ -829,7 +832,24 @@ describe('blob and account execution pipelines', () => {
       assert.equal(midReport.counts.incompleteAccounts, 1);
       assert.equal(midReport.pipelineCompleted, false);
 
-      // 3. Resume account pipeline: MUST finish remaining blob (a2) of ownerA BEFORE starting ownerB, and MUST NOT touch ownerC!
+      // 3. Resume account pipeline: MUST acknowledge already-migrated blob a1, finish a2 BEFORE starting ownerB, and MUST NOT touch ownerC!
+      const resumeUiChunks: string[] = [];
+      const resumeUi = new RenewalUi({
+        format: 'pretty',
+        stream: { isTTY: true, columns: 100, write: (c) => { resumeUiChunks.push(c); return true; } },
+        animate: false,
+        color: false,
+      });
+      resumeUi.emitEvent('run_resumed', {
+        runId,
+        runMode: 'account',
+        alreadyMigrated: 1,
+        alreadySkipped: 0,
+        pendingCheckpoints: 0,
+        completedAccounts: 0,
+        inProgressAccounts: 1,
+      });
+      const resumeEvents: Array<{ event: string; data: Record<string, unknown> }> = [];
       const res2 = await runAccountPipeline(
         {
           db: h.db,
@@ -849,6 +869,8 @@ describe('blob and account execution pipelines', () => {
           execute: true,
           retryOptions: { fetchImpl: h.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1 },
           onMetric: (event, data) => {
+            resumeEvents.push({ event, data });
+            resumeUi.emitEvent(event, data);
             if (event === 'account_started' || event === 'account_completed') {
               executionLog.push(`${event}:${String(data.owner)}`);
             }
@@ -862,8 +884,21 @@ describe('blob and account execution pipelines', () => {
           writers,
         },
       );
+      resumeUi.close();
 
       assert.equal(res2.migrated, 4);
+      const acctAResumeStart = resumeEvents.find((e) => e.event === 'account_started' && e.data.owner === ownerA);
+      assert.equal(acctAResumeStart?.data.alreadyMigrated, 1, 'Resumed account_started must report alreadyMigrated=1');
+      assert.equal(acctAResumeStart?.data.eligibleBlobs, 2, 'Resumed account_started must report cumulative total blobs=2');
+      assert.equal(acctAResumeStart?.data.remainingBlobs, 1);
+      const acctAResumeDone = resumeEvents.find((e) => e.event === 'account_completed' && e.data.owner === ownerA);
+      assert.equal(acctAResumeDone?.data.totalMigrated, 2);
+      const resumeUiText = stripVTControlCharacters(resumeUiChunks.join(''));
+      assert.match(resumeUiText, /🩹 \[RESUME\] Prior progress acknowledged: 1 blob\(s\) already migrated/);
+      assert.match(resumeUiText, /2 blobs · 1 done, 1 remaining/);
+      assert.match(resumeUiText, /🩹 \[RESUME\] Account .*: 1 already migrated · 1 remaining to renew \(2 total\)/);
+      assert.match(resumeUiText, /Blob \[2\/2\]/, 'Resumed account blob must continue cumulative index 2/2');
+      assert.match(resumeUiText, /migrated=1 \(2\/2 total\)/);
       assert.equal(store.getRun(runId)?.pipelineCompleted, true);
       assert.equal(store.getRunAccount(runId, ownerA)?.status, 'complete');
       assert.equal(store.getRunAccount(runId, ownerB)?.status, 'complete');
@@ -1298,6 +1333,21 @@ describe('RenewalUi progress indicators, separators, and summary tables', () => 
       assert.match(summaryOut, /Writer Cost Summary/);
       assert.match(summaryOut, /Accounts\s+│\s+0\/1 complete \(1 in-progress\)/);
       assert.match(summaryOut, /Resume: re-run with --run-id ui-stop-1/);
+
+      chunks.length = 0;
+      const stoppedResumeCmd = 'npm --prefix tools/renewal start -- run --ci --network mainnet --mode account --count 2 --renewal-epochs 15 --run-id ui-stop-1 --execute';
+      ui.renderRunSummary(snap, { stoppedMidway: true, resumeCommand: stoppedResumeCmd });
+      const summaryWithCmdOut = stripVTControlCharacters(chunks.join(''));
+      const summaryWithCmdLines = summaryWithCmdOut.split('\n');
+      assert.ok(
+        summaryWithCmdLines.includes(stoppedResumeCmd),
+        'Stopped run summary must print resumeCommand on its own borderless line outside clack.note',
+      );
+      assert.equal(
+        summaryWithCmdLines.some((l) => l.includes(stoppedResumeCmd) && /[│┌┐└┘├┤╮╯]/.test(l)),
+        false,
+        'Stopped run summary resumeCommand line must not have border characters',
+      );
 
       // Forced JSON mode also emits run_summary when stopped midway
       const jsonChunks: string[] = [];
@@ -2363,14 +2413,36 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
     });
     prettyUi.renderInterruptBanner({
       message: 'Press Ctrl-C once at any time to pause cleanly.',
-      resumeLabel: '🔁 Resume / retry command:',
+      resumeLabel: 'Resume / retry command:',
       resumeCommand: resumeCmd,
+      extraCommands: [{ label: 'Monitor progress:', command: 'npm --prefix tools/renewal start -- status --network testnet' }],
+    });
+    prettyUi.renderCancelled({
+      title: 'Plan cancelled by user',
+      reason: 'Interrupted by SIGINT',
+      retryLabel: 'Quick retry command:',
+      retryCommand: resumeCmd,
     });
     prettyUi.close();
-    const prettyOut = prettyChunks.join('');
+    const prettyOut = stripVTControlCharacters(prettyChunks.join(''));
     assert.match(prettyOut, /🛡️ Safe to Interrupt Anytime/);
     assert.match(prettyOut, /Ctrl-C/);
-    assert.match(prettyOut, /--run-id renew-test-1/);
+    const prettyLines = prettyOut.split('\n');
+    const exactCmdLines = prettyLines.filter((l) => l === resumeCmd);
+    assert.equal(
+      exactCmdLines.length,
+      2,
+      'Retry/resume command must appear on its own borderless line outside clack.note in both banner and cancel summary',
+    );
+    assert.ok(
+      prettyLines.includes('npm --prefix tools/renewal start -- status --network testnet'),
+      'Extra monitor command must appear on its own borderless line outside clack.note',
+    );
+    assert.equal(
+      prettyLines.some((l) => l.includes('--run-id renew-test-1') && /[│┌┐└┘├┤╮╯]/.test(l)),
+      false,
+      'Copyable command line must never contain box-drawing border characters',
+    );
 
     const jsonChunks: string[] = [];
     const jsonUi = new RenewalUi({
@@ -2400,7 +2472,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       e2eUi.renderInterruptBanner({
         message: 'Press Ctrl-C once at any time to stop cleanly.',
         resumeCommand: retryCmd,
-        extraHints: [`Cleanup: ${cleanupCmd}`],
+        extraCommands: [{ label: 'Cleanup:', command: cleanupCmd }],
       });
       e2eUi.renderSummary({
         runTag: 'tag1',
@@ -2416,10 +2488,24 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
         cleanupCommand: cleanupCmd,
       });
       e2eUi.close();
-      const e2eOut = e2eChunks.join('');
+      const e2eOut = stripVTControlCharacters(e2eChunks.join(''));
       assert.match(e2eOut, /Safe to Interrupt Anytime/);
-      assert.match(e2eOut, /start -- e2e --ci --phase all --run-tag tag1/);
-      assert.match(e2eOut, /start -- e2e-cleanup --ci --run-tag tag1/);
+      const e2eLines = e2eOut.split('\n');
+      assert.equal(
+        e2eLines.filter((l) => l === retryCmd).length,
+        2,
+        'E2E retry command must appear borderless outside boxes in both banner and summary',
+      );
+      assert.equal(
+        e2eLines.filter((l) => l === cleanupCmd).length,
+        2,
+        'E2E cleanup command must appear borderless outside boxes in both banner and summary',
+      );
+      assert.equal(
+        e2eLines.some((l) => (l.includes(retryCmd) || l.includes(cleanupCmd)) && /[│┌┐└┘├┤╮╯]/.test(l)),
+        false,
+        'E2E copyable command lines must never contain box-drawing border characters',
+      );
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }

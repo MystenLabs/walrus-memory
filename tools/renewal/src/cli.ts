@@ -870,6 +870,31 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           balancesBefore,
         });
         ui.completeStep(lockStep, `run=${activeRunId} (${resumed ? 'resumed' : 'new'})`);
+        if (resumed) {
+          const priorMemories = store.listMemories(activeRunId);
+          const priorMigrated = priorMemories.filter((m) => m.stage === 'migrated').length;
+          const priorSkipped = priorMemories.filter((m) => m.stage === 'skipped').length;
+          const priorPendingCheckpoints = priorMemories.filter(
+            (m) => m.stage === 'seeded' || m.stage === 'failed_after_payment',
+          ).length;
+          const priorAccounts = opts.mode === 'account' ? store.listRunAccounts(activeRunId) : [];
+          const completedAccounts = priorAccounts.filter((a) => a.status === 'complete').length;
+          const inProgressAccounts = priorAccounts.filter((a) => a.status !== 'complete').length;
+          emit('run_resumed', {
+            runId: activeRunId,
+            runMode: opts.mode,
+            alreadyMigrated: priorMigrated,
+            alreadySkipped: priorSkipped,
+            pendingCheckpoints: priorPendingCheckpoints,
+            ...(opts.mode === 'account'
+              ? {
+                  completedAccounts,
+                  inProgressAccounts,
+                  totalAccountsStarted: priorAccounts.length,
+                }
+              : {}),
+          });
+        }
         resumeCommand = buildRenewalResumeCommand({
           network: networkConfig.network,
           mode: opts.mode,
@@ -903,10 +928,8 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
             'Press Ctrl-C once at any time to pause cleanly (drains in-flight TXs & releases locks with zero double-spend).',
           resumeLabel: 'Resume / retry command:',
           resumeCommand,
-          extraHints: [
-            `Full log: ${runLogPath}`,
-            `Monitor progress from another terminal:\n  ${statusCommand}`,
-          ],
+          extraHints: [`Full log: ${runLogPath}`],
+          extraCommands: [{ label: 'Monitor progress from another terminal:', command: statusCommand }],
         });
         ui.stepSeparator();
 
