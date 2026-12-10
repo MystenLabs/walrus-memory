@@ -3,20 +3,32 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { PassThrough } from 'node:stream';
 import { describe, it } from 'node:test';
 import { Transaction, coinWithBalance } from '@mysten/sui/transactions';
 import { normalizeStructTag, normalizeSuiAddress } from '@mysten/sui/utils';
 import { blobIdFromInt, blobIdToInt } from '@mysten/walrus';
-import { createJsonlSink, resolveE2eRunConfig } from '../scripts/e2e-live.js';
+import {
+  maskDatabaseUrl,
+  promptInteractiveE2eConfig,
+  renderE2eReviewTable,
+  resolveE2eDraftConfig,
+  resolveE2eRunConfig,
+} from '../scripts/e2e-live.js';
 import type { ChainClient } from '../src/chain.js';
 import { parseCliArgs } from '../src/cli.js';
 import { buildLivePlan } from '../src/cohort.js';
 import type { RenewalDb, VectorCandidateRow, VectorVerificationRow } from '../src/db.js';
-import { applyEnvFiles, parseEnvFileContent, resolveCliEnvDefaults, resolveE2eDefaults } from '../src/env.js';
+import {
+  applyEnvFiles,
+  parseEnvFileContent,
+  parseOwnerAddresses,
+  resolveCliEnvDefaults,
+} from '../src/env.js';
 import { SUI_COIN_TYPE, resolveNetworkConfig } from '../src/network.js';
 import { runAccountPipeline, runBlobPipeline } from '../src/renew.js';
 import { RenewalStore } from '../src/store.js';
-import { RenewalUi, resolveOutputFormat } from '../src/ui.js';
+import { E2eTerminalUi, RenewalUi, classifyStderrLine, resolveOutputFormat } from '../src/ui.js';
 import { buildRunSummarySnapshot, verifyRun } from '../src/verify.js';
 import { AddressBalanceLedger, writersFingerprint } from '../src/writers.js';
 import {
@@ -899,8 +911,8 @@ describe('RenewalUi progress indicators, separators, and summary tables', () => 
   });
 });
 
-describe('env file auto-loading and sensible E2E JSON output defaults', () => {
-  it('parses env files and respects priority: explicit process env > --env-file > e2e-account.env > .env', async () => {
+describe('env file auto-loading, repeatable owners, and E2E pretty UI + output-<runTag>.log', () => {
+  it('parses E2E_OWNER_ADDRESSES, defaults --phase to preflight, rejects removed flags, and writes output-<runTag>.log even on errors', async () => {
     const parsed = parseEnvFileContent(`
       # comment line
       DATABASE_URL="postgres://u:p@localhost:5432/db"
@@ -914,6 +926,13 @@ describe('env file auto-loading and sensible E2E JSON output defaults', () => {
       EMPTY_VAL: '',
       MEMWAL_PRIVATE_KEY: 'suiprivkey1abc',
     });
+
+    assert.deepEqual(parseOwnerAddresses(['0x1, 0x02, 0x1']), [
+      normalizeSuiAddress('0x1'),
+      normalizeSuiAddress('0x2'),
+    ]);
+    assert.throws(() => parseOwnerAddresses(['0x1, 0x2, 0x3']), /At most 2 owner addresses/);
+    assert.throws(() => parseOwnerAddresses(['not-hex']), /Invalid Sui owner address/);
 
     const root = await mkdtemp(path.join(os.tmpdir(), 'renewal-env-defaults-'));
     try {
@@ -932,62 +951,227 @@ describe('env file auto-loading and sensible E2E JSON output defaults', () => {
       );
       await writeFile(
         acctEnvPath,
-        'MEMWAL_PRIVATE_KEY=suiprivkey1test\nMEMWAL_ACCOUNT_ID=0xacct\nE2E_OWNER_ADDRESS=0x2222\nMEMWAL_SERVER_URL=https://acct-override.dev.memwal.ai\n',
+        'MEMWAL_PRIVATE_KEY=suiprivkey1test\nMEMWAL_ACCOUNT_ID=0xacct\nE2E_OWNER_ADDRESSES=0x2222,0x3333\nMEMWAL_SERVER_URL=https://acct-override.dev.memwal.ai\n',
       );
       await writeFile(extraEnvPath, 'MEMWAL_SERVER_URL=https://explicit-file.dev.memwal.ai\n');
       await writeFile(writersPath, '[]');
 
       const env: NodeJS.ProcessEnv = { MEMWAL_ACCOUNT_ID: '0xfrom-shell' };
       const cfg = resolveE2eRunConfig(
-        ['--phase', 'preflight', '--run-tag', 'demo01', '--env-file', extraEnvPath],
+        ['--ci', '--run-tag', 'demo01', '--env-file', extraEnvPath],
         { env, startDirs: [worktreeSub] },
       );
 
-      assert.equal(cfg.phase, 'preflight');
+      assert.equal(cfg.ci, true);
+      assert.equal(cfg.phase, 'preflight', '--phase must default to preflight');
       assert.equal(cfg.databaseUrl, 'postgres://dev:pass@ep-dev.aws.neon.tech/memwal');
       assert.equal(cfg.delegatePrivateKey, 'suiprivkey1test');
       assert.equal(cfg.accountId, '0xfrom-shell', 'Already-set shell env var must take precedence');
       assert.equal(cfg.serverUrl, 'https://explicit-file.dev.memwal.ai', '--env-file beats e2e-account.env');
       assert.equal(cfg.owner, normalizeSuiAddress('0x2222'));
+      assert.equal(cfg.optOutOwner, normalizeSuiAddress('0x3333'));
       assert.equal(cfg.writersFile, path.resolve(writersPath));
       assert.equal(cfg.stateDir, path.join(localE2e, 'state', 'demo01'));
-      assert.equal(cfg.outPath, path.join(localE2e, 'evidence-demo01-preflight.jsonl'));
+      assert.equal(cfg.logPath, path.join(localE2e, 'output-demo01.log'));
+      assert.equal(cfg.sources.accountId, 'env MEMWAL_ACCOUNT_ID (shell env)');
+      assert.match(cfg.sources.databaseUrl, /\.env/);
+      assert.match(cfg.sources.owners, /e2e-account\.env/);
+      assert.equal(maskDatabaseUrl(cfg.databaseUrl), 'ep-dev.aws.neon.tech');
+      const ciReviewTable = renderE2eReviewTable(cfg);
+      assert.match(ciReviewTable, /Review E2E Configuration/);
+      assert.match(ciReviewTable, /Database URL\s+│\s+ep-dev\.aws\.neon\.tech/);
+      assert.equal(ciReviewTable.includes('dev:pass'), false, 'Review table must never echo DB credentials');
 
-      // --no-out disables default JSONL file path while preserving stdout output.
-      const noOutCfg = resolveE2eRunConfig(
-        ['--phase', 'seed', '--run-tag', 'demo02', '--no-out'],
+      // Default mode without --ci is interactive (`ci: false`) and draft allows missing params so wizard can prompt.
+      const emptyDir = await mkdtemp(path.join(os.tmpdir(), 'renewal-empty-ws-'));
+      try {
+        const draft = resolveE2eDraftConfig(['--run-tag', 'wizard1'], { env: {}, startDirs: [emptyDir] });
+        assert.equal(draft.ci, false);
+        assert.equal(draft.databaseUrl, undefined);
+        assert.equal(draft.sources.databaseUrl, 'missing');
+        assert.equal(draft.sources.owners, 'missing');
+        assert.throws(
+          () => resolveE2eRunConfig(['--ci', '--run-tag', 'wizard1'], { env: {}, startDirs: [emptyDir] }),
+          /At least 1 owner address/,
+        );
+      } finally {
+        await rm(emptyDir, { recursive: true, force: true });
+      }
+
+      // Interactive wizard accepts preloaded params on Enter/confirm and records provenance in output table.
+      const interactiveDraft = resolveE2eDraftConfig(
+        ['--run-tag', 'wiz01', '--env-file', extraEnvPath],
+        { env: { MEMWAL_ACCOUNT_ID: '0xfrom-shell' }, startDirs: [worktreeSub] },
+      );
+      assert.equal(interactiveDraft.ci, false);
+      const mockIn = new PassThrough();
+      const mockOutChunks: string[] = [];
+      const mockOut = new PassThrough();
+      mockOut.on('data', (chunk) => mockOutChunks.push(chunk.toString('utf8')));
+      Object.defineProperty(mockIn, 'isTTY', { value: true });
+      (mockIn as any).setRawMode = () => mockIn;
+      Object.defineProperty(mockOut, 'isTTY', { value: false });
+      const driveInputs = (async () => {
+        const send = async (data: string) => {
+          await new Promise((r) => setTimeout(r, 20));
+          mockIn.write(data);
+        };
+        // 1: phase (select default preflight), 2: owners, 3: writersFile, 4: runTag, 5: serverUrl,
+        // 6: confirm DB URL (Y), 7: accountId, 8: confirm key (Y), 9: confirm Proceed (Y)
+        for (let i = 0; i < 9; i++) {
+          await send('\r');
+        }
+      })();
+      const interactiveRes = await promptInteractiveE2eConfig(interactiveDraft, {
+        input: mockIn,
+        output: mockOut,
+      });
+      await driveInputs;
+      mockIn.end();
+      assert.ok(interactiveRes, 'Interactive prompt should succeed on confirm');
+      assert.equal(interactiveRes.phase, 'preflight');
+      assert.equal(interactiveRes.owner, normalizeSuiAddress('0x2222'));
+      const promptOutput = mockOutChunks.join('');
+      assert.match(promptOutput, /Interactive Mode/);
+      assert.match(promptOutput, /Review E2E Configuration/);
+      assert.match(promptOutput, /e2e-account\.env/);
+      assert.equal(promptOutput.includes('suiprivkey1test'), false, 'Interactive UI must never echo private key');
+      assert.equal(promptOutput.includes('dev:pass'), false, 'Interactive UI must never echo DB password');
+
+      // Interactive wizard buffers async stderr warnings while a prompt is active so @clack/prompts
+      // cursor-relative option rendering is never corrupted, then flushes cleanly between prompts.
+      const warnIn = new PassThrough();
+      const warnOutChunks: string[] = [];
+      const warnOut = new PassThrough();
+      warnOut.on('data', (chunk) => warnOutChunks.push(chunk.toString('utf8')));
+      Object.defineProperty(warnIn, 'isTTY', { value: true });
+      (warnIn as any).setRawMode = () => warnIn;
+      Object.defineProperty(warnOut, 'isTTY', { value: false });
+      const origStderrWrite = process.stderr.write;
+      let outputWhileSelectOpen = '';
+      const driveWithMidPromptWarning = (async () => {
+        await new Promise((r) => setTimeout(r, 30));
+        // Emit a Node DEP0205 warning + trace hint while clack.select is mounted.
+        process.stderr.write(
+          '(node:47819) [DEP0205] DeprecationWarning: `module.register()` is deprecated (secret suiprivkey1test).\n' +
+            '(Use `node --trace-deprecation ...` to show where the warning was created)\n',
+        );
+        await new Promise((r) => setTimeout(r, 15));
+        outputWhileSelectOpen = warnOutChunks.join('');
+        // Cancel cleanly with Ctrl-C after verifying warning did not render mid-prompt.
+        warnIn.write('\u0003');
+      })();
+      const cancelledRes = await promptInteractiveE2eConfig(interactiveDraft, {
+        input: warnIn,
+        output: warnOut,
+        interceptStderr: true,
+      });
+      await driveWithMidPromptWarning;
+      warnIn.end();
+      assert.equal(cancelledRes, null, 'Ctrl-C should cancel interactive wizard cleanly');
+      assert.equal(process.stderr.write, origStderrWrite, 'process.stderr.write must be restored on exit');
+      assert.equal(
+        outputWhileSelectOpen.includes('DEP0205'),
+        false,
+        'Stderr warning must stay buffered while clack.select is active',
+      );
+      const afterCancelOutput = warnOutChunks.join('');
+      assert.match(afterCancelOutput, /⚠️ Warning:.*\[DEP0205\]/, 'Buffered warning should flush after prompt closes');
+      assert.equal(afterCancelOutput.includes('--trace-deprecation'), false, 'Trace hint must stay suppressed');
+      assert.equal(afterCancelOutput.includes('suiprivkey1test'), false, 'Buffered warning must scrub secrets');
+
+      // Repeatable --owner (max 2) overrides E2E_OWNER_ADDRESSES cleanly.
+      const customOwnersCfg = resolveE2eRunConfig(
+        ['--owner', '0xaaaa', '--owner', '0xbbbb', '--run-tag', 'demo02'],
         { env: { ...env }, startDirs: [worktreeSub] },
       );
-      assert.equal(noOutCfg.outPath, null);
+      assert.equal(customOwnersCfg.owner, normalizeSuiAddress('0xaaaa'));
+      assert.equal(customOwnersCfg.optOutOwner, normalizeSuiAddress('0xbbbb'));
+      assert.throws(
+        () =>
+          resolveE2eRunConfig(
+            ['--owner', '0x1', '--owner', '0x2', '--owner', '0x3'],
+            { env: { ...env }, startDirs: [worktreeSub] },
+          ),
+        /At most 2 owner addresses/,
+      );
 
-      // createJsonlSink streams every progress event immediately to both stdout and .jsonl file while scrubbing secrets.
-      const jsonlOutPath = path.join(localE2e, 'stream.jsonl');
-      const streamedLines: string[] = [];
-      const sink = createJsonlSink({
-        outPath: jsonlOutPath,
-        stream: { write: (chunk) => { streamedLines.push(chunk); return true; } },
-        forbiddenTokens: ['suiprivkey1secret', 'supersecretpass'],
+      // Removed flags must be rejected strictly.
+      for (const removed of [
+        ['--stop-after', '10'],
+        ['--no-env-files'],
+        ['--opt-out-owner', '0x4444'],
+        ['--no-out'],
+        ['--state-dir', '/tmp/x'],
+        ['--out', '/tmp/x.json'],
+      ]) {
+        assert.throws(
+          () => resolveE2eRunConfig(removed, { env: { ...env }, startDirs: [worktreeSub] }),
+          /Unknown option/,
+        );
+      }
+
+      // E2eTerminalUi pretty-prints by default with spinner, emojis, summary, and saves scrubbed output-<runTag>.log on error.
+      const e2eChunks: string[] = [];
+      const logFile = path.join(localE2e, 'output-demo01.log');
+      const e2eUi = new E2eTerminalUi({
+        logPath: logFile,
+        scrub: (text) => text.replaceAll('suiprivkey1secret', '[REDACTED]'),
+        stream: { isTTY: true, columns: 90, write: (c) => { e2eChunks.push(c); return true; } },
+        animate: true,
+        color: false,
       });
-      sink.emit('e2e_started', { runTag: 'demo01' });
-      sink.emit('renewal_event', { phase: 'stop-resume', childEvent: 'migrated', migrated: 1 });
-      sink.emit('e2e_fatal', { error: 'failed with suiprivkey1secret and pass=supersecretpass' });
+      e2eUi.intro({
+        runTag: 'demo01',
+        phase: 'preflight',
+        owners: [cfg.owner],
+        serverUrl: cfg.serverUrl,
+        stateDir: cfg.stateDir,
+        logPath: logFile,
+        reviewTable: ciReviewTable,
+      });
+      e2eUi.startPhase('🔍', 'Phase: preflight', 'checking relayer health');
+      e2eUi.updateSpinner('relayer ok · checking lock');
+      await new Promise((r) => setTimeout(r, 110));
+      assert.equal(classifyStderrLine('(node:47085) [DEP0205] DeprecationWarning: `module.register()` is deprecated.'), 'warning');
+      assert.equal(classifyStderrLine('(Use `node --trace-deprecation ...` to show where the warning was created)'), 'ignore');
+      assert.equal(classifyStderrLine('Unhandled RPC socket timeout'), 'error');
+      e2eUi.ingestStderrChunk(
+        '(node:47085) [DEP0205] DeprecationWarning: `module.register()` is deprecated.\n' +
+          '(Use `node --trace-deprecation ...` to show where the warning was created)\n',
+      );
+      e2eUi.failPhase('Phase preflight', 'broken with suiprivkey1secret');
+      e2eUi.renderSummary({
+        runTag: 'demo01',
+        phase: 'preflight',
+        network: 'testnet',
+        serverUrl: cfg.serverUrl,
+        owners: [cfg.owner],
+        outcome: 'FAILED',
+        durationMs: 120,
+        logPath: logFile,
+        phases: [{ phase: 'preflight', status: 'failed', durationMs: 110, summary: 'broken' }],
+        errorMessage: 'broken with suiprivkey1secret',
+      });
+      e2eUi.close();
 
-      const diskLines = (await readFile(jsonlOutPath, 'utf8')).trim().split('\n');
-      assert.equal(streamedLines.length, 3);
-      assert.equal(diskLines.length, 3);
-      const parsed0 = JSON.parse(diskLines[0]);
-      const parsed1 = JSON.parse(diskLines[1]);
-      const parsed2 = JSON.parse(diskLines[2]);
-      assert.equal(parsed0.event, 'e2e_started');
-      assert.equal(parsed1.event, 'renewal_event');
-      assert.equal(parsed1.childEvent, 'migrated');
-      assert.equal(parsed2.event, 'e2e_fatal');
-      assert.equal(parsed2.error.includes('suiprivkey1secret'), false);
-      assert.equal(parsed2.error.includes('supersecretpass'), false);
-
-      // --no-env-files skips workspace .env/e2e-account.env auto-loading.
-      const noEnvRes = resolveE2eDefaults({ env: {}, startDirs: [worktreeSub], noEnvFiles: true });
-      assert.deepEqual(noEnvRes.loadedEnvFiles, []);
+      const termOut = e2eChunks.join('');
+      const diskLog = await readFile(logFile, 'utf8');
+      assert.match(termOut, /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/, 'Expected animated spinner frames on TTY');
+      assert.match(termOut, /🚀 MemWal E2E Live/);
+      assert.match(termOut, /Review E2E Configuration/);
+      assert.match(termOut, /ep-dev\.aws\.neon\.tech/);
+      assert.match(termOut, /\r\x1b\[2K│\n▲ {2}⚠️ Warning: \(node:47085\) \[DEP0205\]/, 'Spinner must clear before stderr warning');
+      assert.equal(termOut.includes('--trace-deprecation'), false, 'Noisy node trace hint should be suppressed');
+      assert.match(termOut, /E2E SUMMARY \(FAILED\)/);
+      assert.match(termOut, /Phase Results/);
+      assert.match(termOut, /⚠️ Warnings \(1\)/);
+      assert.match(termOut, /❌ Errors \(1\)/);
+      assert.match(diskLog, /⚠️ Warnings \(1\)/);
+      assert.match(diskLog, /❌ Errors \(1\)/);
+      assert.match(diskLog, /E2E SUMMARY \(FAILED\)/);
+      assert.match(diskLog, /\[REDACTED\]/);
+      assert.equal(diskLog.includes('suiprivkey1secret'), false);
 
       // CLI helper loads .env and resolves testnet writers file only on testnet.
       const cliEnv: NodeJS.ProcessEnv = {};
@@ -1008,7 +1192,8 @@ describe('env file auto-loading and sensible E2E JSON output defaults', () => {
 
       // Direct applyEnvFiles handles missing files gracefully.
       const applied = applyEnvFiles({ env: {}, filePaths: [path.join(root, 'missing.env'), dotEnvPath] });
-      assert.deepEqual(applied, [dotEnvPath]);
+      assert.deepEqual(applied.loadedFiles, [dotEnvPath]);
+      assert.equal(applied.keySources.DATABASE_URL, dotEnvPath);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

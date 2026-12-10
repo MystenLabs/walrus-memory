@@ -2,8 +2,10 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { normalizeSuiAddress } from '@mysten/sui/utils';
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const SUI_HEX_RE = /^(?:0x)?[0-9a-fA-F]{1,64}$/;
 
 export function parseEnvFileContent(content: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -30,15 +32,51 @@ export function parseEnvFileContent(content: string): Record<string, string> {
 }
 
 /**
+ * Parse repeatable or comma-separated Sui owner addresses into canonical deduplicated form.
+ */
+export function parseOwnerAddresses(
+  rawValues: string[],
+  label = 'owners',
+  max = 2,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const rawEntry of rawValues) {
+    for (const part of rawEntry.split(',')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      if (!SUI_HEX_RE.test(trimmed)) {
+        throw new Error(`Invalid Sui owner address in ${label}: ${JSON.stringify(trimmed)}`);
+      }
+      const norm = normalizeSuiAddress(trimmed);
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        out.push(norm);
+      }
+    }
+  }
+  if (out.length > max) {
+    throw new Error(`At most ${max} owner addresses are allowed in ${label}, got ${out.length}`);
+  }
+  return out;
+}
+
+/**
  * Populate missing or empty keys in `env` from existing env files in priority order.
  * Already-set non-empty variables in `env` always take precedence.
  */
 export function applyEnvFiles(options: {
   env?: NodeJS.ProcessEnv;
   filePaths: string[];
-}): string[] {
+}): { loadedFiles: string[]; keySources: Record<string, string> } {
   const env = options.env ?? process.env;
-  const loaded: string[] = [];
+  const loadedFiles: string[] = [];
+  const keySources: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (v !== undefined && v.trim() !== '') {
+      keySources[k] = 'shell env';
+    }
+  }
   for (const filePath of options.filePaths) {
     if (!filePath || !existsSync(filePath)) continue;
     const parsed = parseEnvFileContent(readFileSync(filePath, 'utf8'));
@@ -46,11 +84,12 @@ export function applyEnvFiles(options: {
       const existing = env[key];
       if (existing === undefined || existing.trim() === '') {
         env[key] = value;
+        keySources[key] = filePath;
       }
     }
-    loaded.push(filePath);
+    loadedFiles.push(filePath);
   }
-  return loaded;
+  return { loadedFiles, keySources };
 }
 
 function collectAncestorDirs(startDirs: string[]): string[] {
@@ -98,7 +137,8 @@ export function findWorkspaceAnchors(
     if (existsSync(envCandidate)) {
       dotEnvPaths.push(envCandidate);
     }
-    if (!repoRoot && (existsSync(path.join(dir, '.git')) || existsSync(path.join(dir, 'pnpm-workspace.yaml')))) {
+    if (existsSync(path.join(dir, '.git')) || existsSync(path.join(dir, 'pnpm-workspace.yaml'))) {
+      // Keep walking so `.worktrees/<branch>` yields the main repo root if it owns `.env` / `.local`.
       repoRoot = dir;
     }
   }
@@ -108,41 +148,42 @@ export function findWorkspaceAnchors(
 
 export interface ResolvedE2eDefaults {
   repoRoot: string | null;
-  localE2eDir: string | null;
+  localE2eDir: string;
   loadedEnvFiles: string[];
-  defaultOwner?: string;
+  envSources: Record<string, string>;
+  defaultOwners: string[];
   defaultWritersFile?: string;
   defaultStateBaseDir: string;
-  defaultOutDir: string;
 }
 
 export function resolveE2eDefaults(options: {
   env?: NodeJS.ProcessEnv;
   startDirs?: string[];
   explicitEnvFiles?: string[];
-  noEnvFiles?: boolean;
 } = {}): ResolvedE2eDefaults {
   const env = options.env ?? process.env;
   const anchors = findWorkspaceAnchors(options.startDirs);
-  const disableAutoEnv = Boolean(options.noEnvFiles) || env.MEMWAL_NO_DOTENV === '1';
+  const resolvedLocalE2eDir =
+    anchors.localE2eDir ??
+    path.join(anchors.repoRoot ?? path.resolve(options.startDirs?.[0] ?? process.cwd()), '.local', 'e2e-renewal');
 
   const envCandidates: string[] = [];
   for (const explicit of options.explicitEnvFiles ?? []) {
     envCandidates.push(path.resolve(explicit));
   }
-  if (!disableAutoEnv) {
-    if (anchors.localE2eDir) {
-      envCandidates.push(path.join(anchors.localE2eDir, 'e2e-account.env'));
-    }
-    envCandidates.push(...anchors.dotEnvPaths);
-  }
+  envCandidates.push(path.join(resolvedLocalE2eDir, 'e2e-account.env'));
+  envCandidates.push(...anchors.dotEnvPaths);
 
-  const loadedEnvFiles = applyEnvFiles({ env, filePaths: envCandidates });
-  const defaultOwner = env.E2E_OWNER_ADDRESS?.trim() || undefined;
+  const { loadedFiles: loadedEnvFiles, keySources: envSources } = applyEnvFiles({
+    env,
+    filePaths: envCandidates,
+  });
+  const rawOwners = env.E2E_OWNER_ADDRESSES?.trim();
+  const defaultOwners = rawOwners ? parseOwnerAddresses([rawOwners], 'E2E_OWNER_ADDRESSES', 2) : [];
 
   let defaultWritersFile: string | undefined;
   const writerCandidates = [
-    ...(anchors.localE2eDir ? [path.join(anchors.localE2eDir, 'writers.testnet.json')] : []),
+    path.join(resolvedLocalE2eDir, 'writers.testnet.json'),
     ...(anchors.repoRoot ? [path.join(anchors.repoRoot, 'writers.testnet.json')] : []),
     path.join(PACKAGE_ROOT, 'writers.testnet.json'),
   ];
@@ -153,19 +194,16 @@ export function resolveE2eDefaults(options: {
     }
   }
 
-  const defaultStateBaseDir = anchors.localE2eDir
-    ? path.join(anchors.localE2eDir, 'state')
-    : '/tmp/memwal-renewal-e2e';
-  const defaultOutDir = anchors.localE2eDir ?? defaultStateBaseDir;
+  const defaultStateBaseDir = path.join(resolvedLocalE2eDir, 'state');
 
   return {
     repoRoot: anchors.repoRoot,
-    localE2eDir: anchors.localE2eDir,
+    localE2eDir: resolvedLocalE2eDir,
     loadedEnvFiles,
-    defaultOwner,
+    envSources,
+    defaultOwners,
     defaultWritersFile,
     defaultStateBaseDir,
-    defaultOutDir,
   };
 }
 
@@ -173,7 +211,6 @@ export function resolveCliEnvDefaults(options: {
   env?: NodeJS.ProcessEnv;
   startDirs?: string[];
   explicitEnvFiles?: string[];
-  noEnvFiles?: boolean;
   network?: 'mainnet' | 'testnet';
 } = {}): {
   loadedEnvFiles: string[];
@@ -181,20 +218,17 @@ export function resolveCliEnvDefaults(options: {
 } {
   const env = options.env ?? process.env;
   const anchors = findWorkspaceAnchors(options.startDirs);
-  const disableAutoEnv = Boolean(options.noEnvFiles) || env.MEMWAL_NO_DOTENV === '1';
 
   const envCandidates: string[] = [];
   for (const explicit of options.explicitEnvFiles ?? []) {
     envCandidates.push(path.resolve(explicit));
   }
-  if (!disableAutoEnv) {
-    envCandidates.push(...anchors.dotEnvPaths);
-  }
+  envCandidates.push(...anchors.dotEnvPaths);
 
-  const loadedEnvFiles = applyEnvFiles({ env, filePaths: envCandidates });
+  const { loadedFiles: loadedEnvFiles } = applyEnvFiles({ env, filePaths: envCandidates });
 
   let defaultTestnetWritersFile: string | undefined;
-  if (options.network === 'testnet' && !disableAutoEnv && anchors.localE2eDir) {
+  if (options.network === 'testnet' && anchors.localE2eDir) {
     const candidate = path.join(anchors.localE2eDir, 'writers.testnet.json');
     if (existsSync(candidate)) {
       defaultTestnetWritersFile = candidate;

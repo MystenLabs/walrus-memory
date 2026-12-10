@@ -84,8 +84,7 @@ export async function runPreflightPhase(
   const lockHeld = await ctx.db.isRenewalAdvisoryLockHeld();
   assert.equal(lockHeld, false, 'Postgres renewal advisory lock is already held');
   const balances = await guard.chain.getWriterBalances(guard.writers.map((w) => w.fundingAddress));
-
-  return {
+  const result = {
     relayerVersion: health.version ?? null,
     relayerNetwork: guard.relayerConfig.network,
     graphqlShortChainId: guard.graphqlShortChainId,
@@ -93,11 +92,15 @@ export async function runPreflightPhase(
     trustedUploaderCount: guard.trustedUploaderCount,
     balances,
   };
+  ctx.onProgress?.('preflight_ready', result);
+  return result;
 }
 
 export async function runSeedPhase(ctx: E2eLiveContext): Promise<Record<string, unknown>> {
   const ns = e2eNamespaces(ctx.runTag);
+  ctx.onProgress?.('seed_started', { namespace: ns.bulk, count: ctx.bulkCount });
   const bulk = await seedNamespace(ctx, ns.bulk, ctx.bulkCount, 'bulk');
+  ctx.onProgress?.('seed_done', { namespace: ns.bulk, seeded: bulk });
   return { namespaces: ns, seeded: { bulk } };
 }
 

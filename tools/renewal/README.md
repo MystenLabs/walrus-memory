@@ -144,14 +144,18 @@ export MEMWAL_ACCOUNT_ID='0x...'
 npm --prefix tools/renewal run e2e:live -- \
   --phase all \
   --owner 0xE2E_OWNER \
-  --writers-file ./writers.testnet.json \
-  --out ./e2e-evidence.jsonl
+  --owner 0xOPTIONAL_OPTOUT_OWNER \
+  --writers-file ./writers.testnet.json
 ```
 
-When repo `.env` (`DATABASE_URL`) and `.local/e2e-renewal/` (`e2e-account.env` with `MEMWAL_PRIVATE_KEY`, `MEMWAL_ACCOUNT_ID`, `E2E_OWNER_ADDRESS` plus `writers.testnet.json`) are present, `e2e:live` auto-loads missing env vars, defaults `--owner`, `--writers-file`, and `--state-dir` (`.local/e2e-renewal/state`), and streams all live progress events plus the final summary as JSONL to both `stdout` and `.local/e2e-renewal/evidence-<runTag>-<phase>.jsonl` (unless `--out` or `--no-out` is passed):
+When repo `.env` (`DATABASE_URL`) and `.local/e2e-renewal/` (`e2e-account.env` with `MEMWAL_PRIVATE_KEY`, `MEMWAL_ACCOUNT_ID`, `E2E_OWNER_ADDRESSES` comma-separated up to 2 addresses, plus `writers.testnet.json`) are present, `e2e:live` auto-loads env defaults, defaults `--phase` to `preflight`, uses `.local/e2e-renewal/state/<runTag>` for state, renders pretty `@clack/prompts` terminal progress with spinners and a final summary, and always writes a scrubbed log (including errors/crashes) to `.local/e2e-renewal/output-<runTag>.log`:
 
 ```sh
-npm --prefix tools/renewal run e2e:live -- --phase preflight
+# Interactive mode (default): prompts to review, enter, or confirm each param and its source
+npm --prefix tools/renewal run e2e:live
+
+# Non-interactive CI / automated mode
+npm --prefix tools/renewal run e2e:live -- --ci --phase preflight
 ```
 
 Individual phases: `preflight`, `seed`, `stop-resume`, `concurrency`, `expiry-verify`, `cleanup`. Use `--phase expiry-verify --run-tag <tag>` ~25 hours later (after 1 Walrus testnet epoch; waits up to `--expiry-sweep-timeout-sec`, default 420s, for the 5-minute relayer expiry sweep) to verify survival and monotonic `end_epoch` after pre-renewal `Blob` objects naturally expire.

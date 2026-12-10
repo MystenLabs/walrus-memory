@@ -67,7 +67,6 @@ export interface CliOptions {
   skipProvenanceCheck: boolean;
   stateDir: string;
   envFiles: string[];
-  noEnvFiles: boolean;
   writersFile?: string;
   fundingAliases: string[];
   fundingPublicKeys: string[];
@@ -139,7 +138,6 @@ export function parseCliArgs(argv: string[]): CliOptions {
       'skip-provenance-check': { type: 'boolean', default: false },
       'state-dir': { type: 'string' },
       'env-file': { type: 'string', multiple: true },
-      'no-env-files': { type: 'boolean', default: false },
       'writers-file': { type: 'string' },
       'funding-alias': { type: 'string', multiple: true },
       'funding-public-key': { type: 'string', multiple: true },
@@ -243,7 +241,6 @@ export function parseCliArgs(argv: string[]): CliOptions {
     skipProvenanceCheck: Boolean(values['skip-provenance-check']),
     stateDir: resolveStateDir(values['state-dir']),
     envFiles: values['env-file'] ?? [],
-    noEnvFiles: Boolean(values['no-env-files']),
     writersFile: values['writers-file']?.trim() || undefined,
     fundingAliases: values['funding-alias'] ?? [],
     fundingPublicKeys: values['funding-public-key'] ?? [],
@@ -305,7 +302,6 @@ Key options:
   --allow-production              Required for any non-localhost DATABASE_URL host
   --no-advisory-lock              Disable Postgres session advisory lock (default: enabled)
   --env-file <path>               Load additional .env file(s) before resolving env vars (repeatable)
-  --no-env-files                  Skip auto-loading repo .env
   --state-dir <dir>               Local SQLite & scratch directory (default: .memwal-renewal)
 `);
 }
@@ -498,7 +494,6 @@ async function main(): Promise<void> {
 
     const envDefaults = resolveCliEnvDefaults({
       explicitEnvFiles: opts.envFiles,
-      noEnvFiles: opts.noEnvFiles,
       network: opts.network,
     });
     const databaseUrl = process.env.DATABASE_URL?.trim();

@@ -67,6 +67,7 @@ export async function runConcurrencyPhase(
     }
   }
   if (seedItems.length > 0) {
+    ctx.onProgress?.('concurrency_seed', { count: seedItems.length, seeded });
     await ctx.client.rememberBulkItemsAndWait(seedItems, { signal: ctx.signal });
   }
 
@@ -121,12 +122,14 @@ export async function runConcurrencyPhase(
           if (phaseAbort.signal.aborted) return;
           if ((ev.event === 'prepare_complete' || ev.event === 'cohort_scanned') && !forgotDuringRun) {
             forgotDuringRun = true;
+            ctx.onProgress?.('concurrency_forget', { namespace: ns.forget });
             const op = observeBackground(ctx.client.forget(ns.forget, phaseAbort.signal));
             concurrentOps.push(op);
             backgroundTasks.push(op);
           }
           if (ev.event === 'migrated' && !updatedImportanceDuringRun) {
             updatedImportanceDuringRun = true;
+            ctx.onProgress?.('concurrency_importance', { rows: importanceTargetIds.length });
             const op = observeBackground(ctx.db.updateVectorImportance(importanceTargetIds, 0.92));
             concurrentOps.push(op);
             backgroundTasks.push(op);
