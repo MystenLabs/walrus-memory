@@ -492,6 +492,11 @@ pub struct Config {
     /// Pool of keys for parallel Walrus uploads (parsed from SERVER_SUI_PRIVATE_KEYS,
     /// falls back to SERVER_SUI_PRIVATE_KEY as a single-element list).
     pub sui_private_keys: Vec<String>,
+    /// Canonical `0x`-prefixed Sui addresses trusted for Walrus Blob creation
+    /// provenance (`SERVER_SUI_PRIVATE_KEYS` addresses unioned with
+    /// `TRUSTED_BLOB_UPLOADER_ADDRESSES`). Mirrors the sidecar's
+    /// `SERVER_SUI_ADDRESS_SET` and is exposed publicly on `GET /config`.
+    pub trusted_blob_uploader_addresses: Vec<String>,
     /// Immutable original-publish package ID. This is the Move type origin and
     /// the SEAL ciphertext namespace; it must not change across upgrades.
     pub package_id: String,
@@ -1037,6 +1042,19 @@ impl Config {
             );
         }
 
+        let sui_private_key = nonempty_env("SERVER_SUI_PRIVATE_KEY");
+        let sui_private_keys = resolve_server_sui_private_keys(
+            std::env::var("SERVER_SUI_PRIVATE_KEYS").ok().as_deref(),
+            sui_private_key.as_deref(),
+        );
+        let trusted_blob_uploader_addresses = compute_trusted_blob_uploader_addresses(
+            &sui_private_keys,
+            std::env::var("TRUSTED_BLOB_UPLOADER_ADDRESSES")
+                .ok()
+                .as_deref(),
+        )
+        .unwrap_or_else(|error| panic!("{}", error));
+
         let sidecar_url =
             std::env::var("SIDECAR_URL").unwrap_or_else(|_| "http://localhost:9000".to_string());
         let seal_sidecar_url = plan_seal_deployment_from_env(&sidecar_url).dial_url;
@@ -1068,20 +1086,9 @@ impl Config {
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(DEFAULT_WALRUS_AGGREGATOR_RACE_AFTER_MS),
-            sui_private_key: std::env::var("SERVER_SUI_PRIVATE_KEY").ok(),
-            sui_private_keys: {
-                // SERVER_SUI_PRIVATE_KEYS takes priority (comma-separated list).
-                // Falls back to SERVER_SUI_PRIVATE_KEY as a single-element list.
-                let multi = std::env::var("SERVER_SUI_PRIVATE_KEYS").ok().map(|s| {
-                    s.split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                        .collect::<Vec<_>>()
-                });
-                let single = std::env::var("SERVER_SUI_PRIVATE_KEY").ok().map(|k| vec![k]);
-                multi.or(single).unwrap_or_default()
-            },
+            sui_private_key,
+            sui_private_keys,
+            trusted_blob_uploader_addresses,
             package_id,
             seal_policy_package_id,
             registry_id: normalize_object_id_env("MEMWAL_REGISTRY_ID"),
@@ -2719,6 +2726,10 @@ pub struct ConfigResponse {
     pub security_delete_execution_grace_secs: u64,
     #[serde(rename = "securityDeleteExpiryMarginEpochs")]
     pub security_delete_expiry_margin_epochs: u64,
+    /// Public Sui addresses trusted for Walrus Blob creation provenance
+    /// (relayer upload wallets unioned with `TRUSTED_BLOB_UPLOADER_ADDRESSES`).
+    #[serde(rename = "trustedBlobUploaderAddresses")]
+    pub trusted_blob_uploader_addresses: Vec<String>,
 }
 
 impl ConfigResponse {
@@ -2755,8 +2766,199 @@ impl ConfigResponse {
             security_delete_claim_ttl_secs: config.claim_ttl_secs,
             security_delete_execution_grace_secs: config.exec_grace_secs,
             security_delete_expiry_margin_epochs: config.expiry_margin_epochs,
+            trusted_blob_uploader_addresses: config.trusted_blob_uploader_addresses.clone(),
         }
     }
+}
+
+const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+fn bech32_polymod(values: &[u8]) -> u32 {
+    const GENERATORS: [u32; 5] = [
+        0x3b6a_57b2,
+        0x2650_8e6d,
+        0x1ea1_19fa,
+        0x3d42_33dd,
+        0x2a14_62b3,
+    ];
+    let mut chk: u32 = 1;
+    for &value in values {
+        let top = chk >> 25;
+        chk = ((chk & 0x01ff_ffff) << 5) ^ u32::from(value);
+        for (idx, gen) in GENERATORS.iter().enumerate() {
+            if (top >> idx) & 1 != 0 {
+                chk ^= gen;
+            }
+        }
+    }
+    chk
+}
+
+fn bech32_hrp_expand(hrp: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(hrp.len() * 2 + 1);
+    for b in hrp.bytes() {
+        out.push(b >> 5);
+    }
+    out.push(0);
+    for b in hrp.bytes() {
+        out.push(b & 31);
+    }
+    out
+}
+
+fn decode_sui_ed25519_bech32_address(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let has_lower = trimmed.bytes().any(|b| b.is_ascii_lowercase());
+    let has_upper = trimmed.bytes().any(|b| b.is_ascii_uppercase());
+    if has_lower && has_upper {
+        return Err("mixed-case bech32 string".into());
+    }
+    let lower = zeroize::Zeroizing::new(trimmed.to_ascii_lowercase());
+    let sep = lower
+        .rfind('1')
+        .ok_or_else(|| "missing bech32 separator".to_string())?;
+    let hrp = &lower[..sep];
+    let data_part = &lower[sep + 1..];
+    if hrp != "suiprivkey" {
+        return Err("unexpected bech32 HRP (expected suiprivkey)".into());
+    }
+    if data_part.len() != 59 {
+        return Err(format!(
+            "invalid bech32 payload length (expected 59, got {})",
+            data_part.len()
+        ));
+    }
+
+    let mut data = zeroize::Zeroizing::new(Vec::with_capacity(data_part.len()));
+    for byte in data_part.bytes() {
+        let pos = BECH32_CHARSET
+            .iter()
+            .position(|&c| c == byte)
+            .ok_or_else(|| "invalid bech32 character".to_string())?;
+        data.push(pos as u8);
+    }
+
+    let mut checksum_input = zeroize::Zeroizing::new(bech32_hrp_expand(hrp));
+    checksum_input.extend_from_slice(&data);
+    if bech32_polymod(&checksum_input) != 1 {
+        return Err("invalid bech32 checksum".into());
+    }
+
+    // Convert 5-bit groups (excluding 6-byte checksum) into 8-bit bytes without padding.
+    let payload_5bit = &data[..data.len() - 6];
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut decoded = zeroize::Zeroizing::new(Vec::with_capacity(33));
+    for &v in payload_5bit {
+        acc = (acc << 5) | u32::from(v);
+        bits += 5;
+        while bits >= 8 {
+            bits -= 8;
+            decoded.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    if bits >= 5 || ((acc << (8 - bits)) & 0xff) != 0 {
+        return Err("invalid bech32 padding bits".into());
+    }
+    if decoded.len() != 33 {
+        return Err(format!(
+            "expected 33-byte Sui key payload, got {}",
+            decoded.len()
+        ));
+    }
+    if decoded[0] != 0x00 {
+        return Err(format!("unsupported key scheme flag 0x{:02x}", decoded[0]));
+    }
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(&decoded[1..33]);
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let pubkey = signing_key.verifying_key().to_bytes();
+    Ok(crate::oauth::delegate_public_key_to_sui_address(&pubkey))
+}
+
+fn normalize_sui_hex_address(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex_part = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))?;
+    if hex_part.is_empty()
+        || hex_part.len() > 64
+        || !hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(format!("0x{:0>64}", hex_part.to_ascii_lowercase()))
+}
+
+pub(crate) fn parse_trusted_blob_uploader_addresses(
+    raw: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (index, entry) in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .enumerate()
+    {
+        let normalized = normalize_sui_hex_address(entry).ok_or_else(|| {
+            format!(
+                "invalid TRUSTED_BLOB_UPLOADER_ADDRESSES[{}]: expected 0x-prefixed hex Sui address",
+                index
+            )
+        })?;
+        if seen.insert(normalized.clone()) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_server_sui_private_keys(
+    multi_raw: Option<&str>,
+    single_raw: Option<&str>,
+) -> Vec<String> {
+    // SERVER_SUI_PRIVATE_KEYS takes priority (comma-separated list).
+    // Falls back to SERVER_SUI_PRIVATE_KEY as a single-element list.
+    let multi = multi_raw
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
+    let single = single_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|k| vec![k.to_string()]);
+    multi.or(single).unwrap_or_default()
+}
+
+pub(crate) fn compute_trusted_blob_uploader_addresses(
+    sui_private_keys: &[String],
+    extra_raw: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (index, key) in sui_private_keys.iter().enumerate() {
+        let addr = decode_sui_ed25519_bech32_address(key)
+            .map_err(|msg| format!("invalid SERVER_SUI_PRIVATE_KEYS[{}]: {}", index, msg))?;
+        if !seen.insert(addr.clone()) {
+            return Err("SERVER_SUI_PRIVATE_KEYS contains duplicate wallet addresses".into());
+        }
+        out.push(addr);
+    }
+    for addr in parse_trusted_blob_uploader_addresses(extra_raw)? {
+        if seen.insert(addr.clone()) {
+            out.push(addr);
+        }
+    }
+    Ok(out)
 }
 
 // ============================================================
@@ -3313,6 +3515,7 @@ mod tests {
             walrus_aggregator_race_after_ms: 150,
             sui_private_key: None,
             sui_private_keys: Vec::new(),
+            trusted_blob_uploader_addresses: Vec::new(),
             package_id: "0x1".into(),
             seal_policy_package_id: "0x1".into(),
             registry_id: "0x2".into(),
@@ -3503,11 +3706,172 @@ mod tests {
             security_delete_claim_ttl_secs: 600,
             security_delete_execution_grace_secs: 60,
             security_delete_expiry_margin_epochs: 1,
+            trusted_blob_uploader_addresses: vec![],
         };
         let json = serde_json::to_value(response).unwrap();
         assert_eq!(json["suiGrpcUrl"], "https://grpc.example");
         assert_eq!(json["suiTransport"], "grpc");
         assert_eq!(json["suiRpcUrl"], "https://rpc.example");
+        assert_eq!(json["trustedBlobUploaderAddresses"], serde_json::json!([]));
+    }
+
+    fn test_encode_bech32_5bit(hrp: &str, payload_5bit: &[u8]) -> String {
+        let mut data = payload_5bit.to_vec();
+        let mut chk_in = bech32_hrp_expand(hrp);
+        chk_in.extend_from_slice(&data);
+        chk_in.extend_from_slice(&[0u8; 6]);
+        let polymod = bech32_polymod(&chk_in) ^ 1;
+        for i in 0..6 {
+            data.push(((polymod >> (5 * (5 - i))) & 31) as u8);
+        }
+        let encoded: String = data
+            .into_iter()
+            .map(|v| BECH32_CHARSET[usize::from(v)] as char)
+            .collect();
+        format!("{}1{}", hrp, encoded)
+    }
+
+    fn test_bytes_to_5bit(raw: &[u8]) -> Vec<u8> {
+        let mut data = Vec::new();
+        let mut acc: u32 = 0;
+        let mut bits: u32 = 0;
+        for &b in raw {
+            acc = (acc << 8) | u32::from(b);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                data.push(((acc >> bits) & 31) as u8);
+            }
+        }
+        if bits > 0 {
+            data.push(((acc << (5 - bits)) & 31) as u8);
+        }
+        data
+    }
+
+    fn test_encode_bech32_suiprivkey_with_scheme(scheme: u8, seed: &[u8; 32]) -> String {
+        let mut raw = Vec::with_capacity(33);
+        raw.push(scheme);
+        raw.extend_from_slice(seed);
+        test_encode_bech32_5bit("suiprivkey", &test_bytes_to_5bit(&raw))
+    }
+
+    fn test_encode_bech32_suiprivkey(seed: &[u8; 32]) -> String {
+        test_encode_bech32_suiprivkey_with_scheme(0x00, seed)
+    }
+
+    #[test]
+    fn config_response_exposes_trusted_blob_uploader_addresses() {
+        let server_key = test_encode_bech32_suiprivkey(&[7u8; 32]);
+        let expected_server_addr =
+            "0xa0ccc8bcc83f6c628340134f8546a21e0618fd1aaa02432bba454c4a2c2233da";
+        let extra = format!(
+            "0xABCD, {}, 0x0000abcd",
+            expected_server_addr.to_uppercase()
+        );
+        let trusted = compute_trusted_blob_uploader_addresses(&[server_key], Some(&extra)).unwrap();
+        assert_eq!(
+            trusted,
+            vec![
+                expected_server_addr.to_string(),
+                "0x000000000000000000000000000000000000000000000000000000000000abcd".to_string(),
+            ]
+        );
+
+        let mut config = security_delete_test_config();
+        config.trusted_blob_uploader_addresses = trusted.clone();
+        let json = serde_json::to_value(ConfigResponse::from_config(&config)).unwrap();
+        assert_eq!(
+            json["trustedBlobUploaderAddresses"],
+            serde_json::json!(trusted)
+        );
+    }
+
+    #[test]
+    fn compute_trusted_blob_uploader_addresses_rejects_invalid_inputs() {
+        assert!(parse_trusted_blob_uploader_addresses(Some("not-hex")).is_err());
+        assert!(compute_trusted_blob_uploader_addresses(&["badkey".into()], None).is_err());
+        let dup = test_encode_bech32_suiprivkey(&[9u8; 32]);
+        assert!(compute_trusted_blob_uploader_addresses(&[dup.clone(), dup], None).is_err());
+    }
+
+    #[test]
+    fn decode_sui_ed25519_bech32_address_handles_case_and_rejects_malformed_keys() {
+        let valid = test_encode_bech32_suiprivkey(&[7u8; 32]);
+        let expected =
+            "0xa0ccc8bcc83f6c628340134f8546a21e0618fd1aaa02432bba454c4a2c2233da";
+
+        // Uppercase Bech32 is valid and derives the exact same canonical address.
+        assert_eq!(
+            decode_sui_ed25519_bech32_address(&valid.to_ascii_uppercase()).unwrap(),
+            expected
+        );
+
+        // Mixed-case Bech32 must be rejected.
+        let mixed = format!("S{}", &valid[1..]);
+        assert!(decode_sui_ed25519_bech32_address(&mixed)
+            .unwrap_err()
+            .contains("mixed-case"));
+
+        // Corrupted checksum must be rejected.
+        let last = valid.as_bytes()[valid.len() - 1];
+        let replacement = if last == b'q' { 'p' } else { 'q' };
+        let bad_checksum = format!("{}{}", &valid[..valid.len() - 1], replacement);
+        assert!(decode_sui_ed25519_bech32_address(&bad_checksum)
+            .unwrap_err()
+            .contains("checksum"));
+
+        // Non-Ed25519 scheme flag (0x01 Secp256k1) must be rejected.
+        let secp_key = test_encode_bech32_suiprivkey_with_scheme(0x01, &[7u8; 32]);
+        assert!(decode_sui_ed25519_bech32_address(&secp_key)
+            .unwrap_err()
+            .contains("unsupported key scheme flag"));
+
+        // Non-zero trailing padding bit (valid 59-char length & valid checksum) must be rejected.
+        let mut raw = Vec::with_capacity(33);
+        raw.push(0x00);
+        raw.extend_from_slice(&[7u8; 32]);
+        let mut payload_5bit = test_bytes_to_5bit(&raw);
+        assert_eq!(payload_5bit.len(), 53);
+        payload_5bit[52] ^= 1;
+        let bad_padding = test_encode_bech32_5bit("suiprivkey", &payload_5bit);
+        assert!(decode_sui_ed25519_bech32_address(&bad_padding)
+            .unwrap_err()
+            .contains("padding bits"));
+
+        // Oversized or undersized payload is rejected upfront before decoding.
+        let mut oversized_5bit = test_bytes_to_5bit(&raw);
+        oversized_5bit.push(0);
+        let oversized = test_encode_bech32_5bit("suiprivkey", &oversized_5bit);
+        assert!(decode_sui_ed25519_bech32_address(&oversized)
+            .unwrap_err()
+            .contains("length"));
+    }
+
+    #[test]
+    fn resolve_server_sui_private_keys_falls_back_when_multi_env_is_empty() {
+        let single_key = test_encode_bech32_suiprivkey(&[7u8; 32]);
+        let multi_key = test_encode_bech32_suiprivkey(&[8u8; 32]);
+
+        // Empty or comma/whitespace-only SERVER_SUI_PRIVATE_KEYS falls back to SERVER_SUI_PRIVATE_KEY.
+        let from_empty = resolve_server_sui_private_keys(Some(""), Some(&single_key));
+        assert_eq!(from_empty, vec![single_key.clone()]);
+        let from_commas = resolve_server_sui_private_keys(Some(" ,  "), Some(&single_key));
+        assert_eq!(from_commas, vec![single_key.clone()]);
+
+        let trusted = compute_trusted_blob_uploader_addresses(&from_empty, None).unwrap();
+        assert_eq!(
+            trusted,
+            vec!["0xa0ccc8bcc83f6c628340134f8546a21e0618fd1aaa02432bba454c4a2c2233da".to_string()]
+        );
+
+        // Non-empty SERVER_SUI_PRIVATE_KEYS takes priority over SERVER_SUI_PRIVATE_KEY.
+        let from_multi =
+            resolve_server_sui_private_keys(Some(&format!(" {} , ", multi_key)), Some(&single_key));
+        assert_eq!(from_multi, vec![multi_key]);
+
+        // Both empty yields empty list.
+        assert!(resolve_server_sui_private_keys(Some(""), Some("  ")).is_empty());
     }
 
     #[test]

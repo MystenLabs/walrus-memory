@@ -7,8 +7,34 @@ import { assertValidBlobObject } from './chain.js';
 import type { RenewalDb } from './db.js';
 import { normalizeOwnerKey } from './db.js';
 import { SystemicRunError, cleanError, isConfirmedNotFoundError } from './retry.js';
-import type { MemoryRecord, RenewalStore } from './store.js';
+import type { MemoryRecord, PhaseTimingRecord, RenewalStore, RunPhaseName } from './store.js';
 import { jsonStable } from './store.js';
+
+export interface SizeMixSummary {
+  count: number;
+  totalBytes: number;
+  avgBytes: number;
+  minBytes: number;
+  p50Bytes: number;
+  p95Bytes: number;
+  p99Bytes: number;
+  maxBytes: number;
+}
+
+export interface RunPerformanceSummary {
+  phaseDurationsMs: Record<RunPhaseName, number> & { totalActive: number };
+  segments: Array<{
+    phase: RunPhaseName;
+    startedAt: string;
+    endedAt: string;
+    durationMs: number;
+    itemsProcessed: number;
+    detail: Record<string, unknown>;
+  }>;
+  migratedMemoriesPerMinute: number | null;
+  endToEndMemoriesPerMinute: number | null;
+  sizeMix: SizeMixSummary;
+}
 
 export interface WriterCostSummary {
   writerAddress: string;
@@ -55,6 +81,7 @@ export interface VerificationReport {
     totalWal: string;
     writers: WriterCostSummary[];
   };
+  performance: RunPerformanceSummary;
   skipsByReason: Record<string, number>;
   records: Array<{
     owner: string;
@@ -75,7 +102,136 @@ export interface VerificationReport {
   }>;
 }
 
-const CHAIN_AUDIT_CONCURRENCY = 4;
+const DEFAULT_CHAIN_AUDIT_CONCURRENCY = 8;
+
+function percentileSorted(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1));
+  return sorted[idx];
+}
+
+function summarizeSizeMix(memories: MemoryRecord[]): SizeMixSummary {
+  if (memories.length === 0) {
+    return {
+      count: 0,
+      totalBytes: 0,
+      avgBytes: 0,
+      minBytes: 0,
+      p50Bytes: 0,
+      p95Bytes: 0,
+      p99Bytes: 0,
+      maxBytes: 0,
+    };
+  }
+  const sizes = memories.map((m) => m.ciphertextBytes).sort((a, b) => a - b);
+  const totalBytes = sizes.reduce((acc, n) => acc + n, 0);
+  return {
+    count: sizes.length,
+    totalBytes,
+    avgBytes: Math.round((totalBytes / sizes.length) * 10) / 10,
+    minBytes: sizes[0],
+    p50Bytes: percentileSorted(sizes, 0.5),
+    p95Bytes: percentileSorted(sizes, 0.95),
+    p99Bytes: percentileSorted(sizes, 0.99),
+    maxBytes: sizes[sizes.length - 1],
+  };
+}
+
+function summarizePerformance(
+  timings: PhaseTimingRecord[],
+  migratedCount: number,
+  memories: MemoryRecord[],
+): RunPerformanceSummary {
+  const phaseDurationsMs: Record<RunPhaseName, number> & { totalActive: number } = {
+    preflight: 0,
+    reconcile: 0,
+    prepare: 0,
+    migrate: 0,
+    verify: 0,
+    totalActive: 0,
+  };
+  let migrateItemsTimed = 0;
+  for (const seg of timings) {
+    if (seg.phase in phaseDurationsMs) {
+      phaseDurationsMs[seg.phase] += seg.durationMs;
+    }
+    if (seg.phase === 'migrate') {
+      migrateItemsTimed += seg.itemsProcessed;
+    }
+    phaseDurationsMs.totalActive += seg.durationMs;
+  }
+  const effectiveTimedMigrated = migrateItemsTimed > 0 ? migrateItemsTimed : migratedCount;
+  const migratedMemoriesPerMinute =
+    effectiveTimedMigrated > 0 && phaseDurationsMs.migrate > 0
+      ? Math.round((effectiveTimedMigrated / (phaseDurationsMs.migrate / 60_000)) * 10) / 10
+      : null;
+  const endToEndMemoriesPerMinute =
+    migratedCount > 0 && phaseDurationsMs.totalActive > 0
+      ? Math.round((migratedCount / (phaseDurationsMs.totalActive / 60_000)) * 10) / 10
+      : null;
+  return {
+    phaseDurationsMs,
+    segments: timings.map((t) => ({
+      phase: t.phase,
+      startedAt: t.startedAt,
+      endedAt: t.endedAt,
+      durationMs: t.durationMs,
+      itemsProcessed: t.itemsProcessed,
+      detail: t.detail,
+    })),
+    migratedMemoriesPerMinute,
+    endToEndMemoriesPerMinute,
+    sizeMix: summarizeSizeMix(memories),
+  };
+}
+
+function getExpectedMetadata(
+  store: RenewalStore,
+  runId: string,
+  m: MemoryRecord,
+): Record<string, string> {
+  const encodedEntries = store.getJournalEntries(runId, m.owner, m.blobId, 'renew.flow', 'encoded');
+  return (
+    (encodedEntries[0]?.payload?.metadata as Record<string, string> | undefined) ?? m.sourceMetadata
+  );
+}
+
+function validateRenewedBlobObject(
+  m: MemoryRecord,
+  obj: any,
+  currentEpoch: number,
+  walrusPackageId: string,
+): void {
+  if (obj instanceof Error) throw obj;
+  if (!obj) {
+    throw Object.assign(new Error(`Object ${m.newObjectId} not found`), { code: 'NOT_FOUND' });
+  }
+  const endEpoch = assertValidBlobObject(
+    obj,
+    {
+      objectId: m.newObjectId!,
+      owner: m.owner,
+      size: m.ciphertextBytes,
+      blobId: m.blobId,
+      walrusPackageId,
+    },
+    currentEpoch,
+  );
+  if (endEpoch < m.newEndEpoch!) {
+    throw new Error(`On-chain end_epoch ${endEpoch} < recorded ${m.newEndEpoch}`);
+  }
+  if (endEpoch <= m.sourceEndEpoch) {
+    throw new Error(`On-chain end_epoch ${endEpoch} <= sourceEndEpoch ${m.sourceEndEpoch}`);
+  }
+}
+
+function validateRenewedBlobMetadata(
+  liveMeta: Record<string, string> | Error | undefined,
+  expectedMetadata: Record<string, string>,
+): void {
+  if (liveMeta instanceof Error) throw liveMeta;
+  assert.deepEqual(liveMeta ?? {}, expectedMetadata, 'On-chain Blob metadata does not match original');
+}
 
 /**
  * Live-capable verification across Postgres, Sui on-chain Blob objects + metadata,
@@ -87,10 +243,14 @@ export async function verifyRun(params: {
   store: RenewalStore;
   runId: string;
   runDir: string;
+  chainAuditConcurrency?: number;
   balancesBefore?: Record<string, { suiMist: string; walFrost: string }>;
   balancesAfter?: Record<string, { suiMist: string; walFrost: string }>;
+  recordTiming?: boolean;
   signal?: AbortSignal;
 }): Promise<VerificationReport> {
+  const verifyStartedAt = new Date().toISOString();
+  const verifyStartMs = Date.now();
   const run = params.store.getRun(params.runId);
   if (!run) throw new Error(`Run ${params.runId} not found in local SQLite store`);
 
@@ -212,81 +372,161 @@ export async function verifyRun(params: {
   const chainFailures: VerificationReport['chainAudit']['failures'] = [];
   let checkedBlobs = 0;
   let deletedBlobsTolerated = 0;
+  const auditConcurrency = Math.max(
+    1,
+    Math.min(32, params.chainAuditConcurrency ?? DEFAULT_CHAIN_AUDIT_CONCURRENCY),
+  );
+
+  const handleBlobError = (m: MemoryRecord, error: unknown): void => {
+    if (params.signal?.aborted) return;
+    if (isConfirmedNotFoundError(error) && fullyDeletedMemories.has(`${m.owner}\0${m.blobId}`)) {
+      deletedBlobsTolerated += 1;
+      return;
+    }
+    chainFailures.push({
+      owner: m.owner,
+      blobId: m.blobId,
+      objectId: m.newObjectId ?? '',
+      error: cleanError(error),
+    });
+  };
 
   if (migrated.length > 0 && !params.signal?.aborted) {
     const schedule = await params.chain.getEpochSchedule();
-    let idx = 0;
+    const walrusPackageId = params.chain.network.walrusPackageId;
 
-    const verifyOneBlob = async (m: MemoryRecord) => {
-      if (!m.newObjectId || m.newEndEpoch === null) {
-        chainFailures.push({
-          owner: m.owner,
-          blobId: m.blobId,
-          objectId: m.newObjectId ?? '',
-          error: 'Migrated record missing newObjectId or newEndEpoch',
-        });
-        return;
-      }
-      checkedBlobs += 1;
-      const encodedEntries = params.store.getJournalEntries(
-        params.runId,
-        m.owner,
-        m.blobId,
-        'renew.flow',
-        'encoded',
-      );
-      const expectedMetadata =
-        (encodedEntries[0]?.payload?.metadata as Record<string, string> | undefined) ??
-        m.sourceMetadata;
-
-      try {
-        const obj = await params.chain.getObject(m.newObjectId, { signal: params.signal });
-        const endEpoch = assertValidBlobObject(
-          obj,
-          {
-            objectId: m.newObjectId,
+    if (params.chain.getObjectsBatch && params.chain.fetchBlobMetadataBatch) {
+      const BATCH_SIZE = 50;
+      const validToBatch: MemoryRecord[] = [];
+      for (const m of migrated) {
+        if (!m.newObjectId || m.newEndEpoch === null) {
+          chainFailures.push({
             owner: m.owner,
-            size: m.ciphertextBytes,
             blobId: m.blobId,
-            walrusPackageId: params.chain.network.walrusPackageId,
-          },
-          schedule.epoch,
-        );
-        if (endEpoch < m.newEndEpoch) {
-          throw new Error(`On-chain end_epoch ${endEpoch} < recorded ${m.newEndEpoch}`);
+            objectId: m.newObjectId ?? '',
+            error: 'Migrated record missing newObjectId or newEndEpoch',
+          });
+        } else {
+          validToBatch.push(m);
         }
-        if (endEpoch <= m.sourceEndEpoch) {
-          throw new Error(`On-chain end_epoch ${endEpoch} <= sourceEndEpoch ${m.sourceEndEpoch}`);
-        }
-        const liveMetadata = await params.chain.fetchBlobMetadata(m.newObjectId, {
-          signal: params.signal,
-        });
-        assert.deepEqual(liveMetadata, expectedMetadata, 'On-chain Blob metadata does not match original');
-      } catch (error) {
-        if (
-          isConfirmedNotFoundError(error) &&
-          fullyDeletedMemories.has(`${m.owner}\0${m.blobId}`)
-        ) {
-          deletedBlobsTolerated += 1;
-          return;
-        }
-        chainFailures.push({
-          owner: m.owner,
-          blobId: m.blobId,
-          objectId: m.newObjectId,
-          error: cleanError(error),
-        });
       }
-    };
 
-    await Promise.all(
-      Array.from({ length: Math.min(CHAIN_AUDIT_CONCURRENCY, migrated.length) }, async () => {
-        while (!params.signal?.aborted && idx < migrated.length) {
-          const item = migrated[idx++];
-          await verifyOneBlob(item);
-        }
-      }),
-    );
+      const chunks: MemoryRecord[][] = [];
+      for (let i = 0; i < validToBatch.length; i += BATCH_SIZE) {
+        chunks.push(validToBatch.slice(i, i + BATCH_SIZE));
+      }
+      let chunkIdx = 0;
+      const batchWorkers = Math.max(1, Math.min(auditConcurrency, chunks.length));
+
+      await Promise.all(
+        Array.from({ length: batchWorkers }, async () => {
+          while (!params.signal?.aborted) {
+            const myIdx = chunkIdx++;
+            if (myIdx >= chunks.length) break;
+            const batch = chunks[myIdx];
+            const objIds = batch.map((m) => m.newObjectId!);
+
+            let objectsById: Map<string, any | Error>;
+            try {
+              objectsById = await params.chain.getObjectsBatch!(objIds, { signal: params.signal });
+            } catch (error) {
+              if (params.signal?.aborted) break;
+              for (const m of batch) {
+                checkedBlobs += 1;
+                chainFailures.push({
+                  owner: m.owner,
+                  blobId: m.blobId,
+                  objectId: m.newObjectId!,
+                  error: cleanError(error),
+                });
+              }
+              continue;
+            }
+
+            const validForMetadata: MemoryRecord[] = [];
+            for (const m of batch) {
+              checkedBlobs += 1;
+              try {
+                validateRenewedBlobObject(
+                  m,
+                  objectsById.get(m.newObjectId!),
+                  schedule.epoch,
+                  walrusPackageId,
+                );
+                validForMetadata.push(m);
+              } catch (error) {
+                handleBlobError(m, error);
+              }
+            }
+
+            if (validForMetadata.length === 0 || params.signal?.aborted) continue;
+
+            let metaById: Map<string, Record<string, string> | Error>;
+            try {
+              metaById = await params.chain.fetchBlobMetadataBatch!(
+                validForMetadata.map((m) => m.newObjectId!),
+                { signal: params.signal },
+              );
+            } catch (error) {
+              if (params.signal?.aborted) break;
+              for (const m of validForMetadata) {
+                chainFailures.push({
+                  owner: m.owner,
+                  blobId: m.blobId,
+                  objectId: m.newObjectId!,
+                  error: cleanError(error),
+                });
+              }
+              continue;
+            }
+
+            for (const m of validForMetadata) {
+              const expectedMetadata = getExpectedMetadata(params.store, params.runId, m);
+              try {
+                validateRenewedBlobMetadata(metaById.get(m.newObjectId!), expectedMetadata);
+              } catch (error) {
+                chainFailures.push({
+                  owner: m.owner,
+                  blobId: m.blobId,
+                  objectId: m.newObjectId!,
+                  error: cleanError(error),
+                });
+              }
+            }
+          }
+        }),
+      );
+    } else {
+      let idx = 0;
+      await Promise.all(
+        Array.from({ length: Math.min(auditConcurrency, migrated.length) }, async () => {
+          while (!params.signal?.aborted && idx < migrated.length) {
+            const m = migrated[idx++];
+            if (!m.newObjectId || m.newEndEpoch === null) {
+              chainFailures.push({
+                owner: m.owner,
+                blobId: m.blobId,
+                objectId: m.newObjectId ?? '',
+                error: 'Migrated record missing newObjectId or newEndEpoch',
+              });
+              continue;
+            }
+            checkedBlobs += 1;
+            const expectedMetadata = getExpectedMetadata(params.store, params.runId, m);
+            try {
+              const obj = await params.chain.getObject(m.newObjectId, { signal: params.signal });
+              validateRenewedBlobObject(m, obj, schedule.epoch, walrusPackageId);
+              const liveMetadata = await params.chain.fetchBlobMetadata(m.newObjectId, {
+                signal: params.signal,
+              });
+              validateRenewedBlobMetadata(liveMetadata, expectedMetadata);
+            } catch (error) {
+              handleBlobError(m, error);
+            }
+          }
+        }),
+      );
+    }
   }
 
   // 3. Multi-writer cost accounting across ALL configured writers (gas + SUI tips + failed tx gas + WAL).
@@ -372,13 +612,34 @@ export async function verifyRun(params: {
     skipsByReason[s.reason] = (skipsByReason[s.reason] ?? 0) + 1;
   }
 
+  if (params.signal?.aborted) {
+    throw new SystemicRunError('Verification aborted by signal before writing report');
+  }
+
   const passed =
-    !params.signal?.aborted &&
     pendingSeeded.length === 0 &&
     failedAfterPayment.length === 0 &&
     pendingPrepared.length === 0 &&
     dbFailures.length === 0 &&
     chainFailures.length === 0;
+
+  if (params.recordTiming) {
+    params.store.recordPhaseTiming({
+      runId: params.runId,
+      phase: 'verify',
+      startedAt: verifyStartedAt,
+      endedAt: new Date().toISOString(),
+      durationMs: Date.now() - verifyStartMs,
+      itemsProcessed: migrated.length,
+      detail: { chainAuditConcurrency: auditConcurrency, passed },
+    });
+  }
+
+  const performance = summarizePerformance(
+    params.store.listPhaseTimings(params.runId),
+    migrated.length,
+    migrated.length > 0 ? migrated : memories,
+  );
 
   const report: VerificationReport = {
     runId: params.runId,
@@ -412,6 +673,7 @@ export async function verifyRun(params: {
       totalWal: (Number(totalWalFrost) / 1e9).toFixed(6),
       writers: writersSummary,
     },
+    performance,
     skipsByReason,
     records: memories.map((m) => ({
       owner: m.owner,
@@ -431,10 +693,6 @@ export async function verifyRun(params: {
       skipReason: m.skipReason,
     })),
   };
-
-  if (params.signal?.aborted) {
-    throw new SystemicRunError('Verification aborted by signal before writing report');
-  }
 
   await mkdir(params.runDir, { recursive: true, mode: 0o700 });
   await writeFile(path.join(params.runDir, 'report.json'), jsonStable(report) + '\n', { mode: 0o600 });

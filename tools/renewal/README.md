@@ -6,7 +6,7 @@ Production-safe CLI for renewing expiring Walrus Blob objects for existing MemWa
 
 Each eligible unique `(owner, blob_id)` pair goes through a resumable 2-transaction flow:
 
-1. **Plan / Prepare:** Reads `vector_entries` using keyset pagination, excludes tombstones, active `delete_blobs_tracking` rows (`deleting`, `deleted`, `deleted_external` when the legacy table exists), and opted-out owners (`--opt-out-file`), resolves authoritative on-chain leases via the sidecar (reducing duplicate `blob_id` entries by maximum `storageEndEpoch`), and downloads encrypted ciphertext with backoff retries on 408/425/429/5xx/network errors.
+1. **Plan / Prepare:** Reads `vector_entries` using keyset pagination, excludes tombstones, active `delete_blobs_tracking` rows (`deleting`, `deleted`, `deleted_external` when the legacy table exists), and opted-out owners (`--opt-out-file`), resolves authoritative on-chain leases directly via single-pass Sui gRPC + archival GraphQL creation provenance (shared with the sidecar via `services/server/scripts/sidecar/walrus-leases.ts`, verifying `deletable === true`, `certified_epoch`, and immutable creation-sender provenance against the relayer's `trustedBlobUploaderAddresses`) reducing duplicate `blob_id` entries by maximum `storageEndEpoch`, and downloads encrypted ciphertext + metadata concurrently (`--workers`) with backoff retries on 408/425/429/5xx/network errors.
 2. **Register (`renew.register`):** Binds a deterministic one-epoch `ValidDuring` address-balance expiration, pays Walrus storage + upload relay tip from the assigned writer's address balance (no owned-coin fallback), and creates a new deletable Walrus `Blob` with identical original metadata attributes.
 3. **Upload & Certify + Transfer (`renew.certify_transfer`):** Uploads unchanged ciphertext to the Walrus upload relay (with backoff retry), certifies the new `Blob`, and transfers ownership directly to the original memory owner. Unchanged-ciphertext renewals do not invoke `seal_encrypt_fence`, so historical memories from accounts that rotated `access_counter_version` remain renewable.
 4. **Verify & Commit:** Re-reads the certified `Blob` object, attributes, and aggregator bytes, then monotonically updates `vector_entries.end_epoch`, `expires_at`, and `expiry_synced_at` across all sibling rows matching `(owner, blob_id)` without touching `metadata_synced_at` or failing on concurrent user updates/deletes.
@@ -17,7 +17,7 @@ All run state, per-memory checkpoints, transaction journals, and skip lists are 
 
 - **Node.js 22.13+** (uses built-in `node:sqlite` and `node:test`).
 - **Sui CLI** configured with the target network active (`sui client active-env` must match `--network`) and the writer wallet keys loaded in the local keystore. Private keys never enter Node.
-- **Sidecar provenance registration:** Every renewal writer address must be registered in the sidecar's `SERVER_SUI_ADDRESS_SET` (via `TRUSTED_BLOB_UPLOADER_ADDRESSES` for dedicated renewal writers, or `SERVER_SUI_PRIVATE_KEYS`) before running. Otherwise `/api/restore` rejects renewed Blobs and the server's expiry refresh sweep ignores them. Preflight verifies this automatically via `GET $SIDECAR_URL/ready`.
+- **Relayer provenance registration:** Every renewal writer address must be registered in the relayer's trusted uploader set (`TRUSTED_BLOB_UPLOADER_ADDRESSES`, or `SERVER_SUI_PRIVATE_KEYS`) before running. Otherwise `/api/restore` rejects renewed Blobs and the server's expiry refresh sweep ignores them. Preflight verifies this automatically via `GET $MEMWAL_SERVER_URL/config` (`trustedBlobUploaderAddresses`, defaulting to `https://relayer.memory.walrus.xyz` on mainnet and `https://relayer.dev.memwal.ai` on testnet). No sidecar access is required.
 - **Direct Postgres URL:** Postgres session advisory locks (`pg_try_advisory_lock`) prevent concurrent operators from paying for the same cohort and abort the run immediately if the lock connection drops. Supply a direct Postgres connection URL (not a `-pooler` endpoint).
 - **Writer funding:** Each writer wallet requires settled address-balance SUI and WAL on the target network. Live runs require at least 2 distinct writers.
 
@@ -51,9 +51,13 @@ Create a public writers file (never commit private keys; use `sui keytool list -
 Secrets are read strictly from environment variables and are never written to disk:
 
 ```sh
-export DATABASE_URL='postgresql://user:pass@ep-direct-host.aws.neon.tech/memwal?sslmode=require'
-export SIDECAR_URL='https://sidecar.example.com'
-export SIDECAR_AUTH_TOKEN='...'
+export DATABASE_URL='postgresql://user:pass@db-direct.example.com/app?sslmode=require'
+# Optional endpoint overrides (also available as CLI flags):
+# export MEMWAL_SERVER_URL='https://relayer.memory.walrus.xyz'
+# export SUI_GRPC_URL='https://fullnode.mainnet.sui.io:443'
+# export SUI_GRAPHQL_URL='https://graphql.mainnet.sui.io/graphql'
+# export WALRUS_AGGREGATOR_URL='https://aggregator.walrus-mainnet.walrus.space'
+# export WALRUS_RELAY_URL='https://upload-relay.mainnet.walrus.space'
 ```
 
 ### 1. Read-only plan
@@ -84,8 +88,10 @@ npm --prefix tools/renewal run renewal -- run \
   --max-end-epoch 55 \
   --writers-file ./writers.public.json \
   --opt-out-file ./opt-out.txt \
-  --workers 8 \
-  --chain-concurrency 4 \
+  --workers 32 \
+  --chain-concurrency 16 \
+  --metadata-threads 8 \
+  --verify-concurrency 16 \
   --allow-production \
   --execute
 ```
@@ -101,7 +107,22 @@ npm --prefix tools/renewal run renewal -- status --network testnet
 npm --prefix tools/renewal run renewal -- verify --network testnet --run-id <RUN_ID> --allow-production
 ```
 
-Sanitized outputs (`report.json` and `skips.json`) are written under `<state-dir>/runs/<run-id>/` with mode `0600`.
+Sanitized outputs (`report.json` and `skips.json`) are written under `<state-dir>/runs/<run-id>/` with mode `0600`. `report.json` includes per-phase timings (`preflight`, `reconcile`, `prepare`, `migrate`, `verify`), throughput (`migratedMemoriesPerMinute`, `endToEndMemoriesPerMinute`), and cohort size-mix percentiles.
+
+### 4. Testnet scale rehearsal seeder
+
+Seeds a synthetic testnet cohort (`scripts/rehearsal-seed.ts`; strictly locked to Sui/Walrus testnet, fails closed on mainnet/non-testnet watermarks or any non-rehearsal database rows):
+
+```sh
+npm --prefix tools/renewal run rehearsal:seed -- \
+  --count 10000 \
+  --owner-count 100 \
+  --seed-epochs 2 \
+  --writers-file ./writers.testnet.json \
+  --workers 32 \
+  --chain-concurrency 16 \
+  --allow-rehearsal-db
+```
 
 ## Live E2E Orchestrator (dev/testnet)
 

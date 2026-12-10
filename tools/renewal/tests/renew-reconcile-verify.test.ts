@@ -143,8 +143,8 @@ describe('reconcilePending recovery and outage safety', () => {
         },
         async executeTransaction() { throw new Error('Should not execute expired tx'); },
         async waitForTransaction() { throw new Error('Should not wait'); },
-        async checkSidecarReadiness() { return { suiNetwork: 'mainnet', serverKeyAddresses: [], chainIdentifier: net.chainId, walrusPackageId: net.walrusPackageId }; },
-        async querySidecarLeases() { return { leasesByBlobId: new Map(), currentEpoch: 50 }; },
+        async checkRelayerConfig() { return { network: 'mainnet', trustedBlobUploaderAddresses: [] }; },
+        async listOwnerLeases() { return { leasesByBlobId: new Map(), currentEpoch: 50 }; },
       };
 
       const ledger = new AddressBalanceLedger(
@@ -507,10 +507,10 @@ describe('migrateCohort and verifyRun (real Transaction.build, no monkey-patch)'
         async waitForTransaction(digest) {
           return executedTxMap.get(digest);
         },
-        async checkSidecarReadiness() {
-          return { suiNetwork: 'mainnet', serverKeyAddresses: [w1.spec.fundingAddress, w2.spec.fundingAddress], chainIdentifier: net.chainId, walrusPackageId: net.walrusPackageId };
+        async checkRelayerConfig() {
+          return { network: 'mainnet', trustedBlobUploaderAddresses: [w1.spec.fundingAddress, w2.spec.fundingAddress] };
         },
-        async querySidecarLeases() {
+        async listOwnerLeases() {
           return { leasesByBlobId: new Map(), currentEpoch: 50 };
         },
       };
@@ -733,8 +733,8 @@ describe('migrateCohort and verifyRun (real Transaction.build, no monkey-patch)'
           throw Object.assign(new Error('Request timed out after submission'), { name: 'TimeoutError' });
         },
         async waitForTransaction() { return null; },
-        async checkSidecarReadiness() { return { suiNetwork: 'mainnet', serverKeyAddresses: [], chainIdentifier: net.chainId, walrusPackageId: net.walrusPackageId }; },
-        async querySidecarLeases() { return { leasesByBlobId: new Map(), currentEpoch: 50 }; },
+        async checkRelayerConfig() { return { network: 'mainnet', trustedBlobUploaderAddresses: [] }; },
+        async listOwnerLeases() { return { leasesByBlobId: new Map(), currentEpoch: 50 }; },
       };
 
       const stubPool = makeStubMetadataPool(9);

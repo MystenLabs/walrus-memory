@@ -4,8 +4,14 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
+import { normalizeSuiAddress } from '@mysten/sui/utils';
 import { LiveChainClient } from './chain.js';
-import { buildLivePlan, loadOptOutOwners, loadTargetOwners, prepareLiveCohort } from './cohort.js';
+import {
+  buildLivePlan,
+  loadOptOutOwners,
+  loadTargetOwners,
+  prepareLiveCohort,
+} from './cohort.js';
 import { PostgresAdvisoryLock, PostgresRenewalDb } from './db.js';
 import { MetadataWorkerPool } from './metadata.js';
 import {
@@ -13,8 +19,8 @@ import {
   assertChainIdentity,
   assertDatabaseHostAllowed,
   isForbiddenFetchUrl,
-  parseSidecarUrl,
   resolveNetworkConfig,
+  type NetworkConfig,
 } from './network.js';
 import { migrateCohort, reconcilePending } from './renew.js';
 import { cleanError } from './retry.js';
@@ -46,6 +52,7 @@ export interface CliOptions {
   workers: number;
   chainConcurrency: number;
   metadataThreads: number;
+  verifyConcurrency: number;
   maxPerMinute?: number;
   runId?: string;
   newRun: boolean;
@@ -61,14 +68,21 @@ export interface CliOptions {
   owners: string[];
   ownersFile?: string;
   optOutFile?: string;
+  relayerUrl?: string;
   suiGrpcUrl?: string;
+  suiGraphqlUrl?: string;
   walrusPackageId?: string;
   walCoinType?: string;
   relayUrl?: string;
   walrusAggregatorUrl?: string;
 }
 
-function parsePositiveInt(raw: string | undefined, fallback: number, label: string, max: number): number {
+export function parsePositiveInt(
+  raw: string | undefined,
+  fallback: number,
+  label: string,
+  max: number,
+): number {
   if (raw === undefined) return fallback;
   const trimmed = raw.trim();
   if (!trimmed || !/^\d+$/.test(trimmed)) {
@@ -106,6 +120,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
       workers: { type: 'string' },
       'chain-concurrency': { type: 'string' },
       'metadata-threads': { type: 'string' },
+      'verify-concurrency': { type: 'string' },
       'max-per-minute': { type: 'string' },
       'run-id': { type: 'string' },
       'new-run': { type: 'boolean', default: false },
@@ -121,7 +136,9 @@ export function parseCliArgs(argv: string[]): CliOptions {
       owner: { type: 'string', multiple: true },
       'owners-file': { type: 'string' },
       'opt-out-file': { type: 'string' },
+      'relayer-url': { type: 'string' },
       'sui-grpc-url': { type: 'string' },
+      'sui-graphql-url': { type: 'string' },
       'walrus-package-id': { type: 'string' },
       'wal-coin-type': { type: 'string' },
       'relay-url': { type: 'string' },
@@ -157,6 +174,15 @@ export function parseCliArgs(argv: string[]): CliOptions {
   }
 
   const defaultEpochs = network === 'mainnet' ? 15 : 5;
+  const workers = parsePositiveInt(values.workers, 8, '--workers', 64);
+  const chainConcurrency = parsePositiveInt(values['chain-concurrency'], 4, '--chain-concurrency', 32);
+  const metadataThreads = parsePositiveInt(values['metadata-threads'], 4, '--metadata-threads', 16);
+  const verifyConcurrency = parsePositiveInt(
+    values['verify-concurrency'],
+    Math.min(16, Math.max(4, workers)),
+    '--verify-concurrency',
+    32,
+  );
   const maxPerMinute =
     values['max-per-minute'] !== undefined
       ? parsePositiveInt(values['max-per-minute'], 60, '--max-per-minute', 10_000)
@@ -181,9 +207,10 @@ export function parseCliArgs(argv: string[]): CliOptions {
       MAX_WALRUS_EPOCHS,
     ),
     maxEndEpoch: parseOptionalNonNegInt(values['max-end-epoch'], '--max-end-epoch'),
-    workers: parsePositiveInt(values.workers, 8, '--workers', 16),
-    chainConcurrency: parsePositiveInt(values['chain-concurrency'], 4, '--chain-concurrency', 8),
-    metadataThreads: parsePositiveInt(values['metadata-threads'], 4, '--metadata-threads', 8),
+    workers,
+    chainConcurrency,
+    metadataThreads,
+    verifyConcurrency,
     maxPerMinute,
     runId,
     newRun: Boolean(values['new-run']),
@@ -199,7 +226,9 @@ export function parseCliArgs(argv: string[]): CliOptions {
     owners: values.owner ?? [],
     ownersFile,
     optOutFile: values['opt-out-file']?.trim() || undefined,
+    relayerUrl: values['relayer-url']?.trim() || undefined,
     suiGrpcUrl: values['sui-grpc-url']?.trim() || undefined,
+    suiGraphqlUrl: values['sui-graphql-url']?.trim() || undefined,
     walrusPackageId: values['walrus-package-id']?.trim() || undefined,
     walCoinType: values['wal-coin-type']?.trim() || undefined,
     relayUrl: values['relay-url']?.trim() || undefined,
@@ -218,8 +247,14 @@ Commands:
 
 Required env:
   DATABASE_URL        Direct Postgres URL (plan/run/verify; secrets stay in env, never written to disk)
-  SIDECAR_URL         MemWal sidecar base URL (plan/run only)
-  SIDECAR_AUTH_TOKEN  Optional bearer token for sidecar /walrus/query-blobs (plan/run)
+
+Optional env overrides:
+  MEMWAL_SERVER_URL         Override MemWal relayer URL for /config provenance checks (same as --relayer-url)
+  MEMWAL_RENEWAL_STATE_DIR  Local SQLite & scratch directory (default: .memwal-renewal)
+  SUI_GRPC_URL              Override Sui gRPC fullnode URL (same as --sui-grpc-url)
+  SUI_GRAPHQL_URL           Override Sui archival GraphQL URL (same as --sui-graphql-url)
+  WALRUS_AGGREGATOR_URL     Override Walrus aggregator URL (same as --walrus-aggregator-url)
+  WALRUS_RELAY_URL          Override Walrus upload relay URL (same as --relay-url)
 
 Key options:
   --network <testnet|mainnet>     Target network (default: testnet)
@@ -232,9 +267,11 @@ Key options:
   --owner <0x...>                 Repeatable Sui owner address filter (only renew listed owners)
   --owners-file <path>            JSON array or newline-delimited list of target Sui owner addresses
   --opt-out-file <path>           JSON array or newline-delimited list of opted-out Sui owner addresses
-  --workers <1..16>               Concurrent memory workers (default: 8)
-  --chain-concurrency <1..8>      Concurrent Sui transactions (default: 4)
-  --metadata-threads <1..8>       WASM metadata worker threads (default: 4)
+  --relayer-url <url>             Override MemWal relayer base URL (default per --network)
+  --workers <1..64>               Concurrent memory & prepare workers (default: 8)
+  --chain-concurrency <1..32>     Concurrent Sui transactions (default: 4)
+  --metadata-threads <1..16>      WASM metadata worker threads (default: 4)
+  --verify-concurrency <1..32>    Concurrent post-run on-chain audit workers (default: min(16, max(4, workers)))
   --max-per-minute <N>            Optional rate limit on chain transactions per minute
   --run-id <id>                   Resume or inspect an exact run ID
   --new-run                       Start a fresh run ID instead of resuming the latest incomplete run
@@ -270,12 +307,11 @@ export const DEFAULT_FETCH_TIMEOUT_MS = 60_000;
 export function createGuardedFetch(
   nativeFetch: typeof fetch,
   network: 'mainnet' | 'testnet',
-  sidecarOrigin?: string,
   defaultTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
 ): typeof fetch {
   return (async (input: any, init?: any) => {
     const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-    if (isForbiddenFetchUrl(rawUrl, network, sidecarOrigin)) {
+    if (isForbiddenFetchUrl(rawUrl, network)) {
       throw new Error(`Forbidden service or cross-network request blocked: ${rawUrl}`);
     }
     if (init?.signal != null) {
@@ -292,12 +328,63 @@ export function createGuardedFetch(
   }) as typeof fetch;
 }
 
-function installFetchGuard(network: 'mainnet' | 'testnet', sidecarOrigin?: string): void {
-  globalThis.fetch = createGuardedFetch(globalThis.fetch, network, sidecarOrigin);
+function installFetchGuard(network: 'mainnet' | 'testnet'): void {
+  globalThis.fetch = createGuardedFetch(globalThis.fetch, network);
+}
+
+export function resolveNetworkOverridesFromEnv(
+  opts: Pick<
+    CliOptions,
+    | 'relayerUrl'
+    | 'suiGrpcUrl'
+    | 'suiGraphqlUrl'
+    | 'walrusPackageId'
+    | 'walCoinType'
+    | 'relayUrl'
+    | 'walrusAggregatorUrl'
+  >,
+  env: NodeJS.ProcessEnv = process.env,
+) {
+  return {
+    relayerUrl: opts.relayerUrl ?? (env.MEMWAL_SERVER_URL?.trim() || undefined),
+    suiGrpcUrl: opts.suiGrpcUrl ?? (env.SUI_GRPC_URL?.trim() || undefined),
+    suiGraphqlUrl: opts.suiGraphqlUrl ?? (env.SUI_GRAPHQL_URL?.trim() || undefined),
+    walrusPackageId: opts.walrusPackageId,
+    walCoinType: opts.walCoinType,
+    relayUrl: opts.relayUrl ?? (env.WALRUS_RELAY_URL?.trim() || undefined),
+    walrusAggregatorUrl:
+      opts.walrusAggregatorUrl ?? (env.WALRUS_AGGREGATOR_URL?.trim() || undefined),
+  };
 }
 
 function logEvent(event: string, data: Record<string, unknown> = {}): void {
   console.log(jsonStable({ at: new Date().toISOString(), event, ...data }));
+}
+
+async function verifyRelayerAndGraphqlProvenance(
+  chain: LiveChainClient,
+  networkConfig: NetworkConfig,
+  writers: WriterSpec[],
+  skipProvenanceCheck: boolean,
+): Promise<Set<string> | undefined> {
+  if (skipProvenanceCheck) return undefined;
+  const relayerConfig = await chain.checkRelayerConfig(
+    networkConfig.relayerUrl,
+    writers.map((w) => w.fundingAddress),
+  );
+  const trustedUploaders = new Set(
+    relayerConfig.trustedBlobUploaderAddresses.map((addr) => normalizeSuiAddress(addr.trim())),
+  );
+  logEvent('relayer_provenance_verified', {
+    relayerUrl: networkConfig.relayerUrl,
+    network: relayerConfig.network,
+    trustedUploaderCount: trustedUploaders.size,
+    writerCount: writers.length,
+  });
+  const graphqlChainId = await chain.getGraphqlChainIdentifier();
+  const gqlCheck = assertChainIdentity(graphqlChainId, networkConfig);
+  logEvent('graphql_network_verified', { network: networkConfig.network, ...gqlCheck });
+  return trustedUploaders;
 }
 
 async function main(): Promise<void> {
@@ -344,33 +431,30 @@ async function main(): Promise<void> {
   if (opts.command === 'run' && !opts.execute) {
     throw new Error('Mutating `run` requires --execute (use `plan` for read-only estimation)');
   }
+  if (opts.network === 'mainnet' && opts.skipProvenanceCheck) {
+    throw new Error('--skip-provenance-check is not allowed on mainnet');
+  }
 
   const databaseUrl = process.env.DATABASE_URL?.trim();
   if (!databaseUrl) throw new Error('DATABASE_URL environment variable is required');
 
-  const networkConfig = resolveNetworkConfig(opts.network, {
-    suiGrpcUrl: opts.suiGrpcUrl,
-    walrusPackageId: opts.walrusPackageId,
-    walCoinType: opts.walCoinType,
-    relayUrl: opts.relayUrl,
-    walrusAggregatorUrl: opts.walrusAggregatorUrl,
-  });
+  const networkConfig = resolveNetworkConfig(opts.network, resolveNetworkOverridesFromEnv(opts));
 
-  let sidecar: { baseUrl: string; origin: string } | undefined;
-  const sidecarAuthToken = process.env.SIDECAR_AUTH_TOKEN?.trim() || undefined;
-  if (opts.command === 'plan' || opts.command === 'run') {
-    const rawSidecarUrl = process.env.SIDECAR_URL?.trim();
-    if (!rawSidecarUrl) throw new Error('SIDECAR_URL environment variable is required');
-    sidecar = parseSidecarUrl(rawSidecarUrl);
-  }
-
-  installFetchGuard(networkConfig.network, sidecar?.origin);
+  installFetchGuard(networkConfig.network);
 
   const requireDirectLock = opts.command === 'run' && opts.useAdvisoryLock;
   assertDatabaseHostAllowed(databaseUrl, opts.allowProduction, requireDirectLock);
 
-  const db = new PostgresRenewalDb(databaseUrl, Math.max(4, opts.workers));
-  const chain = new LiveChainClient(networkConfig);
+  const db = new PostgresRenewalDb(databaseUrl, Math.min(16, Math.max(4, opts.workers)));
+  const rpcReadConcurrency = Math.max(8, Math.min(16, opts.chainConcurrency));
+  const chain = new LiveChainClient(
+    networkConfig,
+    globalThis.fetch,
+    undefined,
+    undefined,
+    undefined,
+    rpcReadConcurrency,
+  );
 
   try {
     const actualChainId = await chain.getChainIdentifier();
@@ -385,18 +469,17 @@ async function main(): Promise<void> {
           loadTargetOwners(opts.owners, opts.ownersFile),
           loadOptOutOwners(opts.optOutFile),
         ]);
-        if (!opts.skipProvenanceCheck) {
-          await chain.checkSidecarReadiness(
-            sidecar!.baseUrl,
-            writers.map((w) => w.fundingAddress),
-          );
-        }
+        const trustedUploaders = await verifyRelayerAndGraphqlProvenance(
+          chain,
+          networkConfig,
+          writers,
+          opts.skipProvenanceCheck,
+        );
         const plan = await buildLivePlan({
           db,
           chain,
           store,
-          sidecarBaseUrl: sidecar!.baseUrl,
-          sidecarAuthToken,
+          trustedUploaders,
           limit: opts.count,
           renewalEpochs: opts.renewalEpochs,
           maxEndEpoch: opts.maxEndEpoch,
@@ -424,6 +507,7 @@ async function main(): Promise<void> {
           store,
           runId: opts.runId,
           runDir,
+          chainAuditConcurrency: opts.verifyConcurrency,
         });
         const { records: _records, ...summary } = report;
         console.log(jsonStable({ ...summary, reportPath: path.join(runDir, 'report.json') }));
@@ -435,22 +519,27 @@ async function main(): Promise<void> {
     }
 
     const writers = await resolveWritersFromCli(opts);
+    const [targetOwners, optOutOwners] = await Promise.all([
+      loadTargetOwners(opts.owners, opts.ownersFile),
+      loadOptOutOwners(opts.optOutFile),
+    ]);
     const activeEnv = (await exec('sui', ['client', 'active-env'])).stdout.trim();
     if (activeEnv !== networkConfig.network) {
       throw new Error(
         `Sui CLI active-env is ${JSON.stringify(activeEnv)}, expected ${JSON.stringify(networkConfig.network)}`,
       );
     }
-    if (!opts.skipProvenanceCheck) {
-      await chain.checkSidecarReadiness(
-        sidecar!.baseUrl,
-        writers.map((w) => w.fundingAddress),
-      );
-    }
+    const trustedUploaders = await verifyRelayerAndGraphqlProvenance(
+      chain,
+      networkConfig,
+      writers,
+      opts.skipProvenanceCheck,
+    );
 
-    // Open writable SQLite only after preflight checks and local lock acquisition succeed.
+    // Construct worker pool before acquiring local run.lock so invalid config never leaks a lock.
+    const metadataPool = new MetadataWorkerPool(opts.metadataThreads);
     const localLock = new LocalRunLock(opts.stateDir);
-    localLock.acquire();
+    let localLockAcquired = false;
     let store: RenewalStore | null = null;
     const abortController = new AbortController();
     let advisoryLockLossReason: string | null = null;
@@ -461,7 +550,6 @@ async function main(): Promise<void> {
           abortController.abort(new Error(reason));
         })
       : null;
-    const metadataPool = new MetadataWorkerPool(opts.metadataThreads);
 
     let signalReceived = false;
     const onSignal = (sig: NodeJS.Signals) => {
@@ -481,7 +569,11 @@ async function main(): Promise<void> {
 
     let activeRunId: string | undefined = opts.runId;
     let runCreated = false;
+    const preflightStartedAt = new Date().toISOString();
+    const preflightStartMs = Date.now();
     try {
+      localLock.acquire();
+      localLockAcquired = true;
       if (advisoryLock) await advisoryLock.acquire();
       store = new RenewalStore(opts.stateDir, { readOnly: false });
 
@@ -491,10 +583,6 @@ async function main(): Promise<void> {
       }
       activeRunId ??= `renew-${networkConfig.network}-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
 
-      const [targetOwners, optOutOwners] = await Promise.all([
-        loadTargetOwners(opts.owners, opts.ownersFile),
-        loadOptOutOwners(opts.optOutFile),
-      ]);
       const fp = writersFingerprint(writers);
       const { resumed } = store.createOrResumeRun({
         runId: activeRunId,
@@ -511,6 +599,15 @@ async function main(): Promise<void> {
       const runDir = path.join(opts.stateDir, 'runs', activeRunId);
       const dbVersion = await db.serverVersion();
       const balancesBefore = await chain.getWriterBalances(writers.map((w) => w.fundingAddress));
+      store.recordPhaseTiming({
+        runId: activeRunId,
+        phase: 'preflight',
+        startedAt: preflightStartedAt,
+        endedAt: new Date().toISOString(),
+        durationMs: Date.now() - preflightStartMs,
+        itemsProcessed: writers.length,
+        detail: { resumed },
+      });
       logEvent('preflight_complete', {
         runId: activeRunId,
         resumed,
@@ -544,30 +641,92 @@ async function main(): Promise<void> {
         onMetric: logEvent,
       };
 
-      await reconcilePending(engineDeps);
-
-      await prepareLiveCohort({
-        db,
-        chain,
-        store,
+      const reconcileStartedAt = new Date().toISOString();
+      const reconcileStartMs = Date.now();
+      const reconcileSummary = await reconcilePending(engineDeps);
+      store.recordPhaseTiming({
         runId: activeRunId,
-        runDir,
-        sidecarBaseUrl: sidecar!.baseUrl,
-        sidecarAuthToken,
-        limit: opts.count,
-        renewalEpochs: opts.renewalEpochs,
-        maxEndEpoch: opts.maxEndEpoch,
-        targetOwners,
-        optOutOwners,
-        writers,
-        retryOptions: { signal: abortController.signal },
-        signal: abortController.signal,
-        onMetric: logEvent,
+        phase: 'reconcile',
+        startedAt: reconcileStartedAt,
+        endedAt: new Date().toISOString(),
+        durationMs: Date.now() - reconcileStartMs,
+        itemsProcessed: reconcileSummary.checked,
+        detail: { ...reconcileSummary },
       });
 
-      const batchSummary = await migrateCohort(engineDeps);
       const stoppedEarly = () =>
         Boolean(advisoryLockLossReason || advisoryLock?.isLost || abortController.signal.aborted);
+
+      const prepareStartedAt = new Date().toISOString();
+      const prepareStartMs = Date.now();
+      let prepareItems = 0;
+      try {
+        const prepRes = await prepareLiveCohort({
+          db,
+          chain,
+          store,
+          runId: activeRunId,
+          runDir,
+          trustedUploaders,
+          limit: opts.count,
+          renewalEpochs: opts.renewalEpochs,
+          maxEndEpoch: opts.maxEndEpoch,
+          targetOwners,
+          optOutOwners,
+          writers,
+          prepareConcurrency: opts.workers,
+          retryOptions: { signal: abortController.signal },
+          signal: abortController.signal,
+          onMetric: logEvent,
+        });
+        prepareItems = prepRes.newlySeeded;
+      } finally {
+        store.recordPhaseTiming({
+          runId: activeRunId,
+          phase: 'prepare',
+          startedAt: prepareStartedAt,
+          endedAt: new Date().toISOString(),
+          durationMs: Date.now() - prepareStartMs,
+          itemsProcessed: prepareItems,
+          detail: { resumed },
+        });
+      }
+
+      if (stoppedEarly()) {
+        const reason =
+          advisoryLockLossReason ??
+          (advisoryLock?.isLost ? 'Postgres session advisory lock lost' : null) ??
+          'Interrupted by signal during prepare; re-run to resume cleanly';
+        store.markRunStatus(activeRunId, 'failed', reason);
+        logEvent('run_stopped', { runId: activeRunId, reason });
+        process.exitCode = 1;
+        return;
+      }
+
+      const migrateStartedAt = new Date().toISOString();
+      const migrateStartMs = Date.now();
+      let batchSummary!: Awaited<ReturnType<typeof migrateCohort>>;
+      try {
+        batchSummary = await migrateCohort(engineDeps);
+      } finally {
+        const migratedThisSegment = batchSummary
+          ? Math.max(0, batchSummary.migrated - batchSummary.alreadyMigrated)
+          : 0;
+        store.recordPhaseTiming({
+          runId: activeRunId,
+          phase: 'migrate',
+          startedAt: migrateStartedAt,
+          endedAt: new Date().toISOString(),
+          durationMs: Date.now() - migrateStartMs,
+          itemsProcessed: migratedThisSegment,
+          detail: {
+            resumed,
+            workers: opts.workers,
+            chainConcurrency: opts.chainConcurrency,
+            stoppedBySystemicError: batchSummary?.stoppedBySystemicError ?? null,
+          },
+        });
+      }
 
       if (stoppedEarly()) {
         const reason =
@@ -596,8 +755,10 @@ async function main(): Promise<void> {
             store,
             runId: activeRunId,
             runDir,
+            chainAuditConcurrency: opts.verifyConcurrency,
             balancesBefore,
             balancesAfter,
+            recordTiming: true,
             signal: abortController.signal,
           });
 
@@ -620,6 +781,9 @@ async function main(): Promise<void> {
               skipped: report.counts.skipped,
               totalSui: report.costAudit.totalSui,
               totalWal: report.costAudit.totalWal,
+              migratedMemoriesPerMinute: report.performance.migratedMemoriesPerMinute,
+              endToEndMemoriesPerMinute: report.performance.endToEndMemoriesPerMinute,
+              phaseDurationsMs: report.performance.phaseDurationsMs,
               reportPath: path.join(runDir, 'report.json'),
             });
           }
@@ -644,7 +808,7 @@ async function main(): Promise<void> {
       await metadataPool.close();
       if (advisoryLock) await advisoryLock.release();
       store?.close();
-      localLock.release();
+      if (localLockAcquired) localLock.release();
     }
   } finally {
     await db.close();
