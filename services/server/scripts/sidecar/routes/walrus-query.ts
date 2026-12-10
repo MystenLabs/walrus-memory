@@ -127,7 +127,7 @@ export async function filterTrustedBlobCandidates<
         candidates,
         recipient,
         trustedUploaders,
-        creationProvenance,
+        creationProvenance: (blob) => creationProvenance(blob),
         concurrency: 2,
         onExcluded: (excluded) => {
             sidecarLog("warn", "walrus_query_blobs_untrusted_candidates_excluded", {
