@@ -11,7 +11,12 @@ import {
 } from './cli-modes.js';
 import type { CliOptions } from './cli.js';
 import { maskDatabaseUrl } from './e2e-mode.js';
-import { parseOwnerAddresses, resolveCliEnvDefaults } from './env.js';
+import {
+  parseOwnerAddresses,
+  resolveCliEnvDefaults,
+  resolveDefaultSeedStateDir,
+  resolveDefaultStateDir,
+} from './env.js';
 import { MAX_WALRUS_EPOCHS, isLocalDatabaseHost } from './network.js';
 import type { SeedCliOptions } from './rehearsal-seed.js';
 import { cleanError } from './retry.js';
@@ -112,16 +117,16 @@ function isNonLocalDb(rawUrl: string): boolean {
 function resolveStateDirSource(
   stateDir: string,
   env: NodeJS.ProcessEnv,
-  defaultRelDir = '.memwal-renewal',
+  defaultDir = resolveDefaultStateDir(),
   usesEnvOverride = true,
 ): string {
   if (usesEnvOverride) {
     const envDir = env.MEMWAL_RENEWAL_STATE_DIR?.trim();
-    if (envDir && resolveStateDir(envDir) === stateDir) {
+    if (envDir && path.resolve(envDir) === stateDir) {
       return 'MEMWAL_RENEWAL_STATE_DIR';
     }
   }
-  if (path.resolve(process.cwd(), defaultRelDir) === stateDir) {
+  if (path.resolve(defaultDir) === stateDir) {
     return 'default';
   }
   return 'CLI --state-dir';
@@ -298,7 +303,7 @@ export async function promptInteractivePlanOrRun(
         }),
       );
       if (stateDirInput === null) return false;
-      const next = resolveStateDir(stateDirInput.trim());
+      const next = path.resolve(stateDirInput.trim());
       if (next !== stateDir) stateDirSource = 'interactive input';
       stateDir = next;
       return true;
@@ -804,7 +809,7 @@ export async function promptInteractiveVerify(
         }),
       );
       if (stateDirInput === null) return false;
-      const next = resolveStateDir(stateDirInput.trim());
+      const next = path.resolve(stateDirInput.trim());
       if (next !== stateDir) stateDirSource = 'interactive input';
       stateDir = next;
       return true;
@@ -1089,8 +1094,8 @@ export async function promptInteractiveRehearsalSeed(
       : envDefaults.defaultTestnetWritersFile
         ? 'auto-discovered testnet writers'
         : 'missing';
-    let stateDir = resolveStateDir(initial.stateDir);
-    let stateDirSource = resolveStateDirSource(stateDir, env, '.memwal-renewal-seed', false);
+    let stateDir = path.resolve(initial.stateDir);
+    let stateDirSource = resolveStateDirSource(stateDir, env, resolveDefaultSeedStateDir(), false);
     let allowRehearsalDb = initial.allowRehearsalDb;
     let truncateExisting = initial.truncateExisting;
     let workers = initial.workers;
@@ -1201,7 +1206,7 @@ export async function promptInteractiveRehearsalSeed(
         currentPath: writersFile,
         sourceLabel: writersSource,
         label: 'Testnet writers JSON file',
-        placeholder: '.local/e2e-renewal/writers.testnet.json',
+        placeholder: '.local/renewal/writers.testnet.json',
       });
       if (!res) return false;
       writersFile = res.writersFile;
@@ -1249,7 +1254,7 @@ export async function promptInteractiveRehearsalSeed(
         }),
       );
       if (stateDirInput === null) return false;
-      const next = resolveStateDir(stateDirInput.trim());
+      const next = path.resolve(stateDirInput.trim());
       if (next !== stateDir) stateDirSource = 'interactive input';
       stateDir = next;
       return true;

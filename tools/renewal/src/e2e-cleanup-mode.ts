@@ -12,7 +12,12 @@ import {
   formatModeUsage,
 } from './cli-modes.js';
 import { maskDatabaseUrl } from './e2e-mode.js';
-import { parseOwnerAddresses, resolveE2eDefaults } from './env.js';
+import {
+  parseOwnerAddresses,
+  resolveE2eDefaults,
+  resolveRenewalLogPath,
+  sanitizeLogId,
+} from './env.js';
 import { cleanError } from './retry.js';
 import {
   attachStderrInterceptor,
@@ -34,7 +39,7 @@ import {
   type E2eDbNamespaceRow,
 } from '../scripts/e2e/runner.js';
 
-const LOCAL_LOG_FILE_RE = /^output-(.+)\.log$/;
+const LOCAL_E2E_LOG_FILE_RE = /^(?:e2e|output)-(.+)\.log$/;
 
 export interface E2eLocalSessionEntry {
   runTag: string;
@@ -72,7 +77,7 @@ export interface DraftE2eCleanupConfig {
   runTags: string[];
   owners: string[];
   removeLocalState: boolean;
-  localE2eDir: string;
+  localRenewalDir: string;
   repoRoot: string | null;
   defaultStateBaseDir: string;
   databaseUrl?: string;
@@ -92,7 +97,7 @@ export interface ParsedE2eCleanupConfig {
   owners: string[];
   owner: string;
   removeLocalState: boolean;
-  localE2eDir: string;
+  localRenewalDir: string;
   repoRoot: string | null;
   defaultStateBaseDir: string;
   logPath: string;
@@ -103,10 +108,6 @@ export interface ParsedE2eCleanupConfig {
   ownerBearerToken: string;
   loadedEnvFiles: string[];
   sources: E2eCleanupParamSources;
-}
-
-function sanitizeTagSegment(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9_-]/g, '_');
 }
 
 function formatSourceLabel(rawSource: string | undefined, anchorRoot: string | null): string {
@@ -144,7 +145,7 @@ export function parseRunTagList(rawValues: string[]): string[] {
 export const parseRunTagFromNamespace = parseE2eNamespace;
 
 export async function discoverLocalE2eSessions(
-  localE2eDir: string,
+  localRenewalDir: string,
   defaultStateBaseDir: string,
 ): Promise<E2eLocalSessionEntry[]> {
   const byTag = new Map<string, E2eLocalSessionEntry>();
@@ -176,17 +177,18 @@ export async function discoverLocalE2eSessions(
     }
   }
 
-  if (existsSync(localE2eDir)) {
-    const entries = await readdir(localE2eDir, { withFileTypes: true }).catch(() => []);
+  if (existsSync(localRenewalDir)) {
+    const entries = await readdir(localRenewalDir, { withFileTypes: true }).catch(() => []);
     for (const ent of entries) {
       if (!ent.isFile()) continue;
-      const m = LOCAL_LOG_FILE_RE.exec(ent.name);
+      if (ent.name.startsWith('e2e-cleanup-') || ent.name.startsWith('output-cleanup-')) continue;
+      const m = LOCAL_E2E_LOG_FILE_RE.exec(ent.name);
       if (!m) continue;
       const tag = m[1];
-      if (!tag || tag.startsWith('cleanup-')) continue;
+      if (!tag) continue;
       const item = ensure(tag);
       item.hasLogFile = true;
-      const st = await stat(path.join(localE2eDir, ent.name)).catch(() => null);
+      const st = await stat(path.join(localRenewalDir, ent.name)).catch(() => null);
       if (st && (item.mtimeMs === null || st.mtimeMs > item.mtimeMs)) {
         item.mtimeMs = st.mtimeMs;
       }
@@ -287,12 +289,12 @@ export function mergeE2eSessions(params: {
 export async function discoverE2eSessions(params: {
   db: Pick<E2eDb, 'listE2eNamespaces'>;
   owner: string;
-  localE2eDir: string;
+  localRenewalDir: string;
   defaultStateBaseDir: string;
 }): Promise<E2eSessionInfo[]> {
   const [dbRows, localSessions] = await Promise.all([
     params.db.listE2eNamespaces(params.owner),
-    discoverLocalE2eSessions(params.localE2eDir, params.defaultStateBaseDir),
+    discoverLocalE2eSessions(params.localRenewalDir, params.defaultStateBaseDir),
   ]);
   return mergeE2eSessions({
     dbRows,
@@ -346,7 +348,7 @@ export function renderE2eCleanupReviewTable(
   });
   const rows: string[][] = [
     ['Run tag(s)', tagDetails.join(', '), cfg.sources.runTags],
-    ['Remove local state', cfg.removeLocalState ? 'YES (delete state/<tag>)' : 'NO (remote namespaces only)', cfg.sources.removeLocalState],
+    ['Remove local state', cfg.removeLocalState ? 'YES (delete state/e2e/<tag>)' : 'NO (remote namespaces only)', cfg.sources.removeLocalState],
     ['Owner', shortIdentifier(cfg.owner, 10, 6), cfg.sources.owners],
     ['Relayer URL', cfg.serverUrl, cfg.sources.serverUrl],
     ['Database URL', maskDatabaseUrl(cfg.databaseUrl), cfg.sources.databaseUrl],
@@ -410,7 +412,7 @@ export function resolveE2eCleanupDraftConfig(
     runTags: cliRunTags,
     owners,
     removeLocalState,
-    localE2eDir: defaults.localE2eDir,
+    localRenewalDir: defaults.localRenewalDir,
     repoRoot: anchorRoot,
     defaultStateBaseDir: defaults.defaultStateBaseDir,
     databaseUrl,
@@ -454,12 +456,12 @@ export function finalizeE2eCleanupConfig(
   if (!draft.databaseUrl) throw new Error('DATABASE_URL env var is required (set in env or repo .env)');
   if (!draft.delegatePrivateKey) {
     throw new Error(
-      'MEMWAL_PRIVATE_KEY env var is required (set in env or .local/e2e-renewal/e2e-account.env)',
+      'MEMWAL_PRIVATE_KEY env var is required (set in env or .local/renewal/e2e-account.env)',
     );
   }
   if (!draft.accountId) {
     throw new Error(
-      'MEMWAL_ACCOUNT_ID env var is required (set in env or .local/e2e-renewal/e2e-account.env)',
+      'MEMWAL_ACCOUNT_ID env var is required (set in env or .local/renewal/e2e-account.env)',
     );
   }
   const runTags = parseRunTagList(draft.runTags);
@@ -469,7 +471,7 @@ export function finalizeE2eCleanupConfig(
 
   const logSuffix =
     runTags.length === 1
-      ? sanitizeTagSegment(runTags[0])
+      ? sanitizeLogId(runTags[0])
       : `${runTags.length}tags-${randomUUID().replaceAll('-', '').slice(0, 6)}`;
 
   return {
@@ -480,10 +482,14 @@ export function finalizeE2eCleanupConfig(
     owners: draft.owners,
     owner: draft.owners[0],
     removeLocalState: draft.removeLocalState,
-    localE2eDir: draft.localE2eDir,
+    localRenewalDir: draft.localRenewalDir,
     repoRoot: draft.repoRoot,
     defaultStateBaseDir: draft.defaultStateBaseDir,
-    logPath: path.join(draft.localE2eDir, `output-cleanup-${logSuffix}.log`),
+    logPath: resolveRenewalLogPath({
+      mode: 'e2e-cleanup',
+      id: logSuffix,
+      localRenewalDir: draft.localRenewalDir,
+    }),
     databaseUrl: draft.databaseUrl,
     delegatePrivateKey: draft.delegatePrivateKey,
     accountId: draft.accountId,
@@ -506,7 +512,7 @@ async function defaultDiscoverSessions(draft: DraftE2eCleanupConfig): Promise<E2
   if (!draft.databaseUrl || draft.owners.length === 0) {
     return mergeE2eSessions({
       dbRows: [],
-      localSessions: await discoverLocalE2eSessions(draft.localE2eDir, draft.defaultStateBaseDir),
+      localSessions: await discoverLocalE2eSessions(draft.localRenewalDir, draft.defaultStateBaseDir),
       defaultStateBaseDir: draft.defaultStateBaseDir,
     });
   }
@@ -516,7 +522,7 @@ async function defaultDiscoverSessions(draft: DraftE2eCleanupConfig): Promise<E2
     return await discoverE2eSessions({
       db,
       owner: draft.owners[0],
-      localE2eDir: draft.localE2eDir,
+      localRenewalDir: draft.localRenewalDir,
       defaultStateBaseDir: draft.defaultStateBaseDir,
     });
   } finally {
@@ -746,7 +752,7 @@ export async function promptInteractiveE2eCleanup(
       const choice = await runPrompt(() =>
         clack.confirm({
           ...common,
-          message: 'Also delete local .local/e2e-renewal/state/<tag> directories after forgetting remote namespaces?',
+          message: 'Also delete local .local/renewal/state/e2e/<tag> directories after forgetting remote namespaces?',
           initialValue: updated.removeLocalState,
         }),
       );
@@ -765,7 +771,7 @@ export async function promptInteractiveE2eCleanup(
     const discoverFn = io.discoverSessions ?? defaultDiscoverSessions;
     let sessions: E2eSessionInfo[] = [];
     const refreshSessions = async (): Promise<void> => {
-      clack.log.info('Scanning Postgres and local .local/e2e-renewal/ for E2E run-tag sessions...', {
+      clack.log.info('Scanning Postgres and local .local/renewal/ for E2E run-tag sessions...', {
         ...common,
         spacing: 0,
       });
@@ -773,7 +779,7 @@ export async function promptInteractiveE2eCleanup(
       if (sessions.length > 0) {
         clack.log.message(renderE2eSessionsTable(sessions), { ...common, spacing: 1 });
       } else {
-        clack.log.warn('⚠️ No E2E sessions found in Postgres or local .local/e2e-renewal/.', {
+        clack.log.warn('⚠️ No E2E sessions found in Postgres or local .local/renewal/.', {
           ...common,
           spacing: 1,
         });
@@ -1081,13 +1087,13 @@ export async function runE2eCleanupMode(
 
     if (cfg.ci && cfg.all) {
       activePhaseLabel = 'Discover E2E sessions';
-      ui.startPhase('🔍', activePhaseLabel, 'scanning Postgres vector_entries & local .local/e2e-renewal/ state', [
+      ui.startPhase('🔍', activePhaseLabel, 'scanning Postgres vector_entries & local .local/renewal/ state', [
         `owner ${shortIdentifier(cfg.owner, 8, 6)} · state ${cfg.defaultStateBaseDir}`,
       ]);
       discoveredSessions = await discoverE2eSessions({
         db,
         owner: cfg.owner,
-        localE2eDir: cfg.localE2eDir,
+        localRenewalDir: cfg.localRenewalDir,
         defaultStateBaseDir: cfg.defaultStateBaseDir,
       });
       targetTags = discoveredSessions.map((s) => s.runTag);

@@ -16,6 +16,7 @@ import {
   parseOwnerAddresses,
   readRenewalProgress,
   resolveE2eDefaults,
+  resolveRenewalLogPath,
 } from './env.js';
 import { cleanError } from './retry.js';
 import {
@@ -64,10 +65,6 @@ function parsePosInt(raw: string | undefined, fallback: number, label: string): 
   const n = Number(raw.trim());
   if (!Number.isInteger(n) || n < 1) throw new Error(`${label} must be a positive integer`);
   return n;
-}
-
-function sanitizeTagSegment(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9_-]/g, '_');
 }
 
 function deriveStopAfter(bulkCount: number): number {
@@ -176,7 +173,7 @@ export interface DraftE2eConfig {
   owners: string[];
   writersFile?: string;
   runTag: string;
-  localE2eDir: string;
+  localRenewalDir: string;
   repoRoot: string | null;
   defaultStateBaseDir: string;
   bulkCount: number;
@@ -297,7 +294,7 @@ export function resolveE2eDraftConfig(
     owners,
     writersFile: rawWritersFile ? path.resolve(rawWritersFile) : undefined,
     runTag,
-    localE2eDir: defaults.localE2eDir,
+    localRenewalDir: defaults.localRenewalDir,
     repoRoot: anchorRoot,
     defaultStateBaseDir: defaults.defaultStateBaseDir,
     bulkCount,
@@ -350,7 +347,7 @@ export function finalizeE2eConfig(draft: DraftE2eConfig): ParsedE2eConfig {
   }
   if (!draft.writersFile) {
     throw new Error(
-      '--writers-file <path> is required (default .local/e2e-renewal/writers.testnet.json not found)',
+      '--writers-file <path> is required (default .local/renewal/writers.testnet.json not found)',
     );
   }
   const stopAfter = deriveStopAfter(draft.bulkCount);
@@ -359,12 +356,12 @@ export function finalizeE2eConfig(draft: DraftE2eConfig): ParsedE2eConfig {
   if (!draft.databaseUrl) throw new Error('DATABASE_URL env var is required (set in env or repo .env)');
   if (!draft.delegatePrivateKey) {
     throw new Error(
-      'MEMWAL_PRIVATE_KEY env var is required (set in env or .local/e2e-renewal/e2e-account.env)',
+      'MEMWAL_PRIVATE_KEY env var is required (set in env or .local/renewal/e2e-account.env)',
     );
   }
   if (!draft.accountId) {
     throw new Error(
-      'MEMWAL_ACCOUNT_ID env var is required (set in env or .local/e2e-renewal/e2e-account.env)',
+      'MEMWAL_ACCOUNT_ID env var is required (set in env or .local/renewal/e2e-account.env)',
     );
   }
 
@@ -379,7 +376,11 @@ export function finalizeE2eConfig(draft: DraftE2eConfig): ParsedE2eConfig {
     runTag: draft.runTag,
     repoRoot: draft.repoRoot,
     stateDir: path.join(draft.defaultStateBaseDir, draft.runTag),
-    logPath: path.join(draft.localE2eDir, `output-${sanitizeTagSegment(draft.runTag)}.log`),
+    logPath: resolveRenewalLogPath({
+      mode: 'e2e',
+      id: draft.runTag,
+      localRenewalDir: draft.localRenewalDir,
+    }),
     bulkCount: draft.bulkCount,
     stopAfter,
     renewalEpochs: draft.renewalEpochs,
@@ -564,7 +565,7 @@ export async function promptInteractiveE2eConfig(
           ...common,
           message: `Public writers file [${updated.sources.writersFile}]:`,
           initialValue: updated.writersFile ?? '',
-          placeholder: '.local/e2e-renewal/writers.testnet.json',
+          placeholder: '.local/renewal/writers.testnet.json',
           validate: (val) => {
             const trimmed = (val ?? '').trim();
             if (!trimmed) return 'Provide path to writers JSON file';
@@ -586,7 +587,7 @@ export async function promptInteractiveE2eConfig(
       const runTagInput = await runPrompt(() =>
         clack.text({
           ...common,
-          message: `Run tag (used for namespaces & output-<tag>.log) [${updated.sources.runTag}]:`,
+          message: `Run tag (used for namespaces & e2e-<tag>.log) [${updated.sources.runTag}]:`,
           initialValue: updated.runTag,
           validate: (val) => (!(val ?? '').trim() ? 'Run tag must not be empty' : undefined),
         }),

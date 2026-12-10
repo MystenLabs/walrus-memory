@@ -20,7 +20,11 @@ import {
   formatModeUsage,
   parsePositiveInt,
 } from './cli-modes.js';
-import { resolveCliEnvDefaults } from './env.js';
+import {
+  resolveCliEnvDefaults,
+  resolveDefaultSeedStateDir,
+  resolveRenewalLogPath,
+} from './env.js';
 import { MetadataWorkerPool } from './metadata.js';
 import {
   MAX_WALRUS_EPOCHS,
@@ -41,7 +45,7 @@ import {
   isDefaultRetryableError,
   withBackoffRetry,
 } from './retry.js';
-import { jsonStable, resolveStateDir } from './store.js';
+import { jsonStable } from './store.js';
 import { RenewalUi, formatDurationMs, shortIdentifier } from './ui.js';
 import { extractDatabasePasswordTokens, scrubSecrets } from '../scripts/e2e/runner.js';
 import {
@@ -304,7 +308,7 @@ export function parseSeedArgs(argv: string[]): SeedCliOptions {
     chainConcurrency: parsePositiveInt(values['chain-concurrency'] as string | undefined, 16, '--chain-concurrency', 32),
     metadataThreads: parsePositiveInt(values['metadata-threads'] as string | undefined, 8, '--metadata-threads', 16),
     writersFile: (values['writers-file'] as string | undefined)?.trim() || undefined,
-    stateDir: resolveStateDir(stateDirArg ?? '.memwal-renewal-seed'),
+    stateDir: stateDirArg ? path.resolve(stateDirArg) : resolveDefaultSeedStateDir(),
     dryRun: Boolean(values['dry-run']),
     allowRehearsalDb: Boolean(values['allow-rehearsal-db']),
     truncateExisting: Boolean(values['truncate-existing']),
@@ -575,10 +579,12 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
   }
 
   const dbSecretTokens = extractDatabasePasswordTokens(databaseUrl);
-  const seedLogPath = path.join(
-    opts.stateDir,
-    `output-seed-${opts.seedTag.replace(/[^a-zA-Z0-9_-]/g, '_')}.log`,
-  );
+  const seedLogPath = resolveRenewalLogPath({
+    mode: 'rehearsal-seed',
+    id: opts.seedTag,
+    stateDir: opts.stateDir,
+    defaultStateDir: resolveDefaultSeedStateDir(),
+  });
   const ui = new RenewalUi({
     format: 'auto',
     logPath: seedLogPath,

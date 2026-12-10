@@ -53,6 +53,10 @@ import {
   parseEnvFileContent,
   parseOwnerAddresses,
   resolveCliEnvDefaults,
+  resolveDefaultSeedStateDir,
+  resolveDefaultStateDir,
+  resolveLocalRenewalDir,
+  resolveRenewalLogPath,
 } from '../src/env.js';
 import { SUI_COIN_TYPE, resolveNetworkConfig } from '../src/network.js';
 import { runAccountPipeline, runBlobPipeline } from '../src/renew.js';
@@ -1426,8 +1430,8 @@ describe('RenewalUi progress indicators, separators, and summary tables', () => 
   });
 });
 
-describe('env file auto-loading, repeatable owners, and E2E pretty UI + output-<runTag>.log', () => {
-  it('parses E2E_OWNER_ADDRESSES, defaults --phase to preflight, rejects removed flags, and writes output-<runTag>.log even on errors', async () => {
+describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<runTag>.log', () => {
+  it('parses E2E_OWNER_ADDRESSES, defaults --phase to preflight, rejects removed flags, and writes e2e-<runTag>.log even on errors', async () => {
     const parsed = parseEnvFileContent(`
       # comment line
       DATABASE_URL="postgres://u:p@localhost:5432/db"
@@ -1452,14 +1456,15 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + output-<
     const root = await mkdtemp(path.join(os.tmpdir(), 'renewal-env-defaults-'));
     try {
       const worktreeSub = path.join(root, '.worktrees', 'feat', 'tools', 'renewal');
-      const localE2e = path.join(root, '.local', 'e2e-renewal');
+      const localRenewal = path.join(root, '.local', 'renewal');
+      const legacyLocalE2e = path.join(root, '.local', 'e2e-renewal');
       await mkdir(worktreeSub, { recursive: true });
-      await mkdir(localE2e, { recursive: true });
+      await mkdir(legacyLocalE2e, { recursive: true });
 
       const dotEnvPath = path.join(root, '.env');
-      const acctEnvPath = path.join(localE2e, 'e2e-account.env');
+      const acctEnvPath = path.join(legacyLocalE2e, 'e2e-account.env');
       const extraEnvPath = path.join(root, 'override.env');
-      const writersPath = path.join(localE2e, 'writers.testnet.json');
+      const writersPath = path.join(legacyLocalE2e, 'writers.testnet.json');
       await writeFile(
         dotEnvPath,
         'DATABASE_URL=postgres://dev:pass@ep-dev.aws.neon.tech/memwal\nMEMWAL_SERVER_URL=https://relayer.dev.memwal.ai\n',
@@ -1486,8 +1491,8 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + output-<
       assert.equal(cfg.owner, normalizeSuiAddress('0x2222'));
       assert.equal(cfg.optOutOwner, normalizeSuiAddress('0x3333'));
       assert.equal(cfg.writersFile, path.resolve(writersPath));
-      assert.equal(cfg.stateDir, path.join(localE2e, 'state', 'demo01'));
-      assert.equal(cfg.logPath, path.join(localE2e, 'output-demo01.log'));
+      assert.equal(cfg.stateDir, path.join(localRenewal, 'state', 'e2e', 'demo01'));
+      assert.equal(cfg.logPath, path.join(localRenewal, 'e2e-demo01.log'));
       assert.equal(cfg.sources.accountId, 'env MEMWAL_ACCOUNT_ID (shell env)');
       assert.match(cfg.sources.databaseUrl, /\.env/);
       assert.match(cfg.sources.owners, /e2e-account\.env/);
@@ -1674,9 +1679,9 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + output-<
         );
       }
 
-      // E2eTerminalUi pretty-prints by default with spinner, emojis, summary, and saves scrubbed output-<runTag>.log on error.
+      // E2eTerminalUi pretty-prints by default with spinner, emojis, summary, and saves scrubbed e2e-<runTag>.log on error.
       const e2eChunks: string[] = [];
-      const logFile = path.join(localE2e, 'output-demo01.log');
+      const logFile = path.join(localRenewal, 'e2e-demo01.log');
       const e2eUi = new E2eTerminalUi({
         logPath: logFile,
         scrub: (text) => text.replaceAll('suiprivkey1secret', '[REDACTED]'),
@@ -2083,24 +2088,28 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
 
     const tmpWs = await mkdtemp(path.join(os.tmpdir(), 'renewal-e2e-cleanup-'));
     try {
-      const localE2e = path.join(tmpWs, '.local', 'e2e-renewal');
-      const stateBase = path.join(localE2e, 'state');
+      const localRenewal = path.join(tmpWs, '.local', 'renewal');
+      const stateBase = path.join(localRenewal, 'state', 'e2e');
       await mkdir(path.join(stateBase, 'sess-alpha'), { recursive: true });
       await mkdir(path.join(stateBase, 'sess-local-only'), { recursive: true });
       await writeFile(path.join(tmpWs, 'pnpm-workspace.yaml'), 'packages:\n  - tools/*\n');
-      await writeFile(path.join(localE2e, 'output-sess-alpha.log'), 'log\n');
-      await writeFile(path.join(localE2e, 'output-cleanup-ignored.log'), 'cleanup log\n');
+      await writeFile(path.join(localRenewal, 'e2e-sess-alpha.log'), 'log\n');
+      await writeFile(path.join(localRenewal, 'e2e-cleanup-ignored.log'), 'cleanup log\n');
+      await writeFile(path.join(localRenewal, 'output-cleanup-legacy.log'), 'legacy cleanup log\n');
+      await writeFile(path.join(localRenewal, 'plan-testnet-ignored.log'), 'plan log\n');
+      await writeFile(path.join(localRenewal, 'run-renew-ignored.log'), 'run log\n');
       await writeFile(
         path.join(tmpWs, '.env'),
         'DATABASE_URL=postgres://dev:secretpw@ep-dev.aws.neon.tech/memwal\nMEMWAL_SERVER_URL=https://relayer.dev.memwal.ai\n',
       );
       await writeFile(
-        path.join(localE2e, 'e2e-account.env'),
+        path.join(localRenewal, 'e2e-account.env'),
         'MEMWAL_PRIVATE_KEY=suiprivkey1cleanuptest\nMEMWAL_ACCOUNT_ID=0xacctclean\nE2E_OWNER_ADDRESSES=0x2222\n',
       );
 
-      const localEntries = await discoverLocalE2eSessions(localE2e, stateBase);
-      assert.equal(localEntries.some((e) => e.runTag === 'cleanup-ignored'), false, 'Cleanup logs must not appear as sessions');
+      const localEntries = await discoverLocalE2eSessions(localRenewal, stateBase);
+      assert.equal(localEntries.some((e) => e.runTag.includes('cleanup')), false, 'Cleanup logs must not appear as sessions');
+      assert.equal(localEntries.some((e) => e.runTag.includes('ignored')), false, 'Non-e2e logs must not appear as sessions');
       assert.ok(localEntries.some((e) => e.runTag === 'sess-alpha' && e.hasLocalState && e.hasLogFile));
       assert.ok(localEntries.some((e) => e.runTag === 'sess-local-only' && e.hasLocalState && !e.hasLogFile));
 
@@ -2131,6 +2140,8 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       );
       assert.deepEqual(ciMulti.runTags, ['sess-alpha', 'sess-beta']);
       assert.equal(ciMulti.removeLocalState, true);
+      assert.match(path.basename(ciMulti.logPath), /^e2e-cleanup-2tags-[0-9a-f]{6}\.log$/);
+      assert.equal(path.dirname(ciMulti.logPath), localRenewal);
 
       // Interactive e2e-cleanup skips .env fields upfront, displays discovered sessions, lets user
       // pick 2 sessions with Space, then toggle --remove-local-state via Review -> No -> edit -> Yes.
@@ -2643,5 +2654,171 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
     assert.match(recDone.detail, /replayed=1/);
     assert.match(recDone.detailLines[0], /done:\s+\[replayed\] renew\.register/);
     assert.match(recDone.logLine ?? '', /RECONCILE \[replayed\]:/);
+  });
+
+  it('standardizes .local/renewal/ state & <mode>-<id>.log paths and logs plan progress + cancellation cleanly', async () => {
+    const tmpRepo = await mkdtemp(path.join(os.tmpdir(), 'renewal-std-paths-'));
+    try {
+      await writeFile(path.join(tmpRepo, 'pnpm-workspace.yaml'), 'packages:\n  - tools/*\n');
+      const localRenewal = resolveLocalRenewalDir([tmpRepo]);
+      const defaultState = resolveDefaultStateDir([tmpRepo]);
+      const defaultSeedState = resolveDefaultSeedStateDir([tmpRepo]);
+      assert.equal(localRenewal, path.join(tmpRepo, '.local', 'renewal'));
+      assert.equal(defaultState, path.join(localRenewal, 'state'));
+      assert.equal(defaultSeedState, path.join(localRenewal, 'state', 'rehearsal-seed'));
+
+      // Default state dir writes flat <mode>-<id>.log under .local/renewal/.
+      assert.equal(
+        resolveRenewalLogPath({
+          mode: 'plan',
+          id: 'testnet-2026-12-11-abcd1234',
+          stateDir: defaultState,
+          defaultStateDir: defaultState,
+          localRenewalDir: localRenewal,
+        }),
+        path.join(localRenewal, 'plan-testnet-2026-12-11-abcd1234.log'),
+      );
+      assert.equal(
+        resolveRenewalLogPath({
+          mode: 'run',
+          id: 'run-42',
+          stateDir: defaultState,
+          defaultStateDir: defaultState,
+          localRenewalDir: localRenewal,
+        }),
+        path.join(localRenewal, 'run-run-42.log'),
+      );
+      assert.equal(
+        resolveRenewalLogPath({
+          mode: 'verify',
+          id: 'run-42',
+          stateDir: defaultState,
+          defaultStateDir: defaultState,
+          localRenewalDir: localRenewal,
+        }),
+        path.join(localRenewal, 'verify-run-42.log'),
+      );
+      assert.equal(
+        resolveRenewalLogPath({
+          mode: 'e2e',
+          id: '33a584ee',
+          localRenewalDir: localRenewal,
+        }),
+        path.join(localRenewal, 'e2e-33a584ee.log'),
+      );
+      assert.equal(
+        resolveRenewalLogPath({
+          mode: 'e2e-cleanup',
+          id: '33a584ee',
+          localRenewalDir: localRenewal,
+        }),
+        path.join(localRenewal, 'e2e-cleanup-33a584ee.log'),
+      );
+      assert.equal(
+        resolveRenewalLogPath({
+          mode: 'rehearsal-seed',
+          id: 'scale-10k',
+          stateDir: defaultSeedState,
+          defaultStateDir: defaultSeedState,
+          localRenewalDir: localRenewal,
+        }),
+        path.join(localRenewal, 'rehearsal-seed-scale-10k.log'),
+      );
+
+      // Custom --state-dir isolates logs inside that state directory instead of .local/renewal/.
+      const customState = path.join(tmpRepo, 'custom-state');
+      assert.equal(
+        resolveRenewalLogPath({
+          mode: 'plan',
+          id: 'testnet-1',
+          stateDir: customState,
+          defaultStateDir: defaultState,
+          localRenewalDir: localRenewal,
+        }),
+        path.join(customState, 'plan-testnet-1.log'),
+      );
+
+      // RenewalUi logs plan scan lines and clean Ctrl-C cancellation summary to plan-<id>.log without touching SQLite.
+      const planLog = path.join(localRenewal, 'plan-testnet-cancel.log');
+      const prettyChunks: string[] = [];
+      const planUi = new RenewalUi({
+        format: 'pretty',
+        stream: { isTTY: true, columns: 100, write: (c) => { prettyChunks.push(c); return true; } },
+        animate: false,
+        color: false,
+        scrub: (t) => t.replaceAll('secret-db-pass', '[REDACTED]'),
+      });
+      planUi.setLogPath(planLog, '=== renewal plan id=testnet-cancel ===');
+      planUi.startStep('Scan eligible cohort & estimate cost');
+      planUi.appendLogLines('SCAN [db_page]: rows=200 owners=5 eligible=18 skips=2 pass=secret-db-pass');
+      planUi.failStep('Scan eligible cohort & estimate cost', 'Interrupted by SIGINT');
+      planUi.renderCancelled({
+        title: 'Plan cancelled by user',
+        reason: 'Interrupted by SIGINT',
+        summaryLines: ['Progress before cancel: rows=200 · owners=5 · eligible=18 blobs · skips=2'],
+      });
+      planUi.close();
+
+      const prettyOut = stripVTControlCharacters(prettyChunks.join(''));
+      assert.match(prettyOut, /Cancelled Summary/);
+      assert.match(prettyOut, /Full log saved to:[\s\S]*plan-testnet-cancel\.log/);
+      assert.match(prettyOut, /Progress before cancel: rows=200/);
+
+      const diskPlanLog = await readFile(planLog, 'utf8');
+      assert.match(diskPlanLog, /renewal plan id=testnet-cancel/);
+      assert.match(diskPlanLog, /SCAN \[db_page\]: rows=200 owners=5 eligible=18 skips=2/);
+      assert.match(diskPlanLog, /CANCELLED \[Plan cancelled by user\]/);
+      assert.equal(diskPlanLog.includes('secret-db-pass'), false, 'Plan log must scrub secrets');
+      assert.match(diskPlanLog, /\[REDACTED\]/);
+
+      // Piped JSONL plan still writes to plan-<id>.log while keeping stdout pure JSON.
+      const jsonPlanLog = path.join(localRenewal, 'plan-testnet-json.log');
+      const jsonChunks: string[] = [];
+      const jsonPlanUi = new RenewalUi({
+        format: 'json',
+        stream: { isTTY: false, write: (c) => { jsonChunks.push(c); return true; } },
+        animate: false,
+        color: false,
+      });
+      jsonPlanUi.setLogPath(jsonPlanLog, '=== renewal plan json ===');
+      jsonPlanUi.startStep('Scan eligible cohort & estimate cost');
+      jsonPlanUi.completeStep('Scan eligible cohort & estimate cost', '5 blobs');
+      jsonPlanUi.renderPlanSummary({
+        network: 'testnet',
+        mode: 'blob',
+        currentEpoch: 100,
+        epochDurationMs: 86_400_000,
+        renewalEpochs: 5,
+        maxEndEpoch: null,
+        targetCount: 10,
+        targetOwnersCount: 1,
+        scannedRows: 5,
+        eligibleAccounts: 1,
+        eligibleUniqueBlobs: 5,
+        eligibleVectorEntries: 5,
+        skipsTotal: 0,
+        skipsByReason: {},
+        totalCiphertextBytes: 1024,
+        avgCiphertextBytes: 205,
+        estimatedWalFrost: '1000000',
+        estimatedWal: '0.001000',
+        estimatedSuiMist: '5000000',
+        estimatedSui: '0.005000',
+        estimatedMinutes: 0.2,
+        writerCount: 2,
+        workers: 8,
+        chainConcurrency: 4,
+        note: 'Read-only test plan',
+      });
+      jsonPlanUi.close();
+      const parsedPlanJson = JSON.parse(jsonChunks.join('').trim());
+      assert.equal(parsedPlanJson.eligibleUniqueBlobs, 5);
+      const diskJsonPlanLog = await readFile(jsonPlanLog, 'utf8');
+      assert.match(diskJsonPlanLog, /STEP_START: Scan eligible cohort/);
+      assert.match(diskJsonPlanLog, /STEP_OK: Scan eligible cohort/);
+      assert.match(diskJsonPlanLog, /PLAN_SUMMARY:/);
+    } finally {
+      await rm(tmpRepo, { recursive: true, force: true });
+    }
   });
 });

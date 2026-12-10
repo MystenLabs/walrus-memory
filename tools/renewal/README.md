@@ -11,7 +11,9 @@ Each eligible unique `(owner, blob_id)` pair goes through a resumable 2-transact
 3. **Upload & Certify + Transfer (`renew.certify_transfer`):** Uploads unchanged ciphertext to the Walrus upload relay (with backoff retry), certifies the new `Blob`, and transfers ownership directly to the original memory owner. Unchanged-ciphertext renewals do not invoke `seal_encrypt_fence`, so historical memories from accounts that rotated `access_counter_version` remain renewable.
 4. **Verify & Commit:** Re-reads the certified `Blob` object, attributes, and aggregator bytes, then monotonically updates `vector_entries.end_epoch`, `expires_at`, and `expiry_synced_at` across all sibling rows matching `(owner, blob_id)` without touching `metadata_synced_at` or failing on concurrent user updates/deletes.
 
-All run state, per-memory checkpoints, transaction journals, and skip lists are stored in a **local SQLite database** (`.memwal-renewal/renewal.sqlite`, overridable via `--state-dir` or `MEMWAL_RENEWAL_STATE_DIR`). Read-only commands (`plan`, `status`, `verify`) never create or mutate SQLite. No tables or columns are created in Postgres.
+All run state, per-memory checkpoints, transaction journals, and skip lists are stored in a **local SQLite database** (`.local/renewal/state/renewal.sqlite`, overridable via `--state-dir` or `MEMWAL_RENEWAL_STATE_DIR`). Read-only commands (`plan`, `status`, `verify`) never create or mutate SQLite. No tables or columns are created in Postgres.
+
+All modes write scrubbed logs under `.local/renewal/` by default (`plan-<id>.log`, `run-<runId>.log`, `verify-<runId>.log`, `e2e-<runTag>.log`, `e2e-cleanup-<id>.log`, `rehearsal-seed-<seedTag>.log`; when a custom `--state-dir` or `MEMWAL_RENEWAL_STATE_DIR` is used, `plan`/`run`/`verify`/`rehearsal-seed` write `<mode>-<id>.log` inside that state directory).
 
 ## Prerequisites
 
@@ -115,7 +117,7 @@ npm --prefix tools/renewal start -- run \
   --execute
 ```
 
-On interactive TTYs, all modes render animated multi-row step spinners (showing active cohort scan progress across Postgres pages, Sui gRPC/GraphQL lease checks, pricing, accounts, blob IDs, namespaces, and steps), step/blob/account separators, and summary tables; when piped or redirected, compact JSONL (ending with `run_summary`) is emitted automatically. The summary table (or `run_summary` event) is always printed even if interrupted midway, and a full scrubbed run log is written to `<state-dir>/runs/<run-id>/output.log`.
+On interactive TTYs, all modes render animated multi-row step spinners (showing active cohort scan progress across Postgres pages, Sui gRPC/GraphQL lease checks, pricing, accounts, blob IDs, namespaces, and steps), step/blob/account separators, and summary tables; when piped or redirected, compact JSONL (ending with `run_summary`) is emitted automatically. The summary table (or `run_summary` event) is always printed even if interrupted midway, and a full scrubbed log is written to `.local/renewal/run-<run-id>.log` (or `<state-dir>/run-<run-id>.log` for custom `--state-dir`; `plan` and `verify` similarly write `plan-<id>.log` and `verify-<run-id>.log`, including partial progress when cancelled with Ctrl-C).
 
 Interrupting with `SIGINT`/`SIGTERM` stops scheduling new work and waits for in-flight transactions to journal before releasing locks. Re-running with the original `--mode`, `--count`, `--renewal-epochs`, `--max-end-epoch`, and writers resumes the latest incomplete run, reconciles any pending prepared transactions before sending new ones, and skips already-renewed memories.
 
@@ -132,7 +134,7 @@ Sanitized outputs (`report.json` and `skips.json`) are written under `<state-dir
 
 ### 4. Testnet scale rehearsal seeder (`rehearsal-seed` mode)
 
-Seeds a synthetic testnet cohort (`src/rehearsal-seed.ts`; strictly locked to Sui/Walrus testnet, fails closed on mainnet/non-testnet watermarks or any non-rehearsal database rows), displaying live multi-row account and memory creation progress under the spinner and writing the full scrubbed seed log to `<state-dir>/output-seed-<seed-tag>.log`:
+Seeds a synthetic testnet cohort (`src/rehearsal-seed.ts`; strictly locked to Sui/Walrus testnet, fails closed on mainnet/non-testnet watermarks or any non-rehearsal database rows), storing checkpoints in `.local/renewal/state/rehearsal-seed/seed.sqlite` by default, displaying live multi-row account and memory creation progress under the spinner, and writing the full scrubbed seed log to `.local/renewal/rehearsal-seed-<seed-tag>.log`:
 
 ```sh
 npm --prefix tools/renewal start -- rehearsal-seed \
@@ -165,7 +167,7 @@ npm --prefix tools/renewal start -- e2e \
   --writers-file ./writers.testnet.json
 ```
 
-When repo `.env` (`DATABASE_URL`) and `.local/e2e-renewal/` (`e2e-account.env` with `MEMWAL_PRIVATE_KEY`, `MEMWAL_ACCOUNT_ID`, `E2E_OWNER_ADDRESSES` comma-separated up to 2 addresses, plus `writers.testnet.json`) are present, `npm --prefix tools/renewal start -- e2e` auto-loads env defaults, defaults `--phase` to `preflight`, uses `.local/e2e-renewal/state/<runTag>` for state, renders pretty `@clack/prompts` terminal progress with spinners, a mode overview, an interrupt/retry banner, and a final summary, and always writes a scrubbed log (including errors/crashes) to `.local/e2e-renewal/output-<runTag>.log`:
+When repo `.env` (`DATABASE_URL`) and `.local/renewal/` (`e2e-account.env` with `MEMWAL_PRIVATE_KEY`, `MEMWAL_ACCOUNT_ID`, `E2E_OWNER_ADDRESSES` comma-separated up to 2 addresses, plus `writers.testnet.json`; legacy `.local/e2e-renewal/` config is also discovered automatically) are present, `npm --prefix tools/renewal start -- e2e` auto-loads env defaults, defaults `--phase` to `preflight`, uses `.local/renewal/state/e2e/<runTag>` for state, renders pretty `@clack/prompts` terminal progress with spinners, a mode overview, an interrupt/retry banner, and a final summary, and always writes a scrubbed log (including errors/crashes) to `.local/renewal/e2e-<runTag>.log`:
 
 ```sh
 # Interactive mode (default): shows mode overview, skips params already loaded from .env, and lets you select No at the review table to edit any value
@@ -179,7 +181,7 @@ Individual phases: `preflight`, `seed`, `stop-resume`, `concurrency`, `expiry-ve
 
 ### E2E Cleanup (`e2e-cleanup` mode)
 
-Discovers previous dev/testnet E2E run-tag sessions across Postgres `vector_entries` (`renew-e2e-<tag>-*`) and `.local/e2e-renewal/` state/logs, lets you pick one or more sessions interactively, forgets their remote namespaces via `/api/forget`, and optionally deletes local state (`--remove-local-state`):
+Discovers previous dev/testnet E2E run-tag sessions across Postgres `vector_entries` (`renew-e2e-<tag>-*`) and `.local/renewal/` state/logs, lets you pick one or more sessions interactively, forgets their remote namespaces via `/api/forget`, optionally deletes local state (`--remove-local-state`), and writes a scrubbed log to `.local/renewal/e2e-cleanup-<id>.log`:
 
 ```sh
 # Interactive session picker (default on TTY; skips .env params upfront, editable via Review -> No)

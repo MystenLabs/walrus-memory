@@ -166,14 +166,15 @@ function collectBoundedAncestors(startDir: string): { dirs: string[]; repoRoot: 
 
 export interface WorkspaceAnchors {
   repoRoot: string | null;
-  localE2eDir: string | null;
+  localRenewalDir: string | null;
+  legacyLocalE2eDir: string | null;
   dotEnvPaths: string[];
 }
 
 /**
- * Discover `.env` and `.local/e2e-renewal` from the active checkout up to `repoRoot`
- * (including enclosing main repo root when inside `.worktrees/...`), stopping strictly
- * at `repoRoot` so ancestor directories above the repository are never inspected.
+ * Discover `.env`, `.local/renewal`, and legacy `.local/e2e-renewal` from the active checkout
+ * up to `repoRoot` (including enclosing main repo root when inside `.worktrees/...`), stopping
+ * strictly at `repoRoot` so ancestor directories above the repository are never inspected.
  */
 export function findWorkspaceAnchors(
   startDirs: string[] = [process.cwd(), PACKAGE_ROOT],
@@ -195,13 +196,18 @@ export function findWorkspaceAnchors(
     }
   }
 
-  let localE2eDir: string | null = null;
+  let localRenewalDir: string | null = null;
+  let legacyLocalE2eDir: string | null = null;
   const dotEnvPaths: string[] = [];
 
   for (const dir of dirs) {
-    if (!localE2eDir) {
-      const candidate = path.join(dir, '.local', 'e2e-renewal');
-      if (existsSync(candidate)) localE2eDir = candidate;
+    if (!localRenewalDir) {
+      const candidate = path.join(dir, '.local', 'renewal');
+      if (existsSync(candidate)) localRenewalDir = candidate;
+    }
+    if (!legacyLocalE2eDir) {
+      const legacyCandidate = path.join(dir, '.local', 'e2e-renewal');
+      if (existsSync(legacyCandidate)) legacyLocalE2eDir = legacyCandidate;
     }
     const envCandidate = path.join(dir, '.env');
     if (existsSync(envCandidate)) {
@@ -209,12 +215,69 @@ export function findWorkspaceAnchors(
     }
   }
 
-  return { repoRoot, localE2eDir, dotEnvPaths };
+  return { repoRoot, localRenewalDir, legacyLocalE2eDir, dotEnvPaths };
+}
+
+export type RenewalLogMode = 'plan' | 'run' | 'verify' | 'e2e' | 'e2e-cleanup' | 'rehearsal-seed';
+
+export function resolveLocalRenewalDir(
+  startDirs: string[] = [process.cwd(), PACKAGE_ROOT],
+): string {
+  const anchors = findWorkspaceAnchors(startDirs);
+  return (
+    anchors.localRenewalDir ??
+    path.join(anchors.repoRoot ?? path.resolve(startDirs[0] ?? process.cwd()), '.local', 'renewal')
+  );
+}
+
+export function resolveDefaultStateDir(
+  startDirs: string[] = [process.cwd(), PACKAGE_ROOT],
+): string {
+  return path.join(resolveLocalRenewalDir(startDirs), 'state');
+}
+
+export function resolveDefaultSeedStateDir(
+  startDirs: string[] = [process.cwd(), PACKAGE_ROOT],
+): string {
+  return path.join(resolveLocalRenewalDir(startDirs), 'state', 'rehearsal-seed');
+}
+
+export function sanitizeLogId(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9._-]/g, '_');
+}
+
+/**
+ * Resolve standardized log path `<dir>/<mode>-<id>.log`.
+ * Uses `<localRenewalDir>/<mode>-<id>.log` when running with the default state directory
+ * (or when no `stateDir` applies, such as `e2e` / `e2e-cleanup`), and keeps logs inside
+ * `<stateDir>/<mode>-<id>.log` when an explicit custom `--state-dir` / `MEMWAL_RENEWAL_STATE_DIR`
+ * is configured so isolated runs and tests do not pollute `.local/renewal/`.
+ */
+export function resolveRenewalLogPath(options: {
+  mode: RenewalLogMode;
+  id: string;
+  stateDir?: string;
+  defaultStateDir?: string;
+  localRenewalDir?: string;
+}): string {
+  const fileName = `${options.mode}-${sanitizeLogId(options.id)}.log`;
+  const baseRenewalDir = path.resolve(options.localRenewalDir ?? resolveLocalRenewalDir());
+  if (!options.stateDir) {
+    return path.join(baseRenewalDir, fileName);
+  }
+  const resolvedState = path.resolve(options.stateDir);
+  const resolvedDefault = path.resolve(
+    options.defaultStateDir ?? path.join(baseRenewalDir, 'state'),
+  );
+  if (resolvedState === resolvedDefault) {
+    return path.join(baseRenewalDir, fileName);
+  }
+  return path.join(resolvedState, fileName);
 }
 
 export interface ResolvedE2eDefaults {
   repoRoot: string | null;
-  localE2eDir: string;
+  localRenewalDir: string;
   loadedEnvFiles: string[];
   envSources: Record<string, string>;
   defaultOwners: string[];
@@ -229,14 +292,17 @@ export function resolveE2eDefaults(options: {
 } = {}): ResolvedE2eDefaults {
   const env = options.env ?? process.env;
   const anchors = findWorkspaceAnchors(options.startDirs);
-  const resolvedLocalE2eDir =
-    anchors.localE2eDir ??
-    path.join(anchors.repoRoot ?? path.resolve(options.startDirs?.[0] ?? process.cwd()), '.local', 'e2e-renewal');
+  const resolvedLocalRenewalDir =
+    anchors.localRenewalDir ??
+    path.join(anchors.repoRoot ?? path.resolve(options.startDirs?.[0] ?? process.cwd()), '.local', 'renewal');
 
   const explicitResolved = (options.explicitEnvFiles ?? []).map((explicit) => path.resolve(explicit));
   const envCandidates: string[] = [
     ...explicitResolved,
-    path.join(resolvedLocalE2eDir, 'e2e-account.env'),
+    path.join(resolvedLocalRenewalDir, 'e2e-account.env'),
+    ...(anchors.legacyLocalE2eDir
+      ? [path.join(anchors.legacyLocalE2eDir, 'e2e-account.env')]
+      : []),
     ...anchors.dotEnvPaths,
   ];
 
@@ -250,7 +316,10 @@ export function resolveE2eDefaults(options: {
 
   let defaultWritersFile: string | undefined;
   const writerCandidates = [
-    path.join(resolvedLocalE2eDir, 'writers.testnet.json'),
+    path.join(resolvedLocalRenewalDir, 'writers.testnet.json'),
+    ...(anchors.legacyLocalE2eDir
+      ? [path.join(anchors.legacyLocalE2eDir, 'writers.testnet.json')]
+      : []),
     ...(anchors.repoRoot ? [path.join(anchors.repoRoot, 'writers.testnet.json')] : []),
     path.join(PACKAGE_ROOT, 'writers.testnet.json'),
   ];
@@ -261,11 +330,11 @@ export function resolveE2eDefaults(options: {
     }
   }
 
-  const defaultStateBaseDir = path.join(resolvedLocalE2eDir, 'state');
+  const defaultStateBaseDir = path.join(resolvedLocalRenewalDir, 'state', 'e2e');
 
   return {
     repoRoot: anchors.repoRoot,
-    localE2eDir: resolvedLocalE2eDir,
+    localRenewalDir: resolvedLocalRenewalDir,
     loadedEnvFiles,
     envSources,
     defaultOwners,
@@ -299,7 +368,7 @@ export function resolveCliEnvDefaults(options: {
   }
 
   // Implicit workspace .env auto-loading is strictly limited to testnet (never mainnet)
-  // and disabled when `--no-env-files` is passed (e.g. child processes spawned by e2e-live.ts).
+  // and disabled when `--no-env-files` is passed (e.g. child processes spawned by e2e).
   let defaultTestnetWritersFile: string | undefined;
   if (options.network === 'testnet' && !options.noEnvFiles) {
     const anchors = findWorkspaceAnchors(options.startDirs);
@@ -311,10 +380,14 @@ export function resolveCliEnvDefaults(options: {
       });
       loadedEnvFiles.push(...autoRes.loadedFiles);
     }
-    if (anchors.localE2eDir) {
-      const candidate = path.join(anchors.localE2eDir, 'writers.testnet.json');
+    const writerCandidates = [
+      ...(anchors.localRenewalDir ? [path.join(anchors.localRenewalDir, 'writers.testnet.json')] : []),
+      ...(anchors.legacyLocalE2eDir ? [path.join(anchors.legacyLocalE2eDir, 'writers.testnet.json')] : []),
+    ];
+    for (const candidate of writerCandidates) {
       if (existsSync(candidate)) {
         defaultTestnetWritersFile = candidate;
+        break;
       }
     }
   }

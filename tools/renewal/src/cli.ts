@@ -18,11 +18,16 @@ import {
   buildLivePlan,
   loadOptOutOwners,
   loadTargetOwners,
+  type ScanProgressUpdate,
 } from './cohort.js';
 import { PostgresAdvisoryLock, PostgresRenewalDb } from './db.js';
 import { runE2eCleanupMode } from './e2e-cleanup-mode.js';
 import { runE2eMode } from './e2e-mode.js';
-import { resolveCliEnvDefaults } from './env.js';
+import {
+  resolveCliEnvDefaults,
+  resolveDefaultStateDir,
+  resolveRenewalLogPath,
+} from './env.js';
 import {
   promptInteractivePlanOrRun,
   promptInteractiveRehearsalSeed,
@@ -431,6 +436,9 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
     if (opts.command === 'run' && !opts.execute) {
       throw new Error('Mutating `run` requires --execute (use `plan` for read-only estimation)');
     }
+    if (opts.command === 'verify' && !opts.runId) {
+      throw new Error('verify requires --run-id <id>');
+    }
     if (opts.network === 'mainnet' && opts.skipProvenanceCheck) {
       throw new Error('--skip-provenance-check is not allowed on mainnet');
     }
@@ -461,6 +469,34 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
       undefined,
       rpcReadConcurrency,
     );
+
+    const defaultStateDir = resolveDefaultStateDir();
+    let planLogPath: string | undefined;
+    let verifyLogPath: string | undefined;
+    if (opts.command === 'plan') {
+      const planId = `${networkConfig.network}-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
+      planLogPath = resolveRenewalLogPath({
+        mode: 'plan',
+        id: planId,
+        stateDir: opts.stateDir,
+        defaultStateDir,
+      });
+      ui.setLogPath(
+        planLogPath,
+        `=== renewal plan id=${planId} network=${networkConfig.network} mode=${opts.mode} count=${opts.count} epochs=${opts.renewalEpochs} ===`,
+      );
+    } else if (opts.command === 'verify') {
+      verifyLogPath = resolveRenewalLogPath({
+        mode: 'verify',
+        id: opts.runId!,
+        stateDir: opts.stateDir,
+        defaultStateDir,
+      });
+      ui.setLogPath(
+        verifyLogPath,
+        `=== renewal verify runId=${opts.runId!} network=${networkConfig.network} ===`,
+      );
+    }
 
     try {
       ui.section('Preflight');
@@ -503,11 +539,13 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           ui.renderInterruptBanner({
             message:
               'Read-only scan: press Ctrl-C anytime to cancel (no Postgres or SQLite writes). Re-run the same command to retry.',
+            ...(planLogPath ? { extraHints: [`Full log: ${planLogPath}`] } : {}),
           });
           const scanStep = 'Scan eligible cohort & estimate cost';
           const planAbort = new AbortController();
           const onPlanSignal = (sig: NodeJS.Signals) => {
             if (!planAbort.signal.aborted) {
+              ui.appendLogLines(`SIGNAL: ${sig} received — cancelling read-only plan scan`);
               planAbort.abort(new Error(`Interrupted by ${sig}`));
             }
           };
@@ -519,6 +557,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
               ? `scope: ${targetOwners.length} target owner(s) · limit ${opts.count} ${opts.mode === 'account' ? 'accounts' : 'blobs'}`
               : `scope: all eligible owners · limit ${opts.count} ${opts.mode === 'account' ? 'accounts' : 'blobs'}`;
           ui.startStep(scanStep, 'fetching Postgres candidates & chain epoch...', [scopeLine]);
+          let lastScanProgress: ScanProgressUpdate | null = null;
           let plan;
           try {
             plan = await buildLivePlan({
@@ -537,10 +576,32 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
               chainConcurrency: opts.chainConcurrency,
               signal: planAbort.signal,
               onProgress: (update) => {
+                lastScanProgress = update;
                 const formatted = formatScan(update);
+                if (formatted.logLine) ui.appendLogLines(formatted.logLine);
                 ui.updateStep(formatted.detail, formatted.detailLines);
               },
             });
+          } catch (err) {
+            const msg = cleanError(err);
+            ui.failStep(scanStep, msg);
+            if (planAbort.signal.aborted) {
+              const summaryLines: string[] = [];
+              if (lastScanProgress) {
+                const p: ScanProgressUpdate = lastScanProgress;
+                summaryLines.push(
+                  `Progress before cancel: rows=${p.scannedRows} · owners=${p.uniqueOwnersScanned} · eligible=${p.eligibleBlobs} blobs · skips=${p.skipsTotal}`,
+                );
+              }
+              ui.renderCancelled({
+                title: 'Plan cancelled by user',
+                reason: msg,
+                summaryLines,
+              });
+              process.exitCode = 1;
+              return;
+            }
+            throw err;
           } finally {
             process.off('SIGINT', onPlanSignal);
             process.off('SIGTERM', onPlanSignal);
@@ -557,11 +618,11 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
       }
 
       if (opts.command === 'verify') {
-        if (!opts.runId) throw new Error('verify requires --run-id <id>');
         const store = new RenewalStore(opts.stateDir, { readOnly: true });
         const verifyAbort = new AbortController();
         const onVerifySignal = (sig: NodeJS.Signals) => {
           if (!verifyAbort.signal.aborted) {
+            ui.appendLogLines(`SIGNAL: ${sig} received — cancelling read-only verification`);
             verifyAbort.abort(new Error(`Interrupted by ${sig}`));
           }
         };
@@ -573,31 +634,47 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           ui.renderInterruptBanner({
             message:
               'Read-only audit: press Ctrl-C anytime to cancel. Re-run the same verify --run-id command to retry.',
+            ...(verifyLogPath ? { extraHints: [`Full log: ${verifyLogPath}`] } : {}),
           });
-          const runDir = path.join(opts.stateDir, 'runs', opts.runId);
+          const runDir = path.join(opts.stateDir, 'runs', opts.runId!);
           const reportPath = path.join(runDir, 'report.json');
           const formatVerify = createVerifyProgressFormatter();
-          const report = await verifyRun({
-            db,
-            chain,
-            store,
-            runId: opts.runId,
-            runDir,
-            chainAuditConcurrency: opts.verifyConcurrency,
-            signal: verifyAbort.signal,
-            onStep: (step, status, detail) => {
-              const label = VERIFY_STEP_LABELS[step];
-              if (status === 'started') ui.startStep(label);
-              else ui.completeStep(label, formatVerifyStepDetail(detail));
-            },
-            onProgress: (update) => {
-              const f = formatVerify(update);
-              if (f.logLine) ui.appendLogLines(f.logLine);
-              ui.updateStep(f.detail, f.detailLines);
-            },
-          });
+          let report;
+          try {
+            report = await verifyRun({
+              db,
+              chain,
+              store,
+              runId: opts.runId!,
+              runDir,
+              chainAuditConcurrency: opts.verifyConcurrency,
+              signal: verifyAbort.signal,
+              onStep: (step, status, detail) => {
+                const label = VERIFY_STEP_LABELS[step];
+                if (status === 'started') ui.startStep(label);
+                else ui.completeStep(label, formatVerifyStepDetail(detail));
+              },
+              onProgress: (update) => {
+                const f = formatVerify(update);
+                if (f.logLine) ui.appendLogLines(f.logLine);
+                ui.updateStep(f.detail, f.detailLines);
+              },
+            });
+          } catch (err) {
+            const msg = cleanError(err);
+            ui.failStep('Verify Run', msg);
+            if (verifyAbort.signal.aborted) {
+              ui.renderCancelled({
+                title: 'Verification cancelled by user',
+                reason: msg,
+              });
+              process.exitCode = 1;
+              return;
+            }
+            throw err;
+          }
           if (ui.format === 'pretty') {
-            const snapshot = buildRunSummarySnapshot({ store, runId: opts.runId, report });
+            const snapshot = buildRunSummarySnapshot({ store, runId: opts.runId!, report });
             if (snapshot) {
               ui.renderRunSummary(snapshot, {
                 reportPath,
@@ -721,8 +798,14 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
         runCreated = true;
 
         const runDir = path.join(opts.stateDir, 'runs', activeRunId);
+        const runLogPath = resolveRenewalLogPath({
+          mode: 'run',
+          id: activeRunId,
+          stateDir: opts.stateDir,
+          defaultStateDir,
+        });
         ui.setLogPath(
-          path.join(runDir, 'output.log'),
+          runLogPath,
           `=== renewal run runId=${activeRunId} network=${networkConfig.network} mode=${opts.mode} count=${opts.count} epochs=${opts.renewalEpochs} ===`,
         );
         ui.updateStep(`checking Postgres version & balances for ${writers.length} writer(s)...`, [
@@ -769,7 +852,10 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
             'Press Ctrl-C once at any time to pause cleanly (drains in-flight TXs & releases locks with zero double-spend).',
           resumeLabel: 'Resume / retry command:',
           resumeCommand,
-          extraHints: [`Monitor progress from another terminal:\n  ${statusCommand}`],
+          extraHints: [
+            `Full log: ${runLogPath}`,
+            `Monitor progress from another terminal:\n  ${statusCommand}`,
+          ],
         });
         ui.stepSeparator();
 
@@ -1042,6 +1128,13 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
         store?.close();
         if (localLockAcquired) localLock.release();
       }
+    } catch (err) {
+      if (opts.command === 'plan' || opts.command === 'verify') {
+        const stack = err instanceof Error ? err.stack ?? err.message : String(err);
+        ui.appendLogLines(`${opts.command.toUpperCase()}_ERROR: ${stack}`);
+        ui.renderLogArtifactNote('Log Artifact');
+      }
+      throw err;
     } finally {
       await db.close();
     }

@@ -1026,7 +1026,12 @@ export class RenewalUi {
       this.activeStep = null;
     }
     this.maybeStopSpinnerTimer();
-    if (this.format !== 'pretty') return;
+    if (this.format !== 'pretty') {
+      const suffix = detail ? ` — ${detail}` : '';
+      const timing = elapsedMs !== undefined ? ` (${formatDurationMs(elapsedMs)})` : '';
+      this.appendLogLines(`STEP_OK: ${label}${suffix}${timing}`);
+      return;
+    }
     const parts = [this.paint('green', `[OK] ${label}`)];
     if (detail) parts.push(`— ${detail}`);
     if (elapsedMs !== undefined) parts.push(this.paint('dim', `(${formatDurationMs(elapsedMs)})`));
@@ -1039,8 +1044,11 @@ export class RenewalUi {
     const elapsedMs = this.activeStep ? Date.now() - this.activeStep.startedAtMs : undefined;
     this.activeStep = null;
     this.clearActiveWork();
-    if (this.format !== 'pretty') return;
     const timing = elapsedMs !== undefined ? ` (${formatDurationMs(elapsedMs)})` : '';
+    if (this.format !== 'pretty') {
+      this.appendLogLines(`STEP_ERR: ${label}${timing}: ${error}`);
+      return;
+    }
     this.withPausedSpinner(() => {
       clack.log.error(this.paint('red', `❌ [ERR] ${label}${timing}: ${error}`), {
         output: this.clackOutput,
@@ -1364,6 +1372,7 @@ export class RenewalUi {
   }
 
   renderPlanSummary(plan: PlanSummary): void {
+    this.appendLogLines(`PLAN_SUMMARY: ${jsonStable(plan)}`);
     if (this.format === 'json') {
       this.stream.write(`${jsonStable(plan)}\n`);
       return;
@@ -1408,7 +1417,51 @@ export class RenewalUi {
         { output: this.clackOutput, spacing: 1 },
       );
     }
+    if (this.logPath) {
+      clack.note(`Full log: ${this.logPath}`, 'Artifacts', { output: this.clackOutput });
+    }
     clack.outro(this.paint('green', '✅ Read-only plan complete'), { output: this.clackOutput });
+  }
+
+  renderLogArtifactNote(title = 'Log Artifact'): void {
+    if (this.format !== 'pretty' || !this.logPath) return;
+    this.ensureIntro();
+    this.withPausedSpinner(() => {
+      clack.note(`Full log saved to: ${this.logPath}`, title, { output: this.clackOutput });
+    });
+  }
+
+  renderCancelled(options: {
+    title: string;
+    reason: string;
+    summaryLines?: string[];
+  }): void {
+    this.close();
+    const lines = (options.summaryLines ?? []).filter((l) => l.trim().length > 0);
+    this.appendLogLines(
+      `CANCELLED [${options.title}]: ${options.reason}${lines.length > 0 ? ` · ${lines.join(' · ')}` : ''}`,
+    );
+    if (this.format === 'json') {
+      this.stream.write(
+        `${jsonStable({
+          at: new Date().toISOString(),
+          event: 'cancelled',
+          title: options.title,
+          reason: options.reason,
+          ...(this.logPath ? { logPath: this.logPath } : {}),
+        })}\n`,
+      );
+      return;
+    }
+    this.ensureIntro();
+    const noteLines = [...lines];
+    if (this.logPath) {
+      noteLines.push(`Full log saved to: ${this.logPath}`);
+    }
+    if (noteLines.length > 0) {
+      clack.note(noteLines.join('\n'), 'Cancelled Summary', { output: this.clackOutput });
+    }
+    clack.cancel(`⚠️ ${options.title}`, { output: this.clackOutput });
   }
 
   renderRunSummary(
@@ -1601,7 +1654,7 @@ export interface E2eRunSummary {
 
 /**
  * Interactive & non-interactive pretty-print terminal presenter for `e2e` mode backed by
- * `@clack/prompts`. Every message is simultaneously scrubbed and appended to `output-<runTag>.log`.
+ * `@clack/prompts`. Every message is simultaneously scrubbed and appended to `e2e-<runTag>.log`.
  */
 export class E2eTerminalUi {
   private readonly stream: OutputStreamLike;

@@ -128,10 +128,11 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
     usage: 'npm --prefix tools/renewal start -- plan [options]',
     envNotes: [
       'DATABASE_URL              Direct Postgres URL (required; never written to disk)',
-      'MEMWAL_RENEWAL_STATE_DIR  Local SQLite directory (default: .memwal-renewal)',
+      'MEMWAL_RENEWAL_STATE_DIR  Local SQLite directory (default: .local/renewal/state)',
+      'Logs: .local/renewal/plan-<id>.log (or <state-dir>/plan-<id>.log for custom --state-dir)',
       'MEMWAL_SERVER_URL, SUI_GRPC_URL, SUI_GRAPHQL_URL, WALRUS_AGGREGATOR_URL, WALRUS_RELAY_URL',
     ],
-    interruptNote: 'Read-only; safe to interrupt with Ctrl-C anytime and retry with the same command.',
+    interruptNote: 'Read-only; safe to interrupt with Ctrl-C anytime (saves partial scan log to .local/renewal/plan-<id>.log).',
     optionGroups: [
       { title: 'Target & Cohort', options: COHORT_OPTIONS },
       { title: 'Writers', options: WRITER_OPTIONS },
@@ -145,7 +146,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
       {
         title: 'Environment & Safety',
         options: [
-          { name: 'state-dir', type: 'string', valueHint: '<dir>', description: 'Local SQLite directory read for prior-renewal dedup (default: .memwal-renewal)' },
+          { name: 'state-dir', type: 'string', valueHint: '<dir>', description: 'Local SQLite directory read for prior-renewal dedup (default: .local/renewal/state)' },
           { name: 'env-file', type: 'string', multiple: true, valueHint: '<path>', description: 'Load explicit .env file(s) before resolving env vars (fails closed if missing)' },
           { name: 'no-env-files', type: 'boolean', default: false, description: 'Disable implicit testnet repo .env auto-loading' },
           { name: 'allow-production', type: 'boolean', default: false, description: 'Required for any non-localhost DATABASE_URL host' },
@@ -168,7 +169,8 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
     usage: 'npm --prefix tools/renewal start -- run [options] --execute',
     envNotes: [
       'DATABASE_URL              Direct (non-pooler) Postgres URL (required; never written to disk)',
-      'MEMWAL_RENEWAL_STATE_DIR  Local SQLite & scratch directory (default: .memwal-renewal)',
+      'MEMWAL_RENEWAL_STATE_DIR  Local SQLite & scratch directory (default: .local/renewal/state)',
+      'Logs: .local/renewal/run-<runId>.log (or <state-dir>/run-<runId>.log for custom --state-dir)',
       'MEMWAL_SERVER_URL, SUI_GRPC_URL, SUI_GRAPHQL_URL, WALRUS_AGGREGATOR_URL, WALRUS_RELAY_URL',
     ],
     interruptNote: 'Safe to interrupt with Ctrl-C anytime; re-run without --new-run (or with --run-id) to resume with zero double-spend.',
@@ -199,7 +201,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
       {
         title: 'Environment & State',
         options: [
-          { name: 'state-dir', type: 'string', valueHint: '<dir>', description: 'Local SQLite & scratch directory (default: .memwal-renewal)' },
+          { name: 'state-dir', type: 'string', valueHint: '<dir>', description: 'Local SQLite & scratch directory (default: .local/renewal/state)' },
           { name: 'env-file', type: 'string', multiple: true, valueHint: '<path>', description: 'Load explicit .env file(s) before resolving env vars (fails closed if missing)' },
           { name: 'no-env-files', type: 'boolean', default: false, description: 'Disable implicit testnet repo .env auto-loading' },
         ],
@@ -220,16 +222,17 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
     usage: 'npm --prefix tools/renewal start -- verify --run-id <RUN_ID> [options]',
     envNotes: [
       'DATABASE_URL              Direct Postgres URL (required)',
-      'MEMWAL_RENEWAL_STATE_DIR  Local SQLite directory (default: .memwal-renewal)',
+      'MEMWAL_RENEWAL_STATE_DIR  Local SQLite directory (default: .local/renewal/state)',
+      'Logs: .local/renewal/verify-<runId>.log (or <state-dir>/verify-<runId>.log for custom --state-dir)',
     ],
-    interruptNote: 'Read-only audit; safe to interrupt with Ctrl-C anytime and re-run.',
+    interruptNote: 'Read-only audit; safe to interrupt with Ctrl-C anytime (saves log to .local/renewal/verify-<runId>.log).',
     optionGroups: [
       {
         title: 'Run Target',
         options: [
           { name: 'network', type: 'string', default: 'testnet', valueHint: '<testnet|mainnet>', description: 'Target network (default: testnet)' },
           { name: 'run-id', type: 'string', valueHint: '<id>', description: 'Run ID to verify (required)' },
-          { name: 'state-dir', type: 'string', valueHint: '<dir>', description: 'Local SQLite directory (default: .memwal-renewal)' },
+          { name: 'state-dir', type: 'string', valueHint: '<dir>', description: 'Local SQLite directory (default: .local/renewal/state)' },
         ],
       },
       {
@@ -261,7 +264,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
       'Shows the latest run for --network (or a specific --run-id): mode, status (RUNNING, COMPLETE, or STOPPED MIDWAY), migrated/skipped/pending/failed counts, pendingPrepared TXs, account completion or owners touched, phase timings, skips, and writer SUI/WAL spend.',
     usage: 'npm --prefix tools/renewal start -- status [options]',
     envNotes: [
-      'MEMWAL_RENEWAL_STATE_DIR  Local SQLite directory (default: .memwal-renewal)',
+      'MEMWAL_RENEWAL_STATE_DIR  Local SQLite directory (default: .local/renewal/state)',
     ],
     interruptNote: 'Offline read-only inspection.',
     optionGroups: [
@@ -270,7 +273,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
         options: [
           { name: 'network', type: 'string', default: 'testnet', valueHint: '<testnet|mainnet>', description: 'Target network (default: testnet)' },
           { name: 'run-id', type: 'string', valueHint: '<id>', description: 'Specific run ID (defaults to latest run for --network)' },
-          { name: 'state-dir', type: 'string', valueHint: '<dir>', description: 'Local SQLite directory (default: .memwal-renewal)' },
+          { name: 'state-dir', type: 'string', valueHint: '<dir>', description: 'Local SQLite directory (default: .local/renewal/state)' },
           { name: 'no-env-files', type: 'boolean', default: false, description: 'Accepted for child-process compatibility (status never loads .env)' },
         ],
       },
@@ -285,22 +288,22 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
     summary: 'Live dev/testnet E2E orchestrator (preflight, seed, stop-resume, concurrency, expiry-verify)',
     description:
       'Validates the full renewal lifecycle end to end against a live dev/testnet MemWal relayer, Postgres DB, and Sui/Walrus testnet before mainnet execution. Upfront guards verify testnet chain identity, relayer /config uploader provenance, and non-production DB hosts before mutating anything.\n\n' +
-      'Depending on --phase, it seeds encrypted SDK memories, checks read-only plan, tests SIGINT stop/resume with zero double-spend, runs concurrent SDK/MCP/Read API traffic alongside renewal, or verifies post-expiry sweep survival (expiry-verify). Every run saves a scrubbed output-<runTag>.log; clean sessions later with e2e-cleanup.',
+      'Depending on --phase, it seeds encrypted SDK memories, checks read-only plan, tests SIGINT stop/resume with zero double-spend, runs concurrent SDK/MCP/Read API traffic alongside renewal, or verifies post-expiry sweep survival (expiry-verify). Every run saves a scrubbed e2e-<runTag>.log; clean sessions later with e2e-cleanup.',
     usage: 'npm --prefix tools/renewal start -- e2e [options]',
     envNotes: [
-      'Required env (auto-loaded from .env / .local/e2e-renewal/e2e-account.env when present):',
+      'Required env (auto-loaded from .env / .local/renewal/e2e-account.env when present):',
       '  DATABASE_URL, MEMWAL_PRIVATE_KEY, MEMWAL_ACCOUNT_ID',
       'Optional env: E2E_OWNER_ADDRESSES (max 2, comma-separated), MEMWAL_SERVER_URL, MEMWAL_OWNER_BEARER_TOKEN',
-      'State & logs: .local/e2e-renewal/state/<runTag> and .local/e2e-renewal/output-<runTag>.log',
+      'State & logs: .local/renewal/state/e2e/<runTag> and .local/renewal/e2e-<runTag>.log',
     ],
-    interruptNote: 'Safe to interrupt with Ctrl-C anytime; full scrubbed log is always saved to output-<runTag>.log. Retry by reusing --run-tag <tag>.',
+    interruptNote: 'Safe to interrupt with Ctrl-C anytime; full scrubbed log is always saved to .local/renewal/e2e-<runTag>.log. Retry by reusing --run-tag <tag>.',
     optionGroups: [
       {
         title: 'E2E Target',
         options: [
           { name: 'phase', type: 'string', valueHint: '<preflight|all|seed|stop-resume|concurrency|expiry-verify>', description: 'E2E phase to run (default: preflight)' },
           { name: 'owner', type: 'string', multiple: true, valueHint: '<0x...>', description: 'E2E owner address (repeatable, max 2; default: E2E_OWNER_ADDRESSES)' },
-          { name: 'writers-file', type: 'string', valueHint: '<path>', description: 'Public writers JSON with >= 2 testnet writers (default: .local/e2e-renewal/writers.testnet.json)' },
+          { name: 'writers-file', type: 'string', valueHint: '<path>', description: 'Public writers JSON with >= 2 testnet writers (default: .local/renewal/writers.testnet.json)' },
           { name: 'run-tag', type: 'string', valueHint: '<tag>', description: 'Namespace & log tag (reuse across seed -> expiry-verify; default: random 8-char hex)' },
         ],
       },
@@ -337,14 +340,14 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
     title: 'E2E Cleanup (dev/testnet sessions)',
     summary: 'Discover E2E run-tag sessions and forget their dev/testnet namespaces (and optional local state)',
     description:
-      'Discovers previous dev/testnet E2E run-tag sessions by scanning both Postgres vector_entries (renew-e2e-<tag>-* namespaces) and local .local/e2e-renewal/ state and logs. Upfront guards verify the relayer and database target testnet before forgetting any memories.\n\n' +
+      'Discovers previous dev/testnet E2E run-tag sessions by scanning both Postgres vector_entries (renew-e2e-<tag>-* namespaces) and local .local/renewal/ state and logs. Upfront guards verify the relayer and database target testnet before forgetting any memories.\n\n' +
       'In interactive mode, you can pick one or more discovered sessions to clean up at once; in --ci mode, pass repeatable --run-tag or --all. For each selected tag, it forgets all five E2E namespaces via /api/forget, optionally removes local state (--remove-local-state), and writes a scrubbed cleanup log.',
     usage: 'npm --prefix tools/renewal start -- e2e-cleanup [options]',
     envNotes: [
-      'Required env (auto-loaded from .env / .local/e2e-renewal/e2e-account.env when present):',
+      'Required env (auto-loaded from .env / .local/renewal/e2e-account.env when present):',
       '  DATABASE_URL, MEMWAL_PRIVATE_KEY, MEMWAL_ACCOUNT_ID',
       'Optional env: E2E_OWNER_ADDRESSES (max 2, comma-separated), MEMWAL_SERVER_URL, MEMWAL_OWNER_BEARER_TOKEN',
-      'Logs: .local/e2e-renewal/output-cleanup-<id>.log',
+      'Logs: .local/renewal/e2e-cleanup-<id>.log',
     ],
     interruptNote: 'Safe to interrupt with Ctrl-C anytime; already-forgotten namespaces are idempotent. Re-run e2e-cleanup for remaining tags.',
     optionGroups: [
@@ -354,7 +357,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
           { name: 'run-tag', type: 'string', multiple: true, valueHint: '<tag>', description: 'E2E run tag(s) to clean up (repeatable; interactive lets you pick from discovered sessions)' },
           { name: 'all', type: 'boolean', default: false, description: 'Select all discovered E2E run-tag sessions for cleanup' },
           { name: 'owner', type: 'string', multiple: true, valueHint: '<0x...>', description: 'E2E owner address (repeatable, max 2; default: E2E_OWNER_ADDRESSES)' },
-          { name: 'remove-local-state', type: 'boolean', default: false, description: 'Also delete .local/e2e-renewal/state/<tag> after forgetting remote namespaces' },
+          { name: 'remove-local-state', type: 'boolean', default: false, description: 'Also delete .local/renewal/state/e2e/<tag> after forgetting remote namespaces' },
         ],
       },
       {
@@ -387,6 +390,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
       'DATABASE_URL      Dedicated rehearsal-only testnet Postgres URL (required unless --dry-run)',
       'SUI_GRPC_URL      Optional testnet Sui gRPC fullnode override',
       'WALRUS_RELAY_URL  Optional testnet Walrus upload relay override',
+      'Logs: .local/renewal/rehearsal-seed-<seedTag>.log (or <state-dir>/rehearsal-seed-<seedTag>.log)',
     ],
     interruptNote: 'Safe to interrupt with Ctrl-C anytime; completed items checkpoint in seed.sqlite. Re-run with the same --seed-tag and --state-dir (without --truncate-existing) to resume.',
     optionGroups: [
@@ -412,7 +416,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
       {
         title: 'State, Safety & Environment',
         options: [
-          { name: 'state-dir', type: 'string', valueHint: '<dir>', description: 'Local resumable SQLite directory (default: .memwal-renewal-seed)' },
+          { name: 'state-dir', type: 'string', valueHint: '<dir>', description: 'Local resumable SQLite directory (default: .local/renewal/state/rehearsal-seed)' },
           { name: 'allow-rehearsal-db', type: 'boolean', default: false, description: 'Required for non-localhost DATABASE_URL (still rejects non-rehearsal DBs)' },
           { name: 'truncate-existing', type: 'boolean', default: false, description: 'Delete existing ^rehearsal-<seed-tag>-[0-9]+$ rows before seeding' },
           { name: 'env-file', type: 'string', multiple: true, valueHint: '<path>', description: 'Load explicit .env file(s) before resolving env vars (fails closed if missing)' },

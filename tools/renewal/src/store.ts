@@ -10,6 +10,7 @@ import {
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
+import { resolveDefaultStateDir } from './env.js';
 import type { NetworkName } from './network.js';
 import type { WriterSpec } from './writers.js';
 
@@ -265,7 +266,7 @@ function nowIso(): string {
 
 export function resolveStateDir(override?: string): string {
   const envDir = process.env.MEMWAL_RENEWAL_STATE_DIR?.trim();
-  const base = override?.trim() || envDir || path.resolve(process.cwd(), '.memwal-renewal');
+  const base = override?.trim() || envDir || resolveDefaultStateDir();
   return path.resolve(base);
 }
 
