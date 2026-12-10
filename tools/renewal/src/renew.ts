@@ -2161,7 +2161,7 @@ export async function runAccountPipeline(
 
     // 1. Finish any previously started incomplete accounts first.
     for (const acc of incompleteAccounts) {
-      if (execCtx.shouldStop() || haltedByIncompleteAccount) break;
+      if (execCtx.shouldStop()) break;
       accountCursor += 1;
       const normOwner = normalizeOwnerKey(acc.owner);
       const accRes = await processSingleAccount(normOwner, [normOwner], accountCursor, params.limit);
@@ -2180,7 +2180,7 @@ export async function runAccountPipeline(
           targetOwners: params.targetOwners,
           signal: deps.signal,
         })) {
-          if (execCtx.shouldStop() || haltedByIncompleteAccount) break;
+          if (execCtx.shouldStop()) break;
           if (startedOrDoneOwners.size >= params.limit) break;
           if (startedOrDoneOwners.has(candidateOwner.owner)) continue;
 
