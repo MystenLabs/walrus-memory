@@ -35,6 +35,7 @@ export interface RetryOptions {
   baseDelayMs?: number;
   maxDelayMs?: number;
   timeoutMs?: number;
+  retryNotFound?: boolean;
   signal?: AbortSignal;
   sleep?: (ms: number) => Promise<void>;
   fetchImpl?: typeof fetch;
@@ -295,9 +296,10 @@ export type BlobFetchResult =
 
 /**
  * Download ciphertext bytes from the Walrus aggregator.
- * Retries 408/425/429/5xx and network/timeout errors with backoff.
- * Returns `not_found` ONLY for verified 404/410 responses; throws
- * TransientExhaustedError if transient failures persist.
+ * Retries 408/425/429/5xx and network/timeout errors with backoff, and retries
+ * 404 responses with backoff when `retryNotFound` is true (410 is never retried).
+ * Returns `not_found` for verified 404/410 responses once any 404 retries are
+ * exhausted; throws TransientExhaustedError if transient failures persist.
  */
 export async function fetchBlobWithRetry(
   url: string,
@@ -332,6 +334,22 @@ export async function fetchBlobWithRetry(
       if (response.status === 200) {
         const bytes = new Uint8Array(await response.arrayBuffer());
         return { status: 'ok', bytes, httpStatus: 200, attempts: attempt };
+      }
+      if (response.status === 404 && options.retryNotFound === true && attempt < maxAttempts) {
+        const delay = retryDelayMs(
+          attempt,
+          baseDelayMs,
+          maxDelayMs,
+          response.headers.get('retry-after'),
+        );
+        options.onRetry?.({
+          attempt,
+          maxAttempts,
+          delayMs: delay,
+          error: 'HTTP 404',
+        });
+        await sleep(delay);
+        continue;
       }
       if (response.status === 404 || response.status === 410) {
         return { status: 'not_found', httpStatus: response.status, attempts: attempt };

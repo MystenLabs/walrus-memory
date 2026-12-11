@@ -13,7 +13,16 @@ import { LiveChainClient } from '../src/chain.js';
 import { parseCliArgs } from '../src/cli.js';
 import type { RenewalDb, VectorVerificationRow } from '../src/db.js';
 import { SUI_COIN_TYPE, resolveNetworkConfig } from '../src/network.js';
-import { migrateCohort, reconcilePending } from '../src/renew.js';
+import {
+  MAX_STANDALONE_UPLOAD_TIPS_PER_MEMORY,
+  RelayCertificate,
+  extractCertificateEpoch,
+  isTransientUploadRelayError,
+  isUploadRelayTipRejectionError,
+  migrateCohort,
+  reconcilePending,
+  shouldInvalidateWalrusOnError,
+} from '../src/renew.js';
 import { SystemicRunError } from '../src/retry.js';
 import { RenewalStore } from '../src/store.js';
 import { verifyRun } from '../src/verify.js';
@@ -542,7 +551,18 @@ describe('migrateCohort and verifyRun (real Transaction.build, no monkey-patch)'
           baseDelayMs: 1,
           sleep: async () => {},
           fetchImpl: async (url: string | URL | Request) => {
-            const bid = String(url).split('/').pop()!;
+            const rawUrl = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url;
+            const parsed = new URL(rawUrl);
+            const byObj = parsed.pathname.match(/\/v1\/blobs\/by-object-id\/([^/]+)$/);
+            let bid: string;
+            if (byObj) {
+              assert.equal(parsed.searchParams.get('strict_consistency_check'), 'true');
+              const obj = onChainObjects.get(decodeURIComponent(byObj[1]));
+              if (!obj?.json?.blob_id) return new Response('404', { status: 404 });
+              bid = blobIdFromInt(BigInt(obj.json.blob_id));
+            } else {
+              bid = decodeURIComponent(parsed.pathname.split('/').pop() ?? '');
+            }
             const b = blobBytesMap.get(bid);
             return b ? new Response(new Uint8Array(b), { status: 200 }) : new Response('404', { status: 404 });
           },
@@ -1299,6 +1319,2475 @@ describe('migrateCohort and verifyRun (real Transaction.build, no monkey-patch)'
       assert.equal(summary.skipped, 0, 'aborted unpaid workers must remain seeded, never skipped');
       assert.equal(store.listPendingPrepared(runId).length, 0);
       assert.equal(existsSync(path.join(runDir, 'report.json')), false);
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+function makeEpochCertificateMessage(epoch: number): Uint8Array {
+  // ProtocolMessage<StorageConfirmationBody>: 3-byte Intent (1, 0, 3) + u32 LE epoch + dummy body
+  const msg = new Uint8Array(7 + 32);
+  msg[0] = 1;
+  msg[1] = 0;
+  msg[2] = 3;
+  new DataView(msg.buffer).setUint32(3, epoch, true);
+  return msg;
+}
+
+describe('Walrus error classification, certificate epoch parsing, and resilience flows', () => {
+  it('classifies Walrus package upgrades, upload-relay tip rejections, transient errors, and certificate epochs', () => {
+    // Package-upgrade MoveAborts require MoveAbort alongside ::system::inner_mut or EWrongVersion.
+    assert.equal(
+      shouldInvalidateWalrusOnError(
+        new Error("MoveAbort in 1st command, abort code: 1, in '0x1234::system::inner_mut' (instruction 5)"),
+      ),
+      true,
+    );
+    assert.equal(
+      shouldInvalidateWalrusOnError(
+        new Error("MoveAbort in 1st command, 'EWrongVersion': 1, in '0x1234::system::inner_mut' (line 42)"),
+      ),
+      true,
+    );
+    assert.equal(
+      shouldInvalidateWalrusOnError(new Error('MoveAbort: EWrongVersion')),
+      true,
+    );
+    assert.equal(
+      shouldInvalidateWalrusOnError(new Error('unrelated log mentioning EWrongVersion without abort')),
+      false,
+    );
+    assert.equal(
+      shouldInvalidateWalrusOnError(new Error('unrelated log mentioning ::system::inner_mut')),
+      false,
+    );
+
+    // Upload-relay tip-config / mismatch errors trigger invalidation.
+    assert.equal(shouldInvalidateWalrusOnError(new Error('400 Tip mismatch for blob')), true);
+    assert.equal(shouldInvalidateWalrusOnError(new Error('400 Wrong tip address')), true);
+    assert.equal(shouldInvalidateWalrusOnError(new Error('400 Invalid tip amount')), true);
+    assert.equal(shouldInvalidateWalrusOnError(new Error('400 Tip config changed')), true);
+    assert.equal(shouldInvalidateWalrusOnError(new Error('400 Insufficient tip paid')), true);
+    assert.equal(shouldInvalidateWalrusOnError(new Error('Synthetic post-payment relay rejection')), false);
+
+    // Separate permanent tip rejections from transient upload-relay retries.
+    for (const msg of [
+      '400 Transaction is too old (tx_freshness_threshold_secs)',
+      '400 Tip transaction expired',
+      '400 Stale tip transaction',
+      '400 Transaction failed freshness check',
+      '400 Invalid tip amount',
+      '400 Insufficient tip paid',
+      '400 Wrong tip address',
+      '400 Tip mismatch',
+    ]) {
+      const err = Object.assign(new Error(msg), { status: 400 });
+      assert.equal(isUploadRelayTipRejectionError(err), true, `expected tip rejection: ${msg}`);
+      assert.equal(isTransientUploadRelayError(err), false, `must not retry stale tip: ${msg}`);
+    }
+
+    for (const err of [
+      Object.assign(new Error('400 Transaction not found'), { status: 400 }),
+      Object.assign(new Error('400 Tip transaction not yet indexed'), { status: 400 }),
+      Object.assign(new Error('400 Transaction is unknown on fullnode'), { status: 400 }),
+      Object.assign(new Error('408 Request Timeout while checking tip expired'), { status: 408 }),
+      Object.assign(new Error('425 Too Early validating tip config'), { status: 425 }),
+      Object.assign(new Error('429 Too Many Requests checking tip expired'), { status: 429 }),
+      Object.assign(new Error('503 Service Unavailable'), { status: 503 }),
+      Object.assign(new Error('500 Internal Server Error checking tip'), { status: 500 }),
+      new Error('Request timed out.'),
+    ]) {
+      assert.equal(isUploadRelayTipRejectionError(err), false, `must not treat as permanent tip rejection: ${err.message}`);
+      assert.equal(isTransientUploadRelayError(err), true, `expected transient retryable error: ${err.message}`);
+    }
+
+    // Structured StorageNodeAPIError.error.details must be visible to classifiers even when err.message is generic.
+    const structuredStaleTipErr = Object.assign(new Error('400 Bad Request'), {
+      status: 400,
+      error: {
+        error: {
+          message: 'Bad Request',
+          details: [{ reason: 'STALE_TIP', message: 'tx freshness threshold exceeded' }],
+        },
+      },
+    });
+    assert.equal(isUploadRelayTipRejectionError(structuredStaleTipErr), true);
+    assert.equal(isTransientUploadRelayError(structuredStaleTipErr), false);
+
+    const structuredTipConfigErr = Object.assign(new Error('400 Bad Request'), {
+      status: 400,
+      error: {
+        error: {
+          message: 'Bad Request',
+          details: [{ reason: 'TIP_MISMATCH', message: 'wrong tip address configured' }],
+        },
+      },
+    });
+    assert.equal(shouldInvalidateWalrusOnError(structuredTipConfigErr), true);
+    assert.equal(isUploadRelayTipRejectionError(structuredTipConfigErr), true);
+
+    const structuredNotFoundErr = Object.assign(new Error('400 Bad Request'), {
+      status: 400,
+      error: {
+        error: {
+          message: 'Bad Request',
+          details: [{ reason: 'TX_NOT_FOUND', message: 'Transaction not found on fullnode' }],
+        },
+      },
+    });
+    assert.equal(isUploadRelayTipRejectionError(structuredNotFoundErr), false);
+    assert.equal(isTransientUploadRelayError(structuredNotFoundErr), true);
+
+    // extractCertificateEpoch parses valid StorageConfirmation BCS and returns null for synthetic fixtures.
+    const realCertB64 = RelayCertificate.serialize({
+      signers: [0, 1],
+      serializedMessage: makeEpochCertificateMessage(73),
+      signature: new Uint8Array([9, 9]),
+    }).toBase64();
+    assert.equal(extractCertificateEpoch(realCertB64), 73);
+
+    const syntheticCertB64 = RelayCertificate.serialize({
+      signers: [0, 1],
+      serializedMessage: new Uint8Array([1, 2]),
+      signature: new Uint8Array([3, 4]),
+    }).toBase64();
+    assert.equal(extractCertificateEpoch(syntheticCertB64), null);
+
+    const wrongIntentCertB64 = RelayCertificate.serialize({
+      signers: [0],
+      serializedMessage: new Uint8Array([2, 0, 3, 50, 0, 0, 0, 0]),
+      signature: new Uint8Array([3, 4]),
+    }).toBase64();
+    assert.equal(extractCertificateEpoch(wrongIntentCertB64), null);
+    assert.equal(extractCertificateEpoch('not-valid-base64!!!'), null);
+  });
+
+  it('Step 7 reads by-object-id with strict_consistency_check=true and retries transient 404s; passes signal & omits empty attributes', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-step7-dod-'));
+    const store = new RenewalStore(dir);
+    try {
+      const w1 = makeSigner('w1');
+      const w2 = makeSigner('w2');
+      const net = resolveNetworkConfig('mainnet');
+      const runId = 'step7-1';
+      const runDir = path.join(dir, 'runs', runId);
+      await mkdir(path.join(runDir, 'ciphertext'), { recursive: true });
+      store.createOrResumeRun({
+        runId,
+        network: 'mainnet',
+        renewalEpochs: 15,
+        maxEndEpoch: null,
+        targetCount: 2,
+        writersFingerprint: writersFingerprint([w1.spec, w2.spec]),
+        writers: [w1.spec, w2.spec],
+      });
+
+      const owner = normalizeSuiAddress('0xbeef');
+      const blobEmpty = blobIdFromInt(6001n);
+      const blobWithMeta = blobIdFromInt(6002n);
+      const srcEmpty = normalizeSuiAddress('0x601');
+      const srcWithMeta = normalizeSuiAddress('0x602');
+      const bytesEmpty = new Uint8Array([1, 2, 3, 4]);
+      const bytesMeta = new Uint8Array([5, 6, 7, 8]);
+      await writeFile(path.join(runDir, 'ciphertext', '0.bin'), bytesEmpty);
+      await writeFile(path.join(runDir, 'ciphertext', '1.bin'), bytesMeta);
+
+      store.seedMemory({
+        runId,
+        seq: 0,
+        owner,
+        blobId: blobEmpty,
+        vectorEntryIds: ['v0'],
+        namespace: 'default',
+        sourceObjectId: srcEmpty,
+        sourceEndEpoch: 52,
+        ciphertextSha256: createHash('sha256').update(bytesEmpty).digest('hex'),
+        ciphertextBytes: bytesEmpty.length,
+        sourceMetadata: {},
+        writerAddress: w1.spec.fundingAddress,
+      });
+      store.seedMemory({
+        runId,
+        seq: 1,
+        owner,
+        blobId: blobWithMeta,
+        vectorEntryIds: ['v1'],
+        namespace: 'default',
+        sourceObjectId: srcWithMeta,
+        sourceEndEpoch: 52,
+        ciphertextSha256: createHash('sha256').update(bytesMeta).digest('hex'),
+        ciphertextBytes: bytesMeta.length,
+        sourceMetadata: { memwal_owner: owner },
+        writerAddress: w2.spec.fundingAddress,
+      });
+
+      const onChainObjects = new Map<string, any>([
+        [
+          srcEmpty,
+          {
+            objectId: srcEmpty,
+            objectType: `${net.walrusPackageId}::blob::Blob`,
+            owner: { AddressOwner: owner },
+            json: {
+              blob_id: blobIdToInt(blobEmpty).toString(),
+              size: String(bytesEmpty.length),
+              deletable: true,
+              certified_epoch: 40,
+              storage: { end_epoch: 52 },
+            },
+          },
+        ],
+        [
+          srcWithMeta,
+          {
+            objectId: srcWithMeta,
+            objectType: `${net.walrusPackageId}::blob::Blob`,
+            owner: { AddressOwner: owner },
+            json: {
+              blob_id: blobIdToInt(blobWithMeta).toString(),
+              size: String(bytesMeta.length),
+              deletable: true,
+              certified_epoch: 40,
+              storage: { end_epoch: 52 },
+            },
+          },
+        ],
+      ]);
+      const metaByObj = new Map<string, Record<string, string>>([
+        [srcEmpty, {}],
+        [srcWithMeta, { memwal_owner: owner }],
+      ]);
+
+      const registerOptionsByBlob = new Map<string, Record<string, unknown>>();
+      const uploadSignals: Array<AbortSignal | undefined> = [];
+      let nextObj = 0x610;
+      const executedTxMap = new Map<string, any>();
+
+      const fakeWalrus: any = {
+        sendUploadRelayTip: () => () => {},
+        registerBlob: (opts: any) => (t: Transaction) => {
+          registerOptionsByBlob.set(opts.blobId, opts);
+          return t.moveCall({
+            target: '0x2::mock_walrus::register',
+            arguments: [
+              t.pure.string(
+                JSON.stringify({
+                  kind: 'register',
+                  blobId: opts.blobId,
+                  size: opts.size,
+                  epochs: opts.epochs,
+                  hasAttrs: 'attributes' in opts,
+                }),
+              ),
+            ],
+          });
+        },
+        writeBlobToUploadRelay: async (opts: any) => {
+          uploadSignals.push(opts.signal);
+          return {
+            blobId: opts.blobId,
+            certificate: {
+              signers: [0],
+              serializedMessage: makeEpochCertificateMessage(50),
+              signature: new Uint8Array([1, 2]),
+            },
+          };
+        },
+        certifyBlobTransaction: ({ blobId, blobObjectId }: { blobId: string; blobObjectId: string }) => {
+          const tx = new Transaction();
+          tx.moveCall({
+            target: '0x2::mock_walrus::certify',
+            arguments: [tx.pure.string(JSON.stringify({ kind: 'certify', blobId, blobObjectId }))],
+          });
+          return tx;
+        },
+      };
+
+      const fakeSui = makeOfflineResolveSuiClient(new Map());
+      const chain = makeStubChain({
+        network: 'mainnet',
+        currentEpoch: 50,
+        overrides: {
+          sui: fakeSui as any,
+          getWalrusClient: () => fakeWalrus,
+          async getObject(id) {
+            const obj = onChainObjects.get(id);
+            if (!obj) throw Object.assign(new Error(`Object ${id} not found`), { code: 'NOT_FOUND' });
+            return obj;
+          },
+          async fetchBlobMetadata(id) {
+            return metaByObj.get(id) ?? {};
+          },
+          async executeTransaction(txBytes) {
+            const digest = await Transaction.from(txBytes).getDigest();
+            const meta = decodeTxMeta(txBytes) as any;
+            let createdId: string | null = null;
+            if (meta.kind === 'register') {
+              createdId = normalizeSuiAddress(`0x${(nextObj++).toString(16)}`);
+              onChainObjects.set(createdId, {
+                objectId: createdId,
+                objectType: `${net.walrusPackageId}::blob::Blob`,
+                owner: { AddressOwner: meta.sender },
+                json: {
+                  blob_id: blobIdToInt(meta.blobId).toString(),
+                  size: String(meta.size),
+                  deletable: true,
+                  certified_epoch: null,
+                  storage: { end_epoch: 50 + meta.epochs },
+                },
+              });
+              metaByObj.set(createdId, meta.hasAttrs ? { memwal_owner: owner } : {});
+            } else {
+              const obj = onChainObjects.get(meta.blobObjectId);
+              obj.json.certified_epoch = 50;
+              obj.owner = { AddressOwner: owner };
+            }
+            const wrapped = {
+              Transaction: {
+                digest,
+                status: { success: true },
+                effects: {
+                  status: { success: true },
+                  gasUsed: { computationCost: '1000', storageCost: '0', storageRebate: '0' },
+                  changedObjects: createdId
+                    ? [{ objectId: createdId, idOperation: 'Created', outputState: 'ObjectWrite' }]
+                    : [],
+                },
+                objectTypes: createdId
+                  ? { [createdId]: normalizeStructTag(`${net.walrusPackageId}::blob::Blob`) }
+                  : {},
+                events: [],
+              },
+            };
+            executedTxMap.set(digest, wrapped);
+            return wrapped;
+          },
+          async waitForTransaction(digest) {
+            return executedTxMap.get(digest);
+          },
+        },
+      });
+
+      const readbackUrls: string[] = [];
+      const attemptsByUrl = new Map<string, number>();
+      const summary = await migrateCohort({
+        db: makeStubDb([], new Set(), {
+          async updateRenewedEntries({ vectorEntryIds }) {
+            return { updatedIds: vectorEntryIds, missingIds: [], mismatchedIds: [] };
+          },
+        }),
+        chain,
+        store,
+        metadataPool: makeStubMetadataPool(4),
+        signers: new Map([
+          [w1.spec.fundingAddress, w1.signer],
+          [w2.spec.fundingAddress, w2.signer],
+        ]),
+        ledger: new AddressBalanceLedger(new Set([w1.spec.fundingAddress, w2.spec.fundingAddress]), chain),
+        runId,
+        runDir,
+        renewalEpochs: 15,
+        workers: 1,
+        chainConcurrency: 1,
+        execute: true,
+        retryOptions: {
+          maxAttempts: 4,
+          baseDelayMs: 1,
+          sleep: async () => {},
+          fetchImpl: async (input) => {
+            const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            readbackUrls.push(rawUrl);
+            const attempt = (attemptsByUrl.get(rawUrl) ?? 0) + 1;
+            attemptsByUrl.set(rawUrl, attempt);
+            const parsed = new URL(rawUrl);
+            const match = parsed.pathname.match(/\/v1\/blobs\/by-object-id\/([^/]+)$/);
+            assert.ok(match, `Expected by-object-id readback URL, got ${rawUrl}`);
+            assert.equal(parsed.searchParams.get('strict_consistency_check'), 'true');
+            // Simulate 2 transient stale 404s before aggregator observes newly certified object.
+            if (attempt <= 2) {
+              return new Response('not found yet', { status: 404 });
+            }
+            const obj = onChainObjects.get(decodeURIComponent(match[1]));
+            const bid = blobIdFromInt(BigInt(obj.json.blob_id));
+            return new Response(new Uint8Array(bid === blobEmpty ? bytesEmpty : bytesMeta), { status: 200 });
+          },
+        },
+      });
+
+      assert.equal(summary.migrated, 2);
+      assert.equal(summary.stoppedBySystemicError, null);
+      assert.equal(readbackUrls.length, 6, 'Each of 2 blobs should retry 2 stale 404s and succeed on 3rd attempt');
+      assert.equal('attributes' in (registerOptionsByBlob.get(blobEmpty) ?? {}), false, 'Empty metadata must not pass attributes');
+      assert.deepEqual(registerOptionsByBlob.get(blobWithMeta)?.attributes, { memwal_owner: owner });
+      assert.equal(uploadSignals.length, 2);
+      for (const sig of uploadSignals) {
+        assert.ok(sig instanceof AbortSignal, 'writeBlobToUploadRelay must receive AbortSignal');
+      }
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers from stale upload-relay tip with standalone renew.upload_tip, respects max tip cap, and preserves nonce in reconcilePending', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-stale-tip-'));
+    const store = new RenewalStore(dir);
+    try {
+      const w1 = makeSigner('w1');
+      const w2 = makeSigner('w2');
+      const net = resolveNetworkConfig('mainnet');
+      const owner = normalizeSuiAddress('0xbeef');
+      const bytes = new Uint8Array([11, 22, 33, 44]);
+      const sha = createHash('sha256').update(bytes).digest('hex');
+
+      // --- Part 1: Stale tip recovery + transient indexing lag on fresh tip + cost accounting ---
+      const runId1 = 'tip-recover-1';
+      const runDir1 = path.join(dir, 'runs', runId1);
+      await mkdir(path.join(runDir1, 'ciphertext'), { recursive: true });
+      await writeFile(path.join(runDir1, 'ciphertext', '0.bin'), bytes);
+      store.createOrResumeRun({
+        runId: runId1,
+        network: 'mainnet',
+        renewalEpochs: 15,
+        maxEndEpoch: null,
+        targetCount: 1,
+        writersFingerprint: writersFingerprint([w1.spec, w2.spec]),
+        writers: [w1.spec, w2.spec],
+      });
+
+      const blob1 = blobIdFromInt(7001n);
+      const srcObj1 = normalizeSuiAddress('0x701');
+      const newObj1 = normalizeSuiAddress('0x711');
+      const origNonceB64 = Buffer.alloc(32, 3).toString('base64');
+      store.seedMemory({
+        runId: runId1,
+        seq: 0,
+        owner,
+        blobId: blob1,
+        vectorEntryIds: ['v-tip-1'],
+        namespace: 'default',
+        sourceObjectId: srcObj1,
+        sourceEndEpoch: 52,
+        ciphertextSha256: sha,
+        ciphertextBytes: bytes.length,
+        sourceMetadata: { memwal_owner: owner },
+        writerAddress: w1.spec.fundingAddress,
+      });
+      store.appendJournal({
+        runId: runId1,
+        owner,
+        blobId: blob1,
+        phase: 'renew.lease_plan',
+        state: 'planned',
+        payload: {
+          inputObjectId: srcObj1,
+          inputEndEpoch: 52,
+          currentEpoch: 50,
+          numShards: 1000,
+          requestedEpochs: 15,
+          targetEndEpoch: 65,
+        },
+      });
+      store.appendJournal({
+        runId: runId1,
+        owner,
+        blobId: blob1,
+        phase: 'renew.flow',
+        state: 'encoded',
+        payload: {
+          blobId: blob1,
+          rootHash: Buffer.alloc(32, 5).toString('base64'),
+          nonce: origNonceB64,
+          numShards: 1000,
+          unencodedSize: bytes.length,
+          ciphertextSha256: sha,
+          metadata: { memwal_owner: owner },
+        },
+      });
+      store.appendJournal({
+        runId: runId1,
+        owner,
+        blobId: blob1,
+        phase: 'renew.register',
+        state: 'finalized',
+        digest: 'StaleRegDigest701',
+        payload: {
+          digest: 'StaleRegDigest701',
+          sender: w1.spec.fundingAddress,
+          walFrost: '1500000',
+          suiTipMist: '500000',
+          netGasMist: '2000000',
+          effects: {
+            status: { success: true },
+            changedObjects: [{ objectId: newObj1, idOperation: 'Created', outputState: 'ObjectWrite' }],
+          },
+          objectTypes: { [newObj1]: normalizeStructTag(`${net.walrusPackageId}::blob::Blob`) },
+        },
+      });
+
+      const objs1 = new Map<string, any>([
+        [
+          newObj1,
+          {
+            objectId: newObj1,
+            objectType: `${net.walrusPackageId}::blob::Blob`,
+            owner: { AddressOwner: w1.spec.fundingAddress },
+            json: {
+              blob_id: blobIdToInt(blob1).toString(),
+              size: String(bytes.length),
+              deletable: true,
+              certified_epoch: null,
+              storage: { end_epoch: 65 },
+            },
+          },
+        ],
+      ]);
+      const dbState1 = new Map<string, VectorVerificationRow>([
+        [
+          'v-tip-1',
+          {
+            id: 'v-tip-1',
+            owner,
+            namespace: 'default',
+            blob_id: blob1,
+            end_epoch: 52,
+            expires_at: null,
+            created_at: new Date().toISOString(),
+          },
+        ],
+      ]);
+
+      let invalidations1 = 0;
+      let registerCalls1 = 0;
+      let standaloneTipCalls1 = 0;
+      let staleDigestAttempts = 0;
+      let freshDigestAttempts = 0;
+      const seenUploadTipDigests: string[] = [];
+      const seenUploadNonces: string[] = [];
+      const executedTxMap1 = new Map<string, any>();
+
+      const fakeWalrus1: any = {
+        sendUploadRelayTip: ({ size, blobDigest, nonce }: { size: number; blobDigest: Uint8Array; nonce: Uint8Array }) => (t: Transaction) => {
+          standaloneTipCalls1 += 1;
+          assert.equal(size, bytes.length);
+          assert.equal(Buffer.from(blobDigest).toString('hex'), sha);
+          assert.equal(nonce.length, 32);
+          t.add(coinWithBalance({ type: SUI_COIN_TYPE, balance: 600_000n }));
+          t.moveCall({
+            target: '0x2::mock_walrus::upload_tip',
+            arguments: [t.pure.string(JSON.stringify({ kind: 'upload_tip', blobId: blob1, nonce: Buffer.from(nonce).toString('base64') }))],
+          });
+        },
+        registerBlob: () => () => {
+          registerCalls1 += 1;
+          throw new Error('Must never re-register after finalized renew.register');
+        },
+        writeBlobToUploadRelay: async ({ blobId, txDigest, nonce }: { blobId: string; txDigest: string; nonce: Uint8Array }) => {
+          seenUploadTipDigests.push(txDigest);
+          seenUploadNonces.push(Buffer.from(nonce).toString('base64'));
+          if (txDigest === 'StaleRegDigest701') {
+            staleDigestAttempts += 1;
+            throw Object.assign(new Error('400 Transaction is too old (tx_freshness_threshold_secs)'), { status: 400 });
+          }
+          freshDigestAttempts += 1;
+          if (freshDigestAttempts === 1) {
+            throw Object.assign(new Error('400 Transaction not found on fullnode'), { status: 400 });
+          }
+          return {
+            blobId,
+            certificate: {
+              signers: [0, 1],
+              serializedMessage: makeEpochCertificateMessage(50),
+              signature: new Uint8Array([3, 4]),
+            },
+          };
+        },
+        certifyBlobTransaction: ({ blobId, blobObjectId }: { blobId: string; blobObjectId: string }) => {
+          const tx = new Transaction();
+          tx.moveCall({
+            target: '0x2::mock_walrus::certify',
+            arguments: [tx.pure.string(JSON.stringify({ kind: 'certify', blobId, blobObjectId }))],
+          });
+          return tx;
+        },
+      };
+
+      const fakeSui1 = makeOfflineResolveSuiClient(new Map());
+      const chain1 = makeStubChain({
+        network: 'mainnet',
+        currentEpoch: 50,
+        overrides: {
+          sui: fakeSui1 as any,
+          getWalrusClient: () => fakeWalrus1,
+          invalidateWalrusClient() {
+            invalidations1 += 1;
+          },
+          async getObject(id) {
+            const obj = objs1.get(id);
+            if (!obj) throw Object.assign(new Error(`Object ${id} not found`), { code: 'NOT_FOUND' });
+            return obj;
+          },
+          async fetchBlobMetadata() {
+            return { memwal_owner: owner };
+          },
+          async executeTransaction(txBytes) {
+            const digest = await Transaction.from(txBytes).getDigest();
+            const meta = decodeTxMeta(txBytes);
+            if (meta.kind === 'certify') {
+              const obj = objs1.get(meta.blobObjectId!);
+              obj.json.certified_epoch = 50;
+              obj.owner = { AddressOwner: owner };
+            }
+            const wrapped = {
+              Transaction: {
+                digest,
+                status: { success: true },
+                effects: {
+                  status: { success: true },
+                  gasUsed: {
+                    computationCost: meta.kind === 'upload_tip' ? '1000000' : '3000000',
+                    storageCost: '0',
+                    storageRebate: '0',
+                  },
+                  changedObjects: [],
+                },
+                objectTypes: {},
+                events: [],
+              },
+            };
+            executedTxMap1.set(digest, wrapped);
+            return wrapped;
+          },
+          async waitForTransaction(digest) {
+            return executedTxMap1.get(digest);
+          },
+        },
+      });
+      const db1 = makeStubDb([], new Set(), {
+        async updateRenewedEntries({ vectorEntryIds, newEndEpoch, expiresAt }) {
+          for (const vid of vectorEntryIds) {
+            const row = dbState1.get(vid)!;
+            row.end_epoch = newEndEpoch;
+            row.expires_at = expiresAt.toISOString();
+          }
+          return { updatedIds: vectorEntryIds, missingIds: [], mismatchedIds: [] };
+        },
+        async fetchEntriesByIds(ids) {
+          return ids.map((id) => dbState1.get(id)).filter((r): r is VectorVerificationRow => Boolean(r));
+        },
+      });
+
+      const res1 = await migrateCohort({
+        db: db1,
+        chain: chain1,
+        store,
+        metadataPool: makeStubMetadataPool(),
+        signers: new Map([
+          [w1.spec.fundingAddress, w1.signer],
+          [w2.spec.fundingAddress, w2.signer],
+        ]),
+        ledger: new AddressBalanceLedger(new Set([w1.spec.fundingAddress, w2.spec.fundingAddress]), chain1),
+        runId: runId1,
+        runDir: runDir1,
+        renewalEpochs: 15,
+        workers: 1,
+        chainConcurrency: 1,
+        execute: true,
+        retryOptions: {
+          maxAttempts: 2,
+          baseDelayMs: 1,
+          sleep: async () => {},
+          fetchImpl: async () => new Response(new Uint8Array(bytes), { status: 200 }),
+        },
+      });
+
+      assert.equal(res1.migrated, 1);
+      assert.equal(registerCalls1, 0, 'must never re-register when recovering stale upload-relay tip');
+      assert.equal(staleDigestAttempts, 1, 'must NOT waste retries against stale txDigest');
+      assert.equal(freshDigestAttempts, 2, 'must retry transient indexing lag against fresh tip txDigest');
+      assert.equal(invalidations1, 1, 'must invalidate WalrusClient before standalone tip');
+      assert.equal(standaloneTipCalls1, 1);
+      assert.notEqual(seenUploadTipDigests[1], 'StaleRegDigest701');
+      assert.notEqual(seenUploadNonces[1], origNonceB64);
+
+      const mem1 = store.getMemory(runId1, owner, blob1)!;
+      // regGas (2M) + upload_tip gas (1M) = 3M; certGas = 3M; suiTip = 500k + 600k = 1.1M
+      assert.equal(mem1.registerGasMist, '3000000');
+      assert.equal(mem1.certifyGasMist, '3000000');
+      assert.equal(mem1.suiTipMist, '1100000');
+
+      const report1 = await verifyRun({ db: db1, chain: chain1, store, runId: runId1, runDir: runDir1 });
+      assert.equal(report1.passed, true);
+      assert.equal(report1.costAudit.totalSuiGasMist, '6000000');
+      assert.equal(report1.costAudit.totalSuiTipMist, '1100000');
+      assert.equal(report1.costAudit.totalSuiMist, '7100000');
+      assert.equal(report1.costAudit.totalWalFrost, '1500000');
+
+      // --- Part 2: Broken relay always rejecting tip respects MAX_STANDALONE_UPLOAD_TIPS_PER_MEMORY cap ---
+      const runId2 = 'tip-cap-2';
+      const runDir2 = path.join(dir, 'runs', runId2);
+      await mkdir(path.join(runDir2, 'ciphertext'), { recursive: true });
+      await writeFile(path.join(runDir2, 'ciphertext', '0.bin'), bytes);
+      store.createOrResumeRun({
+        runId: runId2,
+        network: 'mainnet',
+        renewalEpochs: 15,
+        maxEndEpoch: null,
+        targetCount: 1,
+        writersFingerprint: writersFingerprint([w1.spec, w2.spec]),
+        writers: [w1.spec, w2.spec],
+      });
+      const blob2 = blobIdFromInt(7002n);
+      const srcObj2 = normalizeSuiAddress('0x702');
+      const newObj2 = normalizeSuiAddress('0x712');
+      store.seedMemory({
+        runId: runId2,
+        seq: 0,
+        owner,
+        blobId: blob2,
+        vectorEntryIds: ['v-tip-2'],
+        namespace: 'default',
+        sourceObjectId: srcObj2,
+        sourceEndEpoch: 52,
+        ciphertextSha256: sha,
+        ciphertextBytes: bytes.length,
+        sourceMetadata: {},
+        writerAddress: w1.spec.fundingAddress,
+      });
+      store.appendJournal({
+        runId: runId2,
+        owner,
+        blobId: blob2,
+        phase: 'renew.lease_plan',
+        state: 'planned',
+        payload: {
+          inputObjectId: srcObj2,
+          inputEndEpoch: 52,
+          currentEpoch: 50,
+          numShards: 1000,
+          requestedEpochs: 15,
+          targetEndEpoch: 65,
+        },
+      });
+      store.appendJournal({
+        runId: runId2,
+        owner,
+        blobId: blob2,
+        phase: 'renew.flow',
+        state: 'encoded',
+        payload: {
+          blobId: blob2,
+          rootHash: Buffer.alloc(32, 5).toString('base64'),
+          nonce: origNonceB64,
+          numShards: 1000,
+          unencodedSize: bytes.length,
+          ciphertextSha256: sha,
+          metadata: {},
+        },
+      });
+      store.appendJournal({
+        runId: runId2,
+        owner,
+        blobId: blob2,
+        phase: 'renew.register',
+        state: 'finalized',
+        digest: 'StaleRegDigest702',
+        payload: {
+          digest: 'StaleRegDigest702',
+          sender: w1.spec.fundingAddress,
+          walFrost: '1500000',
+          suiTipMist: '500000',
+          netGasMist: '2000000',
+          effects: {
+            status: { success: true },
+            changedObjects: [{ objectId: newObj2, idOperation: 'Created', outputState: 'ObjectWrite' }],
+          },
+          objectTypes: { [newObj2]: normalizeStructTag(`${net.walrusPackageId}::blob::Blob`) },
+        },
+      });
+
+      let executedTips2 = 0;
+      const executedTxMap2 = new Map<string, any>();
+      const fakeWalrus2: any = {
+        sendUploadRelayTip: ({ nonce }: { nonce: Uint8Array }) => (t: Transaction) => {
+          t.add(coinWithBalance({ type: SUI_COIN_TYPE, balance: 500_000n }));
+          t.moveCall({
+            target: '0x2::mock_walrus::upload_tip',
+            arguments: [t.pure.string(JSON.stringify({ kind: 'upload_tip', blobId: blob2, nonce: Buffer.from(nonce).toString('base64') }))],
+          });
+        },
+        writeBlobToUploadRelay: async () => {
+          throw Object.assign(new Error('400 Tip mismatch: relay broken'), { status: 400 });
+        },
+      };
+      const chain2 = makeStubChain({
+        network: 'mainnet',
+        currentEpoch: 50,
+        overrides: {
+          sui: makeOfflineResolveSuiClient(new Map()) as any,
+          getWalrusClient: () => fakeWalrus2,
+          async getObject() {
+            return {
+              objectId: newObj2,
+              objectType: `${net.walrusPackageId}::blob::Blob`,
+              owner: { AddressOwner: w1.spec.fundingAddress },
+              json: {
+                blob_id: blobIdToInt(blob2).toString(),
+                size: String(bytes.length),
+                deletable: true,
+                certified_epoch: null,
+                storage: { end_epoch: 65 },
+              },
+            };
+          },
+          async fetchBlobMetadata() {
+            return {};
+          },
+          async executeTransaction(txBytes) {
+            executedTips2 += 1;
+            const digest = await Transaction.from(txBytes).getDigest();
+            const wrapped = {
+              Transaction: {
+                digest,
+                status: { success: true },
+                effects: {
+                  status: { success: true },
+                  gasUsed: { computationCost: '1000', storageCost: '0', storageRebate: '0' },
+                  changedObjects: [],
+                },
+                objectTypes: {},
+                events: [],
+              },
+            };
+            executedTxMap2.set(digest, wrapped);
+            return wrapped;
+          },
+          async waitForTransaction(digest) {
+            return executedTxMap2.get(digest);
+          },
+        },
+      });
+      const deps2 = {
+        db: makeStubDb(),
+        chain: chain2,
+        store,
+        metadataPool: makeStubMetadataPool(),
+        signers: new Map([
+          [w1.spec.fundingAddress, w1.signer],
+          [w2.spec.fundingAddress, w2.signer],
+        ]),
+        ledger: new AddressBalanceLedger(new Set([w1.spec.fundingAddress, w2.spec.fundingAddress]), chain2),
+        runId: runId2,
+        runDir: runDir2,
+        renewalEpochs: 15,
+        workers: 1,
+        chainConcurrency: 1,
+        execute: true,
+        retryOptions: { baseDelayMs: 1, sleep: async () => {} },
+      };
+
+      // Run 4 resume passes against an always-rejecting relay -> total standalone tips capped at MAX (2).
+      for (let pass = 0; pass < 4; pass++) {
+        const res = await migrateCohort(deps2);
+        assert.equal(res.failedAfterPayment, 1);
+      }
+      assert.equal(
+        executedTips2,
+        MAX_STANDALONE_UPLOAD_TIPS_PER_MEMORY,
+        'Broken relay must never drain SUI beyond MAX_STANDALONE_UPLOAD_TIPS_PER_MEMORY',
+      );
+      assert.match(
+        store.getMemory(runId2, owner, blob2)?.lastError ?? '',
+        /Standalone upload-relay tip cap/,
+      );
+
+      // --- Part 3: reconcilePending preserves nonce on pending renew.upload_tip and resume uses it ---
+      const runId3 = 'tip-reconcile-3';
+      const runDir3 = path.join(dir, 'runs', runId3);
+      await mkdir(path.join(runDir3, 'ciphertext'), { recursive: true });
+      await writeFile(path.join(runDir3, 'ciphertext', '0.bin'), bytes);
+      store.createOrResumeRun({
+        runId: runId3,
+        network: 'mainnet',
+        renewalEpochs: 15,
+        maxEndEpoch: null,
+        targetCount: 1,
+        writersFingerprint: writersFingerprint([w1.spec, w2.spec]),
+        writers: [w1.spec, w2.spec],
+      });
+      const blob3 = blobIdFromInt(7003n);
+      const srcObj3 = normalizeSuiAddress('0x703');
+      const newObj3 = normalizeSuiAddress('0x713');
+      const reconciledTipNonceB64 = Buffer.alloc(32, 9).toString('base64');
+      store.seedMemory({
+        runId: runId3,
+        seq: 0,
+        owner,
+        blobId: blob3,
+        vectorEntryIds: ['v-tip-3'],
+        namespace: 'default',
+        sourceObjectId: srcObj3,
+        sourceEndEpoch: 52,
+        ciphertextSha256: sha,
+        ciphertextBytes: bytes.length,
+        sourceMetadata: {},
+        writerAddress: w1.spec.fundingAddress,
+      });
+      store.appendJournal({
+        runId: runId3,
+        owner,
+        blobId: blob3,
+        phase: 'renew.lease_plan',
+        state: 'planned',
+        payload: {
+          inputObjectId: srcObj3,
+          inputEndEpoch: 52,
+          currentEpoch: 50,
+          numShards: 1000,
+          requestedEpochs: 15,
+          targetEndEpoch: 65,
+        },
+      });
+      store.appendJournal({
+        runId: runId3,
+        owner,
+        blobId: blob3,
+        phase: 'renew.flow',
+        state: 'encoded',
+        payload: {
+          blobId: blob3,
+          rootHash: Buffer.alloc(32, 5).toString('base64'),
+          nonce: origNonceB64,
+          numShards: 1000,
+          unencodedSize: bytes.length,
+          ciphertextSha256: sha,
+          metadata: {},
+        },
+      });
+      store.appendJournal({
+        runId: runId3,
+        owner,
+        blobId: blob3,
+        phase: 'renew.register',
+        state: 'finalized',
+        digest: 'StaleRegDigest703',
+        payload: {
+          digest: 'StaleRegDigest703',
+          sender: w1.spec.fundingAddress,
+          walFrost: '1500000',
+          suiTipMist: '500000',
+          netGasMist: '2000000',
+          effects: {
+            status: { success: true },
+            changedObjects: [{ objectId: newObj3, idOperation: 'Created', outputState: 'ObjectWrite' }],
+          },
+          objectTypes: { [newObj3]: normalizeStructTag(`${net.walrusPackageId}::blob::Blob`) },
+        },
+      });
+      store.appendJournal({
+        runId: runId3,
+        owner,
+        blobId: blob3,
+        phase: 'renew.upload_tip',
+        state: 'prepared',
+        digest: 'ReconciledTipDigest703',
+        payload: {
+          digest: 'ReconciledTipDigest703',
+          sender: w1.spec.fundingAddress,
+          walFrost: '0',
+          suiTipMist: '550000',
+          nonce: reconciledTipNonceB64,
+          bytes: '',
+        },
+      });
+
+      const objs3 = new Map<string, any>([
+        [
+          newObj3,
+          {
+            objectId: newObj3,
+            objectType: `${net.walrusPackageId}::blob::Blob`,
+            owner: { AddressOwner: w1.spec.fundingAddress },
+            json: {
+              blob_id: blobIdToInt(blob3).toString(),
+              size: String(bytes.length),
+              deletable: true,
+              certified_epoch: null,
+              storage: { end_epoch: 65 },
+            },
+          },
+        ],
+      ]);
+      const executedTxMap3 = new Map<string, any>();
+      let usedDigestOnResume = '';
+      let usedNonceOnResume = '';
+      let extraTipsOnResume = 0;
+
+      const fakeWalrus3: any = {
+        sendUploadRelayTip: () => () => {
+          extraTipsOnResume += 1;
+          throw new Error('Must reuse reconciled renew.upload_tip instead of submitting another tip');
+        },
+        writeBlobToUploadRelay: async ({ blobId, txDigest, nonce }: { blobId: string; txDigest: string; nonce: Uint8Array }) => {
+          usedDigestOnResume = txDigest;
+          usedNonceOnResume = Buffer.from(nonce).toString('base64');
+          return {
+            blobId,
+            certificate: {
+              signers: [0],
+              serializedMessage: makeEpochCertificateMessage(50),
+              signature: new Uint8Array([1, 2]),
+            },
+          };
+        },
+        certifyBlobTransaction: ({ blobId, blobObjectId }: { blobId: string; blobObjectId: string }) => {
+          const tx = new Transaction();
+          tx.moveCall({
+            target: '0x2::mock_walrus::certify',
+            arguments: [tx.pure.string(JSON.stringify({ kind: 'certify', blobId, blobObjectId }))],
+          });
+          return tx;
+        },
+      };
+
+      const chain3 = makeStubChain({
+        network: 'mainnet',
+        currentEpoch: 50,
+        overrides: {
+          sui: makeOfflineResolveSuiClient(new Map()) as any,
+          getWalrusClient: () => fakeWalrus3,
+          async getTransactionOrNull(digest) {
+            if (digest === 'ReconciledTipDigest703') {
+              return {
+                Transaction: {
+                  digest,
+                  status: { success: true },
+                  effects: {
+                    status: { success: true },
+                    gasUsed: { computationCost: '700000', storageCost: '0', storageRebate: '0' },
+                  },
+                  objectTypes: {},
+                  events: [],
+                },
+              };
+            }
+            return executedTxMap3.get(digest) ?? null;
+          },
+          async getObject(id) {
+            return objs3.get(id);
+          },
+          async fetchBlobMetadata() {
+            return {};
+          },
+          async executeTransaction(txBytes) {
+            const digest = await Transaction.from(txBytes).getDigest();
+            const obj = objs3.get(newObj3);
+            obj.json.certified_epoch = 50;
+            obj.owner = { AddressOwner: owner };
+            const wrapped = {
+              Transaction: {
+                digest,
+                status: { success: true },
+                effects: {
+                  status: { success: true },
+                  gasUsed: { computationCost: '1000', storageCost: '0', storageRebate: '0' },
+                  changedObjects: [],
+                },
+                objectTypes: {},
+                events: [],
+              },
+            };
+            executedTxMap3.set(digest, wrapped);
+            return wrapped;
+          },
+          async waitForTransaction(digest) {
+            return executedTxMap3.get(digest);
+          },
+        },
+      });
+      const deps3 = {
+        db: makeStubDb([], new Set(), {
+          async updateRenewedEntries({ vectorEntryIds }) {
+            return { updatedIds: vectorEntryIds, missingIds: [], mismatchedIds: [] };
+          },
+        }),
+        chain: chain3,
+        store,
+        metadataPool: makeStubMetadataPool(),
+        signers: new Map([
+          [w1.spec.fundingAddress, w1.signer],
+          [w2.spec.fundingAddress, w2.signer],
+        ]),
+        ledger: new AddressBalanceLedger(new Set([w1.spec.fundingAddress, w2.spec.fundingAddress]), chain3),
+        runId: runId3,
+        runDir: runDir3,
+        renewalEpochs: 15,
+        workers: 1,
+        chainConcurrency: 1,
+        execute: true,
+        retryOptions: {
+          maxAttempts: 1,
+          fetchImpl: async () => new Response(new Uint8Array(bytes), { status: 200 }),
+        },
+      };
+
+      const recSummary = await reconcilePending(deps3);
+      assert.equal(recSummary.finalized, 1);
+      const finalizedTips = store.getJournalEntries(runId3, owner, blob3, 'renew.upload_tip', 'finalized');
+      assert.equal(finalizedTips.length, 1);
+      assert.equal(finalizedTips[0].payload.nonce, reconciledTipNonceB64, 'reconcilePending must preserve nonce');
+
+      const mig3 = await migrateCohort(deps3);
+      assert.equal(mig3.migrated, 1);
+      assert.equal(extraTipsOnResume, 0);
+      assert.equal(usedDigestOnResume, 'ReconciledTipDigest703');
+      assert.equal(usedNonceOnResume, reconciledTipNonceB64);
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refreshes cross-epoch uploaded certificates on resume and on certify epoch-flip failure (with adoption and loop guard)', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-cross-epoch-'));
+    const store = new RenewalStore(dir);
+    try {
+      const w1 = makeSigner('w1');
+      const w2 = makeSigner('w2');
+      const net = resolveNetworkConfig('mainnet');
+      const owner = normalizeSuiAddress('0xbeef');
+      const bytes = new Uint8Array([21, 22, 23, 24]);
+      const sha = createHash('sha256').update(bytes).digest('hex');
+
+      // --- Part 1: Resume with cached uploaded checkpoint from epoch 50 in epoch 51 + stale tip recovery ---
+      const runId1 = 'xepoch-resume-1';
+      const runDir1 = path.join(dir, 'runs', runId1);
+      await mkdir(path.join(runDir1, 'ciphertext'), { recursive: true });
+      await writeFile(path.join(runDir1, 'ciphertext', '0.bin'), bytes);
+      store.createOrResumeRun({
+        runId: runId1,
+        network: 'mainnet',
+        renewalEpochs: 15,
+        maxEndEpoch: null,
+        targetCount: 1,
+        writersFingerprint: writersFingerprint([w1.spec, w2.spec]),
+        writers: [w1.spec, w2.spec],
+      });
+      const blob1 = blobIdFromInt(8001n);
+      const srcObj1 = normalizeSuiAddress('0x801');
+      const newObj1 = normalizeSuiAddress('0x811');
+      const origNonceB64 = Buffer.alloc(32, 4).toString('base64');
+      const staleCertB64 = RelayCertificate.serialize({
+        signers: [0],
+        serializedMessage: makeEpochCertificateMessage(50),
+        signature: new Uint8Array([1, 2]),
+      }).toBase64();
+
+      store.seedMemory({
+        runId: runId1,
+        seq: 0,
+        owner,
+        blobId: blob1,
+        vectorEntryIds: ['v-xep-1'],
+        namespace: 'default',
+        sourceObjectId: srcObj1,
+        sourceEndEpoch: 52,
+        ciphertextSha256: sha,
+        ciphertextBytes: bytes.length,
+        sourceMetadata: {},
+        writerAddress: w1.spec.fundingAddress,
+      });
+      store.appendJournal({
+        runId: runId1,
+        owner,
+        blobId: blob1,
+        phase: 'renew.lease_plan',
+        state: 'planned',
+        payload: {
+          inputObjectId: srcObj1,
+          inputEndEpoch: 52,
+          currentEpoch: 50,
+          numShards: 1000,
+          requestedEpochs: 15,
+          targetEndEpoch: 65,
+        },
+      });
+      store.appendJournal({
+        runId: runId1,
+        owner,
+        blobId: blob1,
+        phase: 'renew.flow',
+        state: 'encoded',
+        payload: {
+          blobId: blob1,
+          rootHash: Buffer.alloc(32, 6).toString('base64'),
+          nonce: origNonceB64,
+          numShards: 1000,
+          unencodedSize: bytes.length,
+          ciphertextSha256: sha,
+          metadata: {},
+        },
+      });
+      store.appendJournal({
+        runId: runId1,
+        owner,
+        blobId: blob1,
+        phase: 'renew.register',
+        state: 'finalized',
+        digest: 'RegDigest801',
+        payload: {
+          digest: 'RegDigest801',
+          sender: w1.spec.fundingAddress,
+          walFrost: '1500000',
+          suiTipMist: '500000',
+          netGasMist: '2000000',
+          effects: {
+            status: { success: true },
+            changedObjects: [{ objectId: newObj1, idOperation: 'Created', outputState: 'ObjectWrite' }],
+          },
+          objectTypes: { [newObj1]: normalizeStructTag(`${net.walrusPackageId}::blob::Blob`) },
+        },
+      });
+      // Seed uploaded checkpoint from epoch 50 (WITHOUT explicit epoch field to prove BCS extraction works too!).
+      store.appendJournal({
+        runId: runId1,
+        owner,
+        blobId: blob1,
+        phase: 'renew.flow',
+        state: 'uploaded',
+        payload: {
+          blobId: blob1,
+          blobObjectId: newObj1,
+          txDigest: 'RegDigest801',
+          certificate: staleCertB64,
+          nonce: origNonceB64,
+        },
+      });
+
+      const objs1 = new Map<string, any>([
+        [
+          newObj1,
+          {
+            objectId: newObj1,
+            objectType: `${net.walrusPackageId}::blob::Blob`,
+            owner: { AddressOwner: w1.spec.fundingAddress },
+            json: {
+              blob_id: blobIdToInt(blob1).toString(),
+              size: String(bytes.length),
+              deletable: true,
+              certified_epoch: null,
+              storage: { end_epoch: 65 },
+            },
+          },
+        ],
+      ]);
+      const executedTxMap1 = new Map<string, any>();
+      let certifiedCertEpoch1: number | null = null;
+      let invalidations1 = 0;
+
+      const fakeWalrus1: any = {
+        sendUploadRelayTip: ({ nonce }: { nonce: Uint8Array }) => (t: Transaction) => {
+          t.add(coinWithBalance({ type: SUI_COIN_TYPE, balance: 500_000n }));
+          t.moveCall({
+            target: '0x2::mock_walrus::upload_tip',
+            arguments: [t.pure.string(JSON.stringify({ kind: 'upload_tip', blobId: blob1, nonce: Buffer.from(nonce).toString('base64') }))],
+          });
+        },
+        writeBlobToUploadRelay: async ({ blobId, txDigest }: { blobId: string; txDigest: string }) => {
+          if (txDigest === 'RegDigest801') {
+            throw Object.assign(new Error('400 Tip transaction expired'), { status: 400 });
+          }
+          return {
+            blobId,
+            certificate: {
+              signers: [0, 1],
+              serializedMessage: makeEpochCertificateMessage(51),
+              signature: new Uint8Array([5, 6]),
+            },
+          };
+        },
+        certifyBlobTransaction: ({ blobId, blobObjectId, certificate }: { blobId: string; blobObjectId: string; certificate: string }) => {
+          certifiedCertEpoch1 = extractCertificateEpoch(certificate);
+          const tx = new Transaction();
+          tx.moveCall({
+            target: '0x2::mock_walrus::certify',
+            arguments: [tx.pure.string(JSON.stringify({ kind: 'certify', blobId, blobObjectId }))],
+          });
+          return tx;
+        },
+      };
+
+      const chain1 = makeStubChain({
+        network: 'mainnet',
+        currentEpoch: 51,
+        overrides: {
+          sui: makeOfflineResolveSuiClient(new Map()) as any,
+          getWalrusClient: () => fakeWalrus1,
+          invalidateWalrusClient() {
+            invalidations1 += 1;
+          },
+          async getObject(id) {
+            return objs1.get(id);
+          },
+          async fetchBlobMetadata() {
+            return {};
+          },
+          async executeTransaction(txBytes) {
+            const digest = await Transaction.from(txBytes).getDigest();
+            const meta = decodeTxMeta(txBytes);
+            if (meta.kind === 'certify') {
+              const obj = objs1.get(newObj1);
+              obj.json.certified_epoch = 51;
+              obj.owner = { AddressOwner: owner };
+            }
+            const wrapped = {
+              Transaction: {
+                digest,
+                status: { success: true },
+                effects: {
+                  status: { success: true },
+                  gasUsed: { computationCost: '1000', storageCost: '0', storageRebate: '0' },
+                  changedObjects: [],
+                },
+                objectTypes: {},
+                events: [],
+              },
+            };
+            executedTxMap1.set(digest, wrapped);
+            return wrapped;
+          },
+          async waitForTransaction(digest) {
+            return executedTxMap1.get(digest);
+          },
+        },
+      });
+
+      const res1 = await migrateCohort({
+        db: makeStubDb([], new Set(), {
+          async updateRenewedEntries({ vectorEntryIds }) {
+            return { updatedIds: vectorEntryIds, missingIds: [], mismatchedIds: [] };
+          },
+        }),
+        chain: chain1,
+        store,
+        metadataPool: makeStubMetadataPool(),
+        signers: new Map([
+          [w1.spec.fundingAddress, w1.signer],
+          [w2.spec.fundingAddress, w2.signer],
+        ]),
+        ledger: new AddressBalanceLedger(new Set([w1.spec.fundingAddress, w2.spec.fundingAddress]), chain1),
+        runId: runId1,
+        runDir: runDir1,
+        renewalEpochs: 15,
+        workers: 1,
+        chainConcurrency: 1,
+        execute: true,
+        retryOptions: {
+          maxAttempts: 1,
+          fetchImpl: async () => new Response(new Uint8Array(bytes), { status: 200 }),
+        },
+      });
+
+      assert.equal(res1.migrated, 1);
+      assert.equal(certifiedCertEpoch1, 51, 'certify must receive refreshed epoch-51 certificate');
+      assert.ok(invalidations1 >= 2, 'must invalidate WalrusClient on epoch refresh and stale tip recovery');
+      const uploadedEntries1 = store.getJournalEntries(runId1, owner, blob1, 'renew.flow', 'uploaded');
+      assert.equal(uploadedEntries1.length, 2, 'must append new uploaded checkpoint rather than failing uniqueness');
+      assert.equal(uploadedEntries1[1].payload.epoch, 51);
+
+      // --- Part 2: Mid-flight epoch flip causing on-chain certify failure -> refreshes once and succeeds ---
+      const runId2 = 'xepoch-certfail-2';
+      const runDir2 = path.join(dir, 'runs', runId2);
+      await mkdir(path.join(runDir2, 'ciphertext'), { recursive: true });
+      await writeFile(path.join(runDir2, 'ciphertext', '0.bin'), bytes);
+      store.createOrResumeRun({
+        runId: runId2,
+        network: 'mainnet',
+        renewalEpochs: 15,
+        maxEndEpoch: null,
+        targetCount: 1,
+        writersFingerprint: writersFingerprint([w1.spec, w2.spec]),
+        writers: [w1.spec, w2.spec],
+      });
+      const blob2 = blobIdFromInt(8002n);
+      const srcObj2 = normalizeSuiAddress('0x802');
+      const newObj2 = normalizeSuiAddress('0x812');
+      store.seedMemory({
+        runId: runId2,
+        seq: 0,
+        owner,
+        blobId: blob2,
+        vectorEntryIds: ['v-xep-2'],
+        namespace: 'default',
+        sourceObjectId: srcObj2,
+        sourceEndEpoch: 52,
+        ciphertextSha256: sha,
+        ciphertextBytes: bytes.length,
+        sourceMetadata: {},
+        writerAddress: w1.spec.fundingAddress,
+      });
+
+      let liveEpoch2 = 50;
+      let uploadCalls2 = 0;
+      let certifyAttempts2 = 0;
+      const executedTxMap2 = new Map<string, any>();
+      const objs2 = new Map<string, any>([
+        [
+          srcObj2,
+          {
+            objectId: srcObj2,
+            objectType: `${net.walrusPackageId}::blob::Blob`,
+            owner: { AddressOwner: owner },
+            json: {
+              blob_id: blobIdToInt(blob2).toString(),
+              size: String(bytes.length),
+              deletable: true,
+              certified_epoch: 40,
+              storage: { end_epoch: 52 },
+            },
+          },
+        ],
+      ]);
+
+      const fakeWalrus2: any = {
+        sendUploadRelayTip: () => () => {},
+        registerBlob: ({ blobId, size, epochs }: { blobId: string; size: number; epochs: number }) => (t: Transaction) =>
+          t.moveCall({
+            target: '0x2::mock_walrus::register',
+            arguments: [t.pure.string(JSON.stringify({ kind: 'register', blobId, size, epochs }))],
+          }),
+        writeBlobToUploadRelay: async ({ blobId }: { blobId: string }) => {
+          uploadCalls2 += 1;
+          return {
+            blobId,
+            certificate: {
+              signers: [0, 1],
+              serializedMessage: makeEpochCertificateMessage(liveEpoch2),
+              signature: new Uint8Array([7, 8]),
+            },
+          };
+        },
+        certifyBlobTransaction: ({ blobId, blobObjectId, certificate }: { blobId: string; blobObjectId: string; certificate: string }) => {
+          const certEpoch = extractCertificateEpoch(certificate);
+          const tx = new Transaction();
+          tx.moveCall({
+            target: '0x2::mock_walrus::certify',
+            arguments: [tx.pure.string(JSON.stringify({ kind: 'certify', blobId, blobObjectId, certEpoch }))],
+          });
+          return tx;
+        },
+      };
+
+      const chain2 = makeStubChain({
+        network: 'mainnet',
+        currentEpoch: 50,
+        overrides: {
+          sui: makeOfflineResolveSuiClient(new Map()) as any,
+          getWalrusClient: () => fakeWalrus2,
+          async getSystemState() {
+            return { epoch: liveEpoch2, numShards: 1000 };
+          },
+          async getEpochSchedule() {
+            return { epoch: liveEpoch2, durationMs: 1_209_600_000, observedAt: new Date() };
+          },
+          async getObject(id) {
+            return objs2.get(id);
+          },
+          async fetchBlobMetadata() {
+            return {};
+          },
+          async executeTransaction(txBytes) {
+            const digest = await Transaction.from(txBytes).getDigest();
+            const meta = decodeTxMeta(txBytes) as any;
+            if (meta.kind === 'register') {
+              objs2.set(newObj2, {
+                objectId: newObj2,
+                objectType: `${net.walrusPackageId}::blob::Blob`,
+                owner: { AddressOwner: w1.spec.fundingAddress },
+                json: {
+                  blob_id: blobIdToInt(blob2).toString(),
+                  size: String(bytes.length),
+                  deletable: true,
+                  certified_epoch: null,
+                  storage: { end_epoch: 65 },
+                },
+              });
+              const wrapped = {
+                Transaction: {
+                  digest,
+                  status: { success: true },
+                  effects: {
+                    status: { success: true },
+                    gasUsed: { computationCost: '1000', storageCost: '0', storageRebate: '0' },
+                    changedObjects: [{ objectId: newObj2, idOperation: 'Created', outputState: 'ObjectWrite' }],
+                  },
+                  objectTypes: { [newObj2]: normalizeStructTag(`${net.walrusPackageId}::blob::Blob`) },
+                  events: [],
+                },
+              };
+              executedTxMap2.set(digest, wrapped);
+              return wrapped;
+            }
+            certifyAttempts2 += 1;
+            if (certifyAttempts2 === 1) {
+              // Flip epoch right as 1st certify hits chain!
+              liveEpoch2 = 51;
+              return {
+                FailedTransaction: {
+                  status: { error: 'MoveAbort: EInvalidEpoch invalid certificate for epoch 51' },
+                  effects: { gasUsed: { computationCost: '500', storageCost: '0', storageRebate: '0' } },
+                },
+              };
+            }
+            assert.equal(meta.certEpoch, 51, 'retried certify must carry refreshed epoch-51 certificate');
+            const obj = objs2.get(newObj2);
+            obj.json.certified_epoch = 51;
+            obj.owner = { AddressOwner: owner };
+            const wrapped = {
+              Transaction: {
+                digest,
+                status: { success: true },
+                effects: {
+                  status: { success: true },
+                  gasUsed: { computationCost: '1000', storageCost: '0', storageRebate: '0' },
+                  changedObjects: [],
+                },
+                objectTypes: {},
+                events: [],
+              },
+            };
+            executedTxMap2.set(digest, wrapped);
+            return wrapped;
+          },
+          async waitForTransaction(digest) {
+            return executedTxMap2.get(digest);
+          },
+        },
+      });
+
+      const res2 = await migrateCohort({
+        db: makeStubDb([], new Set(), {
+          async updateRenewedEntries({ vectorEntryIds }) {
+            return { updatedIds: vectorEntryIds, missingIds: [], mismatchedIds: [] };
+          },
+        }),
+        chain: chain2,
+        store,
+        metadataPool: makeStubMetadataPool(),
+        signers: new Map([
+          [w1.spec.fundingAddress, w1.signer],
+          [w2.spec.fundingAddress, w2.signer],
+        ]),
+        ledger: new AddressBalanceLedger(new Set([w1.spec.fundingAddress, w2.spec.fundingAddress]), chain2),
+        runId: runId2,
+        runDir: runDir2,
+        renewalEpochs: 15,
+        workers: 1,
+        chainConcurrency: 1,
+        execute: true,
+        retryOptions: {
+          maxAttempts: 1,
+          fetchImpl: async () => new Response(new Uint8Array(bytes), { status: 200 }),
+        },
+      });
+
+      assert.equal(res2.migrated, 1);
+      assert.equal(uploadCalls2, 2, 'must re-upload once after certify epoch-flip failure');
+      assert.equal(certifyAttempts2, 2);
+      assert.equal(store.getJournalEntries(runId2, owner, blob2, 'renew.flow', 'uploaded').length, 2);
+      assert.equal(store.getJournalEntries(runId2, owner, blob2, 'renew.flow', 'certified').length, 1);
+
+      // --- Part 3: Persistent certify signature error stops after 1 refresh (no infinite loop) ---
+      const runId3 = 'xepoch-loopguard-3';
+      const runDir3 = path.join(dir, 'runs', runId3);
+      await mkdir(path.join(runDir3, 'ciphertext'), { recursive: true });
+      await writeFile(path.join(runDir3, 'ciphertext', '0.bin'), bytes);
+      store.createOrResumeRun({
+        runId: runId3,
+        network: 'mainnet',
+        renewalEpochs: 15,
+        maxEndEpoch: null,
+        targetCount: 1,
+        writersFingerprint: writersFingerprint([w1.spec, w2.spec]),
+        writers: [w1.spec, w2.spec],
+      });
+      const blob3 = blobIdFromInt(8003n);
+      const srcObj3 = normalizeSuiAddress('0x803');
+      const newObj3 = normalizeSuiAddress('0x813');
+      store.seedMemory({
+        runId: runId3,
+        seq: 0,
+        owner,
+        blobId: blob3,
+        vectorEntryIds: ['v-xep-3'],
+        namespace: 'default',
+        sourceObjectId: srcObj3,
+        sourceEndEpoch: 52,
+        ciphertextSha256: sha,
+        ciphertextBytes: bytes.length,
+        sourceMetadata: {},
+        writerAddress: w1.spec.fundingAddress,
+      });
+      store.appendJournal({
+        runId: runId3,
+        owner,
+        blobId: blob3,
+        phase: 'renew.lease_plan',
+        state: 'planned',
+        payload: {
+          inputObjectId: srcObj3,
+          inputEndEpoch: 52,
+          currentEpoch: 50,
+          numShards: 1000,
+          requestedEpochs: 15,
+          targetEndEpoch: 65,
+        },
+      });
+      store.appendJournal({
+        runId: runId3,
+        owner,
+        blobId: blob3,
+        phase: 'renew.flow',
+        state: 'encoded',
+        payload: {
+          blobId: blob3,
+          rootHash: Buffer.alloc(32, 6).toString('base64'),
+          nonce: origNonceB64,
+          numShards: 1000,
+          unencodedSize: bytes.length,
+          ciphertextSha256: sha,
+          metadata: {},
+        },
+      });
+      store.appendJournal({
+        runId: runId3,
+        owner,
+        blobId: blob3,
+        phase: 'renew.register',
+        state: 'finalized',
+        digest: 'RegDigest803',
+        payload: {
+          digest: 'RegDigest803',
+          sender: w1.spec.fundingAddress,
+          walFrost: '1500000',
+          suiTipMist: '500000',
+          netGasMist: '2000000',
+          effects: {
+            status: { success: true },
+            changedObjects: [{ objectId: newObj3, idOperation: 'Created', outputState: 'ObjectWrite' }],
+          },
+          objectTypes: { [newObj3]: normalizeStructTag(`${net.walrusPackageId}::blob::Blob`) },
+        },
+      });
+
+      let certFails3 = 0;
+      let uploadCalls3 = 0;
+      const chain3 = makeStubChain({
+        network: 'mainnet',
+        currentEpoch: 50,
+        overrides: {
+          sui: makeOfflineResolveSuiClient(new Map()) as any,
+          getWalrusClient: () => ({
+            writeBlobToUploadRelay: async ({ blobId }: { blobId: string }) => {
+              uploadCalls3 += 1;
+              return {
+                blobId,
+                certificate: {
+                  signers: [0],
+                  serializedMessage: makeEpochCertificateMessage(50),
+                  signature: new Uint8Array([1]),
+                },
+              };
+            },
+            certifyBlobTransaction: () => {
+              const tx = new Transaction();
+              tx.moveCall({ target: '0x2::mock_walrus::certify', arguments: [tx.pure.string('{}')] });
+              return tx;
+            },
+          }) as any,
+          async getObject() {
+            return {
+              objectId: newObj3,
+              objectType: `${net.walrusPackageId}::blob::Blob`,
+              owner: { AddressOwner: w1.spec.fundingAddress },
+              json: {
+                blob_id: blobIdToInt(blob3).toString(),
+                size: String(bytes.length),
+                deletable: true,
+                certified_epoch: null,
+                storage: { end_epoch: 65 },
+              },
+            };
+          },
+          async fetchBlobMetadata() {
+            return {};
+          },
+          async executeTransaction() {
+            certFails3 += 1;
+            return {
+              FailedTransaction: {
+                status: { error: 'MoveAbort: EInvalidSignature verify_certificate failed' },
+                effects: { gasUsed: { computationCost: '500', storageCost: '0', storageRebate: '0' } },
+              },
+            };
+          },
+        },
+      });
+
+      const res3 = await migrateCohort({
+        db: makeStubDb(),
+        chain: chain3,
+        store,
+        metadataPool: makeStubMetadataPool(),
+        signers: new Map([
+          [w1.spec.fundingAddress, w1.signer],
+          [w2.spec.fundingAddress, w2.signer],
+        ]),
+        ledger: new AddressBalanceLedger(new Set([w1.spec.fundingAddress, w2.spec.fundingAddress]), chain3),
+        runId: runId3,
+        runDir: runDir3,
+        renewalEpochs: 15,
+        workers: 1,
+        chainConcurrency: 1,
+        execute: true,
+      });
+      assert.equal(res3.failedAfterPayment, 1);
+      assert.equal(certFails3, 2, 'must allow at most 1 certify retry after cert refresh');
+      assert.equal(uploadCalls3, 2, 'must allow at most 1 upload refresh');
+
+      // --- Part 4: Certify epoch/signature error when blob is ALREADY certified+transferred adopts without re-upload ---
+      const runId4 = 'xepoch-adopt-4';
+      const runDir4 = path.join(dir, 'runs', runId4);
+      await mkdir(path.join(runDir4, 'ciphertext'), { recursive: true });
+      await writeFile(path.join(runDir4, 'ciphertext', '0.bin'), bytes);
+      store.createOrResumeRun({
+        runId: runId4,
+        network: 'mainnet',
+        renewalEpochs: 15,
+        maxEndEpoch: null,
+        targetCount: 1,
+        writersFingerprint: writersFingerprint([w1.spec, w2.spec]),
+        writers: [w1.spec, w2.spec],
+      });
+      const blob4 = blobIdFromInt(8004n);
+      const srcObj4 = normalizeSuiAddress('0x804');
+      const newObj4 = normalizeSuiAddress('0x814');
+      store.seedMemory({
+        runId: runId4,
+        seq: 0,
+        owner,
+        blobId: blob4,
+        vectorEntryIds: ['v-xep-4'],
+        namespace: 'default',
+        sourceObjectId: srcObj4,
+        sourceEndEpoch: 52,
+        ciphertextSha256: sha,
+        ciphertextBytes: bytes.length,
+        sourceMetadata: {},
+        writerAddress: w1.spec.fundingAddress,
+      });
+      store.appendJournal({
+        runId: runId4,
+        owner,
+        blobId: blob4,
+        phase: 'renew.lease_plan',
+        state: 'planned',
+        payload: {
+          inputObjectId: srcObj4,
+          inputEndEpoch: 52,
+          currentEpoch: 50,
+          numShards: 1000,
+          requestedEpochs: 15,
+          targetEndEpoch: 65,
+        },
+      });
+      store.appendJournal({
+        runId: runId4,
+        owner,
+        blobId: blob4,
+        phase: 'renew.flow',
+        state: 'encoded',
+        payload: {
+          blobId: blob4,
+          rootHash: Buffer.alloc(32, 6).toString('base64'),
+          nonce: origNonceB64,
+          numShards: 1000,
+          unencodedSize: bytes.length,
+          ciphertextSha256: sha,
+          metadata: {},
+        },
+      });
+      store.appendJournal({
+        runId: runId4,
+        owner,
+        blobId: blob4,
+        phase: 'renew.register',
+        state: 'finalized',
+        digest: 'RegDigest804',
+        payload: {
+          digest: 'RegDigest804',
+          sender: w1.spec.fundingAddress,
+          walFrost: '1500000',
+          suiTipMist: '500000',
+          netGasMist: '2000000',
+          effects: {
+            status: { success: true },
+            changedObjects: [{ objectId: newObj4, idOperation: 'Created', outputState: 'ObjectWrite' }],
+          },
+          objectTypes: { [newObj4]: normalizeStructTag(`${net.walrusPackageId}::blob::Blob`) },
+        },
+      });
+      store.appendJournal({
+        runId: runId4,
+        owner,
+        blobId: blob4,
+        phase: 'renew.flow',
+        state: 'uploaded',
+        payload: {
+          blobId: blob4,
+          blobObjectId: newObj4,
+          txDigest: 'RegDigest804',
+          certificate: staleCertB64,
+          nonce: origNonceB64,
+          epoch: 50,
+        },
+      });
+
+      let getObjCalls4 = 0;
+      let uploadCalls4 = 0;
+      const chain4 = makeStubChain({
+        network: 'mainnet',
+        currentEpoch: 50,
+        overrides: {
+          sui: makeOfflineResolveSuiClient(new Map()) as any,
+          getWalrusClient: () => ({
+            writeBlobToUploadRelay: async () => {
+              uploadCalls4 += 1;
+              throw new Error('Must adopt already-certified object instead of re-uploading');
+            },
+            certifyBlobTransaction: () => {
+              const tx = new Transaction();
+              tx.moveCall({ target: '0x2::mock_walrus::certify', arguments: [tx.pure.string('{}')] });
+              return tx;
+            },
+          }) as any,
+          async getObject() {
+            getObjCalls4 += 1;
+            // First call (pre-cert check): still owned by writer; second call (after certify failure) & Step 7: already certified+transferred.
+            const alreadyDone = getObjCalls4 >= 2;
+            return {
+              objectId: newObj4,
+              objectType: `${net.walrusPackageId}::blob::Blob`,
+              owner: { AddressOwner: alreadyDone ? owner : w1.spec.fundingAddress },
+              previousTransaction: 'AdoptedAfterCertErr804',
+              json: {
+                blob_id: blobIdToInt(blob4).toString(),
+                size: String(bytes.length),
+                deletable: true,
+                certified_epoch: alreadyDone ? 50 : null,
+                storage: { end_epoch: 65 },
+              },
+            };
+          },
+          async fetchBlobMetadata() {
+            return {};
+          },
+          async executeTransaction() {
+            return {
+              FailedTransaction: {
+                status: { error: 'MoveAbort: EInvalidEpoch stale committee' },
+                effects: { gasUsed: { computationCost: '500', storageCost: '0', storageRebate: '0' } },
+              },
+            };
+          },
+        },
+      });
+
+      const res4 = await migrateCohort({
+        db: makeStubDb([], new Set(), {
+          async updateRenewedEntries({ vectorEntryIds }) {
+            return { updatedIds: vectorEntryIds, missingIds: [], mismatchedIds: [] };
+          },
+        }),
+        chain: chain4,
+        store,
+        metadataPool: makeStubMetadataPool(),
+        signers: new Map([
+          [w1.spec.fundingAddress, w1.signer],
+          [w2.spec.fundingAddress, w2.signer],
+        ]),
+        ledger: new AddressBalanceLedger(new Set([w1.spec.fundingAddress, w2.spec.fundingAddress]), chain4),
+        runId: runId4,
+        runDir: runDir4,
+        renewalEpochs: 15,
+        workers: 1,
+        chainConcurrency: 1,
+        execute: true,
+        retryOptions: {
+          maxAttempts: 1,
+          fetchImpl: async () => new Response(new Uint8Array(bytes), { status: 200 }),
+        },
+      });
+      assert.equal(res4.migrated, 1);
+      assert.equal(uploadCalls4, 0, 'must adopt on-chain certified blob instead of re-uploading');
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('Step 2 rejects uncertified, non-deletable, and wrong-type source objects before payment while preserving skip reasons', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-step2-guard-'));
+    const store = new RenewalStore(dir);
+    try {
+      const w1 = makeSigner('w1');
+      const w2 = makeSigner('w2');
+      const net = resolveNetworkConfig('mainnet');
+      const owner = normalizeSuiAddress('0xbeef');
+      const bytes = new Uint8Array([31, 32, 33, 34]);
+      const sha = createHash('sha256').update(bytes).digest('hex');
+
+      const cases: Array<{
+        name: string;
+        sourceObj: (blobId: string, objId: string) => any;
+        expectSkipReason?: string;
+        expectErrorMatch?: RegExp;
+      }> = [
+        {
+          name: 'uncertified',
+          sourceObj: (blobId, objId) => ({
+            objectId: objId,
+            objectType: `${net.walrusPackageId}::blob::Blob`,
+            owner: { AddressOwner: owner },
+            json: {
+              blob_id: blobIdToInt(blobId).toString(),
+              size: String(bytes.length),
+              deletable: true,
+              certified_epoch: null,
+              storage: { end_epoch: 52 },
+            },
+          }),
+          expectErrorMatch: /is not certified/,
+        },
+        {
+          name: 'non-deletable',
+          sourceObj: (blobId, objId) => ({
+            objectId: objId,
+            objectType: `${net.walrusPackageId}::blob::Blob`,
+            owner: { AddressOwner: owner },
+            json: {
+              blob_id: blobIdToInt(blobId).toString(),
+              size: String(bytes.length),
+              deletable: false,
+              certified_epoch: 40,
+              storage: { end_epoch: 52 },
+            },
+          }),
+          expectErrorMatch: /must be deletable/,
+        },
+        {
+          name: 'wrong-type',
+          sourceObj: (blobId, objId) => ({
+            objectId: objId,
+            objectType: `${normalizeSuiAddress('0x9999')}::blob::Blob`,
+            owner: { AddressOwner: owner },
+            json: {
+              blob_id: blobIdToInt(blobId).toString(),
+              size: String(bytes.length),
+              deletable: true,
+              certified_epoch: 40,
+              storage: { end_epoch: 52 },
+            },
+          }),
+          expectErrorMatch: /is not .*::blob::Blob/,
+        },
+        {
+          name: 'expired-skip',
+          sourceObj: (blobId, objId) => ({
+            objectId: objId,
+            objectType: `${net.walrusPackageId}::blob::Blob`,
+            owner: { AddressOwner: owner },
+            json: {
+              blob_id: blobIdToInt(blobId).toString(),
+              size: String(bytes.length),
+              deletable: true,
+              certified_epoch: 40,
+              storage: { end_epoch: 50 },
+            },
+          }),
+          expectSkipReason: 'expired',
+        },
+        {
+          name: 'owner-changed-skip',
+          sourceObj: (blobId, objId) => ({
+            objectId: objId,
+            objectType: `${net.walrusPackageId}::blob::Blob`,
+            owner: { AddressOwner: normalizeSuiAddress('0xdead') },
+            json: {
+              blob_id: blobIdToInt(blobId).toString(),
+              size: String(bytes.length),
+              deletable: true,
+              certified_epoch: 40,
+              storage: { end_epoch: 52 },
+            },
+          }),
+          expectSkipReason: 'missing_object',
+        },
+      ];
+
+      for (let i = 0; i < cases.length; i++) {
+        const c = cases[i];
+        const runId = `step2-${c.name}`;
+        const runDir = path.join(dir, 'runs', runId);
+        await mkdir(path.join(runDir, 'ciphertext'), { recursive: true });
+        await writeFile(path.join(runDir, 'ciphertext', '0.bin'), bytes);
+        store.createOrResumeRun({
+          runId,
+          network: 'mainnet',
+          renewalEpochs: 15,
+          maxEndEpoch: null,
+          targetCount: 1,
+          writersFingerprint: writersFingerprint([w1.spec, w2.spec]),
+          writers: [w1.spec, w2.spec],
+        });
+        const blobId = blobIdFromInt(BigInt(9000 + i));
+        const objId = normalizeSuiAddress(`0x90${i}`);
+        store.seedMemory({
+          runId,
+          seq: 0,
+          owner,
+          blobId,
+          vectorEntryIds: [`v-s2-${i}`],
+          namespace: 'default',
+          sourceObjectId: objId,
+          sourceEndEpoch: 52,
+          ciphertextSha256: sha,
+          ciphertextBytes: bytes.length,
+          sourceMetadata: {},
+          writerAddress: w1.spec.fundingAddress,
+        });
+
+        let executeCalls = 0;
+        const chain = makeStubChain({
+          network: 'mainnet',
+          currentEpoch: 50,
+          overrides: {
+            async getObject() {
+              return c.sourceObj(blobId, objId);
+            },
+            async executeTransaction() {
+              executeCalls += 1;
+              throw new Error('Must never pay when Step 2 validation fails');
+            },
+          },
+        });
+        const res = await migrateCohort({
+          db: makeStubDb(),
+          chain,
+          store,
+          metadataPool: makeStubMetadataPool(),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set([w1.spec.fundingAddress, w2.spec.fundingAddress]), chain),
+          runId,
+          runDir,
+          renewalEpochs: 15,
+          workers: 1,
+          chainConcurrency: 1,
+          execute: true,
+        });
+
+        assert.equal(executeCalls, 0, `${c.name}: must fail/skip before payment`);
+        assert.equal(res.migrated, 0);
+        const mem = store.getMemory(runId, owner, blobId)!;
+        if (c.expectSkipReason) {
+          assert.equal(res.skipped, 1, `${c.name}: expected skip`);
+          assert.equal(mem.stage, 'skipped');
+          assert.equal(mem.skipReason, c.expectSkipReason);
+        } else {
+          assert.equal(res.skipped, 0, `${c.name}: invalid source must not be silently skipped`);
+          assert.ok(res.stoppedBySystemicError, `${c.name}: expected stop error`);
+          assert.match(res.stoppedBySystemicError!, c.expectErrorMatch!);
+        }
+      }
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses to upload or pay standalone tip for an expired registered blob on resume, and handles numeric MoveAbort on epoch flip', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-verifier-fixes-'));
+    const store = new RenewalStore(dir);
+    try {
+      const w1 = makeSigner('w1');
+      const w2 = makeSigner('w2');
+      const net = resolveNetworkConfig('mainnet');
+      const owner = normalizeSuiAddress('0xbeef');
+      const bytes = new Uint8Array([41, 42, 43, 44]);
+      const sha = createHash('sha256').update(bytes).digest('hex');
+      const origNonceB64 = Buffer.alloc(32, 8).toString('base64');
+
+      // --- Part 1: Resume after finalized renew.register with NO uploaded checkpoint when registered Blob expired ---
+      const runId1 = 'expired-reg-no-upload-1';
+      const runDir1 = path.join(dir, 'runs', runId1);
+      await mkdir(path.join(runDir1, 'ciphertext'), { recursive: true });
+      await writeFile(path.join(runDir1, 'ciphertext', '0.bin'), bytes);
+      store.createOrResumeRun({
+        runId: runId1,
+        network: 'mainnet',
+        renewalEpochs: 15,
+        maxEndEpoch: null,
+        targetCount: 1,
+        writersFingerprint: writersFingerprint([w1.spec, w2.spec]),
+        writers: [w1.spec, w2.spec],
+      });
+      const blob1 = blobIdFromInt(9501n);
+      const srcObj1 = normalizeSuiAddress('0x951');
+      const newObj1 = normalizeSuiAddress('0x961');
+      store.seedMemory({
+        runId: runId1,
+        seq: 0,
+        owner,
+        blobId: blob1,
+        vectorEntryIds: ['v-exp-reg-1'],
+        namespace: 'default',
+        sourceObjectId: srcObj1,
+        sourceEndEpoch: 52,
+        ciphertextSha256: sha,
+        ciphertextBytes: bytes.length,
+        sourceMetadata: {},
+        writerAddress: w1.spec.fundingAddress,
+      });
+      store.appendJournal({
+        runId: runId1,
+        owner,
+        blobId: blob1,
+        phase: 'renew.lease_plan',
+        state: 'planned',
+        payload: {
+          inputObjectId: srcObj1,
+          inputEndEpoch: 52,
+          currentEpoch: 50,
+          numShards: 1000,
+          requestedEpochs: 15,
+          targetEndEpoch: 65,
+        },
+      });
+      store.appendJournal({
+        runId: runId1,
+        owner,
+        blobId: blob1,
+        phase: 'renew.flow',
+        state: 'encoded',
+        payload: {
+          blobId: blob1,
+          rootHash: Buffer.alloc(32, 6).toString('base64'),
+          nonce: origNonceB64,
+          numShards: 1000,
+          unencodedSize: bytes.length,
+          ciphertextSha256: sha,
+          metadata: {},
+        },
+      });
+      store.appendJournal({
+        runId: runId1,
+        owner,
+        blobId: blob1,
+        phase: 'renew.register',
+        state: 'finalized',
+        digest: 'ExpiredRegDigest951',
+        payload: {
+          digest: 'ExpiredRegDigest951',
+          sender: w1.spec.fundingAddress,
+          walFrost: '1500000',
+          suiTipMist: '500000',
+          netGasMist: '2000000',
+          effects: {
+            status: { success: true },
+            changedObjects: [{ objectId: newObj1, idOperation: 'Created', outputState: 'ObjectWrite' }],
+          },
+          objectTypes: { [newObj1]: normalizeStructTag(`${net.walrusPackageId}::blob::Blob`) },
+        },
+      });
+
+      let uploadCalls1 = 0;
+      let executeCalls1 = 0;
+      const chain1 = makeStubChain({
+        network: 'mainnet',
+        // Current epoch reached registered end_epoch (65) -> registered Blob is already expired!
+        currentEpoch: 65,
+        overrides: {
+          sui: makeOfflineResolveSuiClient(new Map()) as any,
+          getWalrusClient: () => ({
+            sendUploadRelayTip: () => () => {
+              throw new Error('Must never build standalone tip for expired registered Blob');
+            },
+            writeBlobToUploadRelay: async () => {
+              uploadCalls1 += 1;
+              throw Object.assign(new Error('400 Transaction is too old'), { status: 400 });
+            },
+          }) as any,
+          async getObject() {
+            return {
+              objectId: newObj1,
+              objectType: `${net.walrusPackageId}::blob::Blob`,
+              owner: { AddressOwner: w1.spec.fundingAddress },
+              json: {
+                blob_id: blobIdToInt(blob1).toString(),
+                size: String(bytes.length),
+                deletable: true,
+                certified_epoch: null,
+                storage: { end_epoch: 65 },
+              },
+            };
+          },
+          async fetchBlobMetadata() {
+            return {};
+          },
+          async executeTransaction() {
+            executeCalls1 += 1;
+            throw new Error('Must never submit standalone tip tx for expired registered Blob');
+          },
+        },
+      });
+
+      const res1 = await migrateCohort({
+        db: makeStubDb(),
+        chain: chain1,
+        store,
+        metadataPool: makeStubMetadataPool(),
+        signers: new Map([
+          [w1.spec.fundingAddress, w1.signer],
+          [w2.spec.fundingAddress, w2.signer],
+        ]),
+        ledger: new AddressBalanceLedger(new Set([w1.spec.fundingAddress, w2.spec.fundingAddress]), chain1),
+        runId: runId1,
+        runDir: runDir1,
+        renewalEpochs: 15,
+        workers: 1,
+        chainConcurrency: 1,
+        execute: true,
+      });
+      assert.equal(res1.failedAfterPayment, 1);
+      assert.equal(uploadCalls1, 0, 'must reject expired registered Blob before hitting upload relay');
+      assert.equal(executeCalls1, 0, 'must never pay standalone renew.upload_tip for expired registered Blob');
+      assert.match(store.getMemory(runId1, owner, blob1)?.lastError ?? '', /expired at epoch 65/);
+
+      // --- Part 2: Plain numeric MoveAbort on certify recovers deterministically when epoch flipped, and fails fast when epoch did NOT flip ---
+      for (const epochFlips of [true, false]) {
+        const runId2 = `numeric-abort-flip-${epochFlips}`;
+        const runDir2 = path.join(dir, 'runs', runId2);
+        await mkdir(path.join(runDir2, 'ciphertext'), { recursive: true });
+        await writeFile(path.join(runDir2, 'ciphertext', '0.bin'), bytes);
+        store.createOrResumeRun({
+          runId: runId2,
+          network: 'mainnet',
+          renewalEpochs: 15,
+          maxEndEpoch: null,
+          targetCount: 1,
+          writersFingerprint: writersFingerprint([w1.spec, w2.spec]),
+          writers: [w1.spec, w2.spec],
+        });
+        const blob2 = blobIdFromInt(epochFlips ? 9502n : 9503n);
+        const srcObj2 = normalizeSuiAddress(epochFlips ? '0x952' : '0x953');
+        const newObj2 = normalizeSuiAddress(epochFlips ? '0x962' : '0x963');
+        store.seedMemory({
+          runId: runId2,
+          seq: 0,
+          owner,
+          blobId: blob2,
+          vectorEntryIds: [`v-num-${epochFlips}`],
+          namespace: 'default',
+          sourceObjectId: srcObj2,
+          sourceEndEpoch: 52,
+          ciphertextSha256: sha,
+          ciphertextBytes: bytes.length,
+          sourceMetadata: {},
+          writerAddress: w1.spec.fundingAddress,
+        });
+
+        let liveEpoch2 = 50;
+        let uploadCalls2 = 0;
+        let certCalls2 = 0;
+        const objs2 = new Map<string, any>([
+          [
+            srcObj2,
+            {
+              objectId: srcObj2,
+              objectType: `${net.walrusPackageId}::blob::Blob`,
+              owner: { AddressOwner: owner },
+              json: {
+                blob_id: blobIdToInt(blob2).toString(),
+                size: String(bytes.length),
+                deletable: true,
+                certified_epoch: 40,
+                storage: { end_epoch: 52 },
+              },
+            },
+          ],
+        ]);
+        const executedTxMap2 = new Map<string, any>();
+
+        const fakeWalrus2: any = {
+          sendUploadRelayTip: () => () => {},
+          registerBlob: ({ blobId, size, epochs }: { blobId: string; size: number; epochs: number }) => (t: Transaction) =>
+            t.moveCall({
+              target: '0x2::mock_walrus::register',
+              arguments: [t.pure.string(JSON.stringify({ kind: 'register', blobId, size, epochs }))],
+            }),
+          writeBlobToUploadRelay: async ({ blobId }: { blobId: string }) => {
+            uploadCalls2 += 1;
+            return {
+              blobId,
+              certificate: {
+                signers: [0],
+                serializedMessage: makeEpochCertificateMessage(liveEpoch2),
+                signature: new Uint8Array([1, 2]),
+              },
+            };
+          },
+          certifyBlobTransaction: ({ blobId, blobObjectId, certificate }: { blobId: string; blobObjectId: string; certificate: string }) => {
+            const tx = new Transaction();
+            tx.moveCall({
+              target: '0x2::mock_walrus::certify',
+              arguments: [
+                tx.pure.string(
+                  JSON.stringify({ kind: 'certify', blobId, blobObjectId, certEpoch: extractCertificateEpoch(certificate) }),
+                ),
+              ],
+            });
+            return tx;
+          },
+        };
+
+        const chain2 = makeStubChain({
+          network: 'mainnet',
+          currentEpoch: 50,
+          overrides: {
+            sui: makeOfflineResolveSuiClient(new Map()) as any,
+            getWalrusClient: () => fakeWalrus2,
+            async getSystemState() {
+              return { epoch: liveEpoch2, numShards: 1000 };
+            },
+            async getEpochSchedule() {
+              return { epoch: liveEpoch2, durationMs: 1_209_600_000, observedAt: new Date() };
+            },
+            async getObject(id) {
+              return objs2.get(id);
+            },
+            async fetchBlobMetadata() {
+              return {};
+            },
+            async executeTransaction(txBytes) {
+              const digest = await Transaction.from(txBytes).getDigest();
+              const meta = decodeTxMeta(txBytes) as any;
+              if (meta.kind === 'register') {
+                objs2.set(newObj2, {
+                  objectId: newObj2,
+                  objectType: `${net.walrusPackageId}::blob::Blob`,
+                  owner: { AddressOwner: w1.spec.fundingAddress },
+                  json: {
+                    blob_id: blobIdToInt(blob2).toString(),
+                    size: String(bytes.length),
+                    deletable: true,
+                    certified_epoch: null,
+                    storage: { end_epoch: 65 },
+                  },
+                });
+                const wrapped = {
+                  Transaction: {
+                    digest,
+                    status: { success: true },
+                    effects: {
+                      status: { success: true },
+                      gasUsed: { computationCost: '1000', storageCost: '0', storageRebate: '0' },
+                      changedObjects: [{ objectId: newObj2, idOperation: 'Created', outputState: 'ObjectWrite' }],
+                    },
+                    objectTypes: { [newObj2]: normalizeStructTag(`${net.walrusPackageId}::blob::Blob`) },
+                    events: [],
+                  },
+                };
+                executedTxMap2.set(digest, wrapped);
+                return wrapped;
+              }
+              certCalls2 += 1;
+              if (certCalls2 === 1) {
+                if (epochFlips) liveEpoch2 = 51;
+                // Numeric MoveAbort without any keyword matching isCertifyCertificateStaleError!
+                return {
+                  FailedTransaction: {
+                    status: { error: "MoveAbort in 1st command, abort code: 3, in '0x1234::system::certify_blob'" },
+                    effects: { gasUsed: { computationCost: '500', storageCost: '0', storageRebate: '0' } },
+                  },
+                };
+              }
+              assert.equal(meta.certEpoch, 51);
+              const obj = objs2.get(newObj2);
+              obj.json.certified_epoch = 51;
+              obj.owner = { AddressOwner: owner };
+              const wrapped = {
+                Transaction: {
+                  digest,
+                  status: { success: true },
+                  effects: {
+                    status: { success: true },
+                    gasUsed: { computationCost: '1000', storageCost: '0', storageRebate: '0' },
+                    changedObjects: [],
+                  },
+                  objectTypes: {},
+                  events: [],
+                },
+              };
+              executedTxMap2.set(digest, wrapped);
+              return wrapped;
+            },
+            async waitForTransaction(digest) {
+              return executedTxMap2.get(digest);
+            },
+          },
+        });
+
+        const res2 = await migrateCohort({
+          db: makeStubDb([], new Set(), {
+            async updateRenewedEntries({ vectorEntryIds }) {
+              return { updatedIds: vectorEntryIds, missingIds: [], mismatchedIds: [] };
+            },
+          }),
+          chain: chain2,
+          store,
+          metadataPool: makeStubMetadataPool(),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set([w1.spec.fundingAddress, w2.spec.fundingAddress]), chain2),
+          runId: runId2,
+          runDir: runDir2,
+          renewalEpochs: 15,
+          workers: 1,
+          chainConcurrency: 1,
+          execute: true,
+          retryOptions: {
+            maxAttempts: 1,
+            fetchImpl: async () => new Response(new Uint8Array(bytes), { status: 200 }),
+          },
+        });
+
+        if (epochFlips) {
+          assert.equal(res2.migrated, 1, 'numeric MoveAbort with live epoch flip must refresh cert and succeed');
+          assert.equal(uploadCalls2, 2);
+          assert.equal(certCalls2, 2);
+        } else {
+          assert.equal(res2.failedAfterPayment, 1, 'numeric MoveAbort without epoch flip must fail fast without retrying');
+          assert.equal(uploadCalls2, 1);
+          assert.equal(certCalls2, 1);
+        }
+      }
     } finally {
       store.close();
       await rm(dir, { recursive: true, force: true });

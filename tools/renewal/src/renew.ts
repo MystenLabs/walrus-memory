@@ -35,6 +35,7 @@ import {
   fetchBlobWithRetry,
   isConfirmedNotFoundError,
   isDefaultRetryableError,
+  isRetryableHttpStatus,
   sleepWithSignal,
   withBackoffRetry,
   type RetryOptions,
@@ -47,6 +48,28 @@ export const RelayCertificate = bcs.struct('Certificate', {
   serializedMessage: bcs.byteVector(),
   signature: bcs.byteVector(),
 });
+
+export const MAX_STANDALONE_UPLOAD_TIPS_PER_MEMORY = 2;
+
+/**
+ * Extract the Walrus epoch from a base64-encoded BCS `RelayCertificate` whose
+ * `serializedMessage` is a Walrus `ProtocolMessage<StorageConfirmationBody>`:
+ * 3-byte `Intent` (`type=1` BLOB_CERT_MSG, `version=0`, `appId=3`) + u32 LE epoch.
+ * Returns `null` cleanly for unrecognized or short synthetic test fixtures.
+ */
+export function extractCertificateEpoch(certificateBase64: string): number | null {
+  if (!certificateBase64) return null;
+  try {
+    const cert = RelayCertificate.fromBase64(certificateBase64);
+    const msg = Uint8Array.from(cert.serializedMessage);
+    if (msg.length < 7) return null;
+    if (msg[0] !== 1 || msg[1] !== 0 || msg[2] !== 3) return null;
+    const view = new DataView(msg.buffer, msg.byteOffset, msg.byteLength);
+    return view.getUint32(3, true);
+  } catch {
+    return null;
+  }
+}
 
 export type BlobStepName =
   | 'fetch'
@@ -187,17 +210,80 @@ function recordFailedOnChain(
   });
 }
 
-export function shouldInvalidateWalrusOnError(error: unknown): boolean {
+function safeJsonStringify(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? '';
+  } catch {
+    return String(value);
+  }
+}
+
+function errorTextWithContext(error: unknown): string {
   const execErr =
     error && typeof error === 'object' && 'executionError' in error
-      ? JSON.stringify((error as { executionError?: unknown }).executionError ?? '')
+      ? safeJsonStringify((error as { executionError?: unknown }).executionError ?? '')
+      : '';
+  const apiErr =
+    error && typeof error === 'object' && 'error' in error && (error as { error?: unknown }).error !== undefined
+      ? safeJsonStringify((error as { error?: unknown }).error)
       : '';
   const causeMsg =
     error && typeof error === 'object' && 'cause' in error && (error as { cause?: unknown }).cause
       ? cleanError((error as { cause?: unknown }).cause)
       : '';
-  const msg = `${cleanError(error)} ${causeMsg} ${execErr}`;
-  return /destroy_zero|balance::split|epoch|committee|storage price|TransactionExpired|has expired/i.test(
+  return `${cleanError(error)} ${causeMsg} ${execErr} ${apiErr}`;
+}
+
+export function shouldInvalidateWalrusOnError(error: unknown): boolean {
+  const msg = errorTextWithContext(error);
+  if (/moveabort/i.test(msg) && (/::system::inner_mut/i.test(msg) || /ewrongversion/i.test(msg))) {
+    return true;
+  }
+  return /destroy_zero|balance::split|epoch|committee|storage price|TransactionExpired|has expired|tip.*mismatch|wrong.*tip|invalid.*tip|tip.*amount|tip.*address|tip.*config|insufficient.*tip/i.test(
+    msg,
+  );
+}
+
+/**
+ * Permanent upload-relay tip rejection (stale/expired beyond `tx_freshness_threshold_secs`,
+ * wrong tip address/amount/config, or invalid/insufficient tip) that cannot be fixed by
+ * retrying the same `txDigest` and instead requires a fresh standalone tip transaction.
+ */
+export function isUploadRelayTipRejectionError(error: unknown): boolean {
+  const status =
+    error && typeof error === 'object' && 'status' in error
+      ? (error as { status?: unknown }).status
+      : undefined;
+  if (typeof status === 'number' && isRetryableHttpStatus(status)) {
+    return false;
+  }
+  const msg = errorTextWithContext(error);
+  if (/\b(?:not found|not yet indexed|indexing|unknown transaction|transaction.*unknown)\b/i.test(msg)) {
+    return false;
+  }
+  return /freshness|(?:stale|expired|too old).*(?:tip|tx|transaction)|(?:tip|tx|transaction).*(?:stale|expired|too old)|tip.*(?:mismatch|amount|address|config|insufficient|invalid|wrong|missing|rejected|already used)|(?:invalid|insufficient|wrong|missing|bad|rejected)\s+tip/i.test(
+    msg,
+  );
+}
+
+/**
+ * Transient upload-relay errors safe to retry against the same `txDigest`
+ * (network/timeout/5xx/429/408/425 or fullnode indexing lag on a newly-finalized tip tx).
+ */
+export function isTransientUploadRelayError(error: unknown): boolean {
+  if (isUploadRelayTipRejectionError(error)) return false;
+  const msg = errorTextWithContext(error);
+  return (
+    isDefaultRetryableError(error) ||
+    /\b(?:not found|not yet indexed|indexing|unknown transaction|transaction.*unknown)\b|timed out|connection error|connection reset/i.test(
+      msg,
+    )
+  );
+}
+
+export function isCertifyCertificateStaleError(error: unknown): boolean {
+  const msg = errorTextWithContext(error);
+  return /epoch|committee|certificate|signature|bls|verify_certificate|invalid_certificate|EInvalidCertificate|EInvalidSignature|EInvalidEpoch|EWrongEpoch|ENotEnoughStake|BehindCurrentEpoch|signers_bitmap|::messages::/i.test(
     msg,
   );
 }
@@ -515,6 +601,7 @@ function recordFinalizedFromChain(
       sender: entry.payload.sender,
       walFrost: entry.payload.walFrost ?? '0',
       suiTipMist: entry.payload.suiTipMist ?? '0',
+      ...(typeof entry.payload.nonce === 'string' ? { nonce: entry.payload.nonce } : {}),
       gasUsed: finalTx.effects?.gasUsed,
       netGasMist: netGasMist(finalTx.effects?.gasUsed).toString(),
       effects: sanitizeEffects(finalTx.effects),
@@ -604,14 +691,53 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
 
   const getFlowStep = (row: MemoryRecord, state: 'encoded' | 'registered' | 'uploaded' | 'certified') => {
     const entries = deps.store.getJournalEntries(deps.runId, row.owner, row.blobId, 'renew.flow', state);
+    if (state === 'uploaded') {
+      return entries.at(-1)?.payload;
+    }
     assert.ok(entries.length <= 1, `Multiple ${state} checkpoints for ${row.owner}/${row.blobId}`);
     return entries[0]?.payload;
   };
 
+  const getLatestFinalizedUploadTip = (row: MemoryRecord): JournalRecord | undefined => {
+    const entries = deps.store.getJournalEntries(
+      deps.runId,
+      row.owner,
+      row.blobId,
+      'renew.upload_tip',
+      'finalized',
+    );
+    return entries.at(-1);
+  };
+
+  const countStandaloneUploadTipAttempts = (row: MemoryRecord): number => {
+    const all = deps.store.getJournalEntries(deps.runId, row.owner, row.blobId, 'renew.upload_tip');
+    const unsubmittedDigests = new Set(
+      all
+        .filter((e) => e.state === 'aborted_before_submit' || e.state === 'expired_unsubmitted')
+        .map((e) => e.digest)
+        .filter((d): d is string => Boolean(d)),
+    );
+    const countedDigests = new Set<string>();
+    let anonymousCount = 0;
+    for (const e of all) {
+      if (e.state !== 'prepared' && e.state !== 'finalized' && e.state !== 'failed_on_chain') {
+        continue;
+      }
+      if (e.digest) {
+        if (unsubmittedDigests.has(e.digest)) continue;
+        countedDigests.add(e.digest);
+      } else {
+        anonymousCount += 1;
+      }
+    }
+    return countedDigests.size + anonymousCount;
+  };
+
   const submitTx = async (
     row: MemoryRecord,
-    phase: 'renew.register' | 'renew.certify_transfer',
+    phase: 'renew.register' | 'renew.upload_tip' | 'renew.certify_transfer',
     buildTx: () => Transaction,
+    extraPayload?: Record<string, unknown>,
   ): Promise<{ digest: string; transaction: any; netGas: bigint; walFrost: bigint; suiTipMist: bigint }> => {
     assertActive();
     return chainSem.run(async () => {
@@ -730,6 +856,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
             suiTipMist: suiTipMist.toString(),
             bytes: Buffer.from(bytes).toString('base64'),
             expiration: data.expiration,
+            ...(extraPayload ?? {}),
           },
         });
         preparedRecorded = true;
@@ -791,6 +918,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
             effects: sanitizeEffects(parsedFinal.tx.effects),
             objectTypes: parsedFinal.tx.objectTypes,
             events: parsedFinal.tx.events,
+            ...(extraPayload ?? {}),
           },
         });
         return { digest, transaction: parsedFinal.tx, netGas: gas, walFrost, suiTipMist };
@@ -973,8 +1101,17 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
             `Source object ${row.sourceObjectId} owner changed before registration`,
           );
         }
-        assert.equal(extractBlobId(sourceObject), row.blobId, 'Source object blobId mismatch');
-        assert.equal(String(sourceObject.json?.size), String(bytes.length), 'Source object size mismatch');
+        liveSourceEnd = assertValidBlobObject(
+          sourceObject,
+          {
+            objectId: row.sourceObjectId,
+            owner: row.owner,
+            size: bytes.length,
+            blobId: row.blobId,
+            walrusPackageId: deps.chain.network.walrusPackageId,
+          },
+          sysState!.epoch,
+        );
         if (Object.keys(row.sourceMetadata).length === 0) {
           metadata = await deps.chain.fetchBlobMetadata(row.sourceObjectId, {
             signal: runAbort.signal,
@@ -1142,7 +1279,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
             blobId: encoded.blobId,
             rootHash,
             deletable: true,
-            attributes: metadata,
+            ...(Object.keys(metadata).length > 0 ? { attributes: metadata } : {}),
           }),
         );
         tx.transferObjects([blob], normalizeSuiAddress(row.writerAddress));
@@ -1214,7 +1351,59 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
         durationMs: 0,
       });
     } else {
+      type UploadedCheckpoint = {
+        blobId: string;
+        blobObjectId: string;
+        txDigest: string;
+        certificate: string;
+        nonce: string;
+        epoch?: number;
+      };
+
+      const adoptCertifiedBlob = async (blobObj: any) => {
+        const [adoptSchedule, adoptMeta] = await Promise.all([
+          deps.chain.getEpochSchedule(),
+          deps.chain.fetchBlobMetadata(registered.blobObjectId, {
+            retryNotFound: Object.keys(metadata).length > 0,
+            signal: runAbort.signal,
+          }),
+        ]);
+        const adoptedEndEpoch = assertValidBlobObject(
+          blobObj,
+          {
+            objectId: registered.blobObjectId,
+            owner: row.owner,
+            size: bytes.length,
+            blobId: row.blobId,
+            walrusPackageId: deps.chain.network.walrusPackageId,
+          },
+          adoptSchedule.epoch,
+        );
+        assert.ok(
+          adoptedEndEpoch > plan.inputEndEpoch && adoptedEndEpoch >= plan.targetEndEpoch,
+          'Adopted Blob lease does not meet immutable lease plan',
+        );
+        assert.deepEqual(adoptMeta, metadata, 'Adopted Blob metadata mismatch');
+
+        const adoptedDigest = String(blobObj.previousTransaction ?? 'adopted-on-chain');
+        const nextCert = {
+          blobId: encoded.blobId,
+          blobObjectId: registered.blobObjectId,
+          certifyDigest: adoptedDigest,
+        };
+        deps.store.appendJournal({
+          runId: deps.runId,
+          owner: row.owner,
+          blobId: row.blobId,
+          phase: 'renew.flow',
+          state: 'certified',
+          digest: adoptedDigest,
+          payload: { ...nextCert, adoptedFromChain: true },
+        });
+        return nextCert;
+      };
       let isAlreadyTransferredAndCertified = false;
+      let registeredEndEpoch: number | null = null;
       if (!justRegistered) {
         const preCertObj = await deps.chain.getObject(registered.blobObjectId, {
           retryNotFound: true,
@@ -1227,45 +1416,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
           preCertObj.json?.certified_epoch !== undefined;
 
         if (isAlreadyTransferredAndCertified) {
-          const [adoptSchedule, adoptMeta] = await Promise.all([
-            deps.chain.getEpochSchedule(),
-            deps.chain.fetchBlobMetadata(registered.blobObjectId, {
-              retryNotFound: Object.keys(metadata).length > 0,
-              signal: runAbort.signal,
-            }),
-          ]);
-          const adoptedEndEpoch = assertValidBlobObject(
-            preCertObj,
-            {
-              objectId: registered.blobObjectId,
-              owner: row.owner,
-              size: bytes.length,
-              blobId: row.blobId,
-              walrusPackageId: deps.chain.network.walrusPackageId,
-            },
-            adoptSchedule.epoch,
-          );
-          assert.ok(
-            adoptedEndEpoch > plan.inputEndEpoch && adoptedEndEpoch >= plan.targetEndEpoch,
-            'Adopted Blob lease does not meet immutable lease plan',
-          );
-          assert.deepEqual(adoptMeta, metadata, 'Adopted Blob metadata mismatch');
-
-          const adoptedDigest = String(preCertObj.previousTransaction ?? 'adopted-on-chain');
-          certified = {
-            blobId: encoded.blobId,
-            blobObjectId: registered.blobObjectId,
-            certifyDigest: adoptedDigest,
-          };
-          deps.store.appendJournal({
-            runId: deps.runId,
-            owner: row.owner,
-            blobId: row.blobId,
-            phase: 'renew.flow',
-            state: 'certified',
-            digest: adoptedDigest,
-            payload: { ...certified, adoptedFromChain: true },
-          });
+          certified = await adoptCertifiedBlob(preCertObj);
         } else {
           assert.equal(
             preCertOwner,
@@ -1275,9 +1426,9 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
           assert.equal(String(preCertObj.json?.size), String(bytes.length));
           assert.equal(preCertObj.json?.deletable, true);
           assert.equal(extractBlobId(preCertObj), row.blobId);
+          registeredEndEpoch = extractBlobEndEpoch(preCertObj);
           assert.ok(
-            extractBlobEndEpoch(preCertObj) >= plan.targetEndEpoch &&
-              extractBlobEndEpoch(preCertObj) > plan.inputEndEpoch,
+            registeredEndEpoch >= plan.targetEndEpoch && registeredEndEpoch > plan.inputEndEpoch,
             'Registered Blob lease does not meet target end epoch',
           );
           const preCertMeta = await deps.chain.fetchBlobMetadata(registered.blobObjectId, {
@@ -1289,66 +1440,186 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
       }
 
       if (!isAlreadyTransferredAndCertified) {
-        const hasUploadCheckpoint = Boolean(getFlowStep(row, 'uploaded'));
-        const uploadStepInfo = {
-          ...baseInfo,
-          bytes: bytes.length,
-          objectId: registered.blobObjectId,
-          relay: relayHost,
-          step: 'upload' as const,
-          detail: `obj ${shortAddr(registered.blobObjectId)} -> ${relayHost}`,
-          ...(hasUploadCheckpoint ? { reusedCheckpoint: true } : {}),
+        const getCertEpoch = (u: UploadedCheckpoint): number | null =>
+          extractCertificateEpoch(u.certificate) ??
+          (typeof u.epoch === 'number' && Number.isInteger(u.epoch) ? u.epoch : null);
+
+        const ensureRegisteredBlobUnexpired = async (currentEpoch: number): Promise<void> => {
+          let endEpoch = registeredEndEpoch;
+          if (endEpoch === null) {
+            const obj = await deps.chain.getObject(registered.blobObjectId, {
+              retryNotFound: true,
+              signal: runAbort.signal,
+            });
+            endEpoch = extractBlobEndEpoch(obj);
+            registeredEndEpoch = endEpoch;
+          }
+          assert.ok(
+            endEpoch > currentEpoch,
+            `Registered Blob ${registered.blobObjectId} expired at epoch ${endEpoch} (current ${currentEpoch}); cannot upload or certify`,
+          );
         };
-        const uploaded = await runStep(uploadStepInfo, async () => {
-          let current = getFlowStep(row, 'uploaded') as
-            | { blobId: string; blobObjectId: string; txDigest: string; certificate: string; nonce: string }
-            | undefined;
-          if (!current) {
-            const relayResp = await withBackoffRetry(
+
+        const uploadBlobToRelay = async (
+          stepInfo: Parameters<typeof runStep>[0],
+        ): Promise<UploadedCheckpoint> => {
+          const latestTip = getLatestFinalizedUploadTip(row);
+          let activeTipDigest = registered.txDigest;
+          let activeNonceB64 = encoded.nonce;
+          if (latestTip) {
+            assert.ok(latestTip.digest, 'Finalized renew.upload_tip receipt missing digest');
+            const tipNonce = latestTip.payload?.nonce;
+            assert.ok(
+              typeof tipNonce === 'string' && tipNonce.length > 0,
+              `Finalized renew.upload_tip receipt ${latestTip.digest} missing nonce`,
+            );
+            activeTipDigest = latestTip.digest;
+            activeNonceB64 = tipNonce;
+          }
+
+          const callRelay = async (tipDigest: string, tipNonceB64: string) => {
+            const tipNonce = fromBase64(tipNonceB64);
+            assert.equal(tipNonce.length, 32, 'Upload-relay tip nonce must be 32 bytes');
+            return withBackoffRetry(
               `walrus.writeBlobToUploadRelay(${encoded.blobId})`,
               () =>
                 deps.chain.getWalrusClient().writeBlobToUploadRelay({
                   blobId: encoded.blobId,
                   blob: bytes,
-                  nonce,
-                  txDigest: registered.txDigest,
+                  nonce: tipNonce,
+                  txDigest: tipDigest,
                   blobObjectId: registered.blobObjectId,
                   deletable: true,
                   encodingType: 'RS2',
+                  signal: runAbort.signal,
                 }),
               {
                 signal: runAbort.signal,
-                shouldRetry: (error) =>
-                  isDefaultRetryableError(error) ||
-                  /not found|indexing|transaction.*unknown|tip/i.test(cleanError(error)),
+                ...(deps.retryOptions?.baseDelayMs !== undefined
+                  ? { baseDelayMs: deps.retryOptions.baseDelayMs }
+                  : {}),
+                ...(deps.retryOptions?.maxDelayMs !== undefined
+                  ? { maxDelayMs: deps.retryOptions.maxDelayMs }
+                  : {}),
+                ...(deps.retryOptions?.sleep ? { sleep: deps.retryOptions.sleep } : {}),
+                shouldRetry: (error) => isTransientUploadRelayError(error),
                 onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
                   deps.onMetric?.('blob_step', {
-                    ...uploadStepInfo,
+                    ...stepInfo,
                     status: 'progress',
                     detail: `retry ${attempt + 1}/${maxAttempts} in ${fmtDelay(delayMs)} · obj ${shortAddr(registered.blobObjectId)} (${error.slice(0, 32)})`,
                   });
                 },
               },
             );
-            assert.equal(relayResp.blobId, encoded.blobId);
-            const certificate = RelayCertificate.serialize(relayResp.certificate).toBase64();
-            current = {
-              blobId: encoded.blobId,
-              blobObjectId: registered.blobObjectId,
-              txDigest: registered.txDigest,
-              certificate,
-              nonce: encoded.nonce,
-            };
-            deps.store.appendJournal({
-              runId: deps.runId,
-              owner: row.owner,
-              blobId: row.blobId,
-              phase: 'renew.flow',
-              state: 'uploaded',
-              payload: current,
-            });
+          };
+
+          let relayResp: Awaited<ReturnType<typeof callRelay>>;
+          try {
+            relayResp = await callRelay(activeTipDigest, activeNonceB64);
+          } catch (error) {
+            if (
+              error instanceof RunAbortedError ||
+              runAbort.signal.aborted ||
+              !isUploadRelayTipRejectionError(error)
+            ) {
+              throw error;
+            }
+            const priorTipAttempts = countStandaloneUploadTipAttempts(row);
+            if (priorTipAttempts >= MAX_STANDALONE_UPLOAD_TIPS_PER_MEMORY) {
+              throw new Error(
+                `Standalone upload-relay tip cap (${MAX_STANDALONE_UPLOAD_TIPS_PER_MEMORY}) reached for ${row.owner}/${row.blobId}: ${cleanError(error)}`,
+              );
+            }
+            // Reload upload-relay tip config and verify the registered blob is still unexpired
+            // before paying a standalone tip PTB with a fresh 32-byte nonce.
+            deps.chain.invalidateWalrusClient();
+            await ensureRegisteredBlobUnexpired((await deps.chain.getSystemState()).epoch);
+            const freshNonce = randomBytes(32);
+            const freshNonceB64 = freshNonce.toString('base64');
+            const blobDigest = new Uint8Array(Buffer.from(row.ciphertextSha256, 'hex'));
+            const tipRes = await submitTx(
+              row,
+              'renew.upload_tip',
+              () => {
+                const walrus = deps.chain.getWalrusClient();
+                const tx = new Transaction();
+                tx.add(
+                  walrus.sendUploadRelayTip({
+                    size: bytes.length,
+                    blobDigest,
+                    nonce: freshNonce,
+                  }),
+                );
+                return tx;
+              },
+              { nonce: freshNonceB64 },
+            );
+            activeTipDigest = tipRes.digest;
+            activeNonceB64 = freshNonceB64;
+            relayResp = await callRelay(activeTipDigest, activeNonceB64);
           }
-          return current;
+
+          assert.equal(relayResp.blobId, encoded.blobId);
+          const certificate = RelayCertificate.serialize(relayResp.certificate).toBase64();
+          const certEpoch =
+            extractCertificateEpoch(certificate) ?? (await deps.chain.getSystemState()).epoch;
+          const nextUploaded: UploadedCheckpoint = {
+            blobId: encoded.blobId,
+            blobObjectId: registered.blobObjectId,
+            txDigest: activeTipDigest,
+            certificate,
+            nonce: activeNonceB64,
+            epoch: certEpoch,
+          };
+          deps.store.appendJournal({
+            runId: deps.runId,
+            owner: row.owner,
+            blobId: row.blobId,
+            phase: 'renew.flow',
+            state: 'uploaded',
+            payload: nextUploaded,
+          });
+          return nextUploaded;
+        };
+
+        if (!justRegistered) {
+          await ensureRegisteredBlobUnexpired((await deps.chain.getSystemState()).epoch);
+        }
+
+        const existingUploaded = getFlowStep(row, 'uploaded') as UploadedCheckpoint | undefined;
+        let uploadedStaleOnResume = false;
+        if (existingUploaded) {
+          const cachedEpoch = getCertEpoch(existingUploaded);
+          if (cachedEpoch !== null) {
+            const liveEpoch = (await deps.chain.getSystemState()).epoch;
+            if (cachedEpoch !== liveEpoch) {
+              uploadedStaleOnResume = true;
+            }
+          }
+        }
+
+        const uploadStepInfo = {
+          ...baseInfo,
+          bytes: bytes.length,
+          objectId: registered.blobObjectId,
+          relay: relayHost,
+          step: 'upload' as const,
+          detail: uploadedStaleOnResume
+            ? `refresh cert · obj ${shortAddr(registered.blobObjectId)} -> ${relayHost}`
+            : `obj ${shortAddr(registered.blobObjectId)} -> ${relayHost}`,
+          ...(existingUploaded && !uploadedStaleOnResume ? { reusedCheckpoint: true } : {}),
+        };
+        let uploaded = await runStep(uploadStepInfo, async () => {
+          if (existingUploaded && !uploadedStaleOnResume) {
+            return existingUploaded;
+          }
+          if (uploadedStaleOnResume) {
+            const liveEpoch = (await deps.chain.getSystemState()).epoch;
+            await ensureRegisteredBlobUnexpired(liveEpoch);
+            deps.chain.invalidateWalrusClient();
+          }
+          return uploadBlobToRelay(uploadStepInfo);
         });
 
         certified = await runStep(
@@ -1360,33 +1631,105 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
             detail: `obj ${shortAddr(registered.blobObjectId)} · writer ${shortAddr(row.writerAddress)}`,
           },
           async () => {
-          const res = await submitTx(row, 'renew.certify_transfer', () => {
-            const tx = deps.chain.getWalrusClient().certifyBlobTransaction({
-              blobId: encoded.blobId,
-              blobObjectId: registered.blobObjectId,
-              certificate: uploaded.certificate,
-              deletable: true,
-            });
-            tx.transferObjects([tx.object(registered.blobObjectId)], normalizeSuiAddress(row.owner));
-            return tx;
-          });
-          const nextCert = {
-            blobId: encoded.blobId,
-            blobObjectId: registered.blobObjectId,
-            certifyDigest: res.digest,
-          };
-          deps.store.appendJournal({
-            runId: deps.runId,
-            owner: row.owner,
-            blobId: row.blobId,
-            phase: 'renew.flow',
-            state: 'certified',
-            digest: res.digest,
-            payload: nextCert,
-          });
-          certReceipt = getFinalized(row, 'renew.certify_transfer');
-          return nextCert;
-        });
+            let certRefreshAttempts = 0;
+            const MAX_CERT_REFRESH_ATTEMPTS = 1;
+
+            const preCertEpoch = (await deps.chain.getSystemState()).epoch;
+            const initialCertEpoch = getCertEpoch(uploaded);
+            if (initialCertEpoch !== null && initialCertEpoch !== preCertEpoch) {
+              await ensureRegisteredBlobUnexpired(preCertEpoch);
+              deps.chain.invalidateWalrusClient();
+              uploaded = await uploadBlobToRelay({
+                ...uploadStepInfo,
+                reusedCheckpoint: false,
+                detail: `refresh cert (ep ${initialCertEpoch}->${preCertEpoch}) · obj ${shortAddr(registered.blobObjectId)} -> ${relayHost}`,
+              });
+              certRefreshAttempts += 1;
+            }
+
+            while (true) {
+              try {
+                const res = await submitTx(row, 'renew.certify_transfer', () => {
+                  const tx = deps.chain.getWalrusClient().certifyBlobTransaction({
+                    blobId: encoded.blobId,
+                    blobObjectId: registered.blobObjectId,
+                    certificate: uploaded.certificate,
+                    deletable: true,
+                  });
+                  tx.transferObjects([tx.object(registered.blobObjectId)], normalizeSuiAddress(row.owner));
+                  return tx;
+                });
+                const nextCert = {
+                  blobId: encoded.blobId,
+                  blobObjectId: registered.blobObjectId,
+                  certifyDigest: res.digest,
+                };
+                deps.store.appendJournal({
+                  runId: deps.runId,
+                  owner: row.owner,
+                  blobId: row.blobId,
+                  phase: 'renew.flow',
+                  state: 'certified',
+                  digest: res.digest,
+                  payload: nextCert,
+                });
+                certReceipt = getFinalized(row, 'renew.certify_transfer');
+                return nextCert;
+              } catch (error) {
+                const hasPendingCert =
+                  deps.store.listPendingPrepared(deps.runId, {
+                    owner: row.owner,
+                    blobId: row.blobId,
+                    phase: 'renew.certify_transfer',
+                  }).length > 0;
+                const keywordMatched = isCertifyCertificateStaleError(error);
+                const isMoveAbort = /moveabort/i.test(errorTextWithContext(error));
+                if (
+                  error instanceof RunAbortedError ||
+                  shouldStop() ||
+                  hasPendingCert ||
+                  certRefreshAttempts >= MAX_CERT_REFRESH_ATTEMPTS ||
+                  (!keywordMatched && !isMoveAbort)
+                ) {
+                  throw error;
+                }
+
+                deps.chain.invalidateWalrusClient();
+                const liveObj = await deps.chain.getObject(registered.blobObjectId, {
+                  retryNotFound: true,
+                  signal: runAbort.signal,
+                });
+                const liveOwner = extractAddressOwner(liveObj);
+                if (
+                  liveOwner === normalizeSuiAddress(row.owner) &&
+                  liveObj.json?.certified_epoch !== null &&
+                  liveObj.json?.certified_epoch !== undefined
+                ) {
+                  return adoptCertifiedBlob(liveObj);
+                }
+                const liveEpoch = (await deps.chain.getSystemState()).epoch;
+                const certEpoch = getCertEpoch(uploaded);
+                const epochChanged = certEpoch !== null && certEpoch !== liveEpoch;
+                if (!keywordMatched && !epochChanged) {
+                  throw error;
+                }
+                assert.equal(
+                  liveOwner,
+                  normalizeSuiAddress(row.writerAddress),
+                  'Registered Blob must still be owned by its assigned writer before certificate refresh',
+                );
+                registeredEndEpoch = extractBlobEndEpoch(liveObj);
+                await ensureRegisteredBlobUnexpired(liveEpoch);
+                certRefreshAttempts += 1;
+                uploaded = await uploadBlobToRelay({
+                  ...uploadStepInfo,
+                  reusedCheckpoint: false,
+                  detail: `refresh cert (ep ${liveEpoch}) · obj ${shortAddr(registered.blobObjectId)} -> ${relayHost}`,
+                });
+              }
+            }
+          },
+        );
       }
     }
 
@@ -1409,10 +1752,14 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
           signal: deps.signal,
         }),
         deps.chain.getEpochSchedule(),
-        fetchBlobWithRetry(`${deps.chain.network.walrusAggregatorUrl}/v1/blobs/${row.blobId}`, {
-          ...deps.retryOptions,
-          signal: deps.signal,
-        }),
+        fetchBlobWithRetry(
+          `${deps.chain.network.walrusAggregatorUrl}/v1/blobs/by-object-id/${certified!.blobObjectId}?strict_consistency_check=true`,
+          {
+            ...deps.retryOptions,
+            retryNotFound: true,
+            signal: deps.signal,
+          },
+        ),
       ]);
       const newEndEpoch = assertValidBlobObject(
         newObject,
@@ -1449,9 +1796,28 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
         expiresAt,
       });
 
-      const regGasMist = String(regReceipt?.payload?.netGasMist ?? '0');
+      const uploadTipReceipts = deps.store.getJournalEntries(
+        deps.runId,
+        row.owner,
+        row.blobId,
+        'renew.upload_tip',
+        'finalized',
+      );
+      const extraTipGasMist = uploadTipReceipts.reduce(
+        (acc, r) => acc + BigInt(String(r.payload?.netGasMist ?? '0')),
+        0n,
+      );
+      const extraTipSuiMist = uploadTipReceipts.reduce(
+        (acc, r) => acc + BigInt(String(r.payload?.suiTipMist ?? '0')),
+        0n,
+      );
+      const regGasMist = (
+        BigInt(String(regReceipt?.payload?.netGasMist ?? '0')) + extraTipGasMist
+      ).toString();
       const certGasMist = String(certReceipt?.payload?.netGasMist ?? '0');
-      const suiTipMist = String(regReceipt?.payload?.suiTipMist ?? '0');
+      const suiTipMist = (
+        BigInt(String(regReceipt?.payload?.suiTipMist ?? '0')) + extraTipSuiMist
+      ).toString();
       const walFrost = String(regReceipt?.payload?.walFrost ?? '0');
 
       deps.store.appendJournal({
@@ -1525,6 +1891,11 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
         owner: row.owner,
         blobId: row.blobId,
         phase: 'renew.register',
+      }).length > 0 ||
+      deps.store.listPendingPrepared(deps.runId, {
+        owner: row.owner,
+        blobId: row.blobId,
+        phase: 'renew.upload_tip',
       }).length > 0 ||
       deps.store.listPendingPrepared(deps.runId, {
         owner: row.owner,
