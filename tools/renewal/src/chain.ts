@@ -560,12 +560,14 @@ export class LiveChainClient implements ChainClient {
   }
 
   /**
-   * TTL-managed WalrusClient so cached storage/write prices and committee state
-   * track live mainnet drift and epoch boundaries.
+   * TTL-managed WalrusClient so cached storage/write prices, package IDs,
+   * upload-relay tip config, and committee state track live drift and epoch boundaries.
    */
   getWalrusClient(): WalrusClient {
     const now = Date.now();
     if (!this.walrusInstance || now - this.walrusCreatedAtMs >= this.walrusMaxAgeMs) {
+      this.walrusInstance?.reset();
+      this.sui?.cache?.clear?.(['@mysten/walrus']);
       this.walrusInstance = new WalrusClient({
         network: this.network.network,
         suiClient: this.sui,
@@ -582,8 +584,10 @@ export class LiveChainClient implements ChainClient {
   }
 
   invalidateWalrusClient(): void {
+    this.walrusInstance?.reset();
     this.walrusInstance = null;
     this.walrusCreatedAtMs = 0;
+    this.sui?.cache?.clear?.(['@mysten/walrus']);
     this.suiSystemStateCache.invalidate();
     this.balanceCache.invalidate();
     this.listCoinsCache.invalidate();

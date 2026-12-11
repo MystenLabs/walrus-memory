@@ -100,6 +100,96 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
     assert.equal(eAfter, 102n);
   });
 
+  it('LiveChainClient.invalidateWalrusClient and TTL rotation reset WalrusClient and clear @mysten/walrus entries on sui.cache', async () => {
+    const net = resolveNetworkConfig('testnet');
+    const client = new LiveChainClient(net, globalThis.fetch, 60, 10_000, 60_000);
+    const walrusScope = client.sui.cache.scope('@mysten/walrus');
+    const otherScope = client.sui.cache.scope('@other/scope');
+
+    // 1. invalidateWalrusClient() clears @mysten/walrus cache even when walrusInstance is still null.
+    let tipVersion = 0;
+    const loadTip = () => walrusScope.read(['upload-relay-tip-config'], async () => `tip-v${++tipVersion}`);
+    const loadOther = () => otherScope.read(['keep'], async () => 'preserved');
+    assert.equal(await loadTip(), 'tip-v1');
+    assert.equal(await loadTip(), 'tip-v1', 'cached value must be reused before invalidation');
+    assert.equal(await loadOther(), 'preserved');
+
+    client.invalidateWalrusClient();
+    assert.equal(
+      await loadTip(),
+      'tip-v2',
+      'invalidateWalrusClient must clear @mysten/walrus cache entries even when walrusInstance is null',
+    );
+    assert.equal(
+      await otherScope.read(['keep'], async () => 'reloaded'),
+      'preserved',
+      'unrelated cache scopes must survive @mysten/walrus eviction',
+    );
+
+    // 2. invalidateWalrusClient() calls reset() on the active WalrusClient and evicts scoped entries.
+    const w1 = client.getWalrusClient();
+    let w1ResetCalls = 0;
+    const origW1Reset = w1.reset.bind(w1);
+    w1.reset = () => {
+      w1ResetCalls += 1;
+      origW1Reset();
+    };
+
+    let pkgVersion = 0;
+    let committeeVersion = 0;
+    let walTypeVersion = 0;
+    let blobTypeVersion = 0;
+    const loadPkg = () => walrusScope.read(['getSystemPackageId'], async () => `0xpkg${++pkgVersion}`);
+    const loadCommittee = () =>
+      walrusScope.read(['getActiveCommittee', 'https'], async () => `committee-${++committeeVersion}`);
+    const loadWalType = () => walrusScope.read(['walType'], async () => `0xwal${++walTypeVersion}::wal::WAL`);
+    const loadBlobType = () => walrusScope.read(['getBlobType'], async () => `0xpkg${++blobTypeVersion}::blob::Blob`);
+
+    assert.equal(await loadPkg(), '0xpkg1');
+    assert.equal(await loadCommittee(), 'committee-1');
+    assert.equal(await loadWalType(), '0xwal1::wal::WAL');
+    assert.equal(await loadBlobType(), '0xpkg1::blob::Blob');
+    assert.equal(await loadTip(), 'tip-v3');
+
+    // Confirm cache hits before invalidation.
+    assert.equal(await loadPkg(), '0xpkg1');
+    assert.equal(await loadTip(), 'tip-v3');
+
+    client.invalidateWalrusClient();
+    assert.equal(w1ResetCalls, 1, 'invalidateWalrusClient must call reset() on active WalrusClient');
+    assert.equal(await loadPkg(), '0xpkg2', 'getSystemPackageId must reload after invalidation');
+    assert.equal(await loadCommittee(), 'committee-2', 'getActiveCommittee must reload after invalidation');
+    assert.equal(await loadWalType(), '0xwal2::wal::WAL', 'walType must reload after invalidation');
+    assert.equal(await loadBlobType(), '0xpkg2::blob::Blob', 'getBlobType must reload after invalidation');
+    assert.equal(await loadTip(), 'tip-v4', 'upload-relay-tip-config must reload after invalidation');
+
+    // 3. TTL rotation in getWalrusClient() calls reset() on active WalrusClient and clears sui.cache.
+    const w2 = client.getWalrusClient();
+    assert.notEqual(w2, w1);
+    assert.equal(client.getWalrusClient(), w2, 'getWalrusClient must reuse instance within TTL');
+
+    let w2ResetCalls = 0;
+    // Stub reset() without forwarding to prove getWalrusClient() also clears sui.cache directly.
+    w2.reset = () => {
+      w2ResetCalls += 1;
+    };
+    assert.equal(await loadPkg(), '0xpkg3');
+    assert.equal(await loadTip(), 'tip-v5');
+    assert.equal(await loadPkg(), '0xpkg3');
+
+    await new Promise((r) => setTimeout(r, 80));
+    const w3 = client.getWalrusClient();
+    assert.notEqual(w3, w2, 'getWalrusClient must rotate after walrusMaxAgeMs');
+    assert.equal(w2ResetCalls, 1, 'TTL rotation must call reset() on the expired WalrusClient');
+    assert.equal(await loadPkg(), '0xpkg4', 'TTL rotation must evict @mysten/walrus getSystemPackageId');
+    assert.equal(await loadTip(), 'tip-v6', 'TTL rotation must evict @mysten/walrus upload-relay-tip-config');
+    assert.equal(
+      await otherScope.read(['keep'], async () => 'reloaded'),
+      'preserved',
+      'TTL rotation must not clear unrelated sui.cache scopes',
+    );
+  });
+
   it('LiveChainClient.listOwnerLeases verifies archival GraphQL creation provenance, rejects HTTP 200 GraphQL errors & wrong owners, enforces mainnet trustedUploaders, and throws on abort', async () => {
     const net = resolveNetworkConfig('testnet');
     const owner = normalizeSuiAddress('0xaa');
