@@ -24,6 +24,7 @@ import {
   formatDurationMs,
   formatFrostOrMist,
   hasIncompleteRunWork,
+  jsonStableScrubbed,
   renderTable,
   resolveOutputFormat,
   scrubCredentials,
@@ -2128,6 +2129,86 @@ describe('RenewalUi progress indicators, separators, and summary tables', () => 
     const wideAnimOut = stripVTControlCharacters(animStream.chunks.join(''));
     assert.equal(wideAnimOut.includes('TopSecretPw99'), false, 'Animated activeBlobs spinner must scrub credentials');
     assert.match(wideAnimOut, /postgres:\/\/\[REDACTED\]@pg\.internal/);
+
+    // 5. Common/dev Postgres passwords must NOT corrupt JSONL fields, URLs, paths, addresses, or resume commands
+    for (const devUrl of [
+      'postgres://memwal:memwal@localhost:15432/memwal',
+      'postgres://user:test@localhost:5432/db',
+      'postgres://admin:postgres@localhost:5432/app',
+      'postgres://admin:0000@localhost:5432/app',
+      'postgres://admin:00000000@localhost:5432/app',
+      'postgres://admin:12345678@localhost:5432/app',
+      'postgres://admin:password@localhost:5432/app',
+      'postgres://myuser999:myuser999@localhost:5432/app',
+      'postgres://admin:mydbname99@localhost:5432/mydbname99',
+    ]) {
+      assert.deepEqual(
+        extractDatabaseSecretTokens(devUrl),
+        [],
+        `Common/low-entropy password in ${devUrl} must not produce literal replacement tokens`,
+      );
+      const devScrub = (t: string) => scrubCredentials(t, extractDatabaseSecretTokens(devUrl));
+      // Structural URL credentials are still redacted unconditionally.
+      assert.match(devScrub(`connect failed: ${devUrl}`), /postgres:\/\/\[REDACTED\]@localhost:/);
+      // Structured JSONL fields, URLs, paths, addresses, and formatted costs remain intact.
+      const serialized = jsonStableScrubbed(
+        {
+          at: '2026-12-11T00:00:00Z',
+          event: 'run_stopped',
+          runId: 'renew-testnet-2026-memwal',
+          network: 'testnet',
+          owner: '0x0000000000000000000000000000000000000000000000000000000000001234',
+          relayerUrl: 'https://relayer.dev.memwal.ai',
+          reportPath: '/tmp/.memwal-renewal/runs/renew-testnet-2026-memwal/report.json',
+          totalSui: '0.000000',
+          reason: `postgres failed against ${devUrl}`,
+        },
+        devScrub,
+      );
+      const obj = JSON.parse(serialized);
+      assert.equal(obj.network, 'testnet');
+      assert.equal(obj.runId, 'renew-testnet-2026-memwal');
+      assert.equal(obj.relayerUrl, 'https://relayer.dev.memwal.ai');
+      assert.equal(obj.reportPath, '/tmp/.memwal-renewal/runs/renew-testnet-2026-memwal/report.json');
+      assert.equal(obj.owner, '0x0000000000000000000000000000000000000000000000000000000000001234');
+      assert.equal(obj.totalSui, '0.000000');
+      assert.match(obj.reason, /postgres:\/\/\[REDACTED\]@localhost:/);
+    }
+
+    // 6. Postgres URLs with unencoded '@' in password and `?password=` query params are fully redacted
+    const atUrl = 'postgres://admin:foo@BarSecret99!@db.internal:5432/memwal';
+    const atRedacted = scrubCredentials(`conn error: ${atUrl}`);
+    assert.equal(atRedacted, 'conn error: postgres://[REDACTED]@db.internal:5432/memwal');
+    assert.equal(atRedacted.includes('BarSecret99!'), false);
+    const atTokens = extractDatabaseSecretTokens(atUrl);
+    assert.ok(atTokens.includes('foo@BarSecret99!'), 'extractDatabaseSecretTokens must decode unencoded @ password');
+    assert.equal(scrubCredentials('bare leak foo@BarSecret99!', atTokens), 'bare leak [REDACTED]');
+
+    const queryPwUrl = 'postgres://db.internal:5432/memwal?user=admin&password=BarSecret99!&sslmode=require';
+    const queryRedacted = scrubCredentials(`query conn: ${queryPwUrl}`);
+    assert.equal(
+      queryRedacted,
+      'query conn: postgres://db.internal:5432/memwal?user=admin&password=[REDACTED]&sslmode=require',
+    );
+    assert.equal(queryRedacted.includes('BarSecret99!'), false);
+    const queryTokens = extractDatabaseSecretTokens(queryPwUrl);
+    assert.ok(queryTokens.includes('BarSecret99!'), 'extractDatabaseSecretTokens must extract ?password= value');
+    assert.equal(scrubCredentials('bare query leak BarSecret99!', queryTokens), 'bare query leak [REDACTED]');
+
+    // Structured non-secret JSON keys remain intact even if a high-entropy password substring matches a path/runId.
+    const structuredSafe = JSON.parse(
+      jsonStableScrubbed(
+        {
+          runId: 'run-BarSecret99!-1',
+          reportPath: '/tmp/BarSecret99!/report.json',
+          error: 'auth failed for BarSecret99!',
+        },
+        (t) => scrubCredentials(t, queryTokens),
+      ),
+    );
+    assert.equal(structuredSafe.runId, 'run-BarSecret99!-1');
+    assert.equal(structuredSafe.reportPath, '/tmp/BarSecret99!/report.json');
+    assert.equal(structuredSafe.error, 'auth failed for [REDACTED]');
   });
 
   it('clamps renderTable to narrow & dynamic terminal widths, sanitizes CRLF/tabs, handles columns=0, and formats durations/BigInt cleanly', () => {

@@ -1003,8 +1003,12 @@ async function main(): Promise<void> {
           }
         }
       } catch (error) {
-        ui.failStep('Run aborted', cleanError(error));
         stepFailed = true;
+        try {
+          ui.failStep('Run aborted', cleanError(error));
+        } catch {
+          // Preserve original exception and ensure run status cleanup still runs.
+        }
         if (store && runCreated && activeRunId) {
           const reason =
             advisoryLockLossReason ??
@@ -1043,7 +1047,12 @@ async function main(): Promise<void> {
       }
     } catch (error) {
       if (!stepFailed) {
-        ui.failStep(ui.activeStepLabel ?? `${opts.command} failed`, cleanError(error));
+        stepFailed = true;
+        try {
+          ui.failStep(ui.activeStepLabel ?? `${opts.command} failed`, cleanError(error));
+        } catch {
+          // Preserve original exception on broken stdout (e.g., EPIPE).
+        }
       }
       throw error;
     } finally {

@@ -43,21 +43,105 @@ const STEP_ORDER: readonly BlobStepName[] = [
 const NODE_TRACE_HINT_RE = /^\(Use `node --trace-/i;
 const WARNING_LINE_RE = /(DeprecationWarning|ExperimentalWarning|MaxListenersExceededWarning|Warning:|\[DEP\d+\])/i;
 
-/** Extract raw and URL-decoded password tokens from a Postgres connection URL for redaction. */
+const COMMON_DEV_PASSWORDS = new Set([
+  'postgres',
+  'postgresql',
+  'memwal',
+  'password',
+  'passw0rd',
+  'testnet',
+  'mainnet',
+  'localhost',
+  'database',
+  'renewal',
+  'walrus',
+  'development',
+  'changeme',
+  'admin123',
+  '12345678',
+]);
+
+const NON_SECRET_JSON_KEYS = new Set([
+  'at',
+  'event',
+  'runId',
+  'network',
+  'runMode',
+  'status',
+  'owner',
+  'blobId',
+  'oldObjectId',
+  'newObjectId',
+  'writer',
+  'writerAddress',
+  'registerDigest',
+  'certifyDigest',
+  'reportPath',
+  'relayerUrl',
+  'stateDir',
+  'namespace',
+  'phase',
+]);
+
+function isHighEntropyLiteralSecret(token: string, excludedLower: ReadonlySet<string>): boolean {
+  if (token.length < 8) return false;
+  const lower = token.toLowerCase();
+  if (COMMON_DEV_PASSWORDS.has(lower) || excludedLower.has(lower)) return false;
+  if (/^\d+$/.test(token)) return false;
+  if (new Set(token).size < 3) return false;
+  return true;
+}
+
+/**
+ * Extract high-entropy raw and URL-decoded password tokens from a Postgres connection URL
+ * (supporting both userinfo passwords and `?password=` query params) while excluding short
+ * or common dev literals so structured output/paths/URLs are never corrupted.
+ */
 export function extractDatabaseSecretTokens(databaseUrl?: string): string[] {
   const trimmed = databaseUrl?.trim();
   if (!trimmed) return [];
   const tokens = new Set<string>();
   try {
     const parsed = new URL(trimmed);
-    if (parsed.password) {
-      tokens.add(parsed.password);
+    const excludedLower = new Set<string>();
+    const addExcluded = (raw: string | undefined | null) => {
+      if (!raw) return;
+      excludedLower.add(raw.toLowerCase());
       try {
-        const decoded = decodeURIComponent(parsed.password);
-        if (decoded) tokens.add(decoded);
+        excludedLower.add(decodeURIComponent(raw).toLowerCase());
+      } catch {
+        // Ignore malformed percent-encoding.
+      }
+    };
+    addExcluded(parsed.username);
+    addExcluded(parsed.hostname);
+    for (const seg of parsed.pathname.split('/')) {
+      addExcluded(seg);
+    }
+
+    const addCandidate = (raw: string | undefined | null) => {
+      if (!raw) return;
+      if (isHighEntropyLiteralSecret(raw, excludedLower)) {
+        tokens.add(raw);
+      }
+      try {
+        const decoded = decodeURIComponent(raw);
+        if (decoded && isHighEntropyLiteralSecret(decoded, excludedLower)) {
+          tokens.add(decoded);
+        }
       } catch {
         // Keep raw password token if malformed percent-encoding.
       }
+    };
+
+    if (parsed.password) {
+      addCandidate(parsed.password);
+    }
+    for (const [key, val] of parsed.searchParams) {
+      if (key.toLowerCase() === 'password') addCandidate(val);
+    }
+    for (const match of parsed.search.matchAll(/[?&]password=([^&#]+)/gi)) {
+      if (match[1]) addCandidate(match[1]);
     }
   } catch {
     // Fall back to pattern scrubbing only.
@@ -65,14 +149,15 @@ export function extractDatabaseSecretTokens(databaseUrl?: string): string[] {
   return [...tokens];
 }
 
-/** Redact common secret patterns (Postgres credentials, Bearer tokens, Sui private keys) and literal tokens. */
+/** Redact common secret patterns (Postgres credentials, query passwords, Bearer tokens, Sui private keys) and literal tokens. */
 export function scrubCredentials(text: string, extraSecrets: readonly string[] = []): string {
   let out = text
     .replace(/suiprivkey1[a-z0-9]+/gi, '[REDACTED]')
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, '[REDACTED]')
-    .replace(/(postgres(?:ql)?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[REDACTED]@');
+    .replace(/(postgres(?:ql)?:\/\/)[^/\s:@?#"'`]*:[^\s/?#"'`]+@/gi, '$1[REDACTED]@')
+    .replace(/([?&]password=)[^&\s#"'`]+/gi, '$1[REDACTED]');
   if (extraSecrets.length > 0) {
-    const sorted = [...new Set(extraSecrets.filter((s) => s.length >= 4))].sort(
+    const sorted = [...new Set(extraSecrets.filter((s) => s.length >= 8))].sort(
       (a, b) => b.length - a.length,
     );
     for (const secret of sorted) {
@@ -82,11 +167,18 @@ export function scrubCredentials(text: string, extraSecrets: readonly string[] =
   return out;
 }
 
-/** Serialize JSONL/JSON payloads while scrubbing every string/BigInt value before JSON escaping. */
-export function jsonStableScrubbed(value: unknown, scrub: (text: string) => string): string {
-  return JSON.stringify(value, (_k, v) => {
-    if (typeof v === 'bigint') return scrub(v.toString());
-    if (typeof v === 'string') return scrub(v);
+/** Serialize JSONL/JSON payloads while scrubbing string values before JSON escaping without corrupting structured non-secret keys. */
+export function jsonStableScrubbed(
+  value: unknown,
+  scrub: (text: string) => string,
+  structuralScrub?: (text: string) => string,
+): string {
+  const safeKeyScrub = structuralScrub ?? scrubCredentials;
+  return JSON.stringify(value, (k, v) => {
+    if (typeof v === 'bigint') return v.toString();
+    if (typeof v === 'string') {
+      return NON_SECRET_JSON_KEYS.has(k) ? safeKeyScrub(v) : scrub(v);
+    }
     return v;
   });
 }
@@ -779,6 +871,7 @@ export class RenewalUi {
   private readonly animateSpinner: boolean;
   private readonly useColor: boolean;
   private readonly scrub: (text: string) => string;
+  private readonly hasCustomScrub: boolean;
   private spinnerTimer: NodeJS.Timeout | null = null;
   private spinnerFrame = 0;
   private spinnerRenderedLines = 0;
@@ -801,6 +894,7 @@ export class RenewalUi {
     scrub?: (text: string) => string;
   } = {}) {
     this.stream = options.stream ?? process.stdout;
+    this.hasCustomScrub = Boolean(options.scrub);
     this.scrub = options.scrub ?? ((text) => text);
     this.format = resolveOutputFormat(options.format ?? 'auto', Boolean(this.stream.isTTY));
     const backingStream = this.stream;
@@ -880,7 +974,10 @@ export class RenewalUi {
   }
 
   private writeJsonLine(payload: unknown): void {
-    this.stream.write(`${jsonStableScrubbed(payload, this.scrub)}\n`);
+    const line = this.hasCustomScrub
+      ? jsonStableScrubbed(payload, this.scrub, scrubCredentials)
+      : jsonStableScrubbed(payload, this.scrub, this.scrub);
+    this.stream.write(`${line}\n`);
   }
 
   private renderScrubbedTable(title: string, headers: string[], rows: string[][]): string {
