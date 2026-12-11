@@ -74,6 +74,7 @@ export interface CliOptions {
   useAdvisoryLock: boolean;
   skipProvenanceCheck: boolean;
   stateDir: string;
+  stateDirOverride?: string;
   envFiles: string[];
   noEnvFiles: boolean;
   writersFile?: string;
@@ -243,6 +244,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
     useAdvisoryLock: !values['no-advisory-lock'],
     skipProvenanceCheck: Boolean(values['skip-provenance-check']),
     stateDir: resolveStateDir(values['state-dir']),
+    stateDirOverride: values['state-dir']?.trim() || undefined,
     envFiles: values['env-file'] ?? [],
     noEnvFiles: Boolean(values['no-env-files']),
     writersFile: values['writers-file']?.trim() || undefined,
@@ -450,6 +452,14 @@ async function main(): Promise<void> {
   const emit = (event: string, data: Record<string, unknown> = {}) => ui.emitEvent(event, data);
 
   try {
+    const envDefaults = resolveCliEnvDefaults({
+      explicitEnvFiles: opts.envFiles,
+      noEnvFiles: opts.noEnvFiles,
+      network: opts.network,
+    });
+    registerDbSecrets(process.env.DATABASE_URL);
+    opts.stateDir = resolveStateDir(opts.stateDirOverride);
+
     if (opts.command === 'status') {
       const store = new RenewalStore(opts.stateDir, { readOnly: true });
       try {
@@ -458,7 +468,12 @@ async function main(): Promise<void> {
           if (ui.format === 'pretty') {
             console.log(`No matching run found for ${opts.network} in ${opts.stateDir}.`);
           } else {
-            console.log(jsonStable({ status: 'no_matching_run', network: opts.network, stateDir: opts.stateDir }));
+            console.log(
+              jsonStableScrubbed(
+                { status: 'no_matching_run', network: opts.network, stateDir: opts.stateDir },
+                scrub,
+              ),
+            );
           }
           return;
         }
@@ -513,13 +528,6 @@ async function main(): Promise<void> {
     if (opts.network === 'mainnet' && opts.skipProvenanceCheck) {
       throw new Error('--skip-provenance-check is not allowed on mainnet');
     }
-
-    const envDefaults = resolveCliEnvDefaults({
-      explicitEnvFiles: opts.envFiles,
-      noEnvFiles: opts.noEnvFiles,
-      network: opts.network,
-    });
-    registerDbSecrets(process.env.DATABASE_URL);
 
     const databaseUrl = process.env.DATABASE_URL?.trim();
     if (!databaseUrl) throw new Error('DATABASE_URL environment variable is required');

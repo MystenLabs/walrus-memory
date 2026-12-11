@@ -14,6 +14,7 @@ import {
   resolveNetworkConfig,
 } from '../../src/network.js';
 import { RenewalStore } from '../../src/store.js';
+import { extractDatabaseSecretTokens } from '../../src/ui.js';
 import { loadWritersFromFile, type WriterSpec } from '../../src/writers.js';
 import type { E2eMemWalClient } from './client.js';
 
@@ -52,34 +53,11 @@ export function buildSanitizedChildEnv(
   return env;
 }
 
-/** Extract password tokens (raw + URL-decoded + full URL) from a Postgres connection URL. */
+/** Extract full URL plus high-entropy password tokens (raw + URL-decoded) from a Postgres connection URL. */
 export function extractDatabasePasswordTokens(databaseUrl: string): string[] {
-  const tokens = new Set<string>();
   const trimmed = databaseUrl.trim();
   if (!trimmed) return [];
-  tokens.add(trimmed);
-  const addCandidate = (raw: string | undefined | null) => {
-    if (!raw) return;
-    tokens.add(raw);
-    try {
-      const decoded = decodeURIComponent(raw);
-      if (decoded) tokens.add(decoded);
-    } catch {
-      // Keep raw password token if malformed percent-encoding.
-    }
-  };
-  try {
-    const parsed = new URL(trimmed);
-    addCandidate(parsed.password);
-    for (const [key, val] of parsed.searchParams) {
-      if (key.toLowerCase() === 'password') addCandidate(val);
-    }
-    for (const match of parsed.search.matchAll(/[?&]password=([^&#]+)/gi)) {
-      if (match[1]) addCandidate(match[1]);
-    }
-  } catch {
-    // Keep full trimmed string only.
-  }
+  const tokens = new Set<string>([trimmed, ...extractDatabaseSecretTokens(trimmed)]);
   return [...tokens];
 }
 
@@ -284,6 +262,7 @@ export async function spawnRenewalCli(opts: SpawnRenewalOptions): Promise<CliRun
       '--no-deprecation',
       '--import',
       TSX_LOADER,
+      '--',
       CLI_ENTRY,
       ...cliArgs,
     ];

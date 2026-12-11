@@ -264,9 +264,13 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
-export function resolveStateDir(override?: string): string {
-  const envDir = process.env.MEMWAL_RENEWAL_STATE_DIR?.trim();
-  const base = override?.trim() || envDir || resolveDefaultStateDir();
+export function resolveStateDir(
+  override?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  startDirs?: string[],
+): string {
+  const envDir = env.MEMWAL_RENEWAL_STATE_DIR?.trim();
+  const base = override?.trim() || envDir || resolveDefaultStateDir(startDirs);
   return path.resolve(base);
 }
 

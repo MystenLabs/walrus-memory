@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -78,14 +78,42 @@ function isRepoRootMarker(dir: string): boolean {
   return existsSync(path.join(dir, '.git')) || existsSync(path.join(dir, 'pnpm-workspace.yaml'));
 }
 
-function isGitWorktreeMarker(dir: string): boolean {
+function readLinkedWorktreeGitDir(dir: string): string | null {
   const dotGit = path.join(dir, '.git');
-  if (!existsSync(dotGit)) return false;
+  if (!existsSync(dotGit)) return null;
   try {
-    return statSync(dotGit).isFile();
+    if (!statSync(dotGit).isFile()) return null;
+    const raw = readFileSync(dotGit, 'utf8');
+    const match = raw.match(/^\s*gitdir:\s*(.+?)\s*$/m);
+    if (!match?.[1]) return null;
+    return path.resolve(dir, match[1]);
   } catch {
-    return false;
+    return null;
   }
+}
+
+function isPathInsideDir(targetPath: string, parentDir: string): boolean {
+  const rel = path.relative(path.resolve(parentDir), path.resolve(targetPath));
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function safeRealpath(target: string): string {
+  try {
+    return realpathSync(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+function isLinkedWorktreeOwnedBy(worktreeDir: string, candidateRepoDir: string): boolean {
+  const linkedGitDir = readLinkedWorktreeGitDir(worktreeDir);
+  if (!linkedGitDir) return false;
+  const candidateWorktreesDir = path.join(candidateRepoDir, '.git', 'worktrees');
+  if (isPathInsideDir(linkedGitDir, candidateWorktreesDir)) return true;
+  if (existsSync(linkedGitDir) && existsSync(candidateWorktreesDir)) {
+    return isPathInsideDir(safeRealpath(linkedGitDir), safeRealpath(candidateWorktreesDir));
+  }
+  return false;
 }
 
 function collectBoundedAncestors(startDir: string): { dirs: string[]; repoRoot: string | null } {
@@ -105,14 +133,14 @@ function collectBoundedAncestors(startDir: string): { dirs: string[]; repoRoot: 
 
   if (markerIndices.length > 0) {
     let rootIdx = markerIndices[0];
-    // When running inside `.worktrees/<branch>`, climb once to the enclosing main repo root
-    // that owns `.worktrees/`, then stop strictly at that repoRoot (never walk up to `/`).
+    // When running inside `.worktrees/<branch>` or a linked worktree whose `.git` file points
+    // into an enclosing repo's `.git/worktrees/`, climb once to that owning repo root and stop
+    // strictly there (never escape into an unrelated outer `.git` ancestor).
     for (let k = 1; k < markerIndices.length; k++) {
       const candidateIdx = markerIndices[k];
-      const underWorktrees = chain
-        .slice(rootIdx + 1, candidateIdx)
-        .some((d) => path.basename(d) === '.worktrees');
-      if (underWorktrees || isGitWorktreeMarker(chain[rootIdx])) {
+      const ownsWorktreesDir =
+        candidateIdx > rootIdx && path.basename(chain[candidateIdx - 1]) === '.worktrees';
+      if (ownsWorktreesDir || isLinkedWorktreeOwnedBy(chain[rootIdx], chain[candidateIdx])) {
         rootIdx = candidateIdx;
         break;
       }
