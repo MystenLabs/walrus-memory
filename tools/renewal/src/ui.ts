@@ -125,6 +125,15 @@ function isHighEntropyLiteralSecret(token: string, excludedLower: ReadonlySet<st
   return true;
 }
 
+export function maskDatabaseUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    return u.hostname || '[invalid url]';
+  } catch {
+    return '[invalid url]';
+  }
+}
+
 /**
  * Extract high-entropy raw and URL-decoded password tokens from a Postgres connection URL
  * (supporting both userinfo passwords and `?password=` query params) while excluding short
@@ -1059,6 +1068,10 @@ export class RenewalUi {
     }
   }
 
+  get activeLogPath(): string | null {
+    return this.logPath && !this.logDisabled ? this.logPath : null;
+  }
+
   setLogPath(logPath: string, runHeader?: string): void {
     try {
       mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
@@ -1896,6 +1909,56 @@ export class RenewalUi {
       clack.note(`Full log: ${this.scrub(this.logPath)}`, 'Artifacts', { output: this.clackOutput });
     }
     clack.outro(this.paint('green', '✅ Read-only plan complete'), { output: this.clackOutput });
+  }
+
+  renderLogArtifactNote(title = 'Log Artifact'): void {
+    const activeLogPath = this.activeLogPath;
+    if (this.format !== 'pretty' || !activeLogPath) return;
+    this.ensureIntro();
+    this.withPausedSpinner(() => {
+      clack.note(`Full log saved to: ${this.scrub(activeLogPath)}`, this.scrub(title), {
+        output: this.clackOutput,
+      });
+    });
+  }
+
+  renderCancelled(options: {
+    title: string;
+    reason: string;
+    summaryLines?: string[];
+    retryLabel?: string;
+    retryCommand?: string;
+  }): void {
+    this.close();
+    const lines = (options.summaryLines ?? []).filter((l) => l.trim().length > 0);
+    this.appendLogLines(
+      `CANCELLED [${options.title}]: ${options.reason}${lines.length > 0 ? ` · ${lines.join(' · ')}` : ''}`,
+    );
+    const activeLogPath = this.activeLogPath;
+    if (this.format === 'json') {
+      this.writeJsonLine({
+        at: new Date().toISOString(),
+        event: 'cancelled',
+        title: options.title,
+        reason: options.reason,
+        ...(activeLogPath ? { logPath: activeLogPath } : {}),
+      });
+      return;
+    }
+    this.ensureIntro();
+    const noteLines = lines.map((l) => this.scrub(l));
+    if (activeLogPath) {
+      noteLines.push(`Full log saved to: ${this.scrub(activeLogPath)}`);
+    }
+    if (noteLines.length > 0) {
+      clack.note(noteLines.join('\n'), 'Cancelled Summary', { output: this.clackOutput });
+    }
+    clack.cancel(`⚠️ ${this.scrub(options.title)}`, { output: this.clackOutput });
+    if (options.retryCommand) {
+      this.writeCopyableCommands([
+        { label: options.retryLabel ?? 'Retry command:', command: options.retryCommand },
+      ]);
+    }
   }
 
   renderRunSummary(

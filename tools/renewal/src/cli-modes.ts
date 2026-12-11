@@ -1,7 +1,17 @@
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 
-export type CliMode = 'e2e' | 'e2e-cleanup' | 'rehearsal-seed';
+export type CliMode = 'plan' | 'run' | 'verify' | 'status' | 'e2e' | 'e2e-cleanup' | 'rehearsal-seed';
+
+export const CLI_MODES: readonly CliMode[] = [
+  'plan',
+  'run',
+  'verify',
+  'status',
+  'e2e',
+  'e2e-cleanup',
+  'rehearsal-seed',
+];
 
 export interface CliOptionDef {
   name: string;
@@ -28,6 +38,10 @@ export interface CliModeSpec {
   envNotes: readonly string[];
   interruptNote: string;
   optionGroups: readonly CliOptionGroup[];
+}
+
+export function isCliMode(value: string | undefined): value is CliMode {
+  return value !== undefined && (CLI_MODES as readonly string[]).includes(value);
 }
 
 export function parsePositiveInt(
@@ -60,7 +74,227 @@ export function validateE2eRunTag(raw: string, label = '--run-tag'): string {
   return trimmed;
 }
 
+export function parseOptionalNonNegInt(raw: string | undefined, label: string): number | null {
+  if (raw === undefined) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || !/^\d+$/.test(trimmed)) {
+    throw new Error(`${label} must be a non-negative integer, got ${JSON.stringify(raw)}`);
+  }
+  const n = Number(trimmed);
+  if (!Number.isInteger(n) || n < 0) {
+    throw new Error(`${label} must be a non-negative integer, got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
+const SHARED_INTERACTIVE_OPTIONS: readonly CliOptionDef[] = [
+  { name: 'interactive', short: 'i', type: 'boolean', default: false, description: 'Launch interactive setup wizard for this mode' },
+  { name: 'ci', type: 'boolean', default: false, description: 'Force non-interactive execution using flags, env vars, and defaults' },
+  { name: 'help', short: 'h', type: 'boolean', default: false, description: 'Show grouped help for this mode' },
+];
+
+const COHORT_OPTIONS: readonly CliOptionDef[] = [
+  { name: 'network', type: 'string', default: 'testnet', valueHint: '<testnet|mainnet>', description: 'Target network (default: testnet)' },
+  { name: 'mode', type: 'string', default: 'blob', valueHint: '<blob|account>', description: 'Execution unit: blob pipeline or account-by-account (default: blob)' },
+  { name: 'count', type: 'string', valueHint: '<N>', description: 'Max unique blobs (blob mode) or eligible accounts (account mode) (default: 100)' },
+  { name: 'renewal-epochs', type: 'string', valueHint: '<N>', description: 'Target Walrus storage epochs (default: 15 mainnet, 5 testnet; max 53)' },
+  { name: 'max-end-epoch', type: 'string', valueHint: '<N>', description: 'Only renew blobs expiring on or before Walrus epoch N' },
+  { name: 'owner', type: 'string', multiple: true, valueHint: '<0x...>', description: 'Repeatable Sui owner address filter (only renew listed owners)' },
+  { name: 'owners-file', type: 'string', valueHint: '<path>', description: 'JSON array or newline-delimited list of target Sui owner addresses' },
+  { name: 'opt-out-file', type: 'string', valueHint: '<path>', description: 'JSON array or newline-delimited list of opted-out Sui owner addresses' },
+];
+
+const WRITER_OPTIONS: readonly CliOptionDef[] = [
+  { name: 'writers-file', type: 'string', valueHint: '<path>', description: 'Public writers JSON array of { fundingAlias, fundingPublicKey, fundingAddress? }' },
+  { name: 'funding-alias', type: 'string', multiple: true, valueHint: '<alias>', description: 'Repeatable Sui keystore alias paired with --funding-public-key' },
+  { name: 'funding-public-key', type: 'string', multiple: true, valueHint: '<b64>', description: 'Repeatable canonical 33-byte flagged Ed25519 public key' },
+  { name: 'allow-single-writer', type: 'boolean', default: false, description: 'Allow a single writer wallet (live runs normally require >= 2)' },
+];
+
+const FULL_ENDPOINT_OPTIONS: readonly CliOptionDef[] = [
+  { name: 'relayer-url', type: 'string', valueHint: '<url>', description: 'Override MemWal relayer base URL (default per --network)' },
+  { name: 'sui-grpc-url', type: 'string', valueHint: '<url>', description: 'Override Sui gRPC fullnode URL' },
+  { name: 'sui-graphql-url', type: 'string', valueHint: '<url>', description: 'Override Sui archival GraphQL URL' },
+  { name: 'walrus-package-id', type: 'string', valueHint: '<0x...>', description: 'Override Walrus Move package ID' },
+  { name: 'wal-coin-type', type: 'string', valueHint: '<type>', description: 'Override WAL coin Move type' },
+  { name: 'relay-url', type: 'string', valueHint: '<url>', description: 'Override Walrus upload relay URL' },
+  { name: 'walrus-aggregator-url', type: 'string', valueHint: '<url>', description: 'Override Walrus aggregator URL' },
+];
+
+const VERIFY_ENDPOINT_OPTIONS: readonly CliOptionDef[] = [
+  { name: 'sui-grpc-url', type: 'string', valueHint: '<url>', description: 'Override Sui gRPC fullnode URL' },
+  { name: 'sui-graphql-url', type: 'string', valueHint: '<url>', description: 'Override Sui archival GraphQL URL' },
+  { name: 'walrus-package-id', type: 'string', valueHint: '<0x...>', description: 'Override Walrus Move package ID' },
+  { name: 'wal-coin-type', type: 'string', valueHint: '<type>', description: 'Override WAL coin Move type' },
+  { name: 'walrus-aggregator-url', type: 'string', valueHint: '<url>', description: 'Override Walrus aggregator URL' },
+];
+
 export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
+  plan: {
+    id: 'plan',
+    emoji: '📋',
+    title: 'Plan (read-only)',
+    summary: 'Read-only cohort scan, skip breakdown, live Walrus WAL cost, SUI estimate, and ETA',
+    description:
+      'Performs a read-only dry-run audit of the renewal cohort before spending any WAL or SUI. It scans Postgres vector_entries, excludes tombstones, pending deletes, opted-out owners, and previously renewed items, and resolves authoritative on-chain leases via Sui gRPC and archival GraphQL provenance against the relayer trustedBlobUploaderAddresses.\n\n' +
+      '--mode blob caps at --count unique blobs; --mode account caps at --count eligible accounts. Each blob is priced against live Walrus storage cost to estimate WAL, SUI, skips, and ETA without mutating SQLite or Postgres.',
+    usage: 'npm --prefix tools/renewal start -- plan [options]',
+    envNotes: [
+      'DATABASE_URL              Direct Postgres URL (required; never written to disk)',
+      'MEMWAL_RENEWAL_STATE_DIR  Local SQLite directory (default: .local/renewal/state)',
+      'Logs: .local/renewal/plan-<id>.log (or <state-dir>/plan-<id>.log for custom --state-dir)',
+      'MEMWAL_SERVER_URL, SUI_GRPC_URL, SUI_GRAPHQL_URL, WALRUS_AGGREGATOR_URL, WALRUS_RELAY_URL',
+    ],
+    interruptNote: 'Read-only; safe to interrupt with Ctrl-C anytime (saves partial scan log to .local/renewal/plan-<id>.log).',
+    optionGroups: [
+      { title: 'Target & Cohort', options: COHORT_OPTIONS },
+      { title: 'Writers', options: WRITER_OPTIONS },
+      {
+        title: 'Concurrency',
+        options: [
+          { name: 'workers', type: 'string', valueHint: '<1..64>', description: 'Concurrent scan workers (default: 8)' },
+          { name: 'chain-concurrency', type: 'string', valueHint: '<1..32>', description: 'Concurrent Sui RPC reads (default: 4)' },
+        ],
+      },
+      {
+        title: 'Environment & Safety',
+        options: [
+          { name: 'state-dir', type: 'string', valueHint: '<dir>', description: 'Local SQLite directory read for prior-renewal dedup (default: .local/renewal/state)' },
+          { name: 'env-file', type: 'string', multiple: true, valueHint: '<path>', description: 'Load explicit .env file(s) before resolving env vars (fails closed if missing)' },
+          { name: 'no-env-files', type: 'boolean', default: false, description: 'Disable implicit testnet repo .env auto-loading' },
+          { name: 'allow-production', type: 'boolean', default: false, description: 'Required for any non-localhost DATABASE_URL host' },
+          { name: 'skip-provenance-check', type: 'boolean', default: false, description: 'Skip relayer/GraphQL provenance check (testnet only)' },
+        ],
+      },
+      { title: 'Endpoint Overrides', options: FULL_ENDPOINT_OPTIONS },
+      { title: 'Interaction', options: SHARED_INTERACTIVE_OPTIONS },
+    ],
+  },
+
+  run: {
+    id: 'run',
+    emoji: '🚀',
+    title: 'Run (execute / resume)',
+    summary: 'Preflight, reconcile, renew blobs/accounts, verify on-chain + DB, and write report (--execute required)',
+    description:
+      'Executes or resumes a crash-safe Walrus Blob renewal campaign (--execute required) without re-encrypting user ciphertext. Startup acquires local run.lock and a Postgres session advisory lock, verifies Sui active-env and relayer uploader provenance, and reconciles any pendingPrepared transactions with zero double-spend.\n\n' +
+      'Memories migrate blob-by-blob (--mode blob) or account-by-account (--mode account), journaling every checkpoint to SQLite and monotonically advancing vector_entries.end_epoch and expires_at, then automatically auditing Postgres and Sui and writing report.json. Safe to interrupt anytime with Ctrl-C and resume.',
+    usage: 'npm --prefix tools/renewal start -- run [options] --execute',
+    envNotes: [
+      'DATABASE_URL              Direct (non-pooler) Postgres URL (required; never written to disk)',
+      'MEMWAL_RENEWAL_STATE_DIR  Local SQLite & scratch directory (default: .local/renewal/state)',
+      'Logs: .local/renewal/run-<runId>.log (or <state-dir>/run-<runId>.log for custom --state-dir)',
+      'MEMWAL_SERVER_URL, SUI_GRPC_URL, SUI_GRAPHQL_URL, WALRUS_AGGREGATOR_URL, WALRUS_RELAY_URL',
+    ],
+    interruptNote: 'Safe to interrupt with Ctrl-C anytime; re-run without --new-run (or with --run-id) to resume with zero double-spend.',
+    optionGroups: [
+      {
+        title: 'Execution & Resume',
+        options: [
+          { name: 'execute', type: 'boolean', default: false, description: 'Required to submit Sui transactions or mutate vector_entries' },
+          { name: 'run-id', type: 'string', valueHint: '<id>', description: 'Resume an exact run ID (cannot be combined with --new-run)' },
+          { name: 'new-run', type: 'boolean', default: false, description: 'Start a fresh run ID instead of resuming the latest incomplete run' },
+          { name: 'allow-production', type: 'boolean', default: false, description: 'Required for any non-localhost DATABASE_URL host' },
+          { name: 'no-advisory-lock', type: 'boolean', default: false, description: 'Disable Postgres session advisory lock (default: enabled)' },
+          { name: 'skip-provenance-check', type: 'boolean', default: false, description: 'Skip relayer/GraphQL provenance check (testnet only)' },
+        ],
+      },
+      { title: 'Target & Cohort', options: COHORT_OPTIONS },
+      { title: 'Writers', options: WRITER_OPTIONS },
+      {
+        title: 'Performance',
+        options: [
+          { name: 'workers', type: 'string', valueHint: '<1..64>', description: 'Concurrent memory & staging workers (default: 8)' },
+          { name: 'chain-concurrency', type: 'string', valueHint: '<1..32>', description: 'Concurrent Sui transactions (default: 4)' },
+          { name: 'metadata-threads', type: 'string', valueHint: '<1..16>', description: 'WASM metadata worker threads (default: 4)' },
+          { name: 'verify-concurrency', type: 'string', valueHint: '<1..32>', description: 'Post-run on-chain audit workers (default: min(16, max(4, workers)))' },
+          { name: 'max-per-minute', type: 'string', valueHint: '<N>', description: 'Optional rate limit on chain transactions per minute' },
+        ],
+      },
+      {
+        title: 'Environment & State',
+        options: [
+          { name: 'state-dir', type: 'string', valueHint: '<dir>', description: 'Local SQLite & scratch directory (default: .local/renewal/state)' },
+          { name: 'env-file', type: 'string', multiple: true, valueHint: '<path>', description: 'Load explicit .env file(s) before resolving env vars (fails closed if missing)' },
+          { name: 'no-env-files', type: 'boolean', default: false, description: 'Disable implicit testnet repo .env auto-loading' },
+        ],
+      },
+      { title: 'Endpoint Overrides', options: FULL_ENDPOINT_OPTIONS },
+      { title: 'Interaction', options: SHARED_INTERACTIVE_OPTIONS },
+    ],
+  },
+
+  verify: {
+    id: 'verify',
+    emoji: '🔍',
+    title: 'Verify (audit existing run)',
+    summary: 'Re-run live Postgres, Sui on-chain Blob + metadata, and multi-writer cost verification for --run-id',
+    description:
+      'Re-runs the read-only post-run audit for an existing --run-id in local SQLite without mutating Postgres, submitting transactions, or holding locks. It checks pipelineCompleted, confirms zero pending, failed-after-payment, or incomplete account rows, and validates every migrated memory across Postgres and Sui.\n\n' +
+      'It confirms owner and blob_id stayed intact and end_epoch and expires_at updated monotonically in Postgres, batch-audits each minted Walrus Blob object and its metadata attributes on chain, writes refreshed report.json and skips.json, and exits non-zero on failure.',
+    usage: 'npm --prefix tools/renewal start -- verify --run-id <RUN_ID> [options]',
+    envNotes: [
+      'DATABASE_URL              Direct Postgres URL (required)',
+      'MEMWAL_RENEWAL_STATE_DIR  Local SQLite directory (default: .local/renewal/state)',
+      'Logs: .local/renewal/verify-<runId>.log (or <state-dir>/verify-<runId>.log for custom --state-dir)',
+    ],
+    interruptNote: 'Read-only audit; safe to interrupt with Ctrl-C anytime (saves log to .local/renewal/verify-<runId>.log).',
+    optionGroups: [
+      {
+        title: 'Run Target',
+        options: [
+          { name: 'network', type: 'string', default: 'testnet', valueHint: '<testnet|mainnet>', description: 'Target network (default: testnet)' },
+          { name: 'run-id', type: 'string', valueHint: '<id>', description: 'Run ID to verify (required)' },
+          { name: 'state-dir', type: 'string', valueHint: '<dir>', description: 'Local SQLite directory (default: .local/renewal/state)' },
+        ],
+      },
+      {
+        title: 'Audit',
+        options: [
+          { name: 'verify-concurrency', type: 'string', valueHint: '<1..32>', description: 'Concurrent on-chain audit workers (default: 8)' },
+        ],
+      },
+      {
+        title: 'Environment & Safety',
+        options: [
+          { name: 'allow-production', type: 'boolean', default: false, description: 'Required for any non-localhost DATABASE_URL host' },
+          { name: 'env-file', type: 'string', multiple: true, valueHint: '<path>', description: 'Load explicit .env file(s) before resolving env vars (fails closed if missing)' },
+          { name: 'no-env-files', type: 'boolean', default: false, description: 'Disable implicit testnet repo .env auto-loading' },
+        ],
+      },
+      { title: 'Endpoint Overrides', options: VERIFY_ENDPOINT_OPTIONS },
+      { title: 'Interaction', options: SHARED_INTERACTIVE_OPTIONS },
+    ],
+  },
+
+  status: {
+    id: 'status',
+    emoji: '📊',
+    title: 'Status (local SQLite)',
+    summary: 'Print local SQLite run progress and skip summary without touching Postgres or Sui',
+    description:
+      'Provides a fast, completely offline view of local renewal progress in renewal.sqlite without touching Postgres, Sui RPC, or Walrus. Because it opens SQLite read-only, you can run it from a second terminal alongside an active run without lock contention.\n\n' +
+      'Shows the latest run for --network (or a specific --run-id): mode, status (RUNNING, COMPLETE, or STOPPED MIDWAY), migrated/skipped/pending/failed counts, pendingPrepared TXs, account completion or owners touched, phase timings, skips, and writer SUI/WAL spend.',
+    usage: 'npm --prefix tools/renewal start -- status [options]',
+    envNotes: [
+      'MEMWAL_RENEWAL_STATE_DIR  Local SQLite directory (default: .local/renewal/state)',
+    ],
+    interruptNote: 'Offline read-only inspection.',
+    optionGroups: [
+      {
+        title: 'Target',
+        options: [
+          { name: 'network', type: 'string', default: 'testnet', valueHint: '<testnet|mainnet>', description: 'Target network (default: testnet)' },
+          { name: 'run-id', type: 'string', valueHint: '<id>', description: 'Specific run ID (defaults to latest run for --network)' },
+          { name: 'state-dir', type: 'string', valueHint: '<dir>', description: 'Local SQLite directory (default: .local/renewal/state)' },
+          { name: 'env-file', type: 'string', multiple: true, valueHint: '<path>', description: 'Load explicit .env file(s) before resolving env vars (fails closed if missing)' },
+          { name: 'no-env-files', type: 'boolean', default: false, description: 'Disable implicit testnet repo .env auto-loading' },
+        ],
+      },
+      { title: 'Interaction', options: SHARED_INTERACTIVE_OPTIONS },
+    ],
+  },
+
   e2e: {
     id: 'e2e',
     emoji: '🧪',
@@ -210,12 +444,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
           { name: 'relay-url', type: 'string', valueHint: '<url>', description: 'Override testnet Walrus upload relay URL' },
         ],
       },
-      {
-        title: 'Help',
-        options: [
-          { name: 'help', short: 'h', type: 'boolean', default: false, description: 'Show grouped help for rehearsal-seed mode' },
-        ],
-      },
+      { title: 'Interaction', options: SHARED_INTERACTIVE_OPTIONS },
     ],
   },
 };
@@ -235,6 +464,27 @@ export function buildParseArgsOptions(mode: CliMode): NonNullable<ParseArgsOptio
     }
   }
   return options;
+}
+
+export function formatMainUsage(): string {
+  const modeLines = CLI_MODES.map((id) => {
+    const spec = CLI_MODE_SPECS[id];
+    return `  ${id.padEnd(16)} ${spec.summary}`;
+  });
+  return [
+    'Usage: npm --prefix tools/renewal start -- [mode] [options]',
+    '   or: npm start -- [mode] [options]  (from tools/renewal/)',
+    '',
+    'Interactive mode:',
+    '  Run `npm start` (or `npm --prefix tools/renewal start`) on a TTY to select a mode first,',
+    '  read what that mode does, and review/enter only the options relevant to that mode.',
+    '',
+    'Modes:',
+    ...modeLines,
+    '',
+    'Mode-specific grouped options:',
+    '  npm --prefix tools/renewal start -- <mode> --help',
+  ].join('\n');
 }
 
 export function formatModeUsage(mode: CliMode): string {
@@ -274,6 +524,194 @@ export function shellQuote(arg: string): string {
 
 function isSamePath(a: string, b?: string): boolean {
   return Boolean(b && path.resolve(a) === path.resolve(b));
+}
+
+export function buildPlanRetryCommand(params: {
+  network: 'mainnet' | 'testnet';
+  mode: 'blob' | 'account';
+  count: number;
+  renewalEpochs: number;
+  maxEndEpoch: number | null;
+  workers?: number;
+  chainConcurrency?: number;
+  stateDir?: string;
+  defaultStateDir?: string;
+  writersFile?: string;
+  defaultWritersFile?: string;
+  owners?: string[];
+  ownersFile?: string;
+  optOutFile?: string;
+  envFiles?: string[];
+  noEnvFiles?: boolean;
+  allowProduction?: boolean;
+  allowSingleWriter?: boolean;
+  skipProvenanceCheck?: boolean;
+}): string {
+  const parts = [
+    'npm --prefix tools/renewal start -- plan --ci',
+    '--network', params.network,
+    '--mode', params.mode,
+    '--count', String(params.count),
+    '--renewal-epochs', String(params.renewalEpochs),
+  ];
+  if (params.maxEndEpoch !== null) {
+    parts.push('--max-end-epoch', String(params.maxEndEpoch));
+  }
+  if (params.writersFile && !isSamePath(params.writersFile, params.defaultWritersFile)) {
+    parts.push('--writers-file', shellQuote(params.writersFile));
+  }
+  for (const owner of params.owners ?? []) {
+    parts.push('--owner', shellQuote(owner));
+  }
+  if (params.ownersFile) {
+    parts.push('--owners-file', shellQuote(params.ownersFile));
+  }
+  if (params.optOutFile) {
+    parts.push('--opt-out-file', shellQuote(params.optOutFile));
+  }
+  if (params.workers !== undefined && params.workers !== 8) {
+    parts.push('--workers', String(params.workers));
+  }
+  if (params.chainConcurrency !== undefined && params.chainConcurrency !== 4) {
+    parts.push('--chain-concurrency', String(params.chainConcurrency));
+  }
+  if (params.stateDir && !isSamePath(params.stateDir, params.defaultStateDir)) {
+    parts.push('--state-dir', shellQuote(params.stateDir));
+  }
+  for (const envFile of params.envFiles ?? []) {
+    parts.push('--env-file', shellQuote(envFile));
+  }
+  if (params.noEnvFiles) {
+    parts.push('--no-env-files');
+  }
+  if (params.allowProduction) {
+    parts.push('--allow-production');
+  }
+  if (params.allowSingleWriter) {
+    parts.push('--allow-single-writer');
+  }
+  if (params.skipProvenanceCheck) {
+    parts.push('--skip-provenance-check');
+  }
+  return parts.join(' ');
+}
+
+export function buildVerifyRetryCommand(params: {
+  network: 'mainnet' | 'testnet';
+  runId: string;
+  verifyConcurrency?: number;
+  stateDir?: string;
+  defaultStateDir?: string;
+  envFiles?: string[];
+  noEnvFiles?: boolean;
+  allowProduction?: boolean;
+}): string {
+  const parts = [
+    'npm --prefix tools/renewal start -- verify --ci',
+    '--network', params.network,
+    '--run-id', shellQuote(params.runId),
+  ];
+  if (params.verifyConcurrency !== undefined && params.verifyConcurrency !== 8) {
+    parts.push('--verify-concurrency', String(params.verifyConcurrency));
+  }
+  if (params.stateDir && !isSamePath(params.stateDir, params.defaultStateDir)) {
+    parts.push('--state-dir', shellQuote(params.stateDir));
+  }
+  for (const envFile of params.envFiles ?? []) {
+    parts.push('--env-file', shellQuote(envFile));
+  }
+  if (params.noEnvFiles) {
+    parts.push('--no-env-files');
+  }
+  if (params.allowProduction) {
+    parts.push('--allow-production');
+  }
+  return parts.join(' ');
+}
+
+export function buildRenewalResumeCommand(params: {
+  network: 'mainnet' | 'testnet';
+  mode: 'blob' | 'account';
+  count: number;
+  renewalEpochs: number;
+  maxEndEpoch: number | null;
+  runId: string;
+  stateDir: string;
+  defaultStateDir?: string;
+  writersFile?: string;
+  defaultWritersFile?: string;
+  owners?: string[];
+  ownersFile?: string;
+  optOutFile?: string;
+  workers?: number;
+  chainConcurrency?: number;
+  metadataThreads?: number;
+  verifyConcurrency?: number;
+  maxPerMinute?: number;
+  envFiles?: string[];
+  noEnvFiles?: boolean;
+  allowProduction?: boolean;
+  allowSingleWriter?: boolean;
+  skipProvenanceCheck?: boolean;
+}): string {
+  const parts = [
+    'npm --prefix tools/renewal start -- run --ci',
+    '--network', params.network,
+    '--mode', params.mode,
+    '--count', String(params.count),
+    '--renewal-epochs', String(params.renewalEpochs),
+  ];
+  if (params.maxEndEpoch !== null) {
+    parts.push('--max-end-epoch', String(params.maxEndEpoch));
+  }
+  if (params.writersFile && !isSamePath(params.writersFile, params.defaultWritersFile)) {
+    parts.push('--writers-file', shellQuote(params.writersFile));
+  }
+  for (const owner of params.owners ?? []) {
+    parts.push('--owner', shellQuote(owner));
+  }
+  if (params.ownersFile) {
+    parts.push('--owners-file', shellQuote(params.ownersFile));
+  }
+  if (params.optOutFile) {
+    parts.push('--opt-out-file', shellQuote(params.optOutFile));
+  }
+  if (params.workers !== undefined && params.workers !== 8) {
+    parts.push('--workers', String(params.workers));
+  }
+  if (params.chainConcurrency !== undefined && params.chainConcurrency !== 4) {
+    parts.push('--chain-concurrency', String(params.chainConcurrency));
+  }
+  if (params.metadataThreads !== undefined && params.metadataThreads !== 4) {
+    parts.push('--metadata-threads', String(params.metadataThreads));
+  }
+  if (params.verifyConcurrency !== undefined && params.verifyConcurrency !== 8) {
+    parts.push('--verify-concurrency', String(params.verifyConcurrency));
+  }
+  if (params.maxPerMinute !== undefined) {
+    parts.push('--max-per-minute', String(params.maxPerMinute));
+  }
+  if (!isSamePath(params.stateDir, params.defaultStateDir)) {
+    parts.push('--state-dir', shellQuote(params.stateDir));
+  }
+  parts.push('--run-id', shellQuote(params.runId));
+  for (const envFile of params.envFiles ?? []) {
+    parts.push('--env-file', shellQuote(envFile));
+  }
+  if (params.noEnvFiles) {
+    parts.push('--no-env-files');
+  }
+  if (params.allowProduction) {
+    parts.push('--allow-production');
+  }
+  if (params.allowSingleWriter) {
+    parts.push('--allow-single-writer');
+  }
+  if (params.skipProvenanceCheck) {
+    parts.push('--skip-provenance-check');
+  }
+  parts.push('--execute');
+  return parts.join(' ');
 }
 
 export function buildE2eRetryCommand(params: {
@@ -381,7 +819,7 @@ export function buildRehearsalSeedResumeCommand(params: {
   noEnvFiles?: boolean;
 }): string {
   const parts = [
-    'npm --prefix tools/renewal start -- rehearsal-seed',
+    'npm --prefix tools/renewal start -- rehearsal-seed --ci',
     '--seed-tag', shellQuote(params.seedTag),
     '--count', String(params.count),
     '--owner-count', String(params.ownerCount),

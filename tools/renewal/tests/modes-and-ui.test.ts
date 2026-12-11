@@ -32,14 +32,28 @@ import {
   resolveE2eRunConfig,
 } from '../src/e2e-mode.js';
 import {
+  CLI_MODES,
+  CLI_MODE_SPECS,
   buildE2eCleanupCommand,
   buildE2eRetryCommand,
+  buildPlanRetryCommand,
   buildRehearsalSeedResumeCommand,
+  buildRenewalResumeCommand,
+  buildVerifyRetryCommand,
+  formatMainUsage,
+  formatModeUsage,
   shellQuote,
   validateE2eRunTag,
 } from '../src/cli-modes.js';
 import type { ChainClient } from '../src/chain.js';
 import { parseCliArgs } from '../src/cli.js';
+import {
+  promptInteractivePlanOrRun,
+  promptInteractiveRehearsalSeed,
+  promptInteractiveStatus,
+  promptInteractiveVerify,
+  promptSelectCliMode,
+} from '../src/interactive.js';
 import { parseSeedArgs } from '../src/rehearsal-seed.js';
 import { buildLivePlan, iterateCandidateOwners } from '../src/cohort.js';
 import {
@@ -3020,7 +3034,356 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
   });
 });
 
-describe('e2e-cleanup session discovery, interrupt banners, multi-row spinners, and scrubbed log files', () => {
+describe('unified CLI modes, grouped options, mode-first interactive wizard, and interrupt/resume banners', () => {
+  it('enforces mode-grouped flags strictly and formats grouped help + resume commands', () => {
+    const mainHelp = formatMainUsage();
+    assert.match(mainHelp, /npm --prefix tools\/renewal start/);
+    for (const mode of CLI_MODES) {
+      assert.match(mainHelp, new RegExp(`\\b${mode}\\b`), `Main usage must list mode ${mode}`);
+      const modeHelp = formatModeUsage(mode);
+      assert.match(modeHelp, /Interrupt & Resume:/, `Mode ${mode} help must document interrupt/resume`);
+      const wordCount = CLI_MODE_SPECS[mode].description.trim().split(/\s+/).length;
+      assert.ok(
+        wordCount >= 65 && wordCount <= 95,
+        `Mode ${mode} description should be ~80 words, got ${wordCount}`,
+      );
+    }
+    assert.match(formatModeUsage('run'), /Execution & Resume:/);
+    assert.match(formatModeUsage('run'), /Target & Cohort:/);
+    assert.match(formatModeUsage('run'), /Performance:/);
+    assert.match(formatModeUsage('e2e'), /E2E Target:/);
+    assert.match(formatModeUsage('e2e'), /Phase Tuning:/);
+    assert.match(formatModeUsage('e2e-cleanup'), /Cleanup Target:/);
+    assert.match(formatModeUsage('rehearsal-seed'), /Cohort Shape:/);
+    assert.match(formatModeUsage('rehearsal-seed'), /Writers & Performance:/);
+
+    // Flags belonging to other modes are rejected strictly per mode, and cleanup is no longer an e2e phase.
+    assert.throws(() => parseCliArgs(['status', '--execute']), /Unknown option '--execute'/);
+    assert.throws(() => parseCliArgs(['status', '--seed-tag', 'x']), /Unknown option '--seed-tag'/);
+    assert.throws(() => parseCliArgs(['plan', '--execute']), /Unknown option '--execute'/);
+    assert.throws(() => parseCliArgs(['plan', '--phase', 'preflight']), /Unknown option '--phase'/);
+    assert.throws(() => parseCliArgs(['verify', '--count', '10']), /Unknown option '--count'/);
+    assert.throws(() => parseSeedArgs(['--phase', 'all']), /Unknown option '--phase'/);
+    assert.throws(() => resolveE2eDraftConfig(['--phase', 'cleanup'], { env: {} }), /Invalid --phase "cleanup"/);
+    assert.throws(() => resolveE2eCleanupDraftConfig(['--phase', 'preflight'], { env: {} }), /Unknown option '--phase'/);
+    assert.throws(
+      () => parseCliArgs(['unknown-mode']),
+      /expected plan, run, verify, status, e2e, e2e-cleanup, or rehearsal-seed/,
+    );
+
+    // Copy-pasteable resume/retry commands include required state & omit destructive flags.
+    const runResume = buildRenewalResumeCommand({
+      network: 'mainnet',
+      mode: 'account',
+      count: 25,
+      renewalEpochs: 15,
+      maxEndEpoch: 60,
+      runId: 'renew-mainnet-abc',
+      stateDir: '/tmp/renewal-state',
+      writersFile: '/tmp/writers.mainnet.json',
+      allowProduction: true,
+    });
+    assert.match(runResume, /start -- run/);
+    assert.match(runResume, /--mode account/);
+    assert.match(runResume, /--run-id renew-mainnet-abc/);
+    assert.match(runResume, /--execute/);
+    assert.equal(runResume.includes('--new-run'), false);
+
+    const e2eRetry = buildE2eRetryCommand({
+      phase: 'stop-resume',
+      runTag: 'tag42',
+      owners: [normalizeSuiAddress('0x11')],
+      bulkCount: 50,
+      renewalEpochs: 8,
+    });
+    assert.match(e2eRetry, /start -- e2e --ci --phase stop-resume --run-tag tag42/);
+    assert.match(e2eRetry, /--owner 0x0+11/);
+    assert.match(e2eRetry, /--bulk-count 50/);
+    assert.match(e2eRetry, /--renewal-epochs 8/);
+
+    const planRetry = buildPlanRetryCommand({
+      network: 'testnet',
+      mode: 'account',
+      count: 10,
+      renewalEpochs: 5,
+      maxEndEpoch: 620,
+      workers: 16,
+      chainConcurrency: 8,
+      owners: [normalizeSuiAddress('0x22')],
+      writersFile: '/tmp/writers.testnet.json',
+      allowProduction: true,
+    });
+    assert.match(planRetry, /start -- plan --ci --network testnet --mode account --count 10 --renewal-epochs 5 --max-end-epoch 620/);
+    assert.match(planRetry, /--writers-file \/tmp\/writers\.testnet\.json/);
+    assert.match(planRetry, /--owner 0x0+22/);
+    assert.match(planRetry, /--workers 16 --chain-concurrency 8/);
+    assert.match(planRetry, /--allow-production/);
+
+    // When writersFile matches defaultWritersFile, omit --writers-file across plan/run/e2e/rehearsal-seed.
+    const defaultWriters = '/tmp/.local/renewal/writers.testnet.json';
+    const planDefaultWriters = buildPlanRetryCommand({
+      network: 'testnet',
+      mode: 'account',
+      count: 10,
+      renewalEpochs: 5,
+      maxEndEpoch: null,
+      writersFile: defaultWriters,
+      defaultWritersFile: defaultWriters,
+    });
+    assert.equal(planDefaultWriters.includes('--writers-file'), false);
+    const runDefaultWriters = buildRenewalResumeCommand({
+      network: 'testnet',
+      mode: 'blob',
+      count: 10,
+      renewalEpochs: 5,
+      maxEndEpoch: null,
+      runId: 'renew-testnet-1',
+      stateDir: '/tmp/.local/renewal/state',
+      defaultStateDir: '/tmp/.local/renewal/state',
+      writersFile: defaultWriters,
+      defaultWritersFile: defaultWriters,
+    });
+    assert.equal(runDefaultWriters.includes('--writers-file'), false);
+    assert.equal(runDefaultWriters.includes('--state-dir'), false);
+    const e2eDefaultWriters = buildE2eRetryCommand({
+      phase: 'preflight',
+      runTag: 'tag99',
+      writersFile: defaultWriters,
+      defaultWritersFile: defaultWriters,
+    });
+    assert.equal(e2eDefaultWriters.includes('--writers-file'), false);
+    const seedDefaultWriters = buildRehearsalSeedResumeCommand({
+      seedTag: 'scale-10k',
+      count: 1000,
+      ownerCount: 10,
+      seedEpochs: 2,
+      writersFile: defaultWriters,
+      defaultWritersFile: defaultWriters,
+      stateDir: '/tmp/.local/renewal/state/rehearsal-seed',
+      defaultStateDir: '/tmp/.local/renewal/state/rehearsal-seed',
+    });
+    assert.equal(seedDefaultWriters.includes('--writers-file'), false);
+    assert.equal(seedDefaultWriters.includes('--state-dir'), false);
+
+    const verifyRetry = buildVerifyRetryCommand({
+      network: 'testnet',
+      runId: 'renew-testnet-99',
+      verifyConcurrency: 12,
+      allowProduction: true,
+    });
+    assert.match(verifyRetry, /start -- verify --ci --network testnet --run-id renew-testnet-99 --verify-concurrency 12 --allow-production/);
+
+    const e2eCleanupCmd = buildE2eCleanupCommand({ runTags: ['tag42', 'tag99'], removeLocalState: true });
+    assert.match(e2eCleanupCmd, /start -- e2e-cleanup --ci --run-tag tag42 --run-tag tag99 --remove-local-state/);
+    assert.match(buildE2eCleanupCommand({ all: true }), /start -- e2e-cleanup --ci --all/);
+
+    const seedResume = buildRehearsalSeedResumeCommand({
+      seedTag: 'scale-10k',
+      count: 10_000,
+      ownerCount: 100,
+      seedEpochs: 2,
+      writersFile: '/tmp/writers.testnet.json',
+      stateDir: '/tmp/seed-state',
+      allowRehearsalDb: true,
+    });
+    assert.match(seedResume, /start -- rehearsal-seed/);
+    assert.match(seedResume, /--seed-tag scale-10k/);
+    assert.equal(seedResume.includes('--truncate-existing'), false);
+  });
+
+  it('asks CLI mode first interactively, then prompts only relevant args for the selected mode', async () => {
+    const makeMockIo = () => {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      const chunks: string[] = [];
+      output.on('data', (c) => chunks.push(c.toString('utf8')));
+      Object.defineProperty(input, 'isTTY', { value: true });
+      (input as any).setRawMode = () => input;
+      Object.defineProperty(output, 'isTTY', { value: false });
+      const send = async (data: string) => {
+        await new Promise((r) => setTimeout(r, 20));
+        input.write(data);
+      };
+      return { input, output, chunks, send };
+    };
+
+    // 1. Mode picker: press Down 3 times (plan -> run -> verify -> status) and Enter.
+    const pickerIo = makeMockIo();
+    const drivePicker = (async () => {
+      await pickerIo.send('\x1b[B');
+      await pickerIo.send('\x1b[B');
+      await pickerIo.send('\x1b[B');
+      await pickerIo.send('\r');
+    })();
+    const selectedMode = await promptSelectCliMode({
+      input: pickerIo.input,
+      output: pickerIo.output,
+      interceptStderr: false,
+    });
+    await drivePicker;
+    pickerIo.input.end();
+    assert.equal(selectedMode, 'status');
+    const pickerOut = pickerIo.chunks.join('');
+    assert.match(pickerOut, /Select CLI mode/);
+    assert.match(pickerOut, /rehearsal-seed/);
+    assert.match(pickerOut, /e2e-cleanup/);
+    assert.match(pickerOut, /e2e/);
+
+    // 2. Status interactive wizard only prompts status-relevant fields (network, run-id) and uses default stateDir & auto output.
+    const statusIo = makeMockIo();
+    const driveStatus = (async () => {
+      for (let i = 0; i < 2; i++) {
+        await statusIo.send('\r');
+      }
+    })();
+    const statusInitial = parseCliArgs(['status']);
+    const statusRes = await promptInteractiveStatus(statusInitial, {
+      input: statusIo.input,
+      output: statusIo.output,
+      interceptStderr: false,
+      skipIntro: true,
+    });
+    await driveStatus;
+    statusIo.input.end();
+    assert.ok(statusRes);
+    assert.equal(statusRes.command, 'status');
+    assert.equal(statusRes.stateDir, statusInitial.stateDir);
+    const statusOut = statusIo.chunks.join('');
+    assert.match(statusOut, /Network to inspect/);
+    assert.equal(
+      statusOut.includes('Local SQLite state directory'),
+      false,
+      'Status wizard must use default stateDir instead of prompting upfront',
+    );
+    assert.equal(statusOut.includes('Output format'), false, 'Status wizard must not prompt for Output format');
+    assert.equal(statusOut.includes('--writers-file'), false, 'Status wizard must not ask for writers file');
+    assert.equal(statusOut.includes('DATABASE_URL'), false, 'Status wizard must not ask for DATABASE_URL');
+
+    // 3. Rehearsal-seed dry-run interactive wizard only prompts cohort shape args and skips DB/writers.
+    const seedIo = makeMockIo();
+    const driveSeed = (async () => {
+      // 1: select Dry run (Down + Enter), 2: seed-tag, 3: count, 4: owner-count, 5: seed-epochs, 6: proceed confirm
+      await seedIo.send('\x1b[B');
+      await seedIo.send('\r');
+      for (let i = 0; i < 5; i++) {
+        await seedIo.send('\r');
+      }
+    })();
+    const seedInitial = parseSeedArgs([]);
+    const seedRes = await promptInteractiveRehearsalSeed(seedInitial, {
+      input: seedIo.input,
+      output: seedIo.output,
+      interceptStderr: false,
+      skipIntro: true,
+      env: {},
+      startDirs: [os.tmpdir()],
+    });
+    await driveSeed;
+    seedIo.input.end();
+    assert.ok(seedRes);
+    assert.equal(seedRes.dryRun, true);
+    assert.equal(seedRes.seedTag, 'rehearsal');
+    const seedOut = seedIo.chunks.join('');
+    assert.match(seedOut, /About Rehearsal Seed/);
+    assert.match(seedOut, /synthetic testnet cohort/i);
+    assert.match(seedOut, /Review REHEARSAL-SEED Configuration/);
+    assert.equal(seedOut.includes('DATABASE_URL'), false, 'Dry-run rehearsal-seed must not ask for DATABASE_URL');
+
+    // 4. Verify wizard skips stateDir + .env DATABASE_URL upfront and lets the user override them when selecting No at Review.
+    const verifyWs = await mkdtemp(path.join(os.tmpdir(), 'renewal-verify-wiz-'));
+    try {
+      await writeFile(path.join(verifyWs, 'pnpm-workspace.yaml'), 'packages:\n  - tools/*\n');
+      await writeFile(
+        path.join(verifyWs, '.env'),
+        'DATABASE_URL=postgres://dev:pass@localhost:5432/memwal\n',
+      );
+      const verifyIo = makeMockIo();
+      const driveVerify = (async () => {
+        // 1: network (testnet), 2: runId (from initial), 3: verifyConcurrency
+        for (let i = 0; i < 3; i++) {
+          await verifyIo.send('\r');
+        }
+        // 4: Review VERIFY Configuration -> select No (Right arrow + Enter)
+        await verifyIo.send('\x1b[C');
+        await verifyIo.send('\r');
+        // 5: Edit menu -> Database URL (first item, Enter)
+        await verifyIo.send('\r');
+        // 6: Enter new localhost DB URL
+        await verifyIo.send('postgres://dev:newpass@127.0.0.1:5433/memwal_alt\r');
+        // 7: Confirm Proceed (Yes) on updated Review table
+        await verifyIo.send('\r');
+      })();
+      const verifyInitial = parseCliArgs(['verify', '--run-id', 'renew-test-42']);
+      const verifyRes = await promptInteractiveVerify(verifyInitial, {
+        input: verifyIo.input,
+        output: verifyIo.output,
+        interceptStderr: false,
+        skipIntro: true,
+        env: {},
+        startDirs: [verifyWs],
+      });
+      await driveVerify;
+      verifyIo.input.end();
+      assert.ok(verifyRes, 'Verify wizard should return config after deferred DB edit');
+      assert.equal(verifyRes.databaseUrl, 'postgres://dev:newpass@127.0.0.1:5433/memwal_alt');
+      assert.equal(verifyRes.opts.stateDir, verifyInitial.stateDir);
+      const verifyOut = verifyIo.chunks.join('');
+      assert.match(verifyOut, /Review VERIFY Configuration/);
+      assert.match(verifyOut, /Database Host\s+│\s+127\.0\.0\.1\s+│\s+interactive input/);
+      assert.equal(verifyOut.includes('Local SQLite state directory'), false, 'Verify wizard must use default stateDir upfront');
+      assert.equal(verifyOut.includes('Output format'), false, 'Verify wizard must not prompt for Output format');
+      assert.equal(verifyOut.includes('Use Postgres host'), false, '.env DATABASE_URL must be skipped upfront');
+      assert.equal(verifyOut.includes('newpass'), false, 'Edited DB password must never be echoed');
+    } finally {
+      await rm(verifyWs, { recursive: true, force: true });
+    }
+
+    // 5. Plan wizard skips Local SQLite state directory, Output format, and .env/writers upfront.
+    const planWs = await mkdtemp(path.join(os.tmpdir(), 'renewal-plan-wiz-'));
+    try {
+      await mkdir(path.join(planWs, '.local', 'e2e-renewal'), { recursive: true });
+      await writeFile(path.join(planWs, 'pnpm-workspace.yaml'), 'packages:\n  - tools/*\n');
+      await writeFile(
+        path.join(planWs, '.env'),
+        'DATABASE_URL=postgres://dev:pass@localhost:5432/memwal\n',
+      );
+      await writeFile(path.join(planWs, '.local', 'e2e-renewal', 'writers.testnet.json'), '[]\n');
+
+      const planIo = makeMockIo();
+      const drivePlan = (async () => {
+        // 1: network, 2: strategy, 3: count, 4: renewalEpochs, 5: maxEndEpoch, 6: owners,
+        // 7: workers, 8: chainConcurrency, 9: Review confirm (Yes)
+        for (let i = 0; i < 9; i++) {
+          await planIo.send('\r');
+        }
+      })();
+      const planInitial = parseCliArgs(['plan']);
+      const planRes = await promptInteractivePlanOrRun('plan', planInitial, {
+        input: planIo.input,
+        output: planIo.output,
+        interceptStderr: false,
+        skipIntro: true,
+        env: {},
+        startDirs: [planWs],
+      });
+      await drivePlan;
+      planIo.input.end();
+      assert.ok(planRes, 'Plan wizard should complete using default stateDir');
+      assert.equal(planRes.opts.stateDir, planInitial.stateDir);
+      const planOut = stripVTControlCharacters(planIo.chunks.join(''));
+      assert.match(planOut, /Review PLAN Configuration/);
+      assert.match(planOut, /State Dir\s+│.+│\s+default/);
+      assert.equal(
+        planOut.includes('Local SQLite state directory'),
+        false,
+        'Plan wizard must not prompt for Local SQLite state directory upfront',
+      );
+      assert.equal(planOut.includes('Output format'), false, 'Plan wizard must not prompt for Output format');
+    } finally {
+      await rm(planWs, { recursive: true, force: true });
+    }
+  });
+
   it('discovers E2E run-tag sessions across Postgres + local state and lets e2e-cleanup pick multiple sessions', async () => {
     assert.deepEqual(parseRunTagFromNamespace('renew-e2e-33a584ee-bulk'), { runTag: '33a584ee', suffix: 'bulk' });
     assert.deepEqual(parseRunTagFromNamespace('renew-e2e-my-tag-1-short'), { runTag: 'my-tag-1', suffix: 'short' });
@@ -3201,12 +3564,14 @@ describe('e2e-cleanup session discovery, interrupt banners, multi-row spinners, 
       animate: false,
       color: false,
     });
-    const resumeCmd = buildRehearsalSeedResumeCommand({
-      seedTag: 'rehearsal-test-1',
+    const resumeCmd = buildRenewalResumeCommand({
+      network: 'testnet',
+      mode: 'blob',
       count: 100,
-      ownerCount: 10,
-      seedEpochs: 2,
-      stateDir: '.local/renewal/state/rehearsal-seed',
+      renewalEpochs: 5,
+      maxEndEpoch: null,
+      runId: 'renew-test-1',
+      stateDir: '.memwal-renewal',
       writersFile: './writers.testnet.json',
     });
     prettyUi.renderInterruptBanner({
@@ -3214,6 +3579,12 @@ describe('e2e-cleanup session discovery, interrupt banners, multi-row spinners, 
       resumeLabel: 'Resume / retry command:',
       resumeCommand: resumeCmd,
       extraCommands: [{ label: 'Monitor progress:', command: 'npm --prefix tools/renewal start -- status --network testnet' }],
+    });
+    prettyUi.renderCancelled({
+      title: 'Plan cancelled by user',
+      reason: 'Interrupted by SIGINT',
+      retryLabel: 'Quick retry command:',
+      retryCommand: resumeCmd,
     });
     prettyUi.close();
     const prettyOut = stripVTControlCharacters(prettyChunks.join(''));
@@ -3223,15 +3594,15 @@ describe('e2e-cleanup session discovery, interrupt banners, multi-row spinners, 
     const exactCmdLines = prettyLines.filter((l) => l === resumeCmd);
     assert.equal(
       exactCmdLines.length,
-      1,
-      'Retry/resume command must appear on its own borderless line outside clack.note in banner',
+      2,
+      'Retry/resume command must appear on its own borderless line outside clack.note in both banner and cancel summary',
     );
     assert.ok(
       prettyLines.includes('npm --prefix tools/renewal start -- status --network testnet'),
       'Extra monitor command must appear on its own borderless line outside clack.note',
     );
     assert.equal(
-      prettyLines.some((l) => l.includes('--seed-tag rehearsal-test-1') && /[│┌┐└┘├┤╮╯]/.test(l)),
+      prettyLines.some((l) => l.includes('--run-id renew-test-1') && /[│┌┐└┘├┤╮╯]/.test(l)),
       false,
       'Copyable command line must never contain box-drawing border characters',
     );
@@ -3708,7 +4079,7 @@ describe('e2e-cleanup session discovery, interrupt banners, multi-row spinners, 
         path.join(customState, 'plan-testnet-1.log'),
       );
 
-      // RenewalUi logs plan scan lines to plan-<id>.log with secrets scrubbed.
+      // RenewalUi logs plan scan lines and clean Ctrl-C cancellation summary to plan-<id>.log without touching SQLite.
       const planLog = path.join(localRenewal, 'plan-testnet-cancel.log');
       const prettyChunks: string[] = [];
       const planUi = new RenewalUi({
@@ -3722,11 +4093,22 @@ describe('e2e-cleanup session discovery, interrupt banners, multi-row spinners, 
       planUi.startStep('Scan eligible cohort & estimate cost');
       planUi.appendLogLines('SCAN [db_page]: rows=200 owners=5 eligible=18 skips=2 pass=secret-db-pass');
       planUi.failStep('Scan eligible cohort & estimate cost', 'Interrupted by SIGINT');
+      planUi.renderCancelled({
+        title: 'Plan cancelled by user',
+        reason: 'Interrupted by SIGINT',
+        summaryLines: ['Progress before cancel: rows=200 · owners=5 · eligible=18 blobs · skips=2'],
+      });
       planUi.close();
+
+      const prettyOut = stripVTControlCharacters(prettyChunks.join(''));
+      assert.match(prettyOut, /Cancelled Summary/);
+      assert.match(prettyOut, /Full log saved to:[\s\S]*plan-testnet-cancel\.log/);
+      assert.match(prettyOut, /Progress before cancel: rows=200/);
 
       const diskPlanLog = await readFile(planLog, 'utf8');
       assert.match(diskPlanLog, /renewal plan id=testnet-cancel/);
       assert.match(diskPlanLog, /SCAN \[db_page\]: rows=200 owners=5 eligible=18 skips=2/);
+      assert.match(diskPlanLog, /CANCELLED \[Plan cancelled by user\]/);
       assert.equal(diskPlanLog.includes('secret-db-pass'), false, 'Plan log must scrub secrets');
       assert.match(diskPlanLog, /\[REDACTED\]/);
 
@@ -3887,6 +4269,12 @@ describe('e2e-cleanup session discovery, interrupt banners, multi-row spinners, 
     assert.match(cliSrc, /await import\(['"]\.\/rehearsal-seed\.js['"]\)/);
     const seedSrc = await readFile(path.join(pkgRoot, 'src', 'rehearsal-seed.ts'), 'utf8');
     assert.equal(seedSrc.includes('../scripts/e2e/'), false);
+    const interactiveSrc = await readFile(path.join(pkgRoot, 'src', 'interactive.ts'), 'utf8');
+    assert.equal(interactiveSrc.includes('../scripts/e2e/'), false);
+    assert.equal(
+      /^import\s+(?!type\b).*from\s+['"]\.\/(?:e2e-mode|e2e-cleanup-mode|rehearsal-seed)\.js['"]/m.test(interactiveSrc),
+      false,
+    );
 
     // 2. Strict --run-tag validation blocks traversal, separators, dots, and blanks.
     assert.equal(validateE2eRunTag('run_1.2-ok'), 'run_1.2-ok');
@@ -3944,7 +4332,7 @@ describe('e2e-cleanup session discovery, interrupt banners, multi-row spinners, 
       envFiles: ['/tmp/seed.env'],
       noEnvFiles: true,
     });
-    assert.equal(seedResume.includes('--ci'), false);
+    assert.ok(seedResume.includes('start -- rehearsal-seed --ci'));
     assert.ok(seedResume.includes("--state-dir '/tmp/state dir'"));
     assert.ok(seedResume.includes('--env-file /tmp/seed.env'));
     assert.ok(seedResume.includes('--no-env-files'));

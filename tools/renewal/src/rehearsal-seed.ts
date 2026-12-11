@@ -256,6 +256,8 @@ export function generateDeterministicCiphertext(seedTag: string, seq: number, si
 
 export interface SeedCliOptions {
   help: boolean;
+  interactive: boolean;
+  ci: boolean;
   count: number;
   ownerCount: number;
   seedTag: string;
@@ -302,6 +304,8 @@ export function parseSeedArgs(argv: string[]): SeedCliOptions {
 
   return {
     help: false,
+    interactive: Boolean(values.interactive),
+    ci: Boolean(values.ci),
     count: parsePositiveInt(values.count as string | undefined, 10_000, '--count', 100_000),
     ownerCount: parsePositiveInt(values['owner-count'] as string | undefined, 100, '--owner-count', 5_000),
     seedTag,

@@ -60,9 +60,9 @@ describe('testnet rehearsal seeder: cohort shape, skewed owners, arg validation,
     assert.throws(() => parseSeedArgs(['--seed-tag', 'bad_tag']), /--seed-tag must match/);
     assert.throws(() => parseSeedArgs(['--state-dir', '']), /--state-dir must be a non-empty/);
     assert.throws(() => parseSeedArgs(['--state-dir', '   ']), /--state-dir must be a non-empty/);
-    assert.throws(() => parseSeedArgs(['-i']), /Unknown option/);
-    assert.throws(() => parseSeedArgs(['--interactive']), /Unknown option/);
-    assert.throws(() => parseSeedArgs(['--ci']), /Unknown option/);
+    assert.equal(parseSeedArgs(['-i']).interactive, true);
+    assert.equal(parseSeedArgs(['--interactive']).interactive, true);
+    assert.equal(parseSeedArgs(['--ci']).ci, true);
     await assert.rejects(
       () => executeRehearsalSeed(parseSeedArgs(['--dry-run', '--env-file', '/nonexistent-rehearsal-seed.env'])),
       /Explicit --env-file does not exist/,

@@ -7,12 +7,35 @@ import { parseArgs, promisify } from 'node:util';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
 import { LiveChainClient } from './chain.js';
 import {
+  buildParseArgsOptions,
+  buildPlanRetryCommand,
+  buildRenewalResumeCommand,
+  buildVerifyRetryCommand,
+  formatMainUsage,
+  formatModeUsage,
+  parseOptionalNonNegInt,
+  parsePositiveInt,
+  shellQuote,
+} from './cli-modes.js';
+import {
   buildLivePlan,
   loadOptOutOwners,
   loadTargetOwners,
+  type ScanProgressUpdate,
 } from './cohort.js';
 import { PostgresAdvisoryLock, PostgresRenewalDb } from './db.js';
-import { resolveCliEnvDefaults } from './env.js';
+import {
+  resolveCliEnvDefaults,
+  resolveDefaultStateDir,
+  resolveRenewalLogPath,
+} from './env.js';
+import {
+  promptInteractivePlanOrRun,
+  promptInteractiveRehearsalSeed,
+  promptInteractiveStatus,
+  promptInteractiveVerify,
+  promptSelectCliMode,
+} from './interactive.js';
 import { MetadataWorkerPool } from './metadata.js';
 import {
   MAX_WALRUS_EPOCHS,
@@ -27,7 +50,6 @@ import { cleanError } from './retry.js';
 import {
   LocalRunLock,
   RenewalStore,
-  jsonStable,
   resolveStateDir,
   validateRunId,
   type RunMode,
@@ -54,8 +76,12 @@ import {
 
 const exec = promisify(execFile);
 
+export { parsePositiveInt };
+
 export interface CliOptions {
   command: 'plan' | 'run' | 'verify' | 'status';
+  interactive: boolean;
+  ci: boolean;
   network: 'mainnet' | 'testnet';
   mode: RunMode;
   count: number;
@@ -90,132 +116,83 @@ export interface CliOptions {
   walCoinType?: string;
   relayUrl?: string;
   walrusAggregatorUrl?: string;
-}
-
-export function parsePositiveInt(
-  raw: string | undefined,
-  fallback: number,
-  label: string,
-  max: number,
-): number {
-  if (raw === undefined) return fallback;
-  const trimmed = raw.trim();
-  if (!trimmed || !/^\d+$/.test(trimmed)) {
-    throw new Error(`${label} must be an integer between 1 and ${max}, got ${JSON.stringify(raw)}`);
-  }
-  const n = Number(trimmed);
-  if (!Number.isInteger(n) || n < 1 || n > max) {
-    throw new Error(`${label} must be an integer between 1 and ${max}, got ${JSON.stringify(raw)}`);
-  }
-  return n;
-}
-
-function parseOptionalNonNegInt(raw: string | undefined, label: string): number | null {
-  if (raw === undefined) return null;
-  const trimmed = raw.trim();
-  if (!trimmed || !/^\d+$/.test(trimmed)) {
-    throw new Error(`${label} must be a non-negative integer, got ${JSON.stringify(raw)}`);
-  }
-  const n = Number(trimmed);
-  if (!Number.isInteger(n) || n < 0) {
-    throw new Error(`${label} must be a non-negative integer, got ${JSON.stringify(raw)}`);
-  }
-  return n;
+  databaseUrlOverride?: string;
 }
 
 export function parseCliArgs(argv: string[]): CliOptions {
-  const { values, positionals } = parseArgs({
-    args: argv,
-    allowPositionals: true,
-    options: {
-      network: { type: 'string', default: 'testnet' },
-      mode: { type: 'string', default: 'blob' },
-      count: { type: 'string' },
-      'renewal-epochs': { type: 'string' },
-      'max-end-epoch': { type: 'string' },
-      workers: { type: 'string' },
-      'chain-concurrency': { type: 'string' },
-      'metadata-threads': { type: 'string' },
-      'verify-concurrency': { type: 'string' },
-      'max-per-minute': { type: 'string' },
-      'run-id': { type: 'string' },
-      'new-run': { type: 'boolean', default: false },
-      execute: { type: 'boolean', default: false },
-      'allow-production': { type: 'boolean', default: false },
-      'allow-single-writer': { type: 'boolean', default: false },
-      'no-advisory-lock': { type: 'boolean', default: false },
-      'skip-provenance-check': { type: 'boolean', default: false },
-      'state-dir': { type: 'string' },
-      'env-file': { type: 'string', multiple: true },
-      'no-env-files': { type: 'boolean', default: false },
-      'writers-file': { type: 'string' },
-      'funding-alias': { type: 'string', multiple: true },
-      'funding-public-key': { type: 'string', multiple: true },
-      owner: { type: 'string', multiple: true },
-      'owners-file': { type: 'string' },
-      'opt-out-file': { type: 'string' },
-      'relayer-url': { type: 'string' },
-      'sui-grpc-url': { type: 'string' },
-      'sui-graphql-url': { type: 'string' },
-      'walrus-package-id': { type: 'string' },
-      'wal-coin-type': { type: 'string' },
-      'relay-url': { type: 'string' },
-      'walrus-aggregator-url': { type: 'string' },
-      help: { type: 'boolean', short: 'h', default: false },
-    },
-  });
-
-  if (values.help || positionals.length === 0) {
-    printUsage();
+  if (argv.length === 0 || argv[0] === '-h' || argv[0] === '--help') {
+    console.log(formatMainUsage());
     process.exit(0);
   }
 
-  if (positionals.length > 1) {
-    throw new Error(
-      `Unexpected extra positional argument(s): ${positionals.slice(1).join(' ')}. Use flags such as --network mainnet.`,
-    );
-  }
-
-  const command = positionals[0];
+  const command = argv[0];
   if (command !== 'plan' && command !== 'run' && command !== 'verify' && command !== 'status') {
     throw new Error(
       `Unknown command ${JSON.stringify(command)}; expected plan, run, verify, status, e2e, e2e-cleanup, or rehearsal-seed`,
     );
   }
 
-  const network = values.network;
+  const { values, positionals } = parseArgs({
+    args: argv.slice(1),
+    allowPositionals: true,
+    options: buildParseArgsOptions(command),
+  });
+
+  if (values.help) {
+    console.log(formatModeUsage(command));
+    process.exit(0);
+  }
+
+  if (positionals.length > 0) {
+    throw new Error(
+      `Unexpected extra positional argument(s): ${positionals.join(' ')}. Use flags such as --network mainnet.`,
+    );
+  }
+
+  const network = (values.network as string | undefined) ?? 'testnet';
   if (network !== 'mainnet' && network !== 'testnet') {
     throw new Error(`--network must be mainnet or testnet, got ${JSON.stringify(network)}`);
   }
 
-  const mode = values.mode;
+  const mode = (values.mode as string | undefined) ?? 'blob';
   if (mode !== 'blob' && mode !== 'account') {
     throw new Error(`--mode must be blob or account, got ${JSON.stringify(mode)}`);
   }
 
-  const runId = values['run-id'] !== undefined ? validateRunId(values['run-id']) : undefined;
+  const rawRunId = values['run-id'] as string | undefined;
+  const runId = rawRunId !== undefined ? validateRunId(rawRunId) : undefined;
   if (values['new-run'] && runId) {
     throw new Error('--new-run cannot be combined with --run-id');
   }
 
   const defaultEpochs = network === 'mainnet' ? 15 : 5;
-  const workers = parsePositiveInt(values.workers, 8, '--workers', 64);
-  const chainConcurrency = parsePositiveInt(values['chain-concurrency'], 4, '--chain-concurrency', 32);
-  const metadataThreads = parsePositiveInt(values['metadata-threads'], 4, '--metadata-threads', 16);
+  const workers = parsePositiveInt(values.workers as string | undefined, 8, '--workers', 64);
+  const chainConcurrency = parsePositiveInt(
+    values['chain-concurrency'] as string | undefined,
+    4,
+    '--chain-concurrency',
+    32,
+  );
+  const metadataThreads = parsePositiveInt(
+    values['metadata-threads'] as string | undefined,
+    4,
+    '--metadata-threads',
+    16,
+  );
   const verifyConcurrency = parsePositiveInt(
-    values['verify-concurrency'],
+    values['verify-concurrency'] as string | undefined,
     Math.min(16, Math.max(4, workers)),
     '--verify-concurrency',
     32,
   );
   const maxPerMinute =
     values['max-per-minute'] !== undefined
-      ? parsePositiveInt(values['max-per-minute'], 60, '--max-per-minute', 10_000)
+      ? parsePositiveInt(values['max-per-minute'] as string, 60, '--max-per-minute', 10_000)
       : undefined;
 
   let ownersFile: string | undefined;
   if (values['owners-file'] !== undefined) {
-    ownersFile = values['owners-file'].trim();
+    ownersFile = String(values['owners-file']).trim();
     if (!ownersFile) {
       throw new Error('--owners-file must be a non-empty file path');
     }
@@ -223,16 +200,18 @@ export function parseCliArgs(argv: string[]): CliOptions {
 
   return {
     command,
+    interactive: Boolean(values.interactive),
+    ci: Boolean(values.ci),
     network,
     mode,
-    count: parsePositiveInt(values.count, 100, '--count', 500_000),
+    count: parsePositiveInt(values.count as string | undefined, 100, '--count', 500_000),
     renewalEpochs: parsePositiveInt(
-      values['renewal-epochs'],
+      values['renewal-epochs'] as string | undefined,
       defaultEpochs,
       '--renewal-epochs',
       MAX_WALRUS_EPOCHS,
     ),
-    maxEndEpoch: parseOptionalNonNegInt(values['max-end-epoch'], '--max-end-epoch'),
+    maxEndEpoch: parseOptionalNonNegInt(values['max-end-epoch'] as string | undefined, '--max-end-epoch'),
     workers,
     chainConcurrency,
     metadataThreads,
@@ -245,76 +224,24 @@ export function parseCliArgs(argv: string[]): CliOptions {
     allowSingleWriter: Boolean(values['allow-single-writer']),
     useAdvisoryLock: !values['no-advisory-lock'],
     skipProvenanceCheck: Boolean(values['skip-provenance-check']),
-    stateDir: resolveStateDir(values['state-dir']),
-    stateDirOverride: values['state-dir']?.trim() || undefined,
-    envFiles: values['env-file'] ?? [],
+    stateDir: resolveStateDir(values['state-dir'] as string | undefined),
+    stateDirOverride: (values['state-dir'] as string | undefined)?.trim() || undefined,
+    envFiles: (values['env-file'] as string[] | undefined) ?? [],
     noEnvFiles: Boolean(values['no-env-files']),
-    writersFile: values['writers-file']?.trim() || undefined,
-    fundingAliases: values['funding-alias'] ?? [],
-    fundingPublicKeys: values['funding-public-key'] ?? [],
-    owners: values.owner ?? [],
+    writersFile: (values['writers-file'] as string | undefined)?.trim() || undefined,
+    fundingAliases: (values['funding-alias'] as string[] | undefined) ?? [],
+    fundingPublicKeys: (values['funding-public-key'] as string[] | undefined) ?? [],
+    owners: (values.owner as string[] | undefined) ?? [],
     ownersFile,
-    optOutFile: values['opt-out-file']?.trim() || undefined,
-    relayerUrl: values['relayer-url']?.trim() || undefined,
-    suiGrpcUrl: values['sui-grpc-url']?.trim() || undefined,
-    suiGraphqlUrl: values['sui-graphql-url']?.trim() || undefined,
-    walrusPackageId: values['walrus-package-id']?.trim() || undefined,
-    walCoinType: values['wal-coin-type']?.trim() || undefined,
-    relayUrl: values['relay-url']?.trim() || undefined,
-    walrusAggregatorUrl: values['walrus-aggregator-url']?.trim() || undefined,
+    optOutFile: (values['opt-out-file'] as string | undefined)?.trim() || undefined,
+    relayerUrl: (values['relayer-url'] as string | undefined)?.trim() || undefined,
+    suiGrpcUrl: (values['sui-grpc-url'] as string | undefined)?.trim() || undefined,
+    suiGraphqlUrl: (values['sui-graphql-url'] as string | undefined)?.trim() || undefined,
+    walrusPackageId: (values['walrus-package-id'] as string | undefined)?.trim() || undefined,
+    walCoinType: (values['wal-coin-type'] as string | undefined)?.trim() || undefined,
+    relayUrl: (values['relay-url'] as string | undefined)?.trim() || undefined,
+    walrusAggregatorUrl: (values['walrus-aggregator-url'] as string | undefined)?.trim() || undefined,
   };
-}
-
-function printUsage(): void {
-  console.log(`Usage: npm run renewal -- <plan|run|verify|status|e2e|e2e-cleanup|rehearsal-seed> [options]
-
-Commands:
-  plan            Read-only cohort scan, skip breakdown, live Walrus WAL cost, SUI estimate, and ETA.
-  run             Preflight, reconcile, prepare, renew, verify, and write sanitized report (--execute required).
-  verify          Re-run live DB, on-chain, and multi-writer cost verification for an existing --run-id.
-  status          Print local SQLite run progress and skip summary (no DB/chain access required).
-  e2e             Live dev/testnet E2E orchestrator (run \`e2e --help\` for mode options).
-  e2e-cleanup     Discover and clean dev/testnet E2E sessions (run \`e2e-cleanup --help\` for mode options).
-  rehearsal-seed  Seed synthetic testnet scale rehearsal cohort (run \`rehearsal-seed --help\` for mode options).
-
-Required env:
-  DATABASE_URL        Direct Postgres URL (plan/run/verify; secrets stay in env, never written to disk)
-
-Optional env overrides:
-  MEMWAL_SERVER_URL         Override MemWal relayer URL for /config provenance checks (same as --relayer-url)
-  MEMWAL_RENEWAL_STATE_DIR  Local SQLite & scratch directory (default: .local/renewal/state)
-  SUI_GRPC_URL              Override Sui gRPC fullnode URL (same as --sui-grpc-url)
-  SUI_GRAPHQL_URL           Override Sui archival GraphQL URL (same as --sui-graphql-url)
-  WALRUS_AGGREGATOR_URL     Override Walrus aggregator URL (same as --walrus-aggregator-url)
-  WALRUS_RELAY_URL          Override Walrus upload relay URL (same as --relay-url)
-
-Key options:
-  --network <testnet|mainnet>     Target network (default: testnet)
-  --mode <blob|account>           Execution unit: unique blobs or whole owner accounts (default: blob)
-  --count <N>                     Max unique blobs (blob mode) or accounts (account mode) to renew (default: 100)
-  --renewal-epochs <N>            Target Walrus storage epochs (default: 15 mainnet, 5 testnet; max 53)
-  --max-end-epoch <N>             Only renew blobs expiring on or before Walrus epoch N
-  --writers-file <path>           JSON array of { fundingAlias, fundingPublicKey, fundingAddress? }
-  --funding-alias <alias>         Repeatable paired with --funding-public-key
-  --funding-public-key <b64>      Repeatable canonical 33-byte flagged Ed25519 public key
-  --owner <0x...>                 Repeatable Sui owner address filter (only renew listed owners)
-  --owners-file <path>            JSON array or newline-delimited list of target Sui owner addresses
-  --opt-out-file <path>           JSON array or newline-delimited list of opted-out Sui owner addresses
-  --relayer-url <url>             Override MemWal relayer base URL (default per --network)
-  --workers <1..64>               Concurrent memory & prepare workers (default: 8)
-  --chain-concurrency <1..32>     Concurrent Sui transactions (default: 4)
-  --metadata-threads <1..16>      WASM metadata worker threads (default: 4)
-  --verify-concurrency <1..32>    Concurrent post-run on-chain audit workers (default: min(16, max(4, workers)))
-  --max-per-minute <N>            Optional rate limit on chain transactions per minute
-  --run-id <id>                   Resume or inspect an exact run ID
-  --new-run                       Start a fresh run ID instead of resuming the latest incomplete run
-  --execute                       Required to submit transactions or mutate vector_entries
-  --allow-production              Required for any non-localhost DATABASE_URL host
-  --no-advisory-lock              Disable Postgres session advisory lock (default: enabled)
-  --state-dir <dir>               Local SQLite & scratch directory (default: .local/renewal/state)
-  --env-file <path>               Repeatable env file to load before reading env vars (fails if missing)
-  --no-env-files                  Disable implicit testnet .env and .local/renewal/writers.testnet.json auto-loading
-`);
 }
 
 async function resolveWritersFromCli(
@@ -398,18 +325,6 @@ export function resolveNetworkOverridesFromEnv(
   };
 }
 
-const VERIFY_STEP_LABELS = {
-  db_audit: 'Audit vector_entries DB consistency',
-  chain_audit: 'Audit renewed blobs on-chain',
-  write_report: 'Write sanitized verification report',
-} as const;
-
-function formatVerifyStepDetail(detail?: Record<string, unknown>): string | undefined {
-  if (!detail) return undefined;
-  const parts = Object.entries(detail).map(([k, v]) => `${k}=${String(v)}`);
-  return parts.length > 0 ? parts.join(', ') : undefined;
-}
-
 async function verifyRelayerAndGraphqlProvenance(
   chain: LiveChainClient,
   networkConfig: NetworkConfig,
@@ -419,7 +334,9 @@ async function verifyRelayerAndGraphqlProvenance(
   onDetail?: (detail: string, detailLines?: string[]) => void,
 ): Promise<Set<string> | undefined> {
   if (skipProvenanceCheck) return undefined;
-  onDetail?.(`checking ${networkConfig.relayerUrl}/config...`);
+  onDetail?.(`checking relayer /config (${networkConfig.relayerUrl})...`, [
+    `verifying ${writers.length} writer address(es) against trustedBlobUploaderAddresses`,
+  ]);
   const relayerConfig = await chain.checkRelayerConfig(
     networkConfig.relayerUrl,
     writers.map((w) => w.fundingAddress),
@@ -442,32 +359,26 @@ async function verifyRelayerAndGraphqlProvenance(
   return trustedUploaders;
 }
 
-async function main(): Promise<void> {
-  const rawArgv = process.argv.slice(2);
-  if (rawArgv[0] === 'e2e') {
-    const { runE2eMode } = await import('./e2e-mode.js');
-    await runE2eMode(rawArgv.slice(1));
-    return;
-  }
-  if (rawArgv[0] === 'e2e-cleanup') {
-    const { runE2eCleanupMode } = await import('./e2e-cleanup-mode.js');
-    await runE2eCleanupMode(rawArgv.slice(1));
-    return;
-  }
-  if (rawArgv[0] === 'rehearsal-seed') {
-    const { executeRehearsalSeed, parseSeedArgs } = await import('./rehearsal-seed.js');
-    await executeRehearsalSeed(parseSeedArgs(rawArgv.slice(1)));
-    return;
-  }
+const VERIFY_STEP_LABELS = {
+  db_audit: 'Audit vector_entries DB consistency',
+  chain_audit: 'Audit renewed blobs on-chain',
+  write_report: 'Write sanitized verification report',
+} as const;
 
-  const opts = parseCliArgs(rawArgv);
+function formatVerifyStepDetail(detail?: Record<string, unknown>): string | undefined {
+  if (!detail) return undefined;
+  const parts = Object.entries(detail).map(([k, v]) => `${k}=${String(v)}`);
+  return parts.length > 0 ? parts.join(', ') : undefined;
+}
+
+async function executeRenewalCommand(opts: CliOptions): Promise<void> {
   const extraSecrets: string[] = [];
   const registerDbSecrets = (url?: string) => {
-    if (!url) return;
     for (const token of extractDatabaseSecretTokens(url)) {
       if (!extraSecrets.includes(token)) extraSecrets.push(token);
     }
   };
+  registerDbSecrets(opts.databaseUrlOverride);
   registerDbSecrets(process.env.DATABASE_URL);
   const scrub = (text: string) => scrubCredentials(text, extraSecrets);
   const ui = new RenewalUi({ format: 'auto', scrub });
@@ -551,8 +462,9 @@ async function main(): Promise<void> {
       throw new Error('--skip-provenance-check is not allowed on mainnet');
     }
 
-    const databaseUrl = process.env.DATABASE_URL?.trim();
+    const databaseUrl = opts.databaseUrlOverride?.trim() || process.env.DATABASE_URL?.trim();
     if (!databaseUrl) throw new Error('DATABASE_URL environment variable is required');
+    registerDbSecrets(databaseUrl);
 
     const networkConfig = resolveNetworkConfig(opts.network, resolveNetworkOverridesFromEnv(opts));
 
@@ -573,6 +485,33 @@ async function main(): Promise<void> {
     );
 
     let stepFailed = false;
+    const defaultStateDir = resolveDefaultStateDir();
+    let planLogPath: string | undefined;
+    let verifyLogPath: string | undefined;
+    if (opts.command === 'plan') {
+      const planId = `${networkConfig.network}-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
+      planLogPath = resolveRenewalLogPath({
+        mode: 'plan',
+        id: planId,
+        stateDir: opts.stateDir,
+        defaultStateDir,
+      });
+      ui.setLogPath(
+        planLogPath,
+        `=== renewal plan id=${planId} network=${networkConfig.network} mode=${opts.mode} count=${opts.count} epochs=${opts.renewalEpochs} ===`,
+      );
+    } else if (opts.command === 'verify') {
+      verifyLogPath = resolveRenewalLogPath({
+        mode: 'verify',
+        id: opts.runId!,
+        stateDir: opts.stateDir,
+        defaultStateDir,
+      });
+      ui.setLogPath(
+        verifyLogPath,
+        `=== renewal verify runId=${opts.runId!} network=${networkConfig.network} ===`,
+      );
+    }
     try {
       ui.section('Preflight');
       const netStep = 'Verify Sui RPC chain identity';
@@ -611,29 +550,106 @@ async function main(): Promise<void> {
           ui.stepSeparator();
 
           ui.section(`Plan (${opts.mode} mode)`);
-          const scanStep = 'Scan eligible cohort & estimate cost';
-          const formatScan = createScanProgressFormatter(opts.mode, opts.count);
-          ui.startStep(scanStep, 'fetching Postgres candidates & chain epoch...');
-          const plan = await buildLivePlan({
-            db,
-            chain,
-            store,
-            trustedUploaders,
+          const planRetryCommand = buildPlanRetryCommand({
+            network: networkConfig.network,
             mode: opts.mode,
-            limit: opts.count,
+            count: opts.count,
             renewalEpochs: opts.renewalEpochs,
             maxEndEpoch: opts.maxEndEpoch,
-            targetOwners,
-            optOutOwners,
-            writers,
             workers: opts.workers,
             chainConcurrency: opts.chainConcurrency,
-            onProgress: (update) => {
-              const formatted = formatScan(update);
-              ui.updateStep(formatted.detail, formatted.detailLines);
-            },
+            stateDir: opts.stateDir,
+            defaultStateDir,
+            writersFile: opts.writersFile,
+            defaultWritersFile: envDefaults.defaultTestnetWritersFile,
+            owners: opts.owners,
+            ownersFile: opts.ownersFile,
+            optOutFile: opts.optOutFile,
+            envFiles: opts.envFiles,
+            noEnvFiles: opts.noEnvFiles,
+            allowProduction: opts.allowProduction,
+            allowSingleWriter: opts.allowSingleWriter,
+            skipProvenanceCheck: opts.skipProvenanceCheck,
           });
-          ui.completeStep(scanStep, `${plan.eligibleUniqueBlobs} eligible blobs`);
+          ui.renderInterruptBanner({
+            message:
+              'Read-only scan: press Ctrl-C anytime to cancel (no Postgres or SQLite writes).',
+            resumeLabel: 'Quick retry command:',
+            resumeCommand: planRetryCommand,
+            ...(ui.activeLogPath ? { extraHints: [`Full log: ${ui.activeLogPath}`] } : {}),
+          });
+          const scanStep = 'Scan eligible cohort & estimate cost';
+          const planAbort = new AbortController();
+          const onPlanSignal = (sig: NodeJS.Signals) => {
+            if (!planAbort.signal.aborted) {
+              ui.appendLogLines(`SIGNAL: ${sig} received — cancelling read-only plan scan`);
+              planAbort.abort(new Error(`Interrupted by ${sig}`));
+            }
+          };
+          process.on('SIGINT', onPlanSignal);
+          process.on('SIGTERM', onPlanSignal);
+          const formatScan = createScanProgressFormatter(opts.mode, opts.count);
+          const scopeLine =
+            targetOwners.length > 0
+              ? `scope: ${targetOwners.length} target owner(s) · limit ${opts.count} ${opts.mode === 'account' ? 'accounts' : 'blobs'}`
+              : `scope: all eligible owners · limit ${opts.count} ${opts.mode === 'account' ? 'accounts' : 'blobs'}`;
+          ui.startStep(scanStep, 'fetching Postgres candidates & chain epoch...', [scopeLine]);
+          let lastScanProgress: ScanProgressUpdate | null = null;
+          let plan;
+          try {
+            plan = await buildLivePlan({
+              db,
+              chain,
+              store,
+              trustedUploaders,
+              mode: opts.mode,
+              limit: opts.count,
+              renewalEpochs: opts.renewalEpochs,
+              maxEndEpoch: opts.maxEndEpoch,
+              targetOwners,
+              optOutOwners,
+              writers,
+              workers: opts.workers,
+              chainConcurrency: opts.chainConcurrency,
+              signal: planAbort.signal,
+              onProgress: (update) => {
+                lastScanProgress = update;
+                const formatted = formatScan(update);
+                if (formatted.logLine) ui.appendLogLines(formatted.logLine);
+                ui.updateStep(formatted.detail, formatted.detailLines);
+              },
+            });
+          } catch (err) {
+            const msg = cleanError(err);
+            stepFailed = true;
+            ui.failStep(scanStep, msg);
+            if (planAbort.signal.aborted) {
+              const summaryLines: string[] = [];
+              if (lastScanProgress) {
+                const p: ScanProgressUpdate = lastScanProgress;
+                summaryLines.push(
+                  `Progress before cancel: rows=${p.scannedRows} · owners=${p.uniqueOwnersScanned} · eligible=${p.eligibleBlobs} blobs · skips=${p.skipsTotal}`,
+                );
+              }
+              ui.renderCancelled({
+                title: 'Plan cancelled by user',
+                reason: msg,
+                summaryLines,
+                retryLabel: 'Quick retry command:',
+                retryCommand: planRetryCommand,
+              });
+              process.exitCode = 1;
+              return;
+            }
+            throw err;
+          } finally {
+            process.off('SIGINT', onPlanSignal);
+            process.off('SIGTERM', onPlanSignal);
+          }
+          ui.completeStep(
+            scanStep,
+            `${plan.eligibleUniqueBlobs} blobs across ${plan.eligibleAccounts} accounts · rows=${plan.scannedRows} · skips=${plan.skipsTotal} · est ${plan.estimatedWal} WAL`,
+          );
           ui.renderPlanSummary(plan);
           return;
         } finally {
@@ -644,28 +660,74 @@ async function main(): Promise<void> {
       if (opts.command === 'verify') {
         const verifyRunId = opts.runId!;
         const store = new RenewalStore(opts.stateDir, { readOnly: true });
+        const verifyAbort = new AbortController();
+        const onVerifySignal = (sig: NodeJS.Signals) => {
+          if (!verifyAbort.signal.aborted) {
+            ui.appendLogLines(`SIGNAL: ${sig} received — cancelling read-only verification`);
+            verifyAbort.abort(new Error(`Interrupted by ${sig}`));
+          }
+        };
+        process.on('SIGINT', onVerifySignal);
+        process.on('SIGTERM', onVerifySignal);
         try {
+          ui.stepSeparator();
           ui.section(`Verify Run (${verifyRunId})`);
+          const verifyRetryCommand = buildVerifyRetryCommand({
+            network: networkConfig.network,
+            runId: verifyRunId,
+            verifyConcurrency: opts.verifyConcurrency,
+            stateDir: opts.stateDir,
+            defaultStateDir,
+            envFiles: opts.envFiles,
+            noEnvFiles: opts.noEnvFiles,
+            allowProduction: opts.allowProduction,
+          });
+          ui.renderInterruptBanner({
+            message: 'Read-only audit: press Ctrl-C anytime to cancel.',
+            resumeLabel: 'Quick retry command:',
+            resumeCommand: verifyRetryCommand,
+            ...(ui.activeLogPath ? { extraHints: [`Full log: ${ui.activeLogPath}`] } : {}),
+          });
           const runDir = path.join(opts.stateDir, 'runs', verifyRunId);
           const reportPath = path.join(runDir, 'report.json');
           const formatVerify = createVerifyProgressFormatter();
-          const report = await verifyRun({
-            db,
-            chain,
-            store,
-            runId: verifyRunId,
-            runDir,
-            chainAuditConcurrency: opts.verifyConcurrency,
-            onStep: (step, status, detail) => {
-              const label = VERIFY_STEP_LABELS[step];
-              if (status === 'started') ui.startStep(label);
-              else ui.completeStep(label, formatVerifyStepDetail(detail));
-            },
-            onProgress: (update) => {
-              const f = formatVerify(update);
-              ui.updateStep(f.detail, f.detailLines);
-            },
-          });
+          let report;
+          try {
+            report = await verifyRun({
+              db,
+              chain,
+              store,
+              runId: verifyRunId,
+              runDir,
+              chainAuditConcurrency: opts.verifyConcurrency,
+              signal: verifyAbort.signal,
+              onStep: (step, status, detail) => {
+                const label = VERIFY_STEP_LABELS[step];
+                if (status === 'started') ui.startStep(label);
+                else ui.completeStep(label, formatVerifyStepDetail(detail));
+              },
+              onProgress: (update) => {
+                const f = formatVerify(update);
+                if (f.logLine) ui.appendLogLines(f.logLine);
+                ui.updateStep(f.detail, f.detailLines);
+              },
+            });
+          } catch (err) {
+            const msg = cleanError(err);
+            stepFailed = true;
+            ui.failStep('Verify Run', msg);
+            if (verifyAbort.signal.aborted) {
+              ui.renderCancelled({
+                title: 'Verification cancelled by user',
+                reason: msg,
+                retryLabel: 'Quick retry command:',
+                retryCommand: verifyRetryCommand,
+              });
+              process.exitCode = 1;
+              return;
+            }
+            throw err;
+          }
           if (ui.format === 'pretty') {
             const snapshot = buildRunSummarySnapshot({ store, runId: verifyRunId, report });
             if (snapshot) {
@@ -681,6 +743,8 @@ async function main(): Promise<void> {
           if (!report.passed) process.exitCode = 1;
           return;
         } finally {
+          process.off('SIGINT', onVerifySignal);
+          process.off('SIGTERM', onVerifySignal);
           store.close();
         }
       }
@@ -751,6 +815,7 @@ async function main(): Promise<void> {
       let balancesBefore: Record<string, { suiMist: string; walFrost: string }> | undefined;
       let balancesAfter: Record<string, { suiMist: string; walFrost: string }> | undefined;
       let reportPath: string | undefined;
+      let resumeCommand: string | undefined;
       let summaryRendered = false;
       const preflightStartedAt = new Date().toISOString();
       const preflightStartMs = Date.now();
@@ -759,7 +824,11 @@ async function main(): Promise<void> {
       try {
         localLock.acquire();
         localLockAcquired = true;
-        if (advisoryLock) await advisoryLock.acquire();
+        if (advisoryLock) {
+          ui.updateStep('acquiring Postgres session advisory lock...');
+          await advisoryLock.acquire();
+        }
+        ui.updateStep('opening local renewal.sqlite state...');
         store = new RenewalStore(opts.stateDir, { readOnly: false });
 
         if (!activeRunId && !opts.newRun) {
@@ -784,6 +853,19 @@ async function main(): Promise<void> {
         runCreated = true;
 
         const runDir = path.join(opts.stateDir, 'runs', activeRunId);
+        const runLogPath = resolveRenewalLogPath({
+          mode: 'run',
+          id: activeRunId,
+          stateDir: opts.stateDir,
+          defaultStateDir,
+        });
+        ui.setLogPath(
+          runLogPath,
+          `=== renewal run runId=${activeRunId} network=${networkConfig.network} mode=${opts.mode} count=${opts.count} epochs=${opts.renewalEpochs} ===`,
+        );
+        ui.updateStep(`checking Postgres version & balances for ${writers.length} writer(s)...`, [
+          `run: ${activeRunId} (${resumed ? 'resuming' : 'new'})`,
+        ]);
         const dbVersion = await db.serverVersion();
         balancesBefore = await chain.getWriterBalances(writers.map((w) => w.fundingAddress));
         store.recordPhaseTiming({
@@ -830,6 +912,43 @@ async function main(): Promise<void> {
               : {}),
           });
         }
+        resumeCommand = buildRenewalResumeCommand({
+          network: networkConfig.network,
+          mode: opts.mode,
+          count: opts.count,
+          renewalEpochs: opts.renewalEpochs,
+          maxEndEpoch: opts.maxEndEpoch,
+          runId: activeRunId,
+          stateDir: opts.stateDir,
+          defaultStateDir,
+          writersFile: opts.writersFile,
+          defaultWritersFile: envDefaults.defaultTestnetWritersFile,
+          owners: opts.owners,
+          ownersFile: opts.ownersFile,
+          optOutFile: opts.optOutFile,
+          workers: opts.workers,
+          chainConcurrency: opts.chainConcurrency,
+          metadataThreads: opts.metadataThreads,
+          verifyConcurrency: opts.verifyConcurrency,
+          maxPerMinute: opts.maxPerMinute,
+          envFiles: opts.envFiles,
+          noEnvFiles: opts.noEnvFiles,
+          allowProduction: opts.allowProduction,
+          allowSingleWriter: opts.allowSingleWriter,
+          skipProvenanceCheck: opts.skipProvenanceCheck,
+        });
+        const statusCommand =
+          path.resolve(opts.stateDir) !== path.resolve(defaultStateDir)
+            ? `npm --prefix tools/renewal start -- status --network ${networkConfig.network} --state-dir ${shellQuote(opts.stateDir)}`
+            : `npm --prefix tools/renewal start -- status --network ${networkConfig.network}`;
+        ui.renderInterruptBanner({
+          message:
+            'Press Ctrl-C once at any time to pause cleanly (drains in-flight TXs & releases locks with zero double-spend).',
+          resumeLabel: 'Resume / retry command:',
+          resumeCommand,
+          ...(ui.activeLogPath ? { extraHints: [`Full log: ${ui.activeLogPath}`] } : {}),
+          extraCommands: [{ label: 'Monitor progress from another terminal:', command: statusCommand }],
+        });
         ui.stepSeparator();
 
         const signers = new Map(
@@ -865,6 +984,7 @@ async function main(): Promise<void> {
         const reconcileSummary = await reconcilePending(engineDeps, {
           onProgress: (update) => {
             const f = formatReconcile(update);
+            if (f.logLine) ui.appendLogLines(f.logLine);
             ui.updateStep(f.detail, f.detailLines);
           },
         });
@@ -905,7 +1025,7 @@ async function main(): Promise<void> {
             report,
           });
           if (snapshot) {
-            ui.renderRunSummary(snapshot, { reportPath, stoppedMidway });
+            ui.renderRunSummary(snapshot, { reportPath, stoppedMidway, resumeCommand });
             summaryRendered = true;
           }
         };
@@ -1027,6 +1147,7 @@ async function main(): Promise<void> {
               },
               onProgress: (update) => {
                 const f = formatVerify(update);
+                if (f.logLine) ui.appendLogLines(f.logLine);
                 ui.updateStep(f.detail, f.detailLines);
               },
             });
@@ -1087,7 +1208,7 @@ async function main(): Promise<void> {
                 balancesAfter,
               });
               if (snapshot) {
-                ui.renderRunSummary(snapshot, { reportPath, stoppedMidway: true });
+                ui.renderRunSummary(snapshot, { reportPath, stoppedMidway: true, resumeCommand });
                 summaryRendered = true;
               }
             } catch {
@@ -1112,6 +1233,11 @@ async function main(): Promise<void> {
           // Preserve original exception on broken stdout (e.g., EPIPE).
         }
       }
+      if (opts.command === 'plan' || opts.command === 'verify') {
+        const stack = error instanceof Error ? error.stack ?? error.message : String(error);
+        ui.appendLogLines(`${opts.command.toUpperCase()}_ERROR: ${stack}`);
+        ui.renderLogArtifactNote('Log Artifact');
+      }
       throw error;
     } finally {
       await db.close();
@@ -1119,6 +1245,148 @@ async function main(): Promise<void> {
   } finally {
     ui.close();
   }
+}
+
+async function runModeInteractive(
+  mode: 'plan' | 'run' | 'verify' | 'status' | 'e2e' | 'e2e-cleanup' | 'rehearsal-seed',
+  subArgs: string[],
+  skipIntro: boolean,
+): Promise<void> {
+  if (mode === 'e2e') {
+    const { runE2eMode } = await import('./e2e-mode.js');
+    await runE2eMode(subArgs, { skipIntro });
+    return;
+  }
+  if (mode === 'e2e-cleanup') {
+    const { runE2eCleanupMode } = await import('./e2e-cleanup-mode.js');
+    await runE2eCleanupMode(subArgs, { skipIntro });
+    return;
+  }
+  if (mode === 'rehearsal-seed') {
+    const { executeRehearsalSeed, parseSeedArgs } = await import('./rehearsal-seed.js');
+    const initial = parseSeedArgs(subArgs);
+    if (initial.help) {
+      console.log(formatModeUsage('rehearsal-seed'));
+      return;
+    }
+    const configured = await promptInteractiveRehearsalSeed(initial, { skipIntro });
+    if (!configured) {
+      process.exitCode = 1;
+      return;
+    }
+    await executeRehearsalSeed(configured);
+    return;
+  }
+  const initial = parseCliArgs([mode, ...subArgs]);
+  if (mode === 'plan' || mode === 'run') {
+    const res = await promptInteractivePlanOrRun(mode, initial, { skipIntro });
+    if (!res) {
+      process.exitCode = 1;
+      return;
+    }
+    await executeRenewalCommand({ ...res.opts, databaseUrlOverride: res.databaseUrl });
+    return;
+  }
+  if (mode === 'verify') {
+    const res = await promptInteractiveVerify(initial, { skipIntro });
+    if (!res) {
+      process.exitCode = 1;
+      return;
+    }
+    await executeRenewalCommand({ ...res.opts, databaseUrlOverride: res.databaseUrl });
+    return;
+  }
+  const statusOpts = await promptInteractiveStatus(initial, { skipIntro });
+  if (!statusOpts) {
+    process.exitCode = 1;
+    return;
+  }
+  await executeRenewalCommand(statusOpts);
+}
+
+async function main(): Promise<void> {
+  const argv = process.argv.slice(2);
+  if (argv.length > 0 && (argv[0] === '-h' || argv[0] === '--help')) {
+    console.log(formatMainUsage());
+    return;
+  }
+
+  // No mode specified (or explicit `-i` / `--interactive` at top level):
+  // ask the user to choose a CLI mode first on TTY, then prompt only that mode's relevant args.
+  const bareInteractive =
+    argv.length === 0 || (argv.length === 1 && (argv[0] === '-i' || argv[0] === '--interactive'));
+  if (bareInteractive) {
+    if (!process.stdin.isTTY) {
+      if (argv.length === 1) {
+        throw new Error('Interactive mode requires a TTY stdin (pass a mode and flags for non-interactive runs)');
+      }
+      console.log(formatMainUsage());
+      return;
+    }
+    const chosenMode = await promptSelectCliMode();
+    if (!chosenMode) {
+      process.exitCode = 1;
+      return;
+    }
+    await runModeInteractive(chosenMode, [], true);
+    return;
+  }
+
+  const first = argv[0];
+  const rest = argv.slice(1);
+
+  if (first === 'e2e') {
+    const { runE2eMode } = await import('./e2e-mode.js');
+    await runE2eMode(rest);
+    return;
+  }
+
+  if (first === 'e2e-cleanup') {
+    const { runE2eCleanupMode } = await import('./e2e-cleanup-mode.js');
+    await runE2eCleanupMode(rest);
+    return;
+  }
+
+  if (first === 'rehearsal-seed') {
+    const { executeRehearsalSeed, parseSeedArgs } = await import('./rehearsal-seed.js');
+    const seedOpts = parseSeedArgs(rest);
+    if (seedOpts.help) {
+      console.log(formatModeUsage('rehearsal-seed'));
+      return;
+    }
+    const wantsInteractive =
+      seedOpts.interactive || (rest.length === 0 && Boolean(process.stdin.isTTY) && !seedOpts.ci);
+    if (wantsInteractive) {
+      const configured = await promptInteractiveRehearsalSeed(seedOpts);
+      if (!configured) {
+        process.exitCode = 1;
+        return;
+      }
+      await executeRehearsalSeed(configured);
+      return;
+    }
+    await executeRehearsalSeed(seedOpts);
+    return;
+  }
+
+  if (first === 'plan' || first === 'run' || first === 'verify' || first === 'status') {
+    if (rest.includes('-h') || rest.includes('--help')) {
+      console.log(formatModeUsage(first));
+      return;
+    }
+    const opts = parseCliArgs(argv);
+    const bareNeedsPrompt =
+      rest.length === 0 && first !== 'status' && Boolean(process.stdin.isTTY) && !opts.ci;
+    if (opts.interactive || bareNeedsPrompt) {
+      await runModeInteractive(first, rest, false);
+      return;
+    }
+    await executeRenewalCommand(opts);
+    return;
+  }
+
+  // Trigger standard validation error for unknown commands.
+  parseCliArgs(argv);
 }
 
 const isMain =
@@ -1133,11 +1401,14 @@ if (isMain) {
     ]);
   main().catch((error) => {
     console.error(
-      jsonStable({
-        at: new Date().toISOString(),
-        event: 'fatal',
-        error: fatalScrub(cleanError(error)),
-      }),
+      jsonStableScrubbed(
+        {
+          at: new Date().toISOString(),
+          event: 'fatal',
+          error: cleanError(error),
+        },
+        fatalScrub,
+      ),
     );
     process.exit(1);
   });
