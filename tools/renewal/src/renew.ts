@@ -312,7 +312,7 @@ export function isUploadRelayTipRejectionError(error: unknown): boolean {
   const sanitizedMsg = msg
     .replace(/https?:\/\/\S*\/v1\/tip-config\S*/gi, '')
     .replace(/\/v1\/tip-config\b/gi, '');
-  return /freshness|(?:stale|expired|too old).*(?:(?:^|[^a-z])tip(?:[^a-z]|$)|\b(?:tx|transaction)\b)|(?:(?:^|[^a-z])tip(?:[^a-z]|$)|\b(?:tx|transaction)\b).*(?:stale|expired|too old)|(?:^|[^a-z])tip(?:[\s_-]+(?:tx|transaction|payment))?[\s_-]+(?:(?:is|was)[\s_-]+)?(?:mismatch|amount|address|insufficient|invalid|wrong|missing|rejected|already[\s_-]+used)|(?:invalid|insufficient|wrong|missing|bad|rejected)[\s_-]+tip(?:[^a-z]|$)|(?:^|[^a-z])tip[\s_-]*config[\s_-]+(?:(?:is|was)[\s_-]+)?(?:mismatch|changed|updated|invalid|wrong|stale|outdated|rejected)|(?:invalid|wrong|stale|outdated|mismatched|changed|bad)[\s_-]+tip[\s_-]*config/i.test(
+  return /freshness|(?:stale|expired|too old).*(?:(?<![a-z])tip(?![a-z])|\b(?:tx|transaction)\b)|(?:(?<![a-z])tip(?![a-z])|\b(?:tx|transaction)\b).*(?:stale|expired|too old)|(?<![a-z])tip(?:[\s_-]+(?:tx|transaction|payment))?[\s_-]+(?:(?:is|was)[\s_-]+)?(?:mismatch|amount|address|insufficient|invalid|wrong|missing|rejected|already[\s_-]+used)|(?:invalid|insufficient|wrong|missing|bad|rejected)[\s_-]+tip(?![a-z])|(?<![a-z])tip[\s_-]*config[\s_-]+(?:(?:is|was)[\s_-]+)?(?:mismatch|changed|updated|invalid|wrong|stale|outdated|rejected)|(?:invalid|wrong|stale|outdated|mismatched|changed|bad)[\s_-]+tip[\s_-]*config/i.test(
     sanitizedMsg,
   );
 }
