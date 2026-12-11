@@ -159,7 +159,15 @@ function matchesDefaultRetryable(error: unknown, depth = 0): boolean {
     name?: unknown;
     message?: unknown;
     cause?: unknown;
+    executionError?: unknown;
   };
+  if (err.executionError !== undefined && err.executionError !== null) {
+    return false;
+  }
+  const msg = cleanError(error);
+  if (/\b(?:MoveAbort|move_abort)\b/i.test(msg)) {
+    return false;
+  }
   if (err.name === 'TimeoutError' || err.name === 'AbortError') return true;
   if (
     (typeof err.code === 'string' || typeof err.code === 'number') &&
@@ -182,7 +190,6 @@ function matchesDefaultRetryable(error: unknown, depth = 0): boolean {
     }
     return false;
   }
-  const msg = cleanError(error);
   if (
     /\b(UNAVAILABLE|DEADLINE_EXCEEDED|RESOURCE_EXHAUSTED|INTERNAL|ABORTED|DATA_LOSS|CANCELLED)\b/.test(
       msg,
@@ -191,7 +198,7 @@ function matchesDefaultRetryable(error: unknown, depth = 0): boolean {
     return true;
   }
   if (
-    /\b(408|425|429|5\d\d)\b|Too Many Requests|Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|timeout|timed out|ECONNRESET|ETIMEDOUT|ENOTFOUND|EPIPE|UND_ERR|CongestedObjects|fetch failed|network error|connection error|connection reset|socket hang up/i.test(
+    /\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?:Code)?)[=:\s]+(408|425|429|5\d\d)\b|Too Many Requests|Request Timeout|Too Early|Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|timeout|timed out|ECONNRESET|ETIMEDOUT|ENOTFOUND|EPIPE|UND_ERR|CongestedObjects|fetch failed|network error|connection error|connection reset|socket hang up/i.test(
       msg,
     )
   ) {

@@ -25,7 +25,7 @@ import {
   reconcilePending,
   shouldInvalidateWalrusOnError,
 } from '../src/renew.js';
-import { SystemicRunError, TransientExhaustedError } from '../src/retry.js';
+import { SystemicRunError, TransientExhaustedError, isDefaultRetryableError } from '../src/retry.js';
 import { RenewalStore } from '../src/store.js';
 import { verifyRun } from '../src/verify.js';
 import { AddressBalanceLedger, writersFingerprint } from '../src/writers.js';
@@ -1736,12 +1736,37 @@ describe('Walrus error classification, certificate epoch parsing, and resilience
       );
     }
 
-    // Non-retryable parse/TLS/exhausted errors mentioning /v1/tip-config must NEVER trigger standalone tip spend.
+    // Plain (no .status) upload-relay rejections mentioning 500 MIST, or status 400 wrapping a plain cause
+    // mentioning 500 MIST, must remain tip rejections (never misclassified as HTTP 500).
+    for (const err of [
+      new Error('400 Insufficient tip paid: required 500 MIST, got 100'),
+      Object.assign(new Error('400 Bad Request'), {
+        status: 400,
+        cause: new Error('Insufficient tip paid: required 500 MIST, got 100'),
+      }),
+    ]) {
+      assert.equal(isDefaultRetryableError(err), false, `500 MIST must not match retryable HTTP 500: ${err.message}`);
+      assert.equal(isUploadRelayTipRejectionError(err), true, `expected tip rejection: ${err.message}`);
+    }
+
+    // Non-retryable parse/TLS/exhausted/auth/404/substring errors must NEVER trigger standalone tip spend.
     for (const err of [
       new Error('Unexpected token < in JSON at https://upload-relay.mainnet.walrus.space/v1/tip-config'),
       Object.assign(new Error('400 Bad Request: https://upload-relay.mainnet.walrus.space/v1/tip-config'), {
         status: 400,
       }),
+      new Error('Failed to parse tip config: invalid JSON'),
+      Object.assign(new Error('400 failed loading tip config'), { status: 400 }),
+      Object.assign(new Error('400 Bad Request: tip-config'), { status: 400 }),
+      Object.assign(new Error('401 Unauthorized: tip rejected'), { status: 401 }),
+      Object.assign(new Error('403 Forbidden: invalid tip'), { status: 403 }),
+      Object.assign(new Error('404 Not Found: tip missing'), { status: 404 }),
+      new Error('401 Unauthorized: tip rejected'),
+      new Error('403 Forbidden: invalid tip'),
+      new Error('404 Not Found: tip missing'),
+      Object.assign(new Error('400 multiple invalid inputs'), { status: 400 }),
+      Object.assign(new Error('400 multipart body missing'), { status: 400 }),
+      Object.assign(new Error('400 multipart payload mismatch rejected'), { status: 400 }),
       new TransientExhaustedError('walrus.writeBlobToUploadRelay failed after 4 attempts: tip expired timeout'),
       Object.assign(new Error('certificate has expired loading /v1/tip-config'), { code: 'CERT_HAS_EXPIRED' }),
     ]) {
@@ -1790,17 +1815,33 @@ describe('Walrus error classification, certificate epoch parsing, and resilience
     assert.equal(isTransientUploadRelayError(structuredNotFoundErr), true);
 
     // Certify stale-certificate classification requires Walrus/MoveAbort context and excludes systemic/TLS/signer/Sui-expiry errors.
+    // MoveAborts containing 5xx-range line/instruction/abort numbers must never be treated as HTTP 5xx / systemic errors.
     for (const err of [
       new Error('MoveAbort: EInvalidEpoch invalid certificate for epoch 51'),
+      new Error("On-chain renew.certify_transfer failed (d1): MoveAbort in 1st command, 'EInvalidEpoch': 500, in '0x1234::system::certify_blob' (line 534, instruction 512)"),
+      Object.assign(
+        new Error("SimulationError: MoveAbort in 1st command, abort code: 500, in '0x1234::messages::verify_certificate' (instruction 512)"),
+        { executionError: { MoveAbort: { abortCode: '500', instruction: 512 } } },
+      ),
       new Error('MoveAbort: EInvalidSignature verify_certificate failed'),
       new Error('On-chain renew.certify_transfer failed (digest1): {"error":"invalid certificate for epoch 51"}'),
       new Error('MoveAbort in 0x123::bls_aggregate::verify_certificate'),
     ]) {
+      assert.equal(isDefaultRetryableError(err), false, `MoveAbort must not be retryable: ${err.message}`);
+      assert.equal(isSystemicError(err), false, `MoveAbort must not be systemic: ${err.message}`);
       assert.equal(isCertifyCertificateStaleError(err), true, `expected stale cert error: ${err.message}`);
     }
+    const numericMoveAbortLine534 = new Error(
+      "On-chain renew.certify_transfer failed (d2): MoveAbort in 1st command, abort code: 500, in '0x1234::system::certify_blob' (line 534, instruction 512)",
+    );
+    assert.equal(isDefaultRetryableError(numericMoveAbortLine534), false);
+    assert.equal(isSystemicError(numericMoveAbortLine534), false);
     for (const err of [
       new Error("MoveAbort in 1st command, abort code: 3, in '0x1234::system::certify_blob'"),
+      numericMoveAbortLine534,
       new Error('unable to verify the first certificate'),
+      new Error('unable to get local issuer certificate'),
+      Object.assign(new Error('local issuer cert missing'), { code: 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY' }),
       Object.assign(new Error('certificate has expired'), { code: 'CERT_HAS_EXPIRED' }),
       new TransientExhaustedError('sui.tx.build failed: unable to verify the first certificate'),
       new Error('keytool sign failed: invalid signature'),
@@ -1814,6 +1855,8 @@ describe('Walrus error classification, certificate epoch parsing, and resilience
       );
     }
     assert.equal(isSystemicError(new Error('unable to verify the first certificate')), true);
+    assert.equal(isSystemicError(new Error('unable to get local issuer certificate')), true);
+    assert.equal(isSystemicError(Object.assign(new Error('issuer cert'), { code: 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY' })), true);
     assert.equal(isSystemicError(Object.assign(new Error('cert expired'), { code: 'CERT_HAS_EXPIRED' })), true);
 
     // extractCertificateEpoch parses valid StorageConfirmation BCS and returns null for synthetic fixtures.
@@ -2918,7 +2961,9 @@ describe('Walrus error classification, certificate epoch parsing, and resilience
             certifyAttempts += 1;
             if (certifyAttempts === 1) {
               liveEpoch = 51;
-              return makeFailedTxResult('MoveAbort: EInvalidEpoch invalid certificate for epoch 51');
+              return makeFailedTxResult(
+                "MoveAbort in 1st command, 'EInvalidEpoch': 500, in '0x1234::system::certify_blob' (line 534, instruction 512)",
+              );
             }
             assert.equal(meta.certEpoch, 51, 'retried certify must carry refreshed epoch-51 certificate');
             const obj = objs.get(sc.newObj);

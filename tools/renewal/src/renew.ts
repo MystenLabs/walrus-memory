@@ -271,7 +271,7 @@ function extractHttpStatusFromError(error: unknown, depth = 0): number | undefin
 }
 
 const TLS_ERROR_RE =
-  /CERT_HAS_EXPIRED|UNABLE_TO_VERIFY_LEAF_SIGNATURE|unable to verify the first certificate|SELF_SIGNED_CERT_IN_CHAIN|DEPTH_ZERO_SELF_SIGNED_CERT|ERR_TLS_|certificate has expired|self[- ]signed certificate/i;
+  /CERT_HAS_EXPIRED|UNABLE_TO_VERIFY_LEAF_SIGNATURE|UNABLE_TO_GET_ISSUER_CERT_LOCALLY|unable to verify the first certificate|unable to get local issuer certificate|SELF_SIGNED_CERT_IN_CHAIN|DEPTH_ZERO_SELF_SIGNED_CERT|ERR_TLS_|certificate has expired|self[- ]signed certificate/i;
 
 /**
  * Permanent upload-relay tip rejection (stale/expired beyond `tx_freshness_threshold_secs`,
@@ -283,13 +283,25 @@ export function isUploadRelayTipRejectionError(error: unknown): boolean {
     return false;
   }
   const httpStatus = extractHttpStatusFromError(error);
-  if (httpStatus !== undefined && isRetryableHttpStatus(httpStatus)) {
+  if (
+    httpStatus !== undefined &&
+    (isRetryableHttpStatus(httpStatus) ||
+      httpStatus === 401 ||
+      httpStatus === 403 ||
+      httpStatus === 404)
+  ) {
     return false;
   }
   const msg = errorTextWithContext(error);
   if (
     TLS_ERROR_RE.test(msg) ||
+    /\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?:Code)?)[=:\s]+(?:401|403|404)\b|\b(?:401 Unauthorized|403 Forbidden|404 Not Found)\b/i.test(
+      msg,
+    ) ||
     /\b(?:not found|not yet indexed|indexing|unknown transaction|transaction.*unknown)\b|timed out|connection error|connection reset|ECONNREFUSED|socket hang up/i.test(
+      msg,
+    ) ||
+    /(?:parse|parsing|load|loading|fetch|fetching|decode|decoding|read|reading)\s+(?:the\s+)?(?:upload[- ]relay\s+)?tip[\s_-]*config|invalid\s+json|unexpected\s+token/i.test(
       msg,
     )
   ) {
@@ -300,21 +312,8 @@ export function isUploadRelayTipRejectionError(error: unknown): boolean {
   const sanitizedMsg = msg
     .replace(/https?:\/\/\S*\/v1\/tip-config\S*/gi, '')
     .replace(/\/v1\/tip-config\b/gi, '');
-  if (
-    /freshness|(?:stale|expired|too old).*(?:tip|tx|transaction)|(?:tip|tx|transaction).*(?:stale|expired|too old)|tip.*(?:mismatch|amount|address|insufficient|invalid|wrong|missing|rejected|already used)|(?:invalid|insufficient|wrong|missing|bad|rejected)\s+tip|tip[\s_-]*config.*(?:mismatch|changed|updated|invalid|wrong|stale|outdated|rejected)|(?:invalid|wrong|stale|outdated|mismatched|changed|bad)\s+tip[\s_-]*config/i.test(
-      sanitizedMsg,
-    )
-  ) {
-    return true;
-  }
-  return (
-    httpStatus !== undefined &&
-    httpStatus >= 400 &&
-    httpStatus < 500 &&
-    httpStatus !== 401 &&
-    httpStatus !== 403 &&
-    httpStatus !== 404 &&
-    /tip[\s_-]*config/i.test(sanitizedMsg)
+  return /freshness|(?:stale|expired|too old).*(?:(?:^|[^a-z])tip(?:[^a-z]|$)|\b(?:tx|transaction)\b)|(?:(?:^|[^a-z])tip(?:[^a-z]|$)|\b(?:tx|transaction)\b).*(?:stale|expired|too old)|(?:^|[^a-z])tip(?:[\s_-]+(?:tx|transaction|payment))?[\s_-]+(?:(?:is|was)[\s_-]+)?(?:mismatch|amount|address|insufficient|invalid|wrong|missing|rejected|already[\s_-]+used)|(?:invalid|insufficient|wrong|missing|bad|rejected)[\s_-]+tip(?:[^a-z]|$)|(?:^|[^a-z])tip[\s_-]*config[\s_-]+(?:(?:is|was)[\s_-]+)?(?:mismatch|changed|updated|invalid|wrong|stale|outdated|rejected)|(?:invalid|wrong|stale|outdated|mismatched|changed|bad)[\s_-]+tip[\s_-]*config/i.test(
+    sanitizedMsg,
   );
 }
 
