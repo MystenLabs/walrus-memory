@@ -32,8 +32,9 @@ const STRIPPED_CHILD_ENV_KEYS = [
 
 const SECRET_REGEXES = [
   /suiprivkey1[a-z0-9]+/gi,
-  /Bearer\s+[A-Za-z0-9._-]{20,}/g,
-  /postgres(?:ql)?:\/\/[^/\s:@]+:[^/\s@]+@/gi,
+  /Bearer\s+[A-Za-z0-9._~+/=-]{20,}/gi,
+  /postgres(?:ql)?:\/\/[^/\s:@?#"'`]*:[^\s/?#"'`]+@/gi,
+  /[?&]password=[^&\s#"'`]+/gi,
 ];
 
 /** Build child env without E2E client secrets (`MEMWAL_PRIVATE_KEY`, `MEMWAL_OWNER_BEARER_TOKEN`). */
@@ -57,16 +58,24 @@ export function extractDatabasePasswordTokens(databaseUrl: string): string[] {
   const trimmed = databaseUrl.trim();
   if (!trimmed) return [];
   tokens.add(trimmed);
+  const addCandidate = (raw: string | undefined | null) => {
+    if (!raw) return;
+    tokens.add(raw);
+    try {
+      const decoded = decodeURIComponent(raw);
+      if (decoded) tokens.add(decoded);
+    } catch {
+      // Keep raw password token if malformed percent-encoding.
+    }
+  };
   try {
     const parsed = new URL(trimmed);
-    if (parsed.password) {
-      tokens.add(parsed.password);
-      try {
-        const decoded = decodeURIComponent(parsed.password);
-        if (decoded) tokens.add(decoded);
-      } catch {
-        // Keep raw password token if malformed percent-encoding.
-      }
+    addCandidate(parsed.password);
+    for (const [key, val] of parsed.searchParams) {
+      if (key.toLowerCase() === 'password') addCandidate(val);
+    }
+    for (const match of parsed.search.matchAll(/[?&]password=([^&#]+)/gi)) {
+      if (match[1]) addCandidate(match[1]);
     }
   } catch {
     // Keep full trimmed string only.
@@ -267,8 +276,17 @@ export async function spawnRenewalCli(opts: SpawnRenewalOptions): Promise<CliRun
   }
 
   return new Promise((resolve, reject) => {
+    const cliArgs = opts.args.includes('--no-env-files')
+      ? opts.args
+      : [...opts.args, '--no-env-files'];
     const cmd = opts.commandOverride?.command ?? process.execPath;
-    const cmdArgs = opts.commandOverride?.args ?? ['--import', TSX_LOADER, CLI_ENTRY, ...opts.args];
+    const cmdArgs = opts.commandOverride?.args ?? [
+      '--no-deprecation',
+      '--import',
+      TSX_LOADER,
+      CLI_ENTRY,
+      ...cliArgs,
+    ];
     const child = spawn(cmd, cmdArgs, {
       cwd: opts.commandOverride?.cwd ?? PACKAGE_ROOT,
       env: buildSanitizedChildEnv(opts.env),
