@@ -1047,7 +1047,6 @@ async function main(): Promise<void> {
       }
     } catch (error) {
       if (!stepFailed) {
-        stepFailed = true;
         try {
           ui.failStep(ui.activeStepLabel ?? `${opts.command} failed`, cleanError(error));
         } catch {
