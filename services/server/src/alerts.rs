@@ -818,7 +818,8 @@ impl SlackPayload {
             alert.sui_network,
         );
         let action = "*Action (ops):* consolidate/merge SUI gas coins on the \
-             relayer pool wallets and top up SUI if low. See the gas-pool runbook."
+             relayer pool wallets and top up SUI if low. See \"Gas pool exhausted\" \
+             in internal/relayer/runbook-alerts.md."
             .to_string();
         let job = alert.remember_job_id.as_deref().unwrap_or("-");
         let owner = alert

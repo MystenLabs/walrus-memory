@@ -1976,6 +1976,66 @@ fn parse_env_u32(name: &str, fallback: u32, min: u32, max: u32) -> u32 {
     parse_env_u64(name, fallback as u64, min as u64, max as u64) as u32
 }
 
+/// True when the sidecar returned at least one uploader wallet and every entry
+/// has an address and parseable WAL and SUI address balances, so every
+/// `memwal_wallet_balance{role="uploader"}` gauge was just refreshed.
+fn uploader_balance_read_is_complete(wallets: &[serde_json::Value]) -> bool {
+    let parses = |wallet: &serde_json::Value, field: &str| {
+        wallet
+            .get(field)
+            .and_then(|value| value.as_str())
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some()
+    };
+    !wallets.is_empty()
+        && wallets.iter().all(|wallet| {
+            wallet
+                .get("address")
+                .and_then(|value| value.as_str())
+                .is_some()
+                && parses(wallet, "walAddressBalanceFrost")
+                && parses(wallet, "suiAddressBalanceMist")
+        })
+}
+
+#[cfg(test)]
+mod balance_read_tests {
+    use super::uploader_balance_read_is_complete;
+    use serde_json::json;
+
+    fn wallet(address: &str) -> serde_json::Value {
+        json!({
+            "address": address,
+            "walAddressBalanceFrost": "5000000000",
+            "suiAddressBalanceMist": "2000000000",
+        })
+    }
+
+    #[test]
+    fn a_full_read_advances_freshness() {
+        assert!(uploader_balance_read_is_complete(&[
+            wallet("0xa"),
+            wallet("0xb")
+        ]));
+    }
+
+    #[test]
+    fn an_empty_read_does_not() {
+        assert!(!uploader_balance_read_is_complete(&[]));
+    }
+
+    #[test]
+    fn one_unparseable_wallet_spoils_the_read() {
+        let mut broken = wallet("0xb");
+        broken["suiAddressBalanceMist"] = json!("not a number");
+        assert!(!uploader_balance_read_is_complete(&[wallet("0xa"), broken]));
+
+        let mut no_address = wallet("0xc");
+        no_address.as_object_mut().unwrap().remove("address");
+        assert!(!uploader_balance_read_is_complete(&[no_address]));
+    }
+}
+
 /// Background task that periodically monitors wallet balances and alerts Slack
 /// when balances fall below configured thresholds. Fetches uploader pool balances
 /// from the sidecar and sponsor wallet balance from the RPC.
@@ -2033,11 +2093,19 @@ async fn balance_monitor_task(state: Arc<AppState>, interval_secs: u64) {
                                 // its relay-tip SUI from address balances. Coin
                                 // object balances cannot prevent those writes
                                 // from failing, so alert on the spendable values.
-                                match wallet
+                                let wal_balance = wallet
                                     .get("walAddressBalanceFrost")
                                     .and_then(|value| value.as_str())
-                                    .and_then(|value| value.parse::<u64>().ok())
-                                {
+                                    .and_then(|value| value.parse::<u64>().ok());
+                                if let Some(wal_balance) = wal_balance {
+                                    observability::record_wallet_balance(
+                                        "uploader",
+                                        address,
+                                        "wal",
+                                        wal_balance,
+                                    );
+                                }
+                                match wal_balance {
                                     Some(wal_balance)
                                         if wal_balance
                                             < state.config.wallet_balance_low_threshold_wal =>
@@ -2081,11 +2149,19 @@ async fn balance_monitor_task(state: Arc<AppState>, interval_secs: u64) {
                                     ),
                                 }
 
-                                match wallet
+                                let sui_balance = wallet
                                     .get("suiAddressBalanceMist")
                                     .and_then(|value| value.as_str())
-                                    .and_then(|value| value.parse::<u64>().ok())
-                                {
+                                    .and_then(|value| value.parse::<u64>().ok());
+                                if let Some(sui_balance) = sui_balance {
+                                    observability::record_wallet_balance(
+                                        "uploader",
+                                        address,
+                                        "sui",
+                                        sui_balance,
+                                    );
+                                }
+                                match sui_balance {
                                     Some(sui_balance)
                                         if sui_balance
                                             < state.config.wallet_balance_low_threshold_sui =>
@@ -2129,6 +2205,17 @@ async fn balance_monitor_task(state: Arc<AppState>, interval_secs: u64) {
                                     ),
                                 }
                             }
+                            // A gauge that failed to parse keeps its old value,
+                            // so only a full read may advance the freshness
+                            // timestamp that BalanceMonitorStale watches.
+                            if uploader_balance_read_is_complete(wallets) {
+                                observability::record_balance_monitor_success();
+                            } else {
+                                tracing::warn!(
+                                    wallets = wallets.len(),
+                                    "balance_monitor: incomplete wallet metrics; freshness not advanced"
+                                );
+                            }
                         } else {
                             tracing::warn!(
                                 "balance_monitor: sidecar wallet metrics missing perWallet"
@@ -2167,6 +2254,12 @@ async fn balance_monitor_task(state: Arc<AppState>, interval_secs: u64) {
                     if let Some(sui_client) = &state.security_delete_background_sui {
                         match sui_client.address_balance(&sponsor_address).await {
                             Ok(sponsor_balance) => {
+                                observability::record_wallet_balance(
+                                    "sponsor",
+                                    &sponsor_address,
+                                    "sui",
+                                    sponsor_balance,
+                                );
                                 sponsor_sui_mist = i64::try_from(sponsor_balance).ok();
                                 if sponsor_sui_mist.is_none() {
                                     tracing::warn!(
@@ -2770,6 +2863,7 @@ async fn main() {
     dotenvy::dotenv().ok();
 
     let telemetry = observability::init_tracing();
+    observability::init_wallet_job_failure_series();
 
     // Load config
     let config = Config::from_env();
