@@ -12,6 +12,8 @@ import {
   loadTargetOwners,
 } from './cohort.js';
 import { PostgresAdvisoryLock, PostgresRenewalDb } from './db.js';
+import { runE2eCleanupMode } from './e2e-cleanup-mode.js';
+import { runE2eMode } from './e2e-mode.js';
 import { resolveCliEnvDefaults } from './env.js';
 import { MetadataWorkerPool } from './metadata.js';
 import {
@@ -22,6 +24,7 @@ import {
   resolveNetworkConfig,
   type NetworkConfig,
 } from './network.js';
+import { executeRehearsalSeed, parseSeedArgs } from './rehearsal-seed.js';
 import { reconcilePending, runAccountPipeline, runBlobPipeline } from './renew.js';
 import { cleanError } from './retry.js';
 import {
@@ -438,7 +441,21 @@ async function verifyRelayerAndGraphqlProvenance(
 }
 
 async function main(): Promise<void> {
-  const opts = parseCliArgs(process.argv.slice(2));
+  const rawArgv = process.argv.slice(2);
+  if (rawArgv[0] === 'e2e') {
+    await runE2eMode(rawArgv.slice(1));
+    return;
+  }
+  if (rawArgv[0] === 'e2e-cleanup') {
+    await runE2eCleanupMode(rawArgv.slice(1));
+    return;
+  }
+  if (rawArgv[0] === 'rehearsal-seed') {
+    await executeRehearsalSeed(parseSeedArgs(rawArgv.slice(1)));
+    return;
+  }
+
+  const opts = parseCliArgs(rawArgv);
   const extraSecrets: string[] = [];
   const registerDbSecrets = (url?: string) => {
     if (!url) return;

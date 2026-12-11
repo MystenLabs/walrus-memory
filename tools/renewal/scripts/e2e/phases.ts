@@ -3,13 +3,16 @@ import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
+import { buildE2eCleanupCommand } from '../../src/cli-modes.js';
 import { sleepWithSignal } from '../../src/retry.js';
+import { shortIdentifier } from '../../src/ui.js';
 import { withRateLimitRetry, type E2eMemWalClient } from './client.js';
 import {
   assertExactlyOnceRenewalJournal,
   assertNoSecretOrPlaintextLeak,
   spawnRenewalCli,
   type E2eDb,
+  type E2eDbNamespaceRow,
   type TestnetGuardResult,
 } from './runner.js';
 
@@ -31,6 +34,7 @@ export interface E2eLiveContext {
   expirySweepTimeoutSec: number;
   deleteOldBlobCli: boolean;
   signal: AbortSignal;
+  onProgress?: (event: string, data?: Record<string, unknown>) => void;
 }
 
 interface E2eNamespaces {
@@ -39,6 +43,14 @@ interface E2eNamespaces {
   forget: string;
   restore: string;
   short: string;
+}
+
+const E2E_NAMESPACE_RE = /^renew-e2e-(.+)-(bulk|live|forget|restore|short)$/;
+
+export function parseE2eNamespace(namespace: string): { runTag: string; suffix: string } | null {
+  const m = E2E_NAMESPACE_RE.exec(namespace.trim());
+  if (!m) return null;
+  return { runTag: m[1], suffix: m[2] };
 }
 
 export function e2eNamespaces(runTag: string): E2eNamespaces {
@@ -50,6 +62,95 @@ export function e2eNamespaces(runTag: string): E2eNamespaces {
     restore: `${prefix}-restore`,
     short: `${prefix}-short`,
   };
+}
+
+export interface StaleE2eSessionSummary {
+  staleNamespaces: E2eDbNamespaceRow[];
+  staleRunTags: string[];
+  totalStaleRows: number;
+}
+
+export function findStaleE2eNamespaces(
+  rows: E2eDbNamespaceRow[],
+  currentRunTag: string,
+): StaleE2eSessionSummary {
+  const ownNamespaces = new Set(Object.values(e2eNamespaces(currentRunTag)));
+  const staleNamespaces = rows.filter(
+    (row) => row.rowCount > 0 && !ownNamespaces.has(row.namespace),
+  );
+  const tagSet = new Set<string>();
+  let totalStaleRows = 0;
+  for (const row of staleNamespaces) {
+    totalStaleRows += row.rowCount;
+    const parsed = parseE2eNamespace(row.namespace);
+    if (parsed && parsed.runTag !== currentRunTag) {
+      tagSet.add(parsed.runTag);
+    }
+  }
+  return {
+    staleNamespaces,
+    staleRunTags: [...tagSet],
+    totalStaleRows,
+  };
+}
+
+export class StaleE2eSessionsError extends Error {
+  readonly staleNamespaces: E2eDbNamespaceRow[];
+  readonly staleRunTags: string[];
+  readonly totalStaleRows: number;
+  readonly cleanupCommand: string;
+
+  constructor(params: {
+    owner: string;
+    currentRunTag: string;
+    staleNamespaces: E2eDbNamespaceRow[];
+    staleRunTags: string[];
+    totalStaleRows: number;
+  }) {
+    const cleanupCommand =
+      params.staleRunTags.length > 0
+        ? buildE2eCleanupCommand({ runTags: params.staleRunTags })
+        : 'npm --prefix tools/renewal start -- e2e-cleanup';
+    const shown = params.staleNamespaces.slice(0, 8);
+    const extraCount = params.staleNamespaces.length - shown.length;
+    const nsDetails =
+      shown.map((r) => `${r.namespace} (${r.rowCount})`).join(', ') +
+      (extraCount > 0 ? `, +${extraCount} more` : '');
+    const ownerShort = shortIdentifier(normalizeSuiAddress(params.owner), 10, 6);
+    const tagSummary =
+      params.staleRunTags.length > 0 ? `tags: ${params.staleRunTags.join(', ')}` : 'untagged';
+    super(
+      `Found ${params.totalStaleRows} stale E2E row(s) in ${params.staleNamespaces.length} namespace(s) for ${ownerShort} ` +
+        `(${tagSummary}; excluding runTag=${params.currentRunTag}): ${nsDetails}. ` +
+        `Stale sessions consume --count slots during stop-resume and concurrency. ` +
+        `Clean them up first: ${cleanupCommand}`,
+    );
+    this.name = 'StaleE2eSessionsError';
+    this.staleNamespaces = params.staleNamespaces;
+    this.staleRunTags = params.staleRunTags;
+    this.totalStaleRows = params.totalStaleRows;
+    this.cleanupCommand = cleanupCommand;
+  }
+}
+
+export async function assertNoStaleE2eSessions(
+  db: Pick<E2eDb, 'listE2eNamespaces'>,
+  owner: string,
+  currentRunTag: string,
+): Promise<void> {
+  const rows = await db.listE2eNamespaces(owner);
+  const { staleNamespaces, staleRunTags, totalStaleRows } = findStaleE2eNamespaces(
+    rows,
+    currentRunTag,
+  );
+  if (staleNamespaces.length === 0) return;
+  throw new StaleE2eSessionsError({
+    owner,
+    currentRunTag,
+    staleNamespaces,
+    staleRunTags,
+    totalStaleRows,
+  });
 }
 
 export function sharedRenewalStateDir(stateDir: string): string {
@@ -68,7 +169,20 @@ async function seedNamespace(
       text: `e2e-sentinel-${ctx.runTag}-${label}-${idx}: verified memory payload #${idx}`,
     };
   });
-  const blobIds = await ctx.client.rememberBulkAndWait(namespace, items, 180_000, ctx.signal);
+  const blobIds = await ctx.client.rememberBulkAndWait(
+    namespace,
+    items,
+    180_000,
+    ctx.signal,
+    (info) => {
+      ctx.onProgress?.('seed_batch', {
+        owner: ctx.owner,
+        accountId: ctx.client.accountId,
+        namespace,
+        ...info,
+      });
+    },
+  );
   return blobIds.length;
 }
 
@@ -76,15 +190,24 @@ export async function runPreflightPhase(
   ctx: E2eLiveContext,
   guard: TestnetGuardResult,
 ): Promise<Record<string, unknown>> {
+  ctx.onProgress?.('preflight_step', { step: 'health', detail: 'checking relayer /health & write_ready...' });
   const health = await ctx.client.sdk.health();
   assert.equal(health.status, 'ok', `Relayer /health not ok: ${JSON.stringify(health)}`);
   assert.equal(health.write_ready, true, `Relayer write_ready is false: ${JSON.stringify(health)}`);
 
+  ctx.onProgress?.('preflight_step', { step: 'advisory_lock', detail: 'checking Postgres renewal advisory lock...' });
   const lockHeld = await ctx.db.isRenewalAdvisoryLockHeld();
   assert.equal(lockHeld, false, 'Postgres renewal advisory lock is already held');
-  const balances = await guard.chain.getWriterBalances(guard.writers.map((w) => w.fundingAddress));
 
-  return {
+  ctx.onProgress?.('preflight_step', { step: 'stale_sessions', detail: 'checking Postgres for stale renew-e2e-* sessions...' });
+  await assertNoStaleE2eSessions(ctx.db, ctx.owner, ctx.runTag);
+
+  ctx.onProgress?.('preflight_step', {
+    step: 'writer_balances',
+    detail: `fetching Sui/WAL balances for ${guard.writers.length} testnet writer(s)...`,
+  });
+  const balances = await guard.chain.getWriterBalances(guard.writers.map((w) => w.fundingAddress));
+  const result = {
     relayerVersion: health.version ?? null,
     relayerNetwork: guard.relayerConfig.network,
     graphqlShortChainId: guard.graphqlShortChainId,
@@ -92,11 +215,15 @@ export async function runPreflightPhase(
     trustedUploaderCount: guard.trustedUploaderCount,
     balances,
   };
+  ctx.onProgress?.('preflight_ready', result);
+  return result;
 }
 
 export async function runSeedPhase(ctx: E2eLiveContext): Promise<Record<string, unknown>> {
   const ns = e2eNamespaces(ctx.runTag);
+  ctx.onProgress?.('seed_started', { namespace: ns.bulk, count: ctx.bulkCount });
   const bulk = await seedNamespace(ctx, ns.bulk, ctx.bulkCount, 'bulk');
+  ctx.onProgress?.('seed_done', { namespace: ns.bulk, seeded: bulk });
   return { namespaces: ns, seeded: { bulk } };
 }
 
@@ -104,6 +231,7 @@ export async function runStopResumePhase(
   ctx: E2eLiveContext,
   forbiddenTokens: string[],
 ): Promise<Record<string, unknown>> {
+  await assertNoStaleE2eSessions(ctx.db, ctx.owner, ctx.runTag);
   const ns = e2eNamespaces(ctx.runTag);
   const planStateDir = path.join(ctx.stateDir, 'stop-resume-plan-check');
   const runStateDir = sharedRenewalStateDir(ctx.stateDir);
@@ -126,25 +254,51 @@ export async function runStopResumePhase(
   const beforeChecksums = await ctx.db.fetchVectorChecksums(normalizeSuiAddress(ctx.owner), [ns.bulk]);
   assert.ok(beforeChecksums.size >= ctx.bulkCount, `Expected >=${ctx.bulkCount} seeded rows in ${ns.bulk}`);
 
+  const emitChildEvent = (step: string, ev: Record<string, unknown>) => {
+    const { at: childAt, event: childEvent, ...rest } = ev;
+    ctx.onProgress?.('renewal_event', {
+      phase: 'stop-resume',
+      step,
+      ...(childEvent !== undefined ? { childEvent } : {}),
+      ...(childAt !== undefined ? { childAt } : {}),
+      ...rest,
+    });
+  };
+
   // 1. Read-only plan must not create SQLite or mutate Postgres.
+  ctx.onProgress?.('stop_resume_step', { step: 'plan', status: 'started' });
+  const childEnv = { DATABASE_URL: ctx.databaseUrl };
   const planRes = await spawnRenewalCli({
     args: ['plan', ...common, '--state-dir', planStateDir],
+    env: childEnv,
+    onEvent: (ev) => emitChildEvent('plan', ev),
     signal: ctx.signal,
   });
   assert.equal(planRes.exitCode, 0, `plan failed: ${planRes.stderr}`);
   assert.equal(existsSync(path.join(planStateDir, 'renewal.sqlite')), false, 'plan created renewal.sqlite');
   const planSummary = planRes.events.find((e) => typeof e.eligibleUniqueBlobs === 'number');
   assert.ok(planSummary, 'plan did not emit summary JSON');
+  ctx.onProgress?.('stop_resume_step', {
+    step: 'plan',
+    status: 'completed',
+    eligibleUniqueBlobs: planSummary.eligibleUniqueBlobs,
+    estimatedWal: planSummary.estimatedWal,
+    skipsTotal: planSummary.skipsTotal,
+  });
 
   // 2. Intentional stop mid-run via SIGINT.
+  ctx.onProgress?.('stop_resume_step', { step: 'stop', status: 'started', stopAfter: ctx.stopAfter });
   const stoppedRes = await spawnRenewalCli({
     args: ['run', ...common, '--state-dir', runStateDir, '--workers', '8', '--chain-concurrency', '4', '--execute'],
+    env: childEnv,
     stopAfterMigrated: ctx.stopAfter,
     stopSignal: 'SIGINT',
+    onEvent: (ev) => emitChildEvent('stop', ev),
     signal: ctx.signal,
   });
   assert.notEqual(stoppedRes.exitCode, 0, 'Expected non-zero exit after intentional SIGINT stop');
   assert.equal(await ctx.db.isRenewalAdvisoryLockHeld(), false, 'Advisory lock still held after SIGINT');
+  ctx.onProgress?.('stop_resume_step', { step: 'stop', status: 'completed' });
 
   const statusMid = await spawnRenewalCli({
     args: ['status', '--network', ctx.network, '--state-dir', runStateDir],
@@ -154,16 +308,27 @@ export async function runStopResumePhase(
   const midJson = statusMid.events.at(-1) as Record<string, any>;
   assert.ok(midJson?.runId, 'status missing runId');
   assert.ok(midJson.counts.migrated >= ctx.stopAfter && midJson.counts.migrated < ctx.bulkCount);
+  ctx.onProgress?.('stop_resume_step', {
+    step: 'status',
+    status: 'completed',
+    runId: midJson.runId,
+    counts: midJson.counts,
+  });
 
   // 3. Resume same run -> finish cleanly, renew every eligible memory exactly once.
+  ctx.onProgress?.('stop_resume_step', { step: 'resume', status: 'started', runId: midJson.runId });
   const resumedRes = await spawnRenewalCli({
     args: ['run', ...common, '--state-dir', runStateDir, '--workers', '8', '--chain-concurrency', '4', '--execute'],
+    env: childEnv,
+    onEvent: (ev) => emitChildEvent('resume', ev),
     signal: ctx.signal,
   });
   assert.equal(resumedRes.exitCode, 0, `resumed run failed: ${resumedRes.stderr}`);
   const preflight = resumedRes.events.find((e) => e.event === 'preflight_complete');
   assert.equal(preflight?.resumed, true, 'Second run did not resume incomplete run');
+  ctx.onProgress?.('stop_resume_step', { step: 'resume', status: 'completed', runId: midJson.runId });
 
+  ctx.onProgress?.('stop_resume_step', { step: 'verify_checksums', status: 'started' });
   const runId = String(midJson.runId);
   const exactlyOnce = assertExactlyOnceRenewalJournal(runStateDir, runId);
   const reportPath = path.join(runStateDir, 'runs', runId, 'report.json');
@@ -207,7 +372,9 @@ export async function runStopResumePhase(
 }
 
 export async function runExpiryVerifyPhase(
-  ctx: Pick<E2eLiveContext, 'runTag' | 'owner' | 'db' | 'client' | 'expirySweepTimeoutSec' | 'signal'>,
+  ctx: Pick<E2eLiveContext, 'runTag' | 'owner' | 'db' | 'client' | 'expirySweepTimeoutSec' | 'signal'> & {
+    onProgress?: E2eLiveContext['onProgress'];
+  },
   pollIntervalMs = 5_000,
 ): Promise<Record<string, unknown>> {
   const ns = e2eNamespaces(ctx.runTag);
@@ -219,6 +386,11 @@ export async function runExpiryVerifyPhase(
   // Clear expiry_synced_at + expires_at and wait for the relayer's 5-minute sweep to complete
   // query_blob_storage_leases + set_memory_expiry (which repopulates expires_at only when
   // end_epoch <= storage_end_epoch, proving write-back completed without provenance failure).
+  ctx.onProgress?.('expiry_step', {
+    step: 'reset_expiry',
+    namespace: ns.short,
+    detail: `resetting expiry_synced_at & expires_at on ${ids.length} row(s) in ${ns.short}...`,
+  });
   await ctx.db.resetExpiryForSweep(ids);
   const timeoutMs = ctx.expirySweepTimeoutSec * 1_000;
   const deadline = Date.now() + timeoutMs;
@@ -229,12 +401,33 @@ export async function runExpiryVerifyPhase(
     const row = afterRows.get(id);
     return Boolean(row?.expirySyncedAt && row?.expiresAt);
   })) {
+    let syncedCount = 0;
+    let expiresAtCount = 0;
+    let pendingCount = 0;
+    let minEndEpoch: number | null = null;
+    let maxEndEpoch: number | null = null;
+    for (const id of ids) {
+      const row = afterRows.get(id);
+      if (row?.expirySyncedAt) syncedCount += 1;
+      if (row?.expiresAt) expiresAtCount += 1;
+      if (!row?.expirySyncedAt || !row?.expiresAt) pendingCount += 1;
+      if (row?.endEpoch !== null && row?.endEpoch !== undefined) {
+        minEndEpoch = minEndEpoch === null ? row.endEpoch : Math.min(minEndEpoch, row.endEpoch);
+        maxEndEpoch = maxEndEpoch === null ? row.endEpoch : Math.max(maxEndEpoch, row.endEpoch);
+      }
+    }
+    ctx.onProgress?.('expiry_poll', {
+      namespace: ns.short,
+      total: ids.length,
+      pending: pendingCount,
+      syncedCount,
+      expiresAtCount,
+      minEndEpoch,
+      maxEndEpoch,
+      elapsedMs: Date.now() - waitStartedAt,
+    });
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
-      const pendingCount = ids.filter((id) => {
-        const row = afterRows.get(id);
-        return !row?.expirySyncedAt || !row?.expiresAt;
-      }).length;
       throw new Error(
         `Timed out after ${ctx.expirySweepTimeoutSec}s waiting for relayer expiry sweep write-back (${pendingCount}/${ids.length} rows still pending in ${ns.short})`,
       );
@@ -244,6 +437,11 @@ export async function runExpiryVerifyPhase(
   }
   const sweepWaitMs = Date.now() - waitStartedAt;
 
+  ctx.onProgress?.('expiry_step', {
+    step: 'recall_check',
+    namespace: ns.short,
+    detail: `sweep complete (${ids.length} rows synced) · verifying SDK recall on ${ns.short}...`,
+  });
   for (const [id, before] of beforeRows) {
     const after = afterRows.get(id);
     assert.ok(after, `Short-lease vector ${id} missing after expiry sweep`);
@@ -270,6 +468,12 @@ export async function runExpiryVerifyPhase(
   assert.ok(recall.results.length > 0, 'Renewed memory missing from recall after old object expiry');
   assert.equal(recall.dropped_count ?? 0, 0, 'Recall dropped expired-old-object memory');
 
+  ctx.onProgress?.('expiry_step', {
+    step: 'read_api_check',
+    namespace: ns.short,
+    detail: `recall ok (${recall.results.length} hits) · verifying Read API statuses for ${ns.short}...`,
+  });
+
   const listing = await ctx.client.listAllMemories(normOwner);
   const shortItems = listing.memories.filter((m) => m.namespace_id === ns.short);
   assert.ok(
@@ -295,12 +499,33 @@ export async function runExpiryVerifyPhase(
   };
 }
 
-export async function runCleanupPhase(ctx: E2eLiveContext): Promise<Record<string, unknown>> {
+export async function runCleanupPhase(
+  ctx: Pick<E2eLiveContext, 'runTag' | 'client' | 'signal' | 'onProgress'>,
+): Promise<{ deleted: Record<string, number>; totalDeleted: number }> {
   const ns = e2eNamespaces(ctx.runTag);
+  const entries = Object.entries(ns);
   const deleted: Record<string, number> = {};
-  for (const [key, name] of Object.entries(ns)) {
-    const res = await ctx.client.forget(name);
+  let totalDeleted = 0;
+  for (let idx = 0; idx < entries.length; idx++) {
+    const [key, name] = entries[idx];
+    ctx.onProgress?.('cleanup_namespace_start', {
+      key,
+      namespace: name,
+      index: idx + 1,
+      total: entries.length,
+      totalDeleted,
+    });
+    const res = await ctx.client.forget(name, ctx.signal);
     deleted[key] = res.deleted;
+    totalDeleted += res.deleted;
+    ctx.onProgress?.('cleanup_namespace', {
+      key,
+      namespace: name,
+      deleted: res.deleted,
+      index: idx + 1,
+      total: entries.length,
+      totalDeleted,
+    });
   }
-  return { deleted };
+  return { deleted, totalDeleted };
 }

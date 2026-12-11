@@ -222,6 +222,47 @@ export async function assertSafeTestnetTarget(params: {
   };
 }
 
+export interface TestnetCleanupGuardResult {
+  serverBaseUrl: string;
+  relayerConfig: RelayerConfig;
+}
+
+/**
+ * Lightweight upfront testnet safety verification for `e2e-cleanup` (no writers file required,
+ * since cleanup only calls `/api/forget` and reads Postgres `vector_entries`).
+ */
+export async function assertSafeTestnetCleanupTarget(params: {
+  serverUrl: string;
+  databaseUrl: string;
+  owner: string;
+  statsNamespace: string;
+  client: E2eMemWalClient;
+  signal?: AbortSignal;
+}): Promise<TestnetCleanupGuardResult> {
+  const serverBaseUrl = assertSafeTestnetServerUrl(params.serverUrl);
+  assertSafeTestnetDatabaseUrl(params.databaseUrl);
+
+  const networkConfig = resolveNetworkConfig('testnet', {
+    relayerUrl: serverBaseUrl,
+    suiGrpcUrl: process.env.SUI_GRPC_URL?.trim() || undefined,
+    suiGraphqlUrl: process.env.SUI_GRAPHQL_URL?.trim() || undefined,
+    relayUrl: process.env.WALRUS_RELAY_URL?.trim() || undefined,
+    walrusAggregatorUrl: process.env.WALRUS_AGGREGATOR_URL?.trim() || undefined,
+  });
+  const chain = new LiveChainClient(networkConfig);
+  const relayerConfig = await chain.checkRelayerConfig(serverBaseUrl, []);
+  assertSafeRelayerConfig(relayerConfig);
+
+  const stats = await params.client.stats(params.statsNamespace);
+  assert.equal(
+    normalizeSuiAddress(stats.owner),
+    normalizeSuiAddress(params.owner),
+    'Delegate key resolved owner does not match --owner',
+  );
+
+  return { serverBaseUrl, relayerConfig };
+}
+
 export interface CliRunResult {
   exitCode: number | null;
   signal: NodeJS.Signals | null;
@@ -381,12 +422,39 @@ export interface VectorChecksumRow {
   embeddingMd5: string;
 }
 
+export interface E2eDbNamespaceRow {
+  namespace: string;
+  rowCount: number;
+  lastUpdatedAt: string | null;
+}
+
 /** Single shared Postgres connection pool for an entire live E2E run. */
 export class E2eDb {
   private readonly sql: ReturnType<typeof postgres>;
 
   constructor(databaseUrl: string) {
     this.sql = postgres(databaseUrl, { max: 2, idle_timeout: 10 });
+  }
+
+  async listE2eNamespaces(owner: string): Promise<E2eDbNamespaceRow[]> {
+    const normOwner = normalizeSuiAddress(owner);
+    const rows = await this.sql`
+      SELECT v.namespace,
+             COUNT(*)::int AS row_count,
+             MAX(v.updated_at) AS last_updated_at
+      FROM vector_entries v
+      LEFT JOIN memory_tombstones t ON t.memory_id = v.id
+      WHERE t.memory_id IS NULL
+        AND v.owner = ${normOwner}
+        AND v.namespace LIKE 'renew-e2e-%'
+      GROUP BY v.namespace
+      ORDER BY MAX(v.updated_at) DESC NULLS LAST, v.namespace ASC
+    `;
+    return rows.map((r) => ({
+      namespace: String(r.namespace),
+      rowCount: Number(r.row_count ?? 0),
+      lastUpdatedAt: r.last_updated_at ? new Date(r.last_updated_at).toISOString() : null,
+    }));
   }
 
   async isRenewalAdvisoryLockHeld(): Promise<boolean> {

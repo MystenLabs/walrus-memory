@@ -9,7 +9,7 @@ import {
   parseSeedArgs,
   truncateRehearsalCohort,
   type SqlQueryable,
-} from '../scripts/rehearsal-seed.js';
+} from '../src/rehearsal-seed.js';
 
 describe('testnet rehearsal seeder: cohort shape, skewed owners, arg validation, and fail-closed DB guards', () => {
   it('generates multi-bucket synthetic size distribution and deterministic distinct ciphertext', () => {

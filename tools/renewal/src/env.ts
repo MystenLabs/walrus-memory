@@ -1,8 +1,11 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { normalizeSuiAddress } from '@mysten/sui/utils';
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const SUI_HEX_RE = /^(?:0x)?[0-9a-fA-F]{1,64}$/;
 const CLI_EXCLUDED_AUTO_ENV_KEYS = new Set([
   'MEMWAL_PRIVATE_KEY',
   'MEMWAL_OWNER_BEARER_TOKEN',
@@ -29,6 +32,36 @@ export function parseEnvFileContent(content: string): Record<string, string> {
       val = val.slice(1, -1);
     }
     out[key] = val;
+  }
+  return out;
+}
+
+/**
+ * Parse repeatable or comma-separated Sui owner addresses into canonical deduplicated form.
+ */
+export function parseOwnerAddresses(
+  rawValues: string[],
+  label = 'owners',
+  max = 2,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const rawEntry of rawValues) {
+    for (const part of rawEntry.split(',')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      if (!SUI_HEX_RE.test(trimmed)) {
+        throw new Error(`Invalid Sui owner address in ${label}: ${JSON.stringify(trimmed)}`);
+      }
+      const norm = normalizeSuiAddress(trimmed);
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        out.push(norm);
+      }
+    }
+  }
+  if (out.length > max) {
+    throw new Error(`At most ${max} owner addresses are allowed in ${label}, got ${out.length}`);
   }
   return out;
 }
@@ -213,6 +246,8 @@ export function findWorkspaceAnchors(
   return { repoRoot, localRenewalDir, legacyLocalE2eDir, dotEnvPaths };
 }
 
+export type RenewalLogMode = 'plan' | 'run' | 'verify' | 'e2e' | 'e2e-cleanup' | 'rehearsal-seed';
+
 export function resolveLocalRenewalDir(
   startDirs: string[] = [process.cwd(), PACKAGE_ROOT],
 ): string {
@@ -227,6 +262,113 @@ export function resolveDefaultStateDir(
   startDirs: string[] = [process.cwd(), PACKAGE_ROOT],
 ): string {
   return path.join(resolveLocalRenewalDir(startDirs), 'state');
+}
+
+export function resolveDefaultSeedStateDir(
+  startDirs: string[] = [process.cwd(), PACKAGE_ROOT],
+): string {
+  return path.join(resolveLocalRenewalDir(startDirs), 'state', 'rehearsal-seed');
+}
+
+export function sanitizeLogId(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9._-]/g, '_');
+}
+
+/**
+ * Resolve standardized log path `<dir>/<mode>-<id>.log`.
+ * Uses `<localRenewalDir>/<mode>-<id>.log` when running with the default state directory
+ * (or when no `stateDir` applies, such as `e2e` / `e2e-cleanup`), and keeps logs inside
+ * `<stateDir>/<mode>-<id>.log` when an explicit custom `--state-dir` / `MEMWAL_RENEWAL_STATE_DIR`
+ * is configured so isolated runs and tests do not pollute `.local/renewal/`.
+ */
+export function resolveRenewalLogPath(options: {
+  mode: RenewalLogMode;
+  id: string;
+  stateDir?: string;
+  defaultStateDir?: string;
+  localRenewalDir?: string;
+}): string {
+  const fileName = `${options.mode}-${sanitizeLogId(options.id)}.log`;
+  const baseRenewalDir = path.resolve(options.localRenewalDir ?? resolveLocalRenewalDir());
+  if (!options.stateDir) {
+    return path.join(baseRenewalDir, fileName);
+  }
+  const resolvedState = path.resolve(options.stateDir);
+  const resolvedDefault = path.resolve(
+    options.defaultStateDir ?? path.join(baseRenewalDir, 'state'),
+  );
+  if (resolvedState === resolvedDefault) {
+    return path.join(baseRenewalDir, fileName);
+  }
+  return path.join(resolvedState, fileName);
+}
+
+export interface ResolvedE2eDefaults {
+  repoRoot: string | null;
+  localRenewalDir: string;
+  loadedEnvFiles: string[];
+  envSources: Record<string, string>;
+  defaultOwners: string[];
+  defaultWritersFile?: string;
+  defaultStateBaseDir: string;
+}
+
+export function resolveE2eDefaults(options: {
+  env?: NodeJS.ProcessEnv;
+  startDirs?: string[];
+  explicitEnvFiles?: string[];
+} = {}): ResolvedE2eDefaults {
+  const env = options.env ?? process.env;
+  const anchors = findWorkspaceAnchors(options.startDirs);
+  const resolvedLocalRenewalDir =
+    anchors.localRenewalDir ??
+    path.join(anchors.repoRoot ?? path.resolve(options.startDirs?.[0] ?? process.cwd()), '.local', 'renewal');
+
+  const explicitResolved = (options.explicitEnvFiles ?? []).map((explicit) => path.resolve(explicit));
+  const envCandidates: string[] = [
+    ...explicitResolved,
+    path.join(resolvedLocalRenewalDir, 'e2e-account.env'),
+    ...(anchors.legacyLocalE2eDir
+      ? [path.join(anchors.legacyLocalE2eDir, 'e2e-account.env')]
+      : []),
+    ...anchors.dotEnvPaths,
+  ];
+
+  const { loadedFiles: loadedEnvFiles, keySources: envSources } = applyEnvFiles({
+    env,
+    filePaths: envCandidates,
+    requiredFilePaths: explicitResolved,
+  });
+  const rawOwners = env.E2E_OWNER_ADDRESSES?.trim();
+  const defaultOwners = rawOwners ? parseOwnerAddresses([rawOwners], 'E2E_OWNER_ADDRESSES', 2) : [];
+
+  let defaultWritersFile: string | undefined;
+  const writerCandidates = [
+    path.join(resolvedLocalRenewalDir, 'writers.testnet.json'),
+    ...(anchors.legacyLocalE2eDir
+      ? [path.join(anchors.legacyLocalE2eDir, 'writers.testnet.json')]
+      : []),
+    ...(anchors.repoRoot ? [path.join(anchors.repoRoot, 'writers.testnet.json')] : []),
+    path.join(PACKAGE_ROOT, 'writers.testnet.json'),
+  ];
+  for (const candidate of writerCandidates) {
+    if (existsSync(candidate)) {
+      defaultWritersFile = candidate;
+      break;
+    }
+  }
+
+  const defaultStateBaseDir = path.join(resolvedLocalRenewalDir, 'state', 'e2e');
+
+  return {
+    repoRoot: anchors.repoRoot,
+    localRenewalDir: resolvedLocalRenewalDir,
+    loadedEnvFiles,
+    envSources,
+    defaultOwners,
+    defaultWritersFile,
+    defaultStateBaseDir,
+  };
 }
 
 export function resolveCliEnvDefaults(options: {
@@ -279,4 +421,59 @@ export function resolveCliEnvDefaults(options: {
   }
 
   return { loadedEnvFiles, defaultTestnetWritersFile };
+}
+
+export interface RenewalProgressSnapshot {
+  shortId: string;
+  status: string;
+  total: number;
+  target: number;
+  seeded: number;
+  migrated: number;
+  skipped: number;
+  failedAfterPayment: number;
+}
+
+export function readRenewalProgress(sqlitePath: string): RenewalProgressSnapshot | null {
+  if (!existsSync(sqlitePath)) return null;
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(sqlitePath, { readOnly: true });
+    db.exec('PRAGMA busy_timeout = 200;');
+    const run = db
+      .prepare('SELECT run_id, status, target_count FROM runs ORDER BY created_at DESC LIMIT 1')
+      .get() as { run_id: string; status: string; target_count: number } | undefined;
+    if (!run) return null;
+    const rows = db
+      .prepare('SELECT stage, COUNT(*) AS n FROM memories WHERE run_id = ? GROUP BY stage')
+      .all(run.run_id) as Array<{ stage: string; n: number }>;
+    const counts = { seeded: 0, migrated: 0, skipped: 0, failed_after_payment: 0 };
+    let total = 0;
+    for (const row of rows) {
+      const n = Number(row.n ?? 0);
+      total += n;
+      if (row.stage in counts) {
+        counts[row.stage as keyof typeof counts] = n;
+      }
+    }
+    const shortId = String(run.run_id).split('-').at(-1) ?? String(run.run_id);
+    return {
+      shortId,
+      status: String(run.status),
+      total,
+      target: Number(run.target_count ?? 0),
+      seeded: counts.seeded,
+      migrated: counts.migrated,
+      skipped: counts.skipped,
+      failedAfterPayment: counts.failed_after_payment,
+    };
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore SQLite close errors while a child writer closes concurrently.
+    }
+  }
 }

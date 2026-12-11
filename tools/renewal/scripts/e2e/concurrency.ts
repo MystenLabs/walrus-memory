@@ -7,6 +7,7 @@ import { normalizeSuiAddress } from '@mysten/sui/utils';
 import { sleepWithSignal } from '../../src/retry.js';
 import { assertMcpRecallHealthy, rememberViaMcpAndWait, withRateLimitRetry } from './client.js';
 import {
+  assertNoStaleE2eSessions,
   e2eNamespaces,
   sharedRenewalStateDir,
   type E2eLiveContext,
@@ -32,6 +33,7 @@ export async function runConcurrencyPhase(
   guard: TestnetGuardResult,
   forbiddenTokens: string[],
 ): Promise<Record<string, unknown>> {
+  await assertNoStaleE2eSessions(ctx.db, ctx.owner, ctx.runTag);
   const ns = e2eNamespaces(ctx.runTag);
   const normOwner = normalizeSuiAddress(ctx.owner);
   const runStateDir = sharedRenewalStateDir(ctx.stateDir);
@@ -67,7 +69,22 @@ export async function runConcurrencyPhase(
     }
   }
   if (seedItems.length > 0) {
-    await ctx.client.rememberBulkItemsAndWait(seedItems, { signal: ctx.signal });
+    ctx.onProgress?.('concurrency_seed', {
+      owner: normOwner,
+      accountId: ctx.client.accountId,
+      count: seedItems.length,
+      seeded,
+    });
+    await ctx.client.rememberBulkItemsAndWait(seedItems, {
+      signal: ctx.signal,
+      onBatchProgress: (info) => {
+        ctx.onProgress?.('concurrency_seed_batch', {
+          owner: normOwner,
+          accountId: ctx.client.accountId,
+          ...info,
+        });
+      },
+    });
   }
 
   const baseline = await ctx.client.listAllMemories(normOwner, { signal: ctx.signal });
@@ -108,17 +125,28 @@ export async function runConcurrencyPhase(
           '--max-per-minute', String(ctx.concurrencyMaxPerMinute),
           '--allow-production', '--new-run', '--execute',
         ],
+        env: { DATABASE_URL: ctx.databaseUrl },
         signal: phaseAbort.signal,
         onEvent: (ev) => {
+          const { at: childAt, event: childEvent, ...rest } = ev;
+          ctx.onProgress?.('renewal_event', {
+            phase: 'concurrency',
+            step: 'run',
+            ...(childEvent !== undefined ? { childEvent } : {}),
+            ...(childAt !== undefined ? { childAt } : {}),
+            ...rest,
+          });
           if (phaseAbort.signal.aborted) return;
-          if (ev.event === 'prepare_complete' && !forgotDuringRun) {
+          if ((ev.event === 'prepare_complete' || ev.event === 'cohort_scanned') && !forgotDuringRun) {
             forgotDuringRun = true;
+            ctx.onProgress?.('concurrency_forget', { namespace: ns.forget });
             const op = observeBackground(ctx.client.forget(ns.forget, phaseAbort.signal));
             concurrentOps.push(op);
             backgroundTasks.push(op);
           }
           if (ev.event === 'migrated' && !updatedImportanceDuringRun) {
             updatedImportanceDuringRun = true;
+            ctx.onProgress?.('concurrency_importance', { rows: importanceTargetIds.length });
             const op = observeBackground(ctx.db.updateVectorImportance(importanceTargetIds, 0.92));
             concurrentOps.push(op);
             backgroundTasks.push(op);
@@ -133,11 +161,23 @@ export async function runConcurrencyPhase(
     );
 
     const concurrentWrite = observeBackground(
-      ctx.client.rememberAndWait(
-        ns.live,
-        `e2e-sentinel-${ctx.runTag}-concurrent-write: switched editor to Helix`,
-        { signal: phaseAbort.signal },
-      ),
+      ctx.client
+        .rememberAndWait(
+          ns.live,
+          `e2e-sentinel-${ctx.runTag}-concurrent-write: switched editor to Helix`,
+          { signal: phaseAbort.signal },
+        )
+        .then((res) => {
+          ctx.onProgress?.('concurrency_memory_created', {
+            source: 'sdk',
+            owner: normOwner,
+            accountId: ctx.client.accountId,
+            namespace: ns.live,
+            blobId: res.blobId,
+            jobId: res.jobId,
+          });
+          return res;
+        }),
     );
     backgroundTasks.push(concurrentWrite);
 
@@ -146,6 +186,16 @@ export async function runConcurrencyPhase(
         namespace: ns.live,
         text: `e2e-sentinel-${ctx.runTag}-mcp-write: prefers dark mode terminal`,
         signal: phaseAbort.signal,
+      }).then((res) => {
+        ctx.onProgress?.('concurrency_memory_created', {
+          source: 'mcp',
+          owner: normOwner,
+          accountId: ctx.client.accountId,
+          namespace: ns.live,
+          blobId: res.blobId,
+          jobId: res.jobId,
+        });
+        return res;
       }),
     );
     backgroundTasks.push(mcpWrite);
@@ -179,6 +229,11 @@ export async function runConcurrencyPhase(
       );
       assertMcpRecallHealthy(mcpRecall, liveSentinelPrefix);
       mcpRecallSamples += 1;
+      ctx.onProgress?.('concurrency_sample', {
+        recallSamples,
+        mcpRecallSamples,
+        renewalDone,
+      });
 
       if (!renewalDone) {
         await Promise.race([
@@ -188,6 +243,10 @@ export async function runConcurrencyPhase(
       }
     }
 
+    ctx.onProgress?.('concurrency_step', {
+      step: 'wait_background',
+      detail: 'waiting for renewal, SDK/MCP writes, and concurrent ops to settle...',
+    });
     const [renewRes, wroteSdk, wroteMcp] = await Promise.all([settledRenewal, concurrentWrite, mcpWrite]);
     await Promise.all(concurrentOps);
     assert.equal(renewRes.exitCode, 0, `Concurrency renewal failed: ${renewRes.stderr}`);
@@ -196,6 +255,10 @@ export async function runConcurrencyPhase(
     assert.ok(wroteMcp.blobId, 'MCP remember did not confirm blob_id');
 
     // Verify concurrent importance update survived renewal commit.
+    ctx.onProgress?.('concurrency_step', {
+      step: 'verify_post_ops',
+      detail: `verifying importance survival (${importanceTargetIds.length} rows) & forgotten ${ns.forget}...`,
+    });
     const postLiveRows = await ctx.db.fetchVectorChecksums(normOwner, [ns.live]);
     for (const id of importanceTargetIds) {
       assert.equal(postLiveRows.get(id)?.importance, 0.92, `importance update lost on ${id}`);
@@ -214,6 +277,10 @@ export async function runConcurrencyPhase(
     assert.equal(forgetRecall.results.length, 0, 'Forgotten namespace still recalled after renewal');
 
     // Console incremental Read API check (Ed25519 + optional owner bearer token).
+    ctx.onProgress?.('concurrency_step', {
+      step: 'read_api_incremental',
+      detail: 'verifying Read API incremental cursor & deleted tombstones...',
+    });
     const incSigned = await ctx.client.listAllMemories(normOwner, {
       cursor: baseline.cursor,
       signal: ctx.signal,
@@ -223,6 +290,10 @@ export async function runConcurrencyPhase(
     assert.ok(incSigned.deleted.some((d) => d.namespace_id === ns.forget), 'Forgotten tombstones missing from deleted[]');
     let bearerChecked = false;
     if (ctx.client.ownerBearerToken) {
+      ctx.onProgress?.('concurrency_step', {
+        step: 'read_api_bearer',
+        detail: 'verifying Read API incremental cursor with owner bearer token...',
+      });
       const incBearer = await ctx.client.listAllMemories(normOwner, {
         cursor: baseline.cursor,
         useBearerToken: true,
@@ -250,11 +321,22 @@ export async function runConcurrencyPhase(
     const restoreBlobIds = [...new Set([...restoreRows.values()].map((r) => r.blobId))];
     assert.ok(restoreBlobIds.length >= 5, `Expected >=5 rows in ${ns.restore}, got ${restoreBlobIds.length}`);
 
+    ctx.onProgress?.('concurrency_step', {
+      step: 'restore_provenance',
+      detail: `checking on-chain provenance for ${restoreBlobIds.length} restore blob(s) via Sui gRPC & GraphQL...`,
+    });
     const ownerLeases = await guard.chain.listOwnerLeases({
       owner: normOwner,
       blobIds: restoreBlobIds,
       trustedUploaders: guard.trustedUploaders,
       signal: ctx.signal,
+      onProgress: (lp) => {
+        ctx.onProgress?.('concurrency_step', {
+          step: 'restore_provenance',
+          detail: `restore provenance (${restoreBlobIds.length} blobs): gRPC p${lp.pages} (${lp.objectsSeen} objs) · GraphQL prov ${lp.provenanceChecked}`,
+          quietLog: true,
+        });
+      },
     });
     for (const blobId of restoreBlobIds) {
       const lease = ownerLeases.leasesByBlobId.get(blobId);
@@ -287,6 +369,10 @@ export async function runConcurrencyPhase(
       }
     }
 
+    ctx.onProgress?.('concurrency_step', {
+      step: 'restore_api',
+      detail: `forgetting & restoring ${ns.restore} via /api/restore (${restoreBlobIds.length} blobs)...`,
+    });
     await ctx.client.forget(ns.restore, ctx.signal);
     const restored = await withRateLimitRetry(
       () => ctx.client.sdk.restore(ns.restore, 20),
@@ -318,6 +404,10 @@ export async function runConcurrencyPhase(
         sample?.oldObjectId,
         `--delete-old-blob requested but no migrated record with oldObjectId found for ${ns.short}`,
       );
+      ctx.onProgress?.('concurrency_step', {
+        step: 'delete_old_blob_cli',
+        detail: `deleting pre-renewal Blob object ${String(sample.oldObjectId).slice(0, 12)}... via walrus CLI`,
+      });
       await exec(
         'walrus',
         ['delete', '--object-id', sample.oldObjectId, '--context', 'testnet', '--yes'],
@@ -339,6 +429,11 @@ export async function runConcurrencyPhase(
         `Renewed blob ${sample.blobId} missing from recall after deleting oldObjectId ${sample.oldObjectId}`,
       );
     }
+
+    ctx.onProgress?.('concurrency_step', {
+      step: 'leak_audit',
+      detail: 'scanning logs, report.json, and skips.json for secret/plaintext leaks...',
+    });
 
     await assertNoSecretOrPlaintextLeak(
       [
