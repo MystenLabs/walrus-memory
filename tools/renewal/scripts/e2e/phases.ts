@@ -254,7 +254,10 @@ export async function runStopResumePhase(
   ctx: E2eLiveContext,
   forbiddenTokens: string[],
 ): Promise<Record<string, unknown>> {
-  await assertNoStaleE2eSessions(ctx.db, ctx.owner, ctx.runTag);
+  await assertNoStaleE2eSessions(ctx.db, ctx.owner, ctx.runTag, {
+    explicitOwners: ctx.explicitOwners,
+    explicitEnvFiles: ctx.explicitEnvFiles,
+  });
   const ns = e2eNamespaces(ctx.runTag);
   const planStateDir = path.join(ctx.stateDir, 'stop-resume-plan-check');
   const runStateDir = sharedRenewalStateDir(ctx.stateDir);

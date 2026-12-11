@@ -1059,6 +1059,7 @@ export class RenewalUi {
       const reason = error instanceof Error ? error.message : String(error);
       const msg = this.scrub(`Log file disabled (${targetPath}): ${reason}`);
       if (this.format === 'pretty') {
+        this.clearSpinnerLine();
         this.stream.write(`\n⚠️ Warning: ${msg}\n`);
       } else {
         process.stderr.write(`⚠️ Warning: ${msg}\n`);
@@ -1436,6 +1437,7 @@ export class RenewalUi {
     const namespace = typeof data.namespace === 'string' && data.namespace ? data.namespace : undefined;
     const bytes = typeof data.bytes === 'number' && data.bytes > 0 ? data.bytes : undefined;
     const detail = typeof data.detail === 'string' && data.detail ? data.detail : undefined;
+    const errorText = typeof data.error === 'string' && data.error ? data.error : undefined;
     const reusedCheckpoint = Boolean(data.reusedCheckpoint);
     const status = data.status as 'started' | 'progress' | 'completed' | 'skipped' | 'failed';
     const objPart = data.objectId ? ` objectId=${String(data.objectId)}` : '';
@@ -1443,6 +1445,7 @@ export class RenewalUi {
     const bytesPart = bytes !== undefined ? ` bytes=${bytes}` : '';
     const durPart = typeof data.durationMs === 'number' ? ` durationMs=${data.durationMs}` : '';
     const detailPart = detail ? ` detail=${detail}` : '';
+    const errorPart = errorText ? ` error=${errorText}` : '';
     if (reusedCheckpoint) {
       if (status === 'completed') {
         this.appendLogLines(
@@ -1451,7 +1454,7 @@ export class RenewalUi {
       }
     } else {
       this.appendLogLines(
-        `BLOB_UPLOAD_${status.toUpperCase()}: owner=${owner} blobId=${blobId} ns=${namespace ?? ''}${bytesPart}${objPart}${relayPart}${durPart}${detailPart}`,
+        `BLOB_UPLOAD_${status.toUpperCase()}: owner=${owner} blobId=${blobId} ns=${namespace ?? ''}${bytesPart}${objPart}${relayPart}${durPart}${detailPart}${errorPart}`,
       );
     }
   }
@@ -1472,6 +1475,9 @@ export class RenewalUi {
       this.logBlobStepUpload(data);
     } else {
       this.appendLogLines(`EVENT ${event}: ${this.serializeScrubbedJson(data)}`);
+    }
+    if (event === 'cohort_scanned' || event === 'account_started') {
+      this.scanFormatter = null;
     }
     if (this.format === 'json') {
       if (event === 'blob_step' || event === 'scan_progress') return;
@@ -2243,6 +2249,7 @@ export class E2eTerminalUi {
     try {
       const reason = error instanceof Error ? error.message : String(error);
       const msg = this.scrub(`Log file disabled (${targetPath}): ${reason}`);
+      this.clearSpinnerLine();
       this.stream.write(`\n⚠️ Warning: ${msg}\n`);
     } catch {
       // Ignore broken output stream while warning about log-file write failure.
@@ -2417,14 +2424,16 @@ export class E2eTerminalUi {
       });
       return;
     }
-    const meta = this.scrub(
-      [
-        `Relayer:   ${params.serverUrl}`,
-        `Owner(s):  ${params.owners.map((o) => shortIdentifier(o, 10, 6)).join(', ')}`,
-        `State:     ${params.stateDir}`,
-        `Log file:  ${params.logPath}`,
-      ].join('\n'),
-    );
+    const activeLogPath = this.logPath && !this.logDisabled ? this.logPath : null;
+    const metaLines = [
+      `Relayer:   ${params.serverUrl}`,
+      `Owner(s):  ${params.owners.map((o) => shortIdentifier(o, 10, 6)).join(', ')}`,
+      `State:     ${params.stateDir}`,
+    ];
+    if (activeLogPath) {
+      metaLines.push(`Log file:  ${activeLogPath}`);
+    }
+    const meta = this.scrub(metaLines.join('\n'));
     clack.note(meta, 'Run Configuration', { output: this.clackOutput });
   }
 
@@ -2565,6 +2574,7 @@ export class E2eTerminalUi {
       spacing: 1,
     });
 
+    const activeLogPath = this.logPath && !this.logDisabled ? this.logPath : null;
     const overviewRows: string[][] = [
       ['Outcome', badge],
       ['Run Tag / Phase', `${summary.runTag} / ${summary.phase}`],
@@ -2572,8 +2582,10 @@ export class E2eTerminalUi {
       ['Owner(s)', summary.owners.map((o) => shortIdentifier(o, 10, 6)).join(', ')],
       ['Total Duration', formatDurationMs(summary.durationMs)],
       ['Warnings / Errors', `${this.warnings.length} warning(s) · ${this.errors.length} error(s)`],
-      ['Saved Log', summary.logPath],
     ];
+    if (activeLogPath) {
+      overviewRows.push(['Saved Log', activeLogPath]);
+    }
     if (summary.errorMessage) {
       overviewRows.push(['Failure Reason', this.scrub(summary.errorMessage).replace(/\s+/g, ' ').slice(0, 120)]);
     }
@@ -2631,7 +2643,6 @@ export class E2eTerminalUi {
       );
     }
 
-    const footerNotes = [`Full log saved to: ${this.scrub(summary.logPath)}`];
     const footerCommands: CopyableCommand[] = [];
     if (summary.outcome !== 'PASSED' && summary.retryCommand) {
       footerCommands.push({ label: 'Retry / resume command:', command: summary.retryCommand });
@@ -2639,17 +2650,20 @@ export class E2eTerminalUi {
     if (summary.outcome !== 'PASSED' && summary.cleanupCommand) {
       footerCommands.push({ label: 'Cleanup test namespaces:', command: summary.cleanupCommand });
     }
-    clack.note(footerNotes.join('\n'), 'Log Artifact', {
-      output: this.clackOutput,
-    });
+    if (activeLogPath) {
+      clack.note(`Full log saved to: ${this.scrub(activeLogPath)}`, 'Log Artifact', {
+        output: this.clackOutput,
+      });
+    }
 
     if (summary.outcome === 'PASSED') {
       clack.outro(this.paint('green', `✅ All checks passed in ${formatDurationMs(summary.durationMs)}`), {
         output: this.clackOutput,
       });
     } else {
+      const inspectSuffix = activeLogPath ? ` — inspect ${this.scrub(activeLogPath)}` : '';
       clack.cancel(
-        `❌ ${summaryLabel} ${summary.outcome.toLowerCase()} after ${formatDurationMs(summary.durationMs)} — inspect ${this.scrub(summary.logPath)}`,
+        `❌ ${summaryLabel} ${summary.outcome.toLowerCase()} after ${formatDurationMs(summary.durationMs)}${inspectSuffix}`,
         { output: this.clackOutput },
       );
     }

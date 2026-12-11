@@ -154,6 +154,13 @@ function createPromptOutputWaiter(stream: PassThrough, chunks: string[]) {
       waiters.push({ pattern, fromIndex, resolve, reject, timer });
     });
   };
+  const dispose = () => {
+    while (waiters.length > 0) {
+      const w = waiters.pop()!;
+      clearTimeout(w.timer);
+      w.reject(new Error(`Prompt output waiter disposed while waiting for ${w.pattern}`));
+    }
+  };
   const sendAfter = async (pattern: RegExp, keys: string[], input: PassThrough): Promise<void> => {
     await waitFor(pattern);
     for (const key of keys) {
@@ -161,7 +168,40 @@ function createPromptOutputWaiter(stream: PassThrough, chunks: string[]) {
       input.write(key);
     }
   };
-  return { waitFor, sendAfter };
+  return { waitFor, sendAfter, dispose };
+}
+
+async function runDrivenPrompt<T>(
+  promptFn: (io: { input: PassThrough; output: PassThrough }) => Promise<T>,
+  driveFn: (
+    waiter: ReturnType<typeof createPromptOutputWaiter>,
+    input: PassThrough,
+    chunks: string[],
+  ) => Promise<void>,
+): Promise<{ result: T; chunks: string[] }> {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const chunks: string[] = [];
+  const waiter = createPromptOutputWaiter(output, chunks);
+  Object.defineProperty(input, 'isTTY', { value: true });
+  (input as any).setRawMode = () => input;
+  Object.defineProperty(output, 'isTTY', { value: false });
+  const promptPromise = promptFn({ input, output });
+  const drivePromise = driveFn(waiter, input, chunks).catch((err) => {
+    if (!input.writableEnded) {
+      input.write('\u0003');
+      input.end();
+    }
+    throw err;
+  });
+  try {
+    const [result] = await Promise.all([promptPromise, drivePromise]);
+    return { result, chunks };
+  } finally {
+    waiter.dispose();
+    if (!input.writableEnded) input.end();
+    await Promise.allSettled([promptPromise, drivePromise]);
+  }
 }
 
 function decodeMockTxMeta(bytes: Uint8Array): {
@@ -2581,24 +2621,14 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
         { env: { MEMWAL_ACCOUNT_ID: '0xfrom-shell' }, startDirs: [worktreeSub] },
       );
       assert.equal(interactiveDraft.ci, false);
-      const mockIn = new PassThrough();
-      const mockOutChunks: string[] = [];
-      const mockOut = new PassThrough();
-      const mockWaiter = createPromptOutputWaiter(mockOut, mockOutChunks);
-      Object.defineProperty(mockIn, 'isTTY', { value: true });
-      (mockIn as any).setRawMode = () => mockIn;
-      Object.defineProperty(mockOut, 'isTTY', { value: false });
-      const driveInputs = (async () => {
-        // Only 2 Enters: 1) select phase (default preflight), 2) confirm Proceed (Yes).
-        await mockWaiter.sendAfter(/E2E phase/, ['\r'], mockIn);
-        await mockWaiter.sendAfter(/Proceed with these parameters\?/, ['\r'], mockIn);
-      })();
-      const interactiveRes = await promptInteractiveE2eConfig(interactiveDraft, {
-        input: mockIn,
-        output: mockOut,
-      });
-      await driveInputs;
-      mockIn.end();
+      const { result: interactiveRes, chunks: mockOutChunks } = await runDrivenPrompt(
+        ({ input, output }) => promptInteractiveE2eConfig(interactiveDraft, { input, output }),
+        async (waiter, input) => {
+          // Only 2 Enters: 1) select phase (default preflight), 2) confirm Proceed (Yes).
+          await waiter.sendAfter(/E2E phase/, ['\r'], input);
+          await waiter.sendAfter(/Proceed with these parameters\?/, ['\r'], input);
+        },
+      );
       assert.ok(interactiveRes, 'Interactive prompt should succeed on confirm');
       assert.equal(interactiveRes.phase, 'preflight');
       assert.equal(interactiveRes.owner, normalizeSuiAddress('0x2222'));
@@ -2617,39 +2647,29 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
       assert.equal(promptOutput.includes('dev:pass'), false, 'Interactive UI must never echo DB password');
 
       // Selecting No after Review E2E Configuration opens the edit menu so .env values can be overridden.
-      const editIn = new PassThrough();
-      const editOutChunks: string[] = [];
-      const editOut = new PassThrough();
-      const editWaiter = createPromptOutputWaiter(editOut, editOutChunks);
-      Object.defineProperty(editIn, 'isTTY', { value: true });
-      (editIn as any).setRawMode = () => editIn;
-      Object.defineProperty(editOut, 'isTTY', { value: false });
-      const driveDeferredEdit = (async () => {
-        // 1) select phase (preflight)
-        await editWaiter.sendAfter(/E2E phase/, ['\r'], editIn);
-        // 2) at Review E2E Configuration confirm, toggle Yes -> No and submit
-        await editWaiter.sendAfter(/Proceed with these parameters\?/, ['\x1b[C', '\r'], editIn);
-        // 3) in edit picker, move Down 5x (phase -> owners -> writersFile -> runTag -> serverUrl -> databaseUrl)
-        await editWaiter.sendAfter(
-          /Which parameter would you like to edit\?/,
-          ['\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\r'],
-          editIn,
-        );
-        // 4) enter replacement Postgres DATABASE_URL
-        await editWaiter.sendAfter(
-          /Enter direct testnet Postgres DATABASE_URL/,
-          ['postgres://override:supersecret99@ep-override.aws.neon.tech/memwal', '\r'],
-          editIn,
-        );
-        // 5) confirm Proceed (Yes) on updated Review E2E Configuration table
-        await editWaiter.sendAfter(/Proceed with these parameters\?/, ['\r'], editIn);
-      })();
-      const editedRes = await promptInteractiveE2eConfig(interactiveDraft, {
-        input: editIn,
-        output: editOut,
-      });
-      await driveDeferredEdit;
-      editIn.end();
+      const { result: editedRes, chunks: editOutChunks } = await runDrivenPrompt(
+        ({ input, output }) => promptInteractiveE2eConfig(interactiveDraft, { input, output }),
+        async (waiter, input) => {
+          // 1) select phase (preflight)
+          await waiter.sendAfter(/E2E phase/, ['\r'], input);
+          // 2) at Review E2E Configuration confirm, toggle Yes -> No and submit
+          await waiter.sendAfter(/Proceed with these parameters\?/, ['\x1b[C', '\r'], input);
+          // 3) in edit picker, move Down 5x (phase -> owners -> writersFile -> runTag -> serverUrl -> databaseUrl)
+          await waiter.sendAfter(
+            /Which parameter would you like to edit\?/,
+            ['\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\r'],
+            input,
+          );
+          // 4) enter replacement Postgres DATABASE_URL
+          await waiter.sendAfter(
+            /Enter direct testnet Postgres DATABASE_URL/,
+            ['postgres://override:supersecret99@ep-override.aws.neon.tech/memwal', '\r'],
+            input,
+          );
+          // 5) confirm Proceed (Yes) on updated Review E2E Configuration table
+          await waiter.sendAfter(/Proceed with these parameters\?/, ['\r'], input);
+        },
+      );
       assert.ok(editedRes, 'Deferred edit flow should succeed after confirming updated review table');
       assert.equal(editedRes.databaseUrl, 'postgres://override:supersecret99@ep-override.aws.neon.tech/memwal');
       assert.equal(editedRes.sources.databaseUrl, 'interactive input');
@@ -2660,34 +2680,28 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
 
       // Interactive wizard buffers async stderr warnings while a prompt is active so @clack/prompts
       // cursor-relative option rendering is never corrupted, then flushes cleanly between prompts.
-      const warnIn = new PassThrough();
-      const warnOutChunks: string[] = [];
-      const warnOut = new PassThrough();
-      const warnWaiter = createPromptOutputWaiter(warnOut, warnOutChunks);
-      Object.defineProperty(warnIn, 'isTTY', { value: true });
-      (warnIn as any).setRawMode = () => warnIn;
-      Object.defineProperty(warnOut, 'isTTY', { value: false });
       const origStderrWrite = process.stderr.write;
       let outputWhileSelectOpen = '';
-      const driveWithMidPromptWarning = (async () => {
-        await warnWaiter.waitFor(/E2E phase/);
-        // Emit a Node DEP0205 warning + trace hint while clack.select is mounted.
-        process.stderr.write(
-          '(node:47819) [DEP0205] DeprecationWarning: `module.register()` is deprecated (secret suiprivkey1test).\n' +
-            '(Use `node --trace-deprecation ...` to show where the warning was created)\n',
-        );
-        await new Promise<void>((r) => setImmediate(r));
-        outputWhileSelectOpen = warnOutChunks.join('');
-        // Cancel cleanly with Ctrl-C after verifying warning did not render mid-prompt.
-        warnIn.write('\u0003');
-      })();
-      const cancelledRes = await promptInteractiveE2eConfig(interactiveDraft, {
-        input: warnIn,
-        output: warnOut,
-        interceptStderr: true,
-      });
-      await driveWithMidPromptWarning;
-      warnIn.end();
+      const { result: cancelledRes, chunks: warnOutChunks } = await runDrivenPrompt(
+        ({ input, output }) =>
+          promptInteractiveE2eConfig(interactiveDraft, {
+            input,
+            output,
+            interceptStderr: true,
+          }),
+        async (waiter, input, chunks) => {
+          await waiter.waitFor(/E2E phase/);
+          // Emit a Node DEP0205 warning + trace hint while clack.select is mounted.
+          process.stderr.write(
+            '(node:47819) [DEP0205] DeprecationWarning: `module.register()` is deprecated (secret suiprivkey1test).\n' +
+              '(Use `node --trace-deprecation ...` to show where the warning was created)\n',
+          );
+          await new Promise<void>((r) => setImmediate(r));
+          outputWhileSelectOpen = chunks.join('');
+          // Cancel cleanly with Ctrl-C after verifying warning did not render mid-prompt.
+          input.write('\u0003');
+        },
+      );
       assert.equal(cancelledRes, null, 'Ctrl-C should cancel interactive wizard cleanly');
       assert.equal(process.stderr.write, origStderrWrite, 'process.stderr.write must be restored on exit');
       assert.equal(
@@ -3192,63 +3206,44 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
   });
 
   it('asks CLI mode first interactively, then prompts only relevant args for the selected mode', async () => {
-    const makeMockIo = () => {
-      const input = new PassThrough();
-      const output = new PassThrough();
-      const chunks: string[] = [];
-      output.on('data', (c) => chunks.push(c.toString('utf8')));
-      Object.defineProperty(input, 'isTTY', { value: true });
-      (input as any).setRawMode = () => input;
-      Object.defineProperty(output, 'isTTY', { value: false });
-      const send = async (data: string) => {
-        await new Promise((r) => setTimeout(r, 20));
-        input.write(data);
-      };
-      return { input, output, chunks, send };
-    };
-
     // 1. Mode picker: press Down 3 times (plan -> run -> verify -> status) and Enter.
-    const pickerIo = makeMockIo();
-    const drivePicker = (async () => {
-      await pickerIo.send('\x1b[B');
-      await pickerIo.send('\x1b[B');
-      await pickerIo.send('\x1b[B');
-      await pickerIo.send('\r');
-    })();
-    const selectedMode = await promptSelectCliMode({
-      input: pickerIo.input,
-      output: pickerIo.output,
-      interceptStderr: false,
-    });
-    await drivePicker;
-    pickerIo.input.end();
+    const { result: selectedMode, chunks: pickerChunks } = await runDrivenPrompt(
+      ({ input, output }) =>
+        promptSelectCliMode({
+          input,
+          output,
+          interceptStderr: false,
+        }),
+      async (waiter, input) => {
+        await waiter.sendAfter(/Select CLI mode:/, ['\x1b[B', '\x1b[B', '\x1b[B', '\r'], input);
+      },
+    );
     assert.equal(selectedMode, 'status');
-    const pickerOut = pickerIo.chunks.join('');
+    const pickerOut = pickerChunks.join('');
     assert.match(pickerOut, /Select CLI mode/);
     assert.match(pickerOut, /rehearsal-seed/);
     assert.match(pickerOut, /e2e-cleanup/);
     assert.match(pickerOut, /e2e/);
 
     // 2. Status interactive wizard only prompts status-relevant fields (network, run-id) and uses default stateDir & auto output.
-    const statusIo = makeMockIo();
-    const driveStatus = (async () => {
-      for (let i = 0; i < 2; i++) {
-        await statusIo.send('\r');
-      }
-    })();
     const statusInitial = parseCliArgs(['status']);
-    const statusRes = await promptInteractiveStatus(statusInitial, {
-      input: statusIo.input,
-      output: statusIo.output,
-      interceptStderr: false,
-      skipIntro: true,
-    });
-    await driveStatus;
-    statusIo.input.end();
+    const { result: statusRes, chunks: statusChunks } = await runDrivenPrompt(
+      ({ input, output }) =>
+        promptInteractiveStatus(statusInitial, {
+          input,
+          output,
+          interceptStderr: false,
+          skipIntro: true,
+        }),
+      async (waiter, input) => {
+        await waiter.sendAfter(/Network to inspect:/, ['\r'], input);
+        await waiter.sendAfter(/Run ID \(leave blank for latest run\):/, ['\r'], input);
+      },
+    );
     assert.ok(statusRes);
     assert.equal(statusRes.command, 'status');
     assert.equal(statusRes.stateDir, statusInitial.stateDir);
-    const statusOut = statusIo.chunks.join('');
+    const statusOut = statusChunks.join('');
     assert.match(statusOut, /Network to inspect/);
     assert.equal(
       statusOut.includes('Local SQLite state directory'),
@@ -3260,30 +3255,31 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
     assert.equal(statusOut.includes('DATABASE_URL'), false, 'Status wizard must not ask for DATABASE_URL');
 
     // 3. Rehearsal-seed dry-run interactive wizard only prompts cohort shape args and skips DB/writers.
-    const seedIo = makeMockIo();
-    const driveSeed = (async () => {
-      // 1: select Dry run (Down + Enter), 2: seed-tag, 3: count, 4: owner-count, 5: seed-epochs, 6: proceed confirm
-      await seedIo.send('\x1b[B');
-      await seedIo.send('\r');
-      for (let i = 0; i < 5; i++) {
-        await seedIo.send('\r');
-      }
-    })();
     const seedInitial = parseSeedArgs([]);
-    const seedRes = await promptInteractiveRehearsalSeed(seedInitial, {
-      input: seedIo.input,
-      output: seedIo.output,
-      interceptStderr: false,
-      skipIntro: true,
-      env: {},
-      startDirs: [os.tmpdir()],
-    });
-    await driveSeed;
-    seedIo.input.end();
+    const { result: seedRes, chunks: seedChunks } = await runDrivenPrompt(
+      ({ input, output }) =>
+        promptInteractiveRehearsalSeed(seedInitial, {
+          input,
+          output,
+          interceptStderr: false,
+          skipIntro: true,
+          env: {},
+          startDirs: [os.tmpdir()],
+        }),
+      async (waiter, input) => {
+        // 1: select Dry run (Down + Enter), 2: seed-tag, 3: count, 4: owner-count, 5: seed-epochs, 6: proceed confirm
+        await waiter.sendAfter(/Seeding action:/, ['\x1b[B', '\r'], input);
+        await waiter.sendAfter(/Cohort --seed-tag/, ['\r'], input);
+        await waiter.sendAfter(/Synthetic memories --count/, ['\r'], input);
+        await waiter.sendAfter(/Synthetic owners --owner-count/, ['\r'], input);
+        await waiter.sendAfter(/Initial testnet lease epochs/, ['\r'], input);
+        await waiter.sendAfter(/Proceed with rehearsal seed\?/, ['\r'], input);
+      },
+    );
     assert.ok(seedRes);
     assert.equal(seedRes.dryRun, true);
     assert.equal(seedRes.seedTag, 'rehearsal');
-    const seedOut = seedIo.chunks.join('');
+    const seedOut = seedChunks.join('');
     assert.match(seedOut, /About Rehearsal Seed/);
     assert.match(seedOut, /synthetic testnet cohort/i);
     assert.match(seedOut, /Review REHEARSAL-SEED Configuration/);
@@ -3297,40 +3293,52 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
         path.join(verifyWs, '.env'),
         'DATABASE_URL=postgres://dev:pass@localhost:5432/memwal\n',
       );
-      const verifyIo = makeMockIo();
-      const driveVerify = (async () => {
-        // 1: network (testnet), 2: runId (from initial), 3: verifyConcurrency
-        for (let i = 0; i < 3; i++) {
-          await verifyIo.send('\r');
-        }
-        // 4: Review VERIFY Configuration -> select No (Right arrow + Enter)
-        await verifyIo.send('\x1b[C');
-        await verifyIo.send('\r');
-        // 5: Edit menu -> Database URL (first item, Enter)
-        await verifyIo.send('\r');
-        // 6: Enter new localhost DB URL
-        await verifyIo.send('postgres://dev:newpass@127.0.0.1:5433/memwal_alt\r');
-        // 7: Confirm Proceed (Yes) on updated Review table
-        await verifyIo.send('\r');
-      })();
       const verifyInitial = parseCliArgs(['verify', '--run-id', 'renew-test-42']);
-      const verifyRes = await promptInteractiveVerify(verifyInitial, {
-        input: verifyIo.input,
-        output: verifyIo.output,
-        interceptStderr: false,
-        skipIntro: true,
-        env: {},
-        startDirs: [verifyWs],
-      });
-      await driveVerify;
-      verifyIo.input.end();
-      assert.ok(verifyRes, 'Verify wizard should return config after deferred DB edit');
+      const expectedEditedStateDir = path.resolve(`${verifyInitial.stateDir}-edited`);
+      const { result: verifyRes, chunks: verifyChunks } = await runDrivenPrompt(
+        ({ input, output }) =>
+          promptInteractiveVerify(verifyInitial, {
+            input,
+            output,
+            interceptStderr: false,
+            skipIntro: true,
+            env: {},
+            startDirs: [verifyWs],
+          }),
+        async (waiter, input) => {
+          // 1: network (testnet), 2: runId (from initial), 3: verifyConcurrency
+          await waiter.sendAfter(/Target network:/, ['\r'], input);
+          await waiter.sendAfter(/Run ID to verify/, ['\r'], input);
+          await waiter.sendAfter(/Audit concurrency/, ['\r'], input);
+          // 4: Review VERIFY Configuration -> select No (Right arrow + Enter)
+          await waiter.sendAfter(/Proceed with verification audit\?/, ['\x1b[C', '\r'], input);
+          // 5: Edit menu -> Database URL (first item, Enter)
+          await waiter.sendAfter(/Which parameter would you like to edit\?/, ['\r'], input);
+          // 6: Enter new localhost DB URL
+          await waiter.sendAfter(
+            /Enter direct testnet Postgres DATABASE_URL/,
+            ['postgres://dev:newpass@127.0.0.1:5433/memwal_alt', '\r'],
+            input,
+          );
+          // 7: Edit State Dir too (No -> Down 2x -> append -edited -> Yes)
+          await waiter.sendAfter(/Proceed with verification audit\?/, ['\x1b[C', '\r'], input);
+          await waiter.sendAfter(/Which parameter would you like to edit\?/, ['\x1b[B', '\x1b[B', '\r'], input);
+          await waiter.sendAfter(/Local SQLite state directory/, ['-edited', '\r'], input);
+          // 8: Confirm Proceed (Yes) on updated Review table
+          await waiter.sendAfter(/Proceed with verification audit\?/, ['\r'], input);
+        },
+      );
+      assert.ok(verifyRes, 'Verify wizard should return config after deferred DB and stateDir edit');
       assert.equal(verifyRes.databaseUrl, 'postgres://dev:newpass@127.0.0.1:5433/memwal_alt');
-      assert.equal(verifyRes.opts.stateDir, verifyInitial.stateDir);
-      const verifyOut = verifyIo.chunks.join('');
+      assert.equal(verifyRes.opts.stateDir, expectedEditedStateDir);
+      assert.equal(
+        verifyRes.opts.stateDirOverride,
+        expectedEditedStateDir,
+        'Interactive stateDir edit must propagate stateDirOverride so executeRenewalCommand preserves it',
+      );
+      const verifyOut = verifyChunks.join('');
       assert.match(verifyOut, /Review VERIFY Configuration/);
       assert.match(verifyOut, /Database Host\s+│\s+127\.0\.0\.1\s+│\s+interactive input/);
-      assert.equal(verifyOut.includes('Local SQLite state directory'), false, 'Verify wizard must use default stateDir upfront');
       assert.equal(verifyOut.includes('Output format'), false, 'Verify wizard must not prompt for Output format');
       assert.equal(verifyOut.includes('Use Postgres host'), false, '.env DATABASE_URL must be skipped upfront');
       assert.equal(verifyOut.includes('newpass'), false, 'Edited DB password must never be echoed');
@@ -3349,28 +3357,32 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       );
       await writeFile(path.join(planWs, '.local', 'e2e-renewal', 'writers.testnet.json'), '[]\n');
 
-      const planIo = makeMockIo();
-      const drivePlan = (async () => {
-        // 1: network, 2: strategy, 3: count, 4: renewalEpochs, 5: maxEndEpoch, 6: owners,
-        // 7: workers, 8: chainConcurrency, 9: Review confirm (Yes)
-        for (let i = 0; i < 9; i++) {
-          await planIo.send('\r');
-        }
-      })();
       const planInitial = parseCliArgs(['plan']);
-      const planRes = await promptInteractivePlanOrRun('plan', planInitial, {
-        input: planIo.input,
-        output: planIo.output,
-        interceptStderr: false,
-        skipIntro: true,
-        env: {},
-        startDirs: [planWs],
-      });
-      await drivePlan;
-      planIo.input.end();
+      const { result: planRes, chunks: planChunks } = await runDrivenPrompt(
+        ({ input, output }) =>
+          promptInteractivePlanOrRun('plan', planInitial, {
+            input,
+            output,
+            interceptStderr: false,
+            skipIntro: true,
+            env: {},
+            startDirs: [planWs],
+          }),
+        async (waiter, input) => {
+          await waiter.sendAfter(/Target network:/, ['\r'], input);
+          await waiter.sendAfter(/Execution strategy \(--mode\):/, ['\r'], input);
+          await waiter.sendAfter(/Target --count/, ['\r'], input);
+          await waiter.sendAfter(/Renewal epochs \(--renewal-epochs/, ['\r'], input);
+          await waiter.sendAfter(/Max end epoch cap/, ['\r'], input);
+          await waiter.sendAfter(/Target owner address/, ['\r'], input);
+          await waiter.sendAfter(/Concurrent workers/, ['\r'], input);
+          await waiter.sendAfter(/Chain concurrency/, ['\r'], input);
+          await waiter.sendAfter(/Proceed with `renewal plan`\?/, ['\r'], input);
+        },
+      );
       assert.ok(planRes, 'Plan wizard should complete using default stateDir');
       assert.equal(planRes.opts.stateDir, planInitial.stateDir);
-      const planOut = stripVTControlCharacters(planIo.chunks.join(''));
+      const planOut = stripVTControlCharacters(planChunks.join(''));
       assert.match(planOut, /Review PLAN Configuration/);
       assert.match(planOut, /State Dir\s+│.+│\s+default/);
       assert.equal(
@@ -3475,39 +3487,31 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
         },
       ];
 
-      const input = new PassThrough();
-      const output = new PassThrough();
-      const chunks: string[] = [];
-      const cleanupWaiter = createPromptOutputWaiter(output, chunks);
-      Object.defineProperty(input, 'isTTY', { value: true });
-      (input as any).setRawMode = () => input;
-      Object.defineProperty(output, 'isTTY', { value: false });
-
-      const driveCleanup = (async () => {
-        // 1) multiselect: Space (check sess-beta), Down, Space (check sess-alpha), Enter
-        await cleanupWaiter.sendAfter(
-          /Select one or more E2E sessions to clean up:/,
-          [' ', '\x1b[B', ' ', '\r'],
-          input,
-        );
-        // 2) Review E2E Cleanup Configuration -> No (Right arrow + Enter)
-        await cleanupWaiter.sendAfter(/Proceed with cleaning up 2 E2E session\(s\)\?/, ['\x1b[C', '\r'], input);
-        // 3) Edit picker: Down 2x (sessions -> manualRunTags -> removeLocalState), Enter
-        await cleanupWaiter.sendAfter(/Which parameter would you like to edit\?/, ['\x1b[B', '\x1b[B', '\r'], input);
-        // 4) Remove local state confirm (initialValue false) -> toggle to Yes (Right arrow + Enter)
-        await cleanupWaiter.sendAfter(/Also delete local/, ['\x1b[C', '\r'], input);
-        // 5) Updated Review table -> confirm Yes (Enter)
-        await cleanupWaiter.sendAfter(/Proceed with cleaning up 2 E2E session\(s\)\?/, ['\r'], input);
-      })();
-
-      const res = await promptInteractiveE2eCleanup(draft, {
-        input,
-        output,
-        interceptStderr: false,
-        discoverSessions: async () => mockSessions,
-      });
-      await driveCleanup;
-      input.end();
+      const { result: res, chunks } = await runDrivenPrompt(
+        ({ input, output }) =>
+          promptInteractiveE2eCleanup(draft, {
+            input,
+            output,
+            interceptStderr: false,
+            discoverSessions: async () => mockSessions,
+          }),
+        async (waiter, input) => {
+          // 1) multiselect: Space (check sess-beta), Down, Space (check sess-alpha), Enter
+          await waiter.sendAfter(
+            /Select one or more E2E sessions to clean up:/,
+            [' ', '\x1b[B', ' ', '\r'],
+            input,
+          );
+          // 2) Review E2E Cleanup Configuration -> No (Right arrow + Enter)
+          await waiter.sendAfter(/Proceed with cleaning up 2 E2E session\(s\)\?/, ['\x1b[C', '\r'], input);
+          // 3) Edit picker: Down 2x (sessions -> manualRunTags -> removeLocalState), Enter
+          await waiter.sendAfter(/Which parameter would you like to edit\?/, ['\x1b[B', '\x1b[B', '\r'], input);
+          // 4) Remove local state confirm (initialValue false) -> toggle to Yes (Right arrow + Enter)
+          await waiter.sendAfter(/Also delete local/, ['\x1b[C', '\r'], input);
+          // 5) Updated Review table -> confirm Yes (Enter)
+          await waiter.sendAfter(/Proceed with cleaning up 2 E2E session\(s\)\?/, ['\r'], input);
+        },
+      );
 
       assert.ok(res, 'Interactive e2e-cleanup should return selected sessions');
       assert.deepEqual(res.config.runTags, ['sess-beta', 'sess-alpha']);
@@ -3520,6 +3524,38 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       assert.equal(outText.includes('Enter direct testnet Postgres DATABASE_URL'), false, '.env DB URL must be skipped upfront');
       assert.equal(outText.includes('suiprivkey1cleanuptest'), false, 'Private key must never be echoed');
       assert.equal(outText.includes('secretpw'), false, 'DB password must never be echoed');
+
+      // Interactive --all pre-selects only actionable sessions (excluding log-only/local-only when removeLocalState is false).
+      const allDraft = resolveE2eCleanupDraftConfig(['--all'], { env: {}, startDirs: [tmpWs] });
+      const sessionsWithLogOnly: E2eSessionInfo[] = [
+        ...mockSessions,
+        {
+          runTag: 'sess-log-only',
+          dbRowCount: 0,
+          namespaces: [],
+          hasLocalState: false,
+          localStateDir: path.join(stateBase, 'sess-log-only'),
+          hasLogFile: true,
+          lastActivityAt: '2026-12-08T00:00:00.000Z',
+          sources: ['local-log'],
+        },
+      ];
+      const { result: allRes } = await runDrivenPrompt(
+        ({ input, output }) =>
+          promptInteractiveE2eCleanup(allDraft, {
+            input,
+            output,
+            interceptStderr: false,
+            discoverSessions: async () => sessionsWithLogOnly,
+          }),
+        async (waiter, input) => {
+          // Accept default pre-selected sessions (only actionable sess-beta + sess-alpha) and confirm.
+          await waiter.sendAfter(/Select one or more E2E sessions to clean up:/, ['\r'], input);
+          await waiter.sendAfter(/Proceed with cleaning up 2 E2E session\(s\)\?/, ['\r'], input);
+        },
+      );
+      assert.ok(allRes);
+      assert.deepEqual(allRes.config.runTags, ['sess-beta', 'sess-alpha']);
     } finally {
       await rm(tmpWs, { recursive: true, force: true });
     }
@@ -4303,6 +4339,9 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       await assert.rejects(() => resolveSafeLocalStateDirForRemoval(stateBase, 'link-tag'), /symlinked/);
       await assert.rejects(() => resolveSafeLocalStateDirForRemoval(stateBase, 'file-tag'), /non-directory/);
       await assert.rejects(() => resolveSafeLocalStateDirForRemoval(stateBase, '../outside-target'), /--run-tag must match/);
+      const symlinkedBase = path.join(tmpDir, 'state-e2e-link');
+      await symlink(outsideDir, symlinkedBase);
+      await assert.rejects(() => resolveSafeLocalStateDirForRemoval(symlinkedBase, 'real-tag'), /symlinked base/);
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }
@@ -4477,16 +4516,41 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
         color: false,
       });
       try {
+        badE2eUi.intro({
+          runTag: 'badlog',
+          phase: 'preflight',
+          owners: [normalizeSuiAddress('0x1')],
+          serverUrl: 'https://relayer.dev.memwal.ai',
+          stateDir: '/tmp/state',
+          logPath: dirAsLog,
+        });
         badE2eUi.appendLogLines('ignored after failure');
         badE2eUi.info('still prints to terminal');
+        badE2eUi.renderSummary({
+          runTag: 'badlog',
+          phase: 'preflight',
+          network: 'testnet',
+          serverUrl: 'https://relayer.dev.memwal.ai',
+          owners: [normalizeSuiAddress('0x1')],
+          outcome: 'FAILED',
+          durationMs: 10,
+          logPath: dirAsLog,
+          phases: [],
+        });
       } finally {
         badE2eUi.close();
       }
-      assert.equal((e2eBadChunks.join('').match(/Log file disabled/g) ?? []).length, 1);
-      assert.match(e2eBadChunks.join(''), /still prints to terminal/);
+      const badE2eOut = e2eBadChunks.join('');
+      assert.equal((badE2eOut.match(/Log file disabled/g) ?? []).length, 1);
+      assert.match(badE2eOut, /still prints to terminal/);
+      assert.equal(badE2eOut.includes('Log file:'), false, 'Disabled E2eTerminalUi log must not print Log file: line');
+      assert.equal(badE2eOut.includes('Saved Log'), false, 'Disabled E2eTerminalUi log must not print Saved Log row');
+      assert.equal(badE2eOut.includes('Log Artifact'), false, 'Disabled E2eTerminalUi log must not print Log Artifact note');
+      assert.equal(badE2eOut.includes('— inspect '), false, 'Disabled E2eTerminalUi log must not print inspect log suffix');
 
       // 2. JSON log payloads scrub secrets containing `"` and `\` BEFORE JSON.stringify escaping,
-      // and JSON-mode RenewalUi persists scan_progress, blob_step uploads, and renderRunSummary to disk.
+      // and JSON-mode RenewalUi persists scan_progress, blob_step uploads (with error), and renderRunSummary to disk,
+      // while resetting scanFormatter across cohort_scanned/account_started boundaries.
       const quoteSecret = 'My"Secret\\Pass99';
       const jsonLogFile = path.join(tmpDir, 'json-run.log');
       const jsonOut: string[] = [];
@@ -4499,7 +4563,28 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       try {
         jsonUi.emitEvent('custom_err', { error: `auth failed: ${quoteSecret}` });
         jsonUi.emitEvent('scan_progress', {
-          mode: 'blob',
+          mode: 'account',
+          stage: 'owner_leases_done',
+          owner: normalizeSuiAddress('0x1'),
+          ownerTargetBlobs: 1,
+          leasesFound: 1,
+          leasePages: 1,
+          leaseObjectsSeen: 5,
+          provenanceChecked: 1,
+          scannedRows: 1,
+          uniqueOwnersScanned: 1,
+          eligibleBlobs: 1,
+          skipsTotal: 0,
+        });
+        // Reset scanFormatter on account_started in JSON mode so an identical subsequent scan_progress is not deduped away.
+        jsonUi.emitEvent('account_started', {
+          owner: normalizeSuiAddress('0x1'),
+          accountIndex: 1,
+          accountTotal: 2,
+          eligibleBlobs: 1,
+        });
+        jsonUi.emitEvent('scan_progress', {
+          mode: 'account',
           stage: 'owner_leases_done',
           owner: normalizeSuiAddress('0x1'),
           ownerTargetBlobs: 1,
@@ -4520,6 +4605,16 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
           step: 'upload',
           status: 'completed',
           durationMs: 42,
+        });
+        jsonUi.emitEvent('blob_step', {
+          owner: normalizeSuiAddress('0x1'),
+          blobId: 'BlobJsonFail1',
+          namespace: 'work',
+          bytes: 512,
+          step: 'upload',
+          status: 'failed',
+          durationMs: 12,
+          error: `relay 503 for ${quoteSecret}`,
         });
         jsonUi.renderRunSummary({
           runId: 'run-json-1',
@@ -4552,15 +4647,20 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
         jsonUi.close();
       }
       const stdoutLines = jsonOut.join('').trim().split('\n');
-      assert.equal(stdoutLines.length, 2, 'JSON stdout must only contain custom_err + run_summary (no scan_progress/blob_step)');
+      assert.equal(stdoutLines.length, 3, 'JSON stdout must only contain custom_err + account_started + run_summary (no scan_progress/blob_step)');
       for (const l of stdoutLines) {
         assert.doesNotThrow(() => JSON.parse(l));
         assert.equal(l.includes('Secret'), false, 'Quote/backslash secret must not leak in JSON stdout');
       }
       const diskJsonLog = await readFile(jsonLogFile, 'utf8');
       assert.equal(diskJsonLog.includes('Secret'), false, 'Quote/backslash secret must not leak escaped in disk log');
-      assert.match(diskJsonLog, /SCAN \[owner_leases_done\]:/);
+      assert.equal(
+        (diskJsonLog.match(/SCAN \[owner_leases_done\]:/g) ?? []).length,
+        2,
+        'account_started must reset scanFormatter before JSON early return',
+      );
       assert.match(diskJsonLog, /BLOB_UPLOAD_COMPLETED:.*BlobJsonLog1/);
+      assert.match(diskJsonLog, /BLOB_UPLOAD_FAILED:.*BlobJsonFail1.*error=relay 503 for \[REDACTED\]/);
       assert.match(diskJsonLog, /RUN_SUMMARY:.*"runId":"run-json-1"/);
 
       // 3. E2eTerminalUi scrubs intro/startPhase/failPhase/title before boxing & 120-char truncation and caps >20 diagnostic rows.
@@ -4624,56 +4724,48 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
         'MEMWAL_PRIVATE_KEY=suiprivkey1cleanuptest\nMEMWAL_ACCOUNT_ID=0xacctclean\nE2E_OWNER_ADDRESSES=0x2222\n',
       );
       const recoverDraft = resolveE2eCleanupDraftConfig([], { env: {}, startDirs: [ws] });
-      const recIn = new PassThrough();
-      const recOut = new PassThrough();
-      const recChunks: string[] = [];
-      const recWaiter = createPromptOutputWaiter(recOut, recChunks);
-      Object.defineProperty(recIn, 'isTTY', { value: true });
-      (recIn as any).setRawMode = () => recIn;
-      Object.defineProperty(recOut, 'isTTY', { value: false });
-
       let discoverCalls = 0;
-      const driveRecover = (async () => {
-        // Initial DB discovery fails on pooled URL -> select first option ("Edit database URL or owner")
-        await recWaiter.sendAfter(/Database discovery failed/, ['\r'], recIn);
-        // Confirm existing owner
-        await recWaiter.sendAfter(/Owner address\(es/, ['\r'], recIn);
-        // Enter direct testnet Postgres DATABASE_URL
-        await recWaiter.sendAfter(
-          /Enter direct testnet Postgres DATABASE_URL/,
-          ['postgresql://user:DirectSecretPw99@ep-direct.aws.neon.tech/memwal', '\r'],
-          recIn,
-        );
-        // Pick recovered session & confirm
-        await recWaiter.sendAfter(/Select one or more E2E sessions to clean up:/, [' ', '\r'], recIn);
-        await recWaiter.sendAfter(/Proceed with cleaning up 1 E2E session\(s\)\?/, ['\r'], recIn);
-      })();
-
-      const recovered = await promptInteractiveE2eCleanup(recoverDraft, {
-        input: recIn,
-        output: recOut,
-        interceptStderr: false,
-        discoverSessions: async (d) => {
-          discoverCalls += 1;
-          if (d.databaseUrl?.includes('-pooler')) {
-            throw new Error(`Pooled host rejected for ${d.databaseUrl}`);
-          }
-          return [
-            {
-              runTag: 'recovered-1',
-              dbRowCount: 4,
-              namespaces: [{ suffix: 'bulk', namespace: 'renew-e2e-recovered-1-bulk', rows: 4 }],
-              hasLocalState: false,
-              localStateDir: path.join(ws, '.local', 'renewal', 'state', 'e2e', 'recovered-1'),
-              hasLogFile: false,
-              lastActivityAt: '2026-12-10T11:00:00.000Z',
-              sources: ['db'],
+      const { result: recovered, chunks: recChunks } = await runDrivenPrompt(
+        ({ input, output }) =>
+          promptInteractiveE2eCleanup(recoverDraft, {
+            input,
+            output,
+            interceptStderr: false,
+            discoverSessions: async (d) => {
+              discoverCalls += 1;
+              if (d.databaseUrl?.includes('-pooler')) {
+                throw new Error(`Pooled host rejected for ${d.databaseUrl}`);
+              }
+              return [
+                {
+                  runTag: 'recovered-1',
+                  dbRowCount: 4,
+                  namespaces: [{ suffix: 'bulk', namespace: 'renew-e2e-recovered-1-bulk', rows: 4 }],
+                  hasLocalState: false,
+                  localStateDir: path.join(ws, '.local', 'renewal', 'state', 'e2e', 'recovered-1'),
+                  hasLogFile: false,
+                  lastActivityAt: '2026-12-10T11:00:00.000Z',
+                  sources: ['db'],
+                },
+              ];
             },
-          ];
+          }),
+        async (waiter, input) => {
+          // Initial DB discovery fails on pooled URL -> select first option ("Edit database URL or owner")
+          await waiter.sendAfter(/Database discovery failed/, ['\r'], input);
+          // Confirm existing owner
+          await waiter.sendAfter(/Owner address\(es/, ['\r'], input);
+          // Enter direct testnet Postgres DATABASE_URL
+          await waiter.sendAfter(
+            /Enter direct testnet Postgres DATABASE_URL/,
+            ['postgresql://user:DirectSecretPw99@ep-direct.aws.neon.tech/memwal', '\r'],
+            input,
+          );
+          // Pick recovered session & confirm
+          await waiter.sendAfter(/Select one or more E2E sessions to clean up:/, [' ', '\r'], input);
+          await waiter.sendAfter(/Proceed with cleaning up 1 E2E session\(s\)\?/, ['\r'], input);
         },
-      });
-      await driveRecover;
-      recIn.end();
+      );
       assert.ok(recovered);
       assert.equal(discoverCalls, 2);
       assert.deepEqual(recovered.config.runTags, ['recovered-1']);

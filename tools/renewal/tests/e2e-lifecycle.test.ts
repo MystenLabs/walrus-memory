@@ -12,11 +12,13 @@ import {
   rememberViaMcpAndWait,
   withRateLimitRetry,
 } from '../scripts/e2e/client.js';
+import { runConcurrencyPhase } from '../scripts/e2e/concurrency.js';
 import {
   assertNoStaleE2eSessions,
   findStaleE2eNamespaces,
   runExpiryVerifyPhase,
   runPreflightPhase,
+  runStopResumePhase,
   StaleE2eSessionsError,
 } from '../scripts/e2e/phases.js';
 import {
@@ -624,25 +626,49 @@ test('stale E2E session guard excludes current runTag, flags stale tags, and fai
   );
   assert.equal(balanceCalls, 0, 'preflight should fail fast before querying writer balances');
 
-  // Explicit --owner and --env-file are preserved in StaleE2eSessionsError.cleanupCommand.
+  // Explicit --owner and --env-file are preserved in StaleE2eSessionsError.cleanupCommand
+  // across direct helper calls as well as runStopResumePhase and runConcurrencyPhase.
+  const staleDbWithExplicit = {
+    listE2eNamespaces: async () => [
+      { namespace: 'renew-e2e-stale01-bulk', rowCount: 4, lastUpdatedAt: null },
+    ],
+  };
+  const expectedExplicitCleanup =
+    `npm --prefix tools/renewal start -- e2e-cleanup --ci --run-tag stale01 --owner ${OWNER_A} --env-file '/tmp/my env.env'`;
   await assert.rejects(
     () =>
       assertNoStaleE2eSessions(
-        {
-          listE2eNamespaces: async () => [
-            { namespace: 'renew-e2e-stale01-bulk', rowCount: 4, lastUpdatedAt: null },
-          ],
-        },
+        staleDbWithExplicit,
         OWNER_A,
         'cur123',
         { explicitOwners: [OWNER_A], explicitEnvFiles: ['/tmp/my env.env'] },
       ),
     (err: unknown) => {
       assert.ok(err instanceof StaleE2eSessionsError);
-      assert.equal(
-        err.cleanupCommand,
-        `npm --prefix tools/renewal start -- e2e-cleanup --ci --run-tag stale01 --owner ${OWNER_A} --env-file '/tmp/my env.env'`,
-      );
+      assert.equal(err.cleanupCommand, expectedExplicitCleanup);
+      return true;
+    },
+  );
+  const directPhaseCtx = {
+    runTag: 'cur123',
+    owner: OWNER_A,
+    explicitOwners: [OWNER_A],
+    explicitEnvFiles: ['/tmp/my env.env'],
+    db: staleDbWithExplicit as any,
+  } as any;
+  await assert.rejects(
+    () => runStopResumePhase(directPhaseCtx, []),
+    (err: unknown) => {
+      assert.ok(err instanceof StaleE2eSessionsError);
+      assert.equal(err.cleanupCommand, expectedExplicitCleanup);
+      return true;
+    },
+  );
+  await assert.rejects(
+    () => runConcurrencyPhase(directPhaseCtx, fakeGuard as any, []),
+    (err: unknown) => {
+      assert.ok(err instanceof StaleE2eSessionsError);
+      assert.equal(err.cleanupCommand, expectedExplicitCleanup);
       return true;
     },
   );
