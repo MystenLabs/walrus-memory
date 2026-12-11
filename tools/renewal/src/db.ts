@@ -351,20 +351,14 @@ export class PostgresRenewalDb implements RenewalDb {
     }
     if (!this.hasDeleteTrackingTable) return new Set();
 
-    const canonicalOwners = [...new Set(pairs.map((p) => normalizeOwnerKey(p.owner)))];
+    const uniqueOwners = await this.expandOwnerFilter(pairs.map((p) => p.owner));
     const uniqueBlobIds = [...new Set(pairs.map((p) => p.blobId))];
     const rows = await this.sql`
       SELECT owner, blob_id
       FROM delete_blobs_tracking
-      WHERE blob_id = ANY(${uniqueBlobIds})
+      WHERE owner = ANY(${uniqueOwners})
+        AND blob_id = ANY(${uniqueBlobIds})
         AND state = ANY(${DELETE_TRACKING_SKIP_STATES as unknown as string[]})
-        AND (
-          CASE
-            WHEN owner ~ '^0x[0-9a-fA-F]{1,64}$'
-            THEN '0x' || lpad(lower(substring(owner FROM 3)), 64, '0')
-            ELSE owner
-          END
-        ) = ANY(${canonicalOwners})
     `;
     const set = new Set<string>();
     for (const row of rows) {
@@ -431,12 +425,44 @@ export class PostgresRenewalDb implements RenewalDb {
     maxEndEpoch: number | null;
     owners?: string[];
   }): Promise<string[]> {
+    const nonCanonical = await this.loadNonCanonicalOwnersByCanonical();
+    const normAfterOwner =
+      params.afterOwner !== null ? normalizeOwnerKey(params.afterOwner) : null;
+
+    if (nonCanonical.size === 0) {
+      const ownerFilter =
+        params.owners && params.owners.length > 0
+          ? [...new Set(params.owners.flatMap((o) => [o, normalizeOwnerKey(o)]))]
+          : null;
+      const rows = ownerFilter
+        ? await this.sql`
+            SELECT DISTINCT v.owner
+            FROM vector_entries v
+            LEFT JOIN memory_tombstones t ON t.memory_id = v.id
+            WHERE t.memory_id IS NULL
+              AND v.owner = ANY(${ownerFilter})
+              AND (${normAfterOwner}::text IS NULL OR v.owner > ${normAfterOwner})
+              AND (${params.maxEndEpoch}::int IS NULL OR v.end_epoch IS NULL OR v.end_epoch <= ${params.maxEndEpoch})
+            ORDER BY v.owner ASC
+            LIMIT ${params.limit}
+          `
+        : await this.sql`
+            SELECT DISTINCT v.owner
+            FROM vector_entries v
+            LEFT JOIN memory_tombstones t ON t.memory_id = v.id
+            WHERE t.memory_id IS NULL
+              AND (${normAfterOwner}::text IS NULL OR v.owner > ${normAfterOwner})
+              AND (${params.maxEndEpoch}::int IS NULL OR v.end_epoch IS NULL OR v.end_epoch <= ${params.maxEndEpoch})
+            ORDER BY v.owner ASC
+            LIMIT ${params.limit}
+          `;
+      return rows.map((r: any) => String(r.owner));
+    }
+
     const ownerFilter =
       params.owners && params.owners.length > 0
         ? await this.expandOwnerFilter(params.owners)
         : null;
-    const normAfterOwner =
-      params.afterOwner !== null ? normalizeOwnerKey(params.afterOwner) : null;
     const rows = ownerFilter
       ? await this.sql`
           SELECT canonical_owner

@@ -1159,12 +1159,33 @@ describe('blob and account execution pipelines', () => {
       const canonicalSqlOwner = (raw: string) =>
         /^0x[0-9a-fA-F]{1,64}$/.test(raw) ? normalizeOwnerKey(raw) : raw;
 
+      const deleteTrackingRows: Array<{ owner: string; blob_id: string; state: string }> = [
+        { owner: normAbc, blob_id: blobIdFromInt(7099n), state: 'deleting' },
+      ];
+      let sawSargableDeleteQuery = false;
+
       const fakeSqlFactory = (() => {
         const sqlFn: any = async (strings: TemplateStringsArray, ...values: any[]) => {
           const text = strings.join('?');
           if (text.includes("WHERE owner !~ '^0x[0-9a-f]{64}$'")) {
             const nonCanon = [...new Set(pgRows.map((r) => r.owner).filter((o) => !/^0x[0-9a-f]{64}$/.test(o)))];
             return nonCanon.map((owner) => ({ owner }));
+          }
+          if (text.includes('FROM delete_blobs_tracking')) {
+            assert.ok(
+              text.includes('WHERE owner = ANY(') && !text.includes('CASE'),
+              'fetchDeleteTrackedKeys must keep delete_blobs_tracking.owner sargable (no CASE wrapper)',
+            );
+            sawSargableDeleteQuery = true;
+            const ownersFilter: string[] = values[0];
+            const blobIdsFilter: string[] = values[1];
+            const statesFilter: string[] = values[2];
+            return deleteTrackingRows.filter(
+              (r) =>
+                ownersFilter.includes(r.owner) &&
+                blobIdsFilter.includes(r.blob_id) &&
+                statesFilter.includes(r.state),
+            );
           }
           if (text.includes('SELECT canonical_owner')) {
             const hasOwnerFilter = text.includes('AND v.owner = ANY(');
@@ -1208,7 +1229,7 @@ describe('blob and account execution pipelines', () => {
               .slice(0, limit);
           }
           if (text.includes('to_regclass')) {
-            return [{ exists: false }];
+            return [{ exists: true }];
           }
           throw new Error(`Unexpected fake SQL query: ${text}`);
         };
@@ -1217,6 +1238,46 @@ describe('blob and account execution pipelines', () => {
       }) as any;
 
       const pgDb = new PostgresRenewalDb('postgres://localhost/test', 2, fakeSqlFactory);
+
+      // 0. fetchDeleteTrackedKeys keeps delete_blobs_tracking.owner sargable while matching non-canonical input spellings.
+      const trackedSet = await pgDb.fetchDeleteTrackedKeys([
+        { owner: rawShortOwner, blobId: blobIdFromInt(7099n) },
+      ]);
+      assert.equal(sawSargableDeleteQuery, true);
+      assert.equal(trackedSet.has(`${normAbc}\0${blobIdFromInt(7099n)}`), true);
+
+      // 0b. Canonical-only DBs stay on the indexed SELECT DISTINCT v.owner keyset fast path (no CASE subquery).
+      const canonOwnerA = normalizeSuiAddress('0x0010');
+      const canonOwnerB = normalizeSuiAddress('0x0020');
+      let fastPathOwnerQueries = 0;
+      const canonSqlFactory = (() => {
+        const sqlFn: any = async (strings: TemplateStringsArray, ...values: any[]) => {
+          const text = strings.join('?');
+          if (text.includes("WHERE owner !~ '^0x[0-9a-f]{64}$'")) {
+            return [];
+          }
+          if (text.includes('SELECT DISTINCT v.owner')) {
+            assert.equal(text.includes('CASE'), false, 'Canonical DB must not wrap v.owner in CASE subquery');
+            fastPathOwnerQueries += 1;
+            const afterOwner: string | null = values[0];
+            const limit: number = values[4];
+            return [canonOwnerA, canonOwnerB]
+              .filter((o) => afterOwner === null || o > afterOwner)
+              .slice(0, limit)
+              .map((owner) => ({ owner }));
+          }
+          throw new Error(`Unexpected canonical SQL query: ${text}`);
+        };
+        sqlFn.end = async () => {};
+        return sqlFn;
+      }) as any;
+      const canonDb = new PostgresRenewalDb('postgres://localhost/canon', 2, canonSqlFactory);
+      const canonPage1 = await canonDb.fetchCandidateOwners({ afterOwner: null, limit: 1, maxEndEpoch: 60 });
+      const canonPage2 = await canonDb.fetchCandidateOwners({ afterOwner: canonPage1[0], limit: 1, maxEndEpoch: 60 });
+      assert.deepEqual(canonPage1, [canonOwnerA]);
+      assert.deepEqual(canonPage2, [canonOwnerB]);
+      assert.equal(fastPathOwnerQueries, 2);
+      await canonDb.close();
 
       // 1. Cross-page fetchCandidateOwners returns canonical distinct owners with zero dropped spellings.
       const streamedOwners: string[] = [];
