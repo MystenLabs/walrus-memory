@@ -309,6 +309,7 @@ export interface ResolvedE2eDefaults {
   loadedEnvFiles: string[];
   envSources: Record<string, string>;
   defaultOwners: string[];
+  defaultOwnersError?: string;
   defaultWritersFile?: string;
   defaultStateBaseDir: string;
 }
@@ -340,7 +341,15 @@ export function resolveE2eDefaults(options: {
     requiredFilePaths: explicitResolved,
   });
   const rawOwners = env.E2E_OWNER_ADDRESSES?.trim();
-  const defaultOwners = rawOwners ? parseOwnerAddresses([rawOwners], 'E2E_OWNER_ADDRESSES', 2) : [];
+  let defaultOwners: string[] = [];
+  let defaultOwnersError: string | undefined;
+  if (rawOwners) {
+    try {
+      defaultOwners = parseOwnerAddresses([rawOwners], 'E2E_OWNER_ADDRESSES', 2);
+    } catch (err) {
+      defaultOwnersError = err instanceof Error ? err.message : String(err);
+    }
+  }
 
   let defaultWritersFile: string | undefined;
   const writerCandidates = [
@@ -349,7 +358,7 @@ export function resolveE2eDefaults(options: {
       ? [path.join(anchors.legacyLocalE2eDir, 'writers.testnet.json')]
       : []),
     ...(anchors.repoRoot ? [path.join(anchors.repoRoot, 'writers.testnet.json')] : []),
-    path.join(PACKAGE_ROOT, 'writers.testnet.json'),
+    ...(!options.startDirs ? [path.join(PACKAGE_ROOT, 'writers.testnet.json')] : []),
   ];
   for (const candidate of writerCandidates) {
     if (existsSync(candidate)) {
@@ -366,6 +375,7 @@ export function resolveE2eDefaults(options: {
     loadedEnvFiles,
     envSources,
     defaultOwners,
+    ...(defaultOwnersError ? { defaultOwnersError } : {}),
     defaultWritersFile,
     defaultStateBaseDir,
   };

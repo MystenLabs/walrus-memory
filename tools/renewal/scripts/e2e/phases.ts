@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
-import { buildE2eCleanupCommand } from '../../src/cli-modes.js';
+import { buildE2eCleanupCommand, shellQuote } from '../../src/cli-modes.js';
 import { sleepWithSignal } from '../../src/retry.js';
 import { shortIdentifier } from '../../src/ui.js';
 import { withRateLimitRetry, type E2eMemWalClient } from './client.js';
@@ -21,6 +21,8 @@ export interface E2eLiveContext {
   network: 'testnet';
   owner: string;
   optOutOwner?: string;
+  explicitOwners?: string[];
+  explicitEnvFiles?: string[];
   writersFile: string;
   stateDir: string;
   databaseUrl: string;
@@ -106,11 +108,26 @@ export class StaleE2eSessionsError extends Error {
     staleNamespaces: E2eDbNamespaceRow[];
     staleRunTags: string[];
     totalStaleRows: number;
+    explicitOwners?: string[];
+    explicitEnvFiles?: string[];
   }) {
-    const cleanupCommand =
-      params.staleRunTags.length > 0
-        ? buildE2eCleanupCommand({ runTags: params.staleRunTags })
-        : 'npm --prefix tools/renewal start -- e2e-cleanup';
+    let cleanupCommand: string;
+    if (params.staleRunTags.length > 0) {
+      cleanupCommand = buildE2eCleanupCommand({
+        runTags: params.staleRunTags,
+        owners: params.explicitOwners,
+        envFiles: params.explicitEnvFiles,
+      });
+    } else {
+      const fallbackParts = ['npm --prefix tools/renewal start -- e2e-cleanup'];
+      for (const owner of params.explicitOwners ?? []) {
+        fallbackParts.push('--owner', shellQuote(owner));
+      }
+      for (const envFile of params.explicitEnvFiles ?? []) {
+        fallbackParts.push('--env-file', shellQuote(envFile));
+      }
+      cleanupCommand = fallbackParts.join(' ');
+    }
     const shown = params.staleNamespaces.slice(0, 8);
     const extraCount = params.staleNamespaces.length - shown.length;
     const nsDetails =
@@ -137,6 +154,7 @@ export async function assertNoStaleE2eSessions(
   db: Pick<E2eDb, 'listE2eNamespaces'>,
   owner: string,
   currentRunTag: string,
+  options: { explicitOwners?: string[]; explicitEnvFiles?: string[] } = {},
 ): Promise<void> {
   const rows = await db.listE2eNamespaces(owner);
   const { staleNamespaces, staleRunTags, totalStaleRows } = findStaleE2eNamespaces(
@@ -150,6 +168,8 @@ export async function assertNoStaleE2eSessions(
     staleNamespaces,
     staleRunTags,
     totalStaleRows,
+    explicitOwners: options.explicitOwners,
+    explicitEnvFiles: options.explicitEnvFiles,
   });
 }
 
@@ -200,7 +220,10 @@ export async function runPreflightPhase(
   assert.equal(lockHeld, false, 'Postgres renewal advisory lock is already held');
 
   ctx.onProgress?.('preflight_step', { step: 'stale_sessions', detail: 'checking Postgres for stale renew-e2e-* sessions...' });
-  await assertNoStaleE2eSessions(ctx.db, ctx.owner, ctx.runTag);
+  await assertNoStaleE2eSessions(ctx.db, ctx.owner, ctx.runTag, {
+    explicitOwners: ctx.explicitOwners,
+    explicitEnvFiles: ctx.explicitEnvFiles,
+  });
 
   ctx.onProgress?.('preflight_step', {
     step: 'writer_balances',

@@ -46,8 +46,14 @@ import {
   withBackoffRetry,
 } from './retry.js';
 import { jsonStable } from './store.js';
-import { RenewalUi, formatDurationMs, shortIdentifier } from './ui.js';
-import { extractDatabasePasswordTokens, scrubSecrets } from '../scripts/e2e/runner.js';
+import {
+  RenewalUi,
+  extractDatabaseSecretTokens,
+  formatDurationMs,
+  jsonStableScrubbed,
+  scrubCredentials,
+  shortIdentifier,
+} from './ui.js';
 import {
   AddressBalanceLedger,
   CliSigner,
@@ -250,8 +256,6 @@ export function generateDeterministicCiphertext(seedTag: string, seq: number, si
 
 export interface SeedCliOptions {
   help: boolean;
-  interactive: boolean;
-  ci: boolean;
   count: number;
   ownerCount: number;
   seedTag: string;
@@ -298,8 +302,6 @@ export function parseSeedArgs(argv: string[]): SeedCliOptions {
 
   return {
     help: false,
-    interactive: Boolean(values.interactive),
-    ci: Boolean(values.ci),
     count: parsePositiveInt(values.count as string | undefined, 10_000, '--count', 100_000),
     ownerCount: parsePositiveInt(values['owner-count'] as string | undefined, 100, '--owner-count', 5_000),
     seedTag,
@@ -532,6 +534,12 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
     return;
   }
 
+  const envDefaults = resolveCliEnvDefaults({
+    explicitEnvFiles: opts.envFiles,
+    noEnvFiles: opts.noEnvFiles,
+    network: 'testnet',
+  });
+
   const cohort = buildRehearsalCohortPlan({
     count: opts.count,
     ownerCount: opts.ownerCount,
@@ -551,11 +559,6 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
     return;
   }
 
-  const envDefaults = resolveCliEnvDefaults({
-    explicitEnvFiles: opts.envFiles,
-    noEnvFiles: opts.noEnvFiles,
-    network: 'testnet',
-  });
   const databaseUrl = opts.databaseUrlOverride?.trim() || process.env.DATABASE_URL?.trim();
   if (!databaseUrl) throw new Error('DATABASE_URL environment variable is required');
   const resolvedWritersFile = opts.writersFile ?? envDefaults.defaultTestnetWritersFile;
@@ -578,7 +581,8 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
     throw new Error(msg, { cause: error });
   }
 
-  const dbSecretTokens = extractDatabasePasswordTokens(databaseUrl);
+  const dbSecretTokens = extractDatabaseSecretTokens(databaseUrl);
+  const scrub = (text: string) => scrubCredentials(text, dbSecretTokens);
   const seedLogPath = resolveRenewalLogPath({
     mode: 'rehearsal-seed',
     id: opts.seedTag,
@@ -588,13 +592,15 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
   const ui = new RenewalUi({
     format: 'auto',
     logPath: seedLogPath,
-    scrub: (text) => scrubSecrets(text, dbSecretTokens),
+    scrub,
     runHeader: `=== rehearsal-seed tag=${opts.seedTag} count=${opts.count} owners=${opts.ownerCount} epochs=${opts.seedEpochs} ===`,
   });
   const emitSeedEvent = (event: string, data: Record<string, unknown> = {}) => {
-    ui.appendLogLines(`EVENT ${event}: ${jsonStable(data)}`);
+    ui.appendLogLines(`EVENT ${event}: ${jsonStableScrubbed(data, scrub, scrubCredentials)}`);
     if (ui.format === 'json') {
-      console.log(jsonStable({ at: new Date().toISOString(), event, ...data }));
+      console.log(
+        jsonStableScrubbed({ at: new Date().toISOString(), event, ...data }, scrub, scrubCredentials),
+      );
     }
   };
 
@@ -611,6 +617,8 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
     stateDir: opts.stateDir,
     defaultStateDir: resolveDefaultSeedStateDir(),
     allowRehearsalDb: opts.allowRehearsalDb,
+    envFiles: opts.envFiles,
+    noEnvFiles: opts.noEnvFiles,
   });
 
   const networkConfig = resolveNetworkConfig('testnet', {
@@ -619,6 +627,7 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
   });
   globalThis.fetch = createTestnetGuardedFetch(globalThis.fetch);
 
+  let stepFailed = false;
   try {
     ui.section(`Rehearsal Seed (${opts.seedTag})`);
     const preflightStep = 'Verify Sui testnet env & rehearsal DB safety';
@@ -655,8 +664,9 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
       chainSem.cancelWaiters(new SeedAbortedError());
     };
     const onSignal = (sig: NodeJS.Signals) => {
-      emitSeedEvent('seed_shutdown_signal', { signal: sig });
-      ui.emitEvent('shutdown_signal_received', { signal: sig });
+      if (!abortController.signal.aborted) {
+        ui.emitEvent('shutdown_signal_received', { signal: sig });
+      }
       triggerAbort(new Error(`Interrupted by ${sig}`));
     };
     process.on('SIGINT', onSignal);
@@ -1115,7 +1125,7 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
                 break;
               }
               failures += 1;
-              const msg = cleanError(error);
+              const msg = scrub(cleanError(error));
               ui.appendLogLines(
                 `MEMORY_FAILED: seq=${item.seq} id=${item.vectorEntryId} owner=${item.owner} ns=${item.namespace} error=${msg}`,
               );
@@ -1166,6 +1176,7 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
       });
 
       if (stopped || failures > 0) {
+        stepFailed = true;
         ui.failStep(
           seedStep,
           `${stopped ? 'interrupted' : 'completed with failures'} (${doneSeqs.size + newlySeeded}/${cohort.count} memories across ${seenAccounts.size} accounts, ${failures} failed in ${formatDurationMs(elapsedMs)}; log: ${seedLogPath})`,
@@ -1189,6 +1200,18 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
       seedStore?.close();
       await sql.end({ timeout: 5 });
     }
+  } catch (error) {
+    if (!stepFailed) {
+      try {
+        ui.failStep(
+          ui.activeStepLabel ?? `Rehearsal seed (${opts.seedTag}) failed`,
+          scrub(cleanError(error)),
+        );
+      } catch {
+        // Preserve original error on broken stdout.
+      }
+    }
+    throw error;
   } finally {
     ui.close();
   }

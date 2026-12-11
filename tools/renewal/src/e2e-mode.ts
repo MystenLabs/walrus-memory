@@ -11,6 +11,7 @@ import {
   buildE2eRetryCommand,
   buildParseArgsOptions,
   formatModeUsage,
+  validateE2eRunTag,
 } from './cli-modes.js';
 import {
   parseOwnerAddresses,
@@ -26,6 +27,7 @@ import {
   renderTable,
   shortIdentifier,
   wrapDisplayText,
+  type E2eRunSummary,
   type E2eSummaryPhaseRow,
 } from './ui.js';
 import { E2eMemWalClient } from '../scripts/e2e/client.js';
@@ -69,6 +71,14 @@ function parsePosInt(raw: string | undefined, fallback: number, label: string): 
 
 function deriveStopAfter(bulkCount: number): number {
   return Math.min(35, Math.max(1, Math.floor(bulkCount * 0.35)));
+}
+
+function validateBulkCountForPhase(phase: Phase, bulkCount: number): void {
+  if ((phase === 'all' || phase === 'stop-resume') && bulkCount < 2) {
+    throw new Error(
+      `--bulk-count must be at least 2 for --phase ${phase} so stop/resume can interrupt mid-run (got ${bulkCount})`,
+    );
+  }
 }
 
 function formatSourceLabel(rawSource: string | undefined, anchorRoot: string | null): string {
@@ -171,6 +181,7 @@ export interface DraftE2eConfig {
   ci: boolean;
   phase: Phase;
   owners: string[];
+  defaultOwnersError?: string;
   writersFile?: string;
   defaultWritersFile?: string;
   runTag: string;
@@ -187,6 +198,7 @@ export interface DraftE2eConfig {
   accountId?: string;
   serverUrl: string;
   ownerBearerToken: string;
+  explicitEnvFiles: string[];
   loadedEnvFiles: string[];
   sources: E2eParamSources;
 }
@@ -215,6 +227,7 @@ export interface ParsedE2eConfig {
   accountId: string;
   serverUrl: string;
   ownerBearerToken: string;
+  explicitEnvFiles: string[];
   loadedEnvFiles: string[];
   sources: E2eParamSources;
 }
@@ -242,10 +255,11 @@ export function resolveE2eDraftConfig(
   }
 
   const env = options.env ?? process.env;
+  const explicitEnvFiles = (values['env-file'] as string[] | undefined) ?? [];
   const defaults = resolveE2eDefaults({
     env,
     startDirs: options.startDirs,
-    explicitEnvFiles: (values['env-file'] as string[] | undefined) ?? [],
+    explicitEnvFiles,
   });
   const anchorRoot = defaults.repoRoot;
 
@@ -254,6 +268,7 @@ export function resolveE2eDraftConfig(
     cliOwners.length > 0
       ? parseOwnerAddresses(cliOwners, '--owner', 2)
       : defaults.defaultOwners;
+  const defaultOwnersError = cliOwners.length > 0 ? undefined : defaults.defaultOwnersError;
   const ownersSource =
     cliOwners.length > 0
       ? 'CLI --owner'
@@ -286,14 +301,18 @@ export function resolveE2eDraftConfig(
   const delegatePrivateKey = env.MEMWAL_PRIVATE_KEY?.trim() || undefined;
   const accountId = env.MEMWAL_ACCOUNT_ID?.trim() || undefined;
   const serverUrl = env.MEMWAL_SERVER_URL?.trim() || 'https://relayer.dev.memwal.ai';
-  const cliRunTag = (values['run-tag'] as string | undefined)?.trim();
-  const runTag = cliRunTag || randomUUID().replaceAll('-', '').slice(0, 8);
+  const rawCliRunTag = values['run-tag'] as string | undefined;
+  const runTag =
+    rawCliRunTag !== undefined
+      ? validateE2eRunTag(rawCliRunTag, '--run-tag')
+      : randomUUID().replaceAll('-', '').slice(0, 8);
 
   return {
     help: false,
     ci: Boolean(values.ci) && !Boolean(values.interactive),
     phase,
     owners,
+    ...(defaultOwnersError ? { defaultOwnersError } : {}),
     writersFile: rawWritersFile ? path.resolve(rawWritersFile) : undefined,
     defaultWritersFile: defaults.defaultWritersFile
       ? path.resolve(defaults.defaultWritersFile)
@@ -312,12 +331,13 @@ export function resolveE2eDraftConfig(
     accountId,
     serverUrl,
     ownerBearerToken: env.MEMWAL_OWNER_BEARER_TOKEN?.trim() || '',
+    explicitEnvFiles,
     loadedEnvFiles: defaults.loadedEnvFiles,
     sources: {
       phase: values.phase !== undefined ? 'CLI --phase' : 'default',
       owners: ownersSource,
       writersFile: writersSource,
-      runTag: cliRunTag ? 'CLI --run-tag' : 'generated',
+      runTag: rawCliRunTag !== undefined ? 'CLI --run-tag' : 'generated',
       serverUrl: env.MEMWAL_SERVER_URL?.trim()
         ? `env MEMWAL_SERVER_URL (${formatSourceLabel(defaults.envSources.MEMWAL_SERVER_URL, anchorRoot)})`
         : 'default',
@@ -346,6 +366,9 @@ export function finalizeE2eConfig(draft: DraftE2eConfig): ParsedE2eConfig {
     return { help: true } as ParsedE2eConfig;
   }
   if (draft.owners.length === 0) {
+    if (draft.defaultOwnersError) {
+      throw new Error(draft.defaultOwnersError);
+    }
     throw new Error(
       'At least 1 owner address is required via --owner <0x...> or E2E_OWNER_ADDRESSES',
     );
@@ -355,6 +378,23 @@ export function finalizeE2eConfig(draft: DraftE2eConfig): ParsedE2eConfig {
       '--writers-file <path> is required (default .local/renewal/writers.testnet.json not found)',
     );
   }
+  const runTag = validateE2eRunTag(draft.runTag, '--run-tag');
+  const baseStateDir = path.resolve(draft.defaultStateBaseDir);
+  const stateDir = path.resolve(baseStateDir, runTag);
+  const relState = path.relative(baseStateDir, stateDir);
+  if (
+    !relState ||
+    relState !== runTag ||
+    relState.includes(path.sep) ||
+    relState.includes('/') ||
+    relState.includes('\\') ||
+    relState === '..' ||
+    relState.startsWith('..') ||
+    path.isAbsolute(relState)
+  ) {
+    throw new Error(`Resolved E2E stateDir escapes base state directory: ${stateDir}`);
+  }
+  validateBulkCountForPhase(draft.phase, draft.bulkCount);
   const stopAfter = deriveStopAfter(draft.bulkCount);
   validateStopAfterBounds(draft.phase, draft.bulkCount, stopAfter);
 
@@ -379,12 +419,12 @@ export function finalizeE2eConfig(draft: DraftE2eConfig): ParsedE2eConfig {
     optOutOwner: draft.owners[1],
     writersFile: draft.writersFile,
     defaultWritersFile: draft.defaultWritersFile,
-    runTag: draft.runTag,
+    runTag,
     repoRoot: draft.repoRoot,
-    stateDir: path.join(draft.defaultStateBaseDir, draft.runTag),
+    stateDir,
     logPath: resolveRenewalLogPath({
       mode: 'e2e',
-      id: draft.runTag,
+      id: runTag,
       localRenewalDir: draft.localRenewalDir,
     }),
     bulkCount: draft.bulkCount,
@@ -398,6 +438,7 @@ export function finalizeE2eConfig(draft: DraftE2eConfig): ParsedE2eConfig {
     accountId: draft.accountId,
     serverUrl: draft.serverUrl,
     ownerBearerToken: draft.ownerBearerToken,
+    explicitEnvFiles: draft.explicitEnvFiles,
     loadedEnvFiles: draft.loadedEnvFiles,
     sources: draft.sources,
   };
@@ -595,14 +636,22 @@ export async function promptInteractiveE2eConfig(
           ...common,
           message: `Run tag (used for namespaces & e2e-<tag>.log) [${updated.sources.runTag}]:`,
           initialValue: updated.runTag,
-          validate: (val) => (!(val ?? '').trim() ? 'Run tag must not be empty' : undefined),
+          validate: (val) => {
+            try {
+              validateE2eRunTag(val ?? '', 'Run tag');
+              return undefined;
+            } catch (err) {
+              return cleanError(err);
+            }
+          },
         }),
       );
       if (runTagInput === null) return false;
-      if (runTagInput.trim() !== updated.runTag) {
+      const validTag = validateE2eRunTag(runTagInput, 'Run tag');
+      if (validTag !== updated.runTag) {
         updated.sources.runTag = 'interactive input';
       }
-      updated.runTag = runTagInput.trim();
+      updated.runTag = validTag;
       return true;
     };
 
@@ -691,7 +740,8 @@ export async function promptInteractiveE2eConfig(
           initialValue: String(updated.bulkCount),
           validate: (val) => {
             try {
-              parsePosInt(val, updated.bulkCount, 'Bulk count');
+              const n = parsePosInt(val, updated.bulkCount, '--bulk-count');
+              validateBulkCountForPhase(updated.phase, n);
               return undefined;
             } catch (err) {
               return cleanError(err);
@@ -701,6 +751,7 @@ export async function promptInteractiveE2eConfig(
       );
       if (bulkInput === null) return false;
       const n = parsePosInt(bulkInput, updated.bulkCount, '--bulk-count');
+      validateBulkCountForPhase(updated.phase, n);
       if (n !== updated.bulkCount) updated.sources.bulkCount = 'interactive input';
       updated.bulkCount = n;
       return true;
@@ -783,7 +834,18 @@ export async function promptInteractiveE2eConfig(
     // Values already populated via .env / e2e-account.env / shell env / defaults are shown in the
     // Review E2E Configuration table and deferred for editing if the user selects No.
     if (!(await promptPhase())) return null;
-    if (updated.owners.length === 0 && !(await promptOwners())) return null;
+    if ((updated.phase === 'all' || updated.phase === 'stop-resume') && updated.bulkCount < 2) {
+      if (!(await promptBulkCount())) return null;
+    }
+    if (updated.owners.length === 0) {
+      if (updated.defaultOwnersError) {
+        clack.log.warn(`⚠️ Ignoring invalid E2E_OWNER_ADDRESSES: ${scrubWizardLine(updated.defaultOwnersError)}`, {
+          ...common,
+          spacing: 1,
+        });
+      }
+      if (!(await promptOwners())) return null;
+    }
     if (
       (!updated.writersFile || !existsSync(updated.writersFile)) &&
       !(await promptWritersFile())
@@ -941,6 +1003,9 @@ export async function promptInteractiveE2eConfig(
         const handlers: Record<Exclude<EditField, 'all' | 'cancel'>, () => Promise<boolean>> = {
           phase: async () => {
             if (!(await promptPhase())) return false;
+            if ((updated.phase === 'all' || updated.phase === 'stop-resume') && updated.bulkCount < 2) {
+              if (!(await promptBulkCount())) return false;
+            }
             if (updated.phase === 'expiry-verify' && updated.sources.runTag === 'generated') {
               return promptRunTag();
             }
@@ -961,11 +1026,59 @@ export async function promptInteractiveE2eConfig(
         if (!(await handlers[field]())) return null;
       }
     }
+  } catch (err) {
+    throw new Error(scrubWizardLine(cleanError(err)));
   } finally {
     promptActive = false;
     detachStderr?.();
     flushBufferedStderr();
   }
+}
+
+export function createE2eFatalErrorHandler(params: {
+  runAbort: AbortController;
+  getTicker: () => NodeJS.Timeout | null;
+  getUi: () => E2eTerminalUi | null;
+  getActivePhaseLabel: () => string;
+  scrub: (text: string) => string;
+  buildSummary: (errorMessage: string) => E2eRunSummary;
+  exit?: (code: number) => void;
+}): (origin: string, err: unknown) => void {
+  let fatalHandled = false;
+  const exitFn = params.exit ?? ((code: number) => process.exit(code));
+  return (origin: string, err: unknown) => {
+    if (fatalHandled) return;
+    fatalHandled = true;
+    try {
+      const t = params.getTicker();
+      if (t) clearInterval(t);
+    } catch {
+      // Ignore timer teardown failures during fatal shutdown.
+    }
+    try {
+      if (!params.runAbort.signal.aborted) {
+        params.runAbort.abort(new Error(`Fatal ${origin}: ${params.scrub(cleanError(err))}`));
+      }
+    } catch {
+      // Ignore abort errors during fatal shutdown.
+    }
+    const ui = params.getUi();
+    try {
+      const raw = err instanceof Error ? err.stack ?? err.message : String(err);
+      const scrubbed = params.scrub(raw);
+      ui?.appendLogLines(`CRASH (${origin}): ${scrubbed}`);
+      ui?.failPhase(params.getActivePhaseLabel(), scrubbed);
+      ui?.renderSummary(params.buildSummary(`${origin}: ${params.scrub(cleanError(err))}`));
+    } catch {
+      // Never recurse on EPIPE/ENOSPC while reporting a fatal error.
+    }
+    try {
+      ui?.close();
+    } catch {
+      // Ignore UI close failures during fatal shutdown.
+    }
+    exitFn(1);
+  };
 }
 
 export async function runE2eMode(
@@ -1023,15 +1136,6 @@ export async function runE2eMode(
   ];
 
   const scrub = (text: string) => scrubSecrets(text, activeForbiddenTokens);
-  const ui = new E2eTerminalUi({
-    logPath,
-    scrub,
-    runHeader: `=== renewal e2e mode=${cfg.ci ? 'ci' : 'interactive'} phase=${phase} runTag=${runTag} owners=${owners.join(',')} ===`,
-  });
-  ui.appendLogLines(
-    `SOURCES: phase=${sources.phase} owners=${sources.owners} writers=${sources.writersFile} relayer=${sources.serverUrl} db=${sources.databaseUrl} account=${sources.accountId} key=${sources.delegatePrivateKey}`,
-  );
-
   const explicitOwners =
     sources.owners === 'CLI --owner' || sources.owners === 'interactive input' ? owners : undefined;
   const explicitWritersFile =
@@ -1044,23 +1148,19 @@ export async function runE2eMode(
     owners: explicitOwners,
     writersFile: explicitWritersFile,
     defaultWritersFile: cfg.defaultWritersFile,
+    envFiles: cfg.explicitEnvFiles,
     bulkCount,
     renewalEpochs,
     concurrencyMaxPerMinute,
     expirySweepTimeoutSec,
     deleteOldBlob: deleteOldBlobCli,
   });
-  const cleanupCommand = buildE2eCleanupCommand({ runTags: [runTag], owners: explicitOwners });
-
-  const client = new E2eMemWalClient({
-    serverUrl,
-    delegatePrivateKey,
-    accountId,
-    ownerBearerToken,
+  const cleanupCommand = buildE2eCleanupCommand({
+    runTags: [runTag],
+    owners: explicitOwners,
+    envFiles: cfg.explicitEnvFiles,
   });
-  activeForbiddenTokens.push(client.seedHex);
 
-  const db = new E2eDb(databaseUrl);
   const runAbort = new AbortController();
   const startedAtMs = Date.now();
   const phaseRows: E2eSummaryPhaseRow[] = [];
@@ -1068,19 +1168,30 @@ export async function runE2eMode(
   let failureMessage: string | undefined;
   let signalReceived = false;
 
+  let uiRef: E2eTerminalUi | null = null;
+  let client: E2eMemWalClient | null = null;
+  let db: E2eDb | null = null;
+  let ticker: NodeJS.Timeout | null = null;
+  let listenersAttached = false;
+
   const onSignal = (sig: NodeJS.Signals) => {
     if (!signalReceived) {
       signalReceived = true;
-      ui.warn(`${sig} received — draining active work and saving summary to ${logPath}...`);
       runAbort.abort(new Error(`Interrupted by ${sig}`));
+      try {
+        uiRef?.warn(`${sig} received — draining active work and saving summary to ${logPath}...`);
+      } catch {
+        // Never block signal abort on UI write failure.
+      }
     }
   };
-  const onFatalProcessError = (origin: string, err: unknown) => {
-    const raw = err instanceof Error ? err.stack ?? err.message : String(err);
-    const scrubbed = scrub(raw);
-    ui.appendLogLines(`CRASH (${origin}): ${scrubbed}`);
-    ui.failPhase(activePhaseLabel, scrubbed);
-    ui.renderSummary({
+  const onFatalProcessError = createE2eFatalErrorHandler({
+    runAbort,
+    getTicker: () => ticker,
+    getUi: () => uiRef,
+    getActivePhaseLabel: () => activePhaseLabel,
+    scrub,
+    buildSummary: (errorMessage) => ({
       runTag,
       phase,
       network: 'testnet',
@@ -1090,40 +1201,13 @@ export async function runE2eMode(
       durationMs: Date.now() - startedAtMs,
       logPath,
       phases: phaseRows,
-      errorMessage: `${origin}: ${scrub(cleanError(err))}`,
+      errorMessage,
       retryCommand,
       cleanupCommand,
-    });
-    process.exit(1);
-  };
+    }),
+  });
   const onUncaught = (err: Error) => onFatalProcessError('uncaughtException', err);
   const onUnhandled = (reason: unknown) => onFatalProcessError('unhandledRejection', reason);
-
-  process.on('SIGINT', onSignal);
-  process.on('SIGTERM', onSignal);
-  process.on('uncaughtException', onUncaught);
-  process.on('unhandledRejection', onUnhandled);
-
-  const reviewTable = renderE2eReviewTable(cfg);
-  if (!cfg.ci) {
-    ui.appendLogLines(reviewTable);
-  }
-  ui.intro({
-    runTag,
-    phase,
-    owners,
-    serverUrl,
-    stateDir,
-    logPath,
-    ...(cfg.ci ? { reviewTable } : {}),
-  });
-  ui.renderInterruptBanner({
-    message:
-      'Press Ctrl-C once at any time to stop cleanly, drain child processes, and save a full scrubbed log.',
-    resumeLabel: 'Retry / resume with the same run tag:',
-    resumeCommand: retryCommand,
-    extraCommands: [{ label: 'Cleanup E2E namespaces later:', command: cleanupCommand }],
-  });
 
   const sqlitePath = path.join(stateDir, 'renewal-state', 'renewal.sqlite');
   let activePhaseName = 'preflight-guard';
@@ -1136,28 +1220,76 @@ export async function runE2eMode(
   const loggedCreatedJobIds = new Set<string>();
   const ownerSummaryLine = `account ${shortIdentifier(accountId, 8, 6)} · owner ${shortIdentifier(owner, 8, 6)}`;
 
-  const ticker = setInterval(() => {
-    if (activePhaseName !== 'stop-resume' && activePhaseName !== 'concurrency') return;
-    const snap = readRenewalProgress(sqlitePath);
-    if (snap && snap.total > 0) {
-      const skipPart = snap.skipped > 0 ? ` · skipped=${snap.skipped}` : '';
-      const failPart = snap.failedAfterPayment > 0 ? ` · err=${snap.failedAfterPayment}` : '';
-      const detail = `run=${snap.shortId} · migrated=${snap.migrated}/${snap.total} · remaining=${snap.seeded}${skipPart}${failPart}`;
-      ui.updateSpinner(detail, [ownerSummaryLine, ...recentPhaseLines]);
-      if (detail !== lastLoggedMilestone) {
-        lastLoggedMilestone = detail;
-        ui.appendLogLines(`PROGRESS [${activePhaseLabel}]: ${detail}`);
-      }
-    } else if (snap) {
-      ui.updateSpinner(`run=${snap.shortId} · status=${snap.status} · preparing cohort...`, [
-        ownerSummaryLine,
-        ...recentPhaseLines,
-      ]);
-    }
-  }, 1_500);
-  ticker.unref?.();
-
   try {
+    const ui = new E2eTerminalUi({
+      logPath,
+      scrub,
+      runHeader: `=== renewal e2e mode=${cfg.ci ? 'ci' : 'interactive'} phase=${phase} runTag=${runTag} owners=${owners.join(',')} ===`,
+    });
+    uiRef = ui;
+    ui.appendLogLines(
+      `SOURCES: phase=${sources.phase} owners=${sources.owners} writers=${sources.writersFile} relayer=${sources.serverUrl} db=${sources.databaseUrl} account=${sources.accountId} key=${sources.delegatePrivateKey}`,
+    );
+
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
+    process.on('uncaughtException', onUncaught);
+    process.on('unhandledRejection', onUnhandled);
+    listenersAttached = true;
+
+    const reviewTable = renderE2eReviewTable(cfg);
+    if (!cfg.ci) {
+      ui.appendLogLines(reviewTable);
+    }
+    ui.intro({
+      runTag,
+      phase,
+      owners,
+      serverUrl,
+      stateDir,
+      logPath,
+      ...(cfg.ci ? { reviewTable } : {}),
+    });
+    ui.renderInterruptBanner({
+      message:
+        'Press Ctrl-C once at any time to stop cleanly, drain child processes, and save a full scrubbed log.',
+      resumeLabel: 'Retry / resume with the same run tag:',
+      resumeCommand: retryCommand,
+      extraCommands: [{ label: 'Cleanup E2E namespaces later:', command: cleanupCommand }],
+    });
+
+    client = new E2eMemWalClient({
+      serverUrl,
+      delegatePrivateKey,
+      accountId,
+      ownerBearerToken,
+    });
+    activeForbiddenTokens.push(client.seedHex);
+    db = new E2eDb(databaseUrl);
+
+    const activeUi = ui;
+    ticker = setInterval(() => {
+      if (activePhaseName !== 'stop-resume' && activePhaseName !== 'concurrency') return;
+      const snap = readRenewalProgress(sqlitePath);
+      if (!snap || snap.status !== 'running') return;
+      if (snap.total > 0) {
+        const skipPart = snap.skipped > 0 ? ` · skipped=${snap.skipped}` : '';
+        const failPart = snap.failedAfterPayment > 0 ? ` · err=${snap.failedAfterPayment}` : '';
+        const detail = `run=${snap.shortId} · migrated=${snap.migrated}/${snap.total} · remaining=${snap.seeded}${skipPart}${failPart}`;
+        activeUi.updateSpinner(detail, [ownerSummaryLine, ...recentPhaseLines]);
+        if (detail !== lastLoggedMilestone) {
+          lastLoggedMilestone = detail;
+          activeUi.appendLogLines(`PROGRESS [${activePhaseLabel}]: ${detail}`);
+        }
+      } else {
+        activeUi.updateSpinner(`run=${snap.shortId} · status=${snap.status} · preparing cohort...`, [
+          ownerSummaryLine,
+          ...recentPhaseLines,
+        ]);
+      }
+    }, 1_500);
+    ticker.unref?.();
+
     ui.startPhase('🛡️', activePhaseLabel, `verifying ${serverUrl} & writers`, [ownerSummaryLine]);
     const guard = await assertSafeTestnetTarget({
       serverUrl,
@@ -1181,6 +1313,8 @@ export async function runE2eMode(
       network: 'testnet',
       owner,
       optOutOwner,
+      explicitOwners,
+      explicitEnvFiles: cfg.explicitEnvFiles,
       writersFile,
       stateDir,
       databaseUrl,
@@ -1504,12 +1638,12 @@ export async function runE2eMode(
   } catch (error) {
     failureMessage = scrub(cleanError(error));
     const stack = error instanceof Error ? error.stack ?? error.message : String(error);
-    ui.appendLogLines(`ERROR: ${scrub(stack)}`);
+    uiRef?.appendLogLines(`ERROR: ${scrub(stack)}`);
     const outcome = runAbort.signal.aborted ? 'STOPPED' : 'FAILED';
     if (phaseRows.every((p) => p.status !== 'failed')) {
-      ui.failPhase(activePhaseLabel, failureMessage);
+      uiRef?.failPhase(activePhaseLabel, failureMessage);
     }
-    ui.renderSummary({
+    uiRef?.renderSummary({
       runTag,
       phase,
       network: 'testnet',
@@ -1525,13 +1659,15 @@ export async function runE2eMode(
     });
     process.exitCode = 1;
   } finally {
-    clearInterval(ticker);
-    ui.close();
-    process.off('SIGINT', onSignal);
-    process.off('SIGTERM', onSignal);
-    process.off('uncaughtException', onUncaught);
-    process.off('unhandledRejection', onUnhandled);
-    client.destroy();
-    await db.close();
+    if (ticker) clearInterval(ticker);
+    uiRef?.close();
+    if (listenersAttached) {
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
+      process.off('uncaughtException', onUncaught);
+      process.off('unhandledRejection', onUnhandled);
+    }
+    client?.destroy();
+    if (db) await db.close();
   }
 }

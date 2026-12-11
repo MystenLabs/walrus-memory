@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -18,9 +18,13 @@ import {
   parseRunTagFromNamespace,
   promptInteractiveE2eCleanup,
   resolveE2eCleanupDraftConfig,
+  resolveSafeLocalStateDirForRemoval,
+  selectActionableCleanupSessions,
   type E2eSessionInfo,
 } from '../src/e2e-cleanup-mode.js';
 import {
+  createE2eFatalErrorHandler,
+  finalizeE2eConfig,
   maskDatabaseUrl,
   promptInteractiveE2eConfig,
   renderE2eReviewTable,
@@ -31,6 +35,8 @@ import {
   buildE2eCleanupCommand,
   buildE2eRetryCommand,
   buildRehearsalSeedResumeCommand,
+  shellQuote,
+  validateE2eRunTag,
 } from '../src/cli-modes.js';
 import type { ChainClient } from '../src/chain.js';
 import { parseCliArgs } from '../src/cli.js';
@@ -51,6 +57,7 @@ import {
   resolveCliEnvDefaults,
   resolveDefaultSeedStateDir,
   resolveDefaultStateDir,
+  resolveE2eDefaults,
   resolveLocalRenewalDir,
   resolveRenewalLogPath,
 } from '../src/env.js';
@@ -86,6 +93,62 @@ import {
   makeStubMetadataPool,
   makeWriter,
 } from './helpers.js';
+
+function createPromptOutputWaiter(stream: PassThrough, chunks: string[]) {
+  let cursor = 0;
+  const waiters: Array<{
+    pattern: RegExp;
+    fromIndex: number;
+    resolve: () => void;
+    reject: (err: Error) => void;
+    timer: NodeJS.Timeout;
+  }> = [];
+  const checkAll = () => {
+    const full = stripVTControlCharacters(chunks.join(''));
+    for (let i = waiters.length - 1; i >= 0; i--) {
+      const w = waiters[i];
+      const slice = full.slice(w.fromIndex);
+      const m = w.pattern.exec(slice);
+      if (m) {
+        clearTimeout(w.timer);
+        cursor = w.fromIndex + m.index + m[0].length;
+        waiters.splice(i, 1);
+        w.resolve();
+      }
+    }
+  };
+  stream.on('data', (chunk) => {
+    chunks.push(chunk.toString('utf8'));
+    checkAll();
+  });
+  const waitFor = (pattern: RegExp, timeoutMs = 5_000): Promise<void> => {
+    const fromIndex = cursor;
+    const full = stripVTControlCharacters(chunks.join(''));
+    const slice = full.slice(fromIndex);
+    const m = pattern.exec(slice);
+    if (m) {
+      cursor = fromIndex + m.index + m[0].length;
+      return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = waiters.findIndex((w) => w.resolve === resolve);
+        if (idx >= 0) waiters.splice(idx, 1);
+        const tail = stripVTControlCharacters(chunks.join('')).slice(-400);
+        reject(new Error(`Timed out waiting for prompt matching ${pattern} after ${timeoutMs}ms (tail: ${JSON.stringify(tail)})`));
+      }, timeoutMs);
+      waiters.push({ pattern, fromIndex, resolve, reject, timer });
+    });
+  };
+  const sendAfter = async (pattern: RegExp, keys: string[], input: PassThrough): Promise<void> => {
+    await waitFor(pattern);
+    for (const key of keys) {
+      await new Promise<void>((r) => setImmediate(r));
+      input.write(key);
+    }
+  };
+  return { waitFor, sendAfter };
+}
 
 function decodeMockTxMeta(bytes: Uint8Array): {
   kind: string;
@@ -2507,18 +2570,14 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
       const mockIn = new PassThrough();
       const mockOutChunks: string[] = [];
       const mockOut = new PassThrough();
-      mockOut.on('data', (chunk) => mockOutChunks.push(chunk.toString('utf8')));
+      const mockWaiter = createPromptOutputWaiter(mockOut, mockOutChunks);
       Object.defineProperty(mockIn, 'isTTY', { value: true });
       (mockIn as any).setRawMode = () => mockIn;
       Object.defineProperty(mockOut, 'isTTY', { value: false });
       const driveInputs = (async () => {
-        const send = async (data: string) => {
-          await new Promise((r) => setTimeout(r, 20));
-          mockIn.write(data);
-        };
         // Only 2 Enters: 1) select phase (default preflight), 2) confirm Proceed (Yes).
-        await send('\r');
-        await send('\r');
+        await mockWaiter.sendAfter(/E2E phase/, ['\r'], mockIn);
+        await mockWaiter.sendAfter(/Proceed with these parameters\?/, ['\r'], mockIn);
       })();
       const interactiveRes = await promptInteractiveE2eConfig(interactiveDraft, {
         input: mockIn,
@@ -2547,29 +2606,29 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
       const editIn = new PassThrough();
       const editOutChunks: string[] = [];
       const editOut = new PassThrough();
-      editOut.on('data', (chunk) => editOutChunks.push(chunk.toString('utf8')));
+      const editWaiter = createPromptOutputWaiter(editOut, editOutChunks);
       Object.defineProperty(editIn, 'isTTY', { value: true });
       (editIn as any).setRawMode = () => editIn;
       Object.defineProperty(editOut, 'isTTY', { value: false });
       const driveDeferredEdit = (async () => {
-        const send = async (data: string) => {
-          await new Promise((r) => setTimeout(r, 25));
-          editIn.write(data);
-        };
         // 1) select phase (preflight)
-        await send('\r');
+        await editWaiter.sendAfter(/E2E phase/, ['\r'], editIn);
         // 2) at Review E2E Configuration confirm, toggle Yes -> No and submit
-        await send('\x1b[C');
-        await send('\r');
+        await editWaiter.sendAfter(/Proceed with these parameters\?/, ['\x1b[C', '\r'], editIn);
         // 3) in edit picker, move Down 5x (phase -> owners -> writersFile -> runTag -> serverUrl -> databaseUrl)
-        for (let i = 0; i < 5; i++) {
-          await send('\x1b[B');
-        }
-        await send('\r');
+        await editWaiter.sendAfter(
+          /Which parameter would you like to edit\?/,
+          ['\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\r'],
+          editIn,
+        );
         // 4) enter replacement Postgres DATABASE_URL
-        await send('postgres://override:supersecret99@ep-override.aws.neon.tech/memwal\r');
+        await editWaiter.sendAfter(
+          /Enter direct testnet Postgres DATABASE_URL/,
+          ['postgres://override:supersecret99@ep-override.aws.neon.tech/memwal', '\r'],
+          editIn,
+        );
         // 5) confirm Proceed (Yes) on updated Review E2E Configuration table
-        await send('\r');
+        await editWaiter.sendAfter(/Proceed with these parameters\?/, ['\r'], editIn);
       })();
       const editedRes = await promptInteractiveE2eConfig(interactiveDraft, {
         input: editIn,
@@ -2590,20 +2649,20 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
       const warnIn = new PassThrough();
       const warnOutChunks: string[] = [];
       const warnOut = new PassThrough();
-      warnOut.on('data', (chunk) => warnOutChunks.push(chunk.toString('utf8')));
+      const warnWaiter = createPromptOutputWaiter(warnOut, warnOutChunks);
       Object.defineProperty(warnIn, 'isTTY', { value: true });
       (warnIn as any).setRawMode = () => warnIn;
       Object.defineProperty(warnOut, 'isTTY', { value: false });
       const origStderrWrite = process.stderr.write;
       let outputWhileSelectOpen = '';
       const driveWithMidPromptWarning = (async () => {
-        await new Promise((r) => setTimeout(r, 30));
+        await warnWaiter.waitFor(/E2E phase/);
         // Emit a Node DEP0205 warning + trace hint while clack.select is mounted.
         process.stderr.write(
           '(node:47819) [DEP0205] DeprecationWarning: `module.register()` is deprecated (secret suiprivkey1test).\n' +
             '(Use `node --trace-deprecation ...` to show where the warning was created)\n',
         );
-        await new Promise((r) => setTimeout(r, 15));
+        await new Promise<void>((r) => setImmediate(r));
         outputWhileSelectOpen = warnOutChunks.join('');
         // Cancel cleanly with Ctrl-C after verifying warning did not render mid-prompt.
         warnIn.write('\u0003');
@@ -2668,39 +2727,44 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
         animate: true,
         color: false,
       });
-      e2eUi.intro({
-        runTag: 'demo01',
-        phase: 'preflight',
-        owners: [cfg.owner],
-        serverUrl: cfg.serverUrl,
-        stateDir: cfg.stateDir,
-        logPath: logFile,
-        reviewTable: ciReviewTable,
-      });
-      e2eUi.startPhase('🔍', 'Phase: preflight', 'checking relayer health');
-      e2eUi.updateSpinner('relayer ok · checking lock');
-      await new Promise((r) => setTimeout(r, 110));
-      assert.equal(classifyStderrLine('(node:47085) [DEP0205] DeprecationWarning: `module.register()` is deprecated.'), 'warning');
-      assert.equal(classifyStderrLine('(Use `node --trace-deprecation ...` to show where the warning was created)'), 'ignore');
-      assert.equal(classifyStderrLine('Unhandled RPC socket timeout'), 'error');
-      e2eUi.ingestStderrChunk(
-        '(node:47085) [DEP0205] DeprecationWarning: `module.register()` is deprecated.\n' +
-          '(Use `node --trace-deprecation ...` to show where the warning was created)\n',
-      );
-      e2eUi.failPhase('Phase preflight', 'broken with suiprivkey1secret');
-      e2eUi.renderSummary({
-        runTag: 'demo01',
-        phase: 'preflight',
-        network: 'testnet',
-        serverUrl: cfg.serverUrl,
-        owners: [cfg.owner],
-        outcome: 'FAILED',
-        durationMs: 120,
-        logPath: logFile,
-        phases: [{ phase: 'preflight', status: 'failed', durationMs: 110, summary: 'broken' }],
-        errorMessage: 'broken with suiprivkey1secret',
-      });
-      e2eUi.close();
+      try {
+        e2eUi.intro({
+          runTag: 'demo01',
+          phase: 'preflight',
+          owners: [cfg.owner],
+          serverUrl: cfg.serverUrl,
+          stateDir: cfg.stateDir,
+          logPath: logFile,
+          reviewTable: ciReviewTable,
+        });
+        e2eUi.startPhase('🔍', 'Phase: preflight', 'checking relayer health');
+        e2eUi.updateSpinner('relayer ok · checking lock');
+        await new Promise((r) => setTimeout(r, 110));
+        const depLine = '(node:47085) [DEP0205] DeprecationWarning: `module.register()` is deprecated.';
+        const traceLine = '(Use `node --trace-deprecation ...` to show where the warning was created)';
+        assert.equal(classifyStderrLine(depLine), 'warning');
+        assert.equal(classifyStderrLine(traceLine), 'ignore');
+        assert.equal(classifyStderrLine('Unhandled RPC socket timeout'), 'error');
+        for (const rawLine of [depLine, traceLine]) {
+          const kind = classifyStderrLine(rawLine);
+          if (kind !== 'ignore') e2eUi.handleCapturedStderrLine(kind, rawLine);
+        }
+        e2eUi.failPhase('Phase preflight', 'broken with suiprivkey1secret');
+        e2eUi.renderSummary({
+          runTag: 'demo01',
+          phase: 'preflight',
+          network: 'testnet',
+          serverUrl: cfg.serverUrl,
+          owners: [cfg.owner],
+          outcome: 'FAILED',
+          durationMs: 120,
+          logPath: logFile,
+          phases: [{ phase: 'preflight', status: 'failed', durationMs: 110, summary: 'broken' }],
+          errorMessage: 'broken with suiprivkey1secret',
+        });
+      } finally {
+        e2eUi.close();
+      }
 
       const termOut = e2eChunks.join('');
       const diskLog = await readFile(logFile, 'utf8');
@@ -2738,17 +2802,28 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
 
       await writeFile(
         dotEnvPath,
-        'DATABASE_URL=postgres://dev:pass@ep-dev.aws.neon.tech/memwal\nMEMWAL_SERVER_URL=https://relayer.dev.memwal.ai\nMEMWAL_PRIVATE_KEY=suiprivkey1shouldnotload\n',
+        'DATABASE_URL=postgres://dev:pass@ep-dev.aws.neon.tech/memwal\nMEMWAL_SERVER_URL=https://relayer.dev.memwal.ai\nMEMWAL_PRIVATE_KEY=suiprivkey1shouldnotload\nMEMWAL_OWNER_BEARER_TOKEN=tok-secret\nMEMWAL_DELEGATE_KEY=del-secret\n',
       );
-      const cliEnv: NodeJS.ProcessEnv = {};
+      const cliEnv: NodeJS.ProcessEnv = { MEMWAL_ACCOUNT_ID: '0xfrom-shell' };
       const cliTestnet = resolveCliEnvDefaults({
         env: cliEnv,
         startDirs: [worktreeSub],
+        explicitEnvFiles: [extraEnvPath],
         network: 'testnet',
       });
       assert.equal(cliEnv.DATABASE_URL, 'postgres://dev:pass@ep-dev.aws.neon.tech/memwal');
+      assert.equal(cliEnv.MEMWAL_SERVER_URL, 'https://explicit-file.dev.memwal.ai');
+      assert.equal(cliEnv.MEMWAL_ACCOUNT_ID, '0xfrom-shell');
       assert.equal(cliEnv.MEMWAL_PRIVATE_KEY, undefined, 'Implicit CLI .env loading must never load E2E client secrets');
+      assert.equal(cliEnv.MEMWAL_OWNER_BEARER_TOKEN, undefined);
+      assert.equal(cliEnv.MEMWAL_DELEGATE_KEY, undefined);
       assert.equal(cliTestnet.defaultTestnetWritersFile, writersPath);
+
+      await mkdir(localRenewal, { recursive: true });
+      const primaryWritersPath = path.join(localRenewal, 'writers.testnet.json');
+      await writeFile(primaryWritersPath, '[]');
+      const preferredRes = resolveCliEnvDefaults({ env: {}, startDirs: [worktreeSub], network: 'testnet' });
+      assert.equal(preferredRes.defaultTestnetWritersFile, primaryWritersPath);
 
       const cliNoEnv: NodeJS.ProcessEnv = {};
       const cliDisabled = resolveCliEnvDefaults({
@@ -3040,33 +3115,26 @@ describe('e2e-cleanup session discovery, interrupt banners, multi-row spinners, 
       const input = new PassThrough();
       const output = new PassThrough();
       const chunks: string[] = [];
-      output.on('data', (c) => chunks.push(c.toString('utf8')));
+      const cleanupWaiter = createPromptOutputWaiter(output, chunks);
       Object.defineProperty(input, 'isTTY', { value: true });
       (input as any).setRawMode = () => input;
       Object.defineProperty(output, 'isTTY', { value: false });
-      const send = async (data: string) => {
-        await new Promise((r) => setTimeout(r, 25));
-        input.write(data);
-      };
 
       const driveCleanup = (async () => {
         // 1) multiselect: Space (check sess-beta), Down, Space (check sess-alpha), Enter
-        await send(' ');
-        await send('\x1b[B');
-        await send(' ');
-        await send('\r');
+        await cleanupWaiter.sendAfter(
+          /Select one or more E2E sessions to clean up:/,
+          [' ', '\x1b[B', ' ', '\r'],
+          input,
+        );
         // 2) Review E2E Cleanup Configuration -> No (Right arrow + Enter)
-        await send('\x1b[C');
-        await send('\r');
+        await cleanupWaiter.sendAfter(/Proceed with cleaning up 2 E2E session\(s\)\?/, ['\x1b[C', '\r'], input);
         // 3) Edit picker: Down 2x (sessions -> manualRunTags -> removeLocalState), Enter
-        await send('\x1b[B');
-        await send('\x1b[B');
-        await send('\r');
+        await cleanupWaiter.sendAfter(/Which parameter would you like to edit\?/, ['\x1b[B', '\x1b[B', '\r'], input);
         // 4) Remove local state confirm (initialValue false) -> toggle to Yes (Right arrow + Enter)
-        await send('\x1b[C');
-        await send('\r');
+        await cleanupWaiter.sendAfter(/Also delete local/, ['\x1b[C', '\r'], input);
         // 5) Updated Review table -> confirm Yes (Enter)
-        await send('\r');
+        await cleanupWaiter.sendAfter(/Proceed with cleaning up 2 E2E session\(s\)\?/, ['\r'], input);
       })();
 
       const res = await promptInteractiveE2eCleanup(draft, {
@@ -3249,62 +3317,64 @@ describe('e2e-cleanup session discovery, interrupt banners, multi-row spinners, 
         scrub: (t) => t.replaceAll('topsecretpw', '[REDACTED]'),
         runHeader: '=== test multi-row seed ===',
       });
+      try {
+        ui.startStep('Seeding synthetic testnet memories');
+        ui.updateStep('2/10 memories · 2/5 accounts · 60.0/min', [
+          'active:  #3 acct 0x1111..aaaa · mem rehearsal-demo-000003 (work, 1.2 KiB) · register',
+          'created: #2 acct 0x2222..bbbb [new acct] · mem rehearsal-demo-000002 (coding) · blob Blob0002..xyz · epoch 55',
+        ]);
+        ui.appendLogLines(
+          'ACCOUNT_CREATED: account #2/5 owner=0x222222222222222222222222222222222222222222222222222222222222bbbb firstMemory=rehearsal-demo-000002',
+        );
+        ui.appendLogLines(
+          'MEMORY_CREATED: seq=2 id=rehearsal-demo-000002 owner=0x2222bbbb ns=coding blobId=BlobFullId0000002 db=postgres://u:topsecretpw@host/db',
+        );
+        ui.completeStep('Seeding synthetic testnet memories', '2/2 done');
 
-      ui.startStep('Seeding synthetic testnet memories');
-      ui.updateStep('2/10 memories · 2/5 accounts · 60.0/min', [
-        'active:  #3 acct 0x1111..aaaa · mem rehearsal-demo-000003 (work, 1.2 KiB) · register',
-        'created: #2 acct 0x2222..bbbb [new acct] · mem rehearsal-demo-000002 (coding) · blob Blob0002..xyz · epoch 55',
-      ]);
-      ui.appendLogLines(
-        'ACCOUNT_CREATED: account #2/5 owner=0x222222222222222222222222222222222222222222222222222222222222bbbb firstMemory=rehearsal-demo-000002',
-      );
-      ui.appendLogLines(
-        'MEMORY_CREATED: seq=2 id=rehearsal-demo-000002 owner=0x2222bbbb ns=coding blobId=BlobFullId0000002 db=postgres://u:topsecretpw@host/db',
-      );
-      ui.completeStep('Seeding synthetic testnet memories', '2/2 done');
-
-      const ownerA = normalizeSuiAddress('0xaaaa1111');
-      const blobA = blobIdFromInt(5001n);
-      ui.emitEvent('blob_step', {
-        owner: ownerA,
-        blobId: blobA,
-        namespace: 'work',
-        bytes: 49_152,
-        objectId: normalizeSuiAddress('0x7a129f03'),
-        relay: 'upload-relay.testnet.walrus.space',
-        detail: 'obj 0x7a12..9f03 -> upload-relay.testnet.walrus.space',
-        index: 1,
-        total: 4,
-        step: 'upload',
-        status: 'started',
-      });
-      ui.emitEvent('blob_step', {
-        owner: ownerA,
-        blobId: blobA,
-        namespace: 'work',
-        bytes: 49_152,
-        objectId: normalizeSuiAddress('0x7a129f03'),
-        relay: 'upload-relay.testnet.walrus.space',
-        detail: 'retry 2/4 in 400ms · obj 0x7a12..9f03',
-        index: 1,
-        total: 4,
-        step: 'upload',
-        status: 'progress',
-      });
-      ui.emitEvent('blob_step', {
-        owner: ownerA,
-        blobId: blobA,
-        namespace: 'work',
-        bytes: 49_152,
-        objectId: normalizeSuiAddress('0x7a129f03'),
-        relay: 'upload-relay.testnet.walrus.space',
-        index: 1,
-        total: 4,
-        step: 'upload',
-        status: 'completed',
-        durationMs: 1234,
-      });
-      ui.close();
+        const ownerA = normalizeSuiAddress('0xaaaa1111');
+        const blobA = blobIdFromInt(5001n);
+        ui.emitEvent('blob_step', {
+          owner: ownerA,
+          blobId: blobA,
+          namespace: 'work',
+          bytes: 49_152,
+          objectId: normalizeSuiAddress('0x7a129f03'),
+          relay: 'upload-relay.testnet.walrus.space',
+          detail: 'obj 0x7a12..9f03 -> upload-relay.testnet.walrus.space',
+          index: 1,
+          total: 4,
+          step: 'upload',
+          status: 'started',
+        });
+        ui.emitEvent('blob_step', {
+          owner: ownerA,
+          blobId: blobA,
+          namespace: 'work',
+          bytes: 49_152,
+          objectId: normalizeSuiAddress('0x7a129f03'),
+          relay: 'upload-relay.testnet.walrus.space',
+          detail: 'retry 2/4 in 400ms · obj 0x7a12..9f03',
+          index: 1,
+          total: 4,
+          step: 'upload',
+          status: 'progress',
+        });
+        ui.emitEvent('blob_step', {
+          owner: ownerA,
+          blobId: blobA,
+          namespace: 'work',
+          bytes: 49_152,
+          objectId: normalizeSuiAddress('0x7a129f03'),
+          relay: 'upload-relay.testnet.walrus.space',
+          index: 1,
+          total: 4,
+          step: 'upload',
+          status: 'completed',
+          durationMs: 1234,
+        });
+      } finally {
+        ui.close();
+      }
 
       const termOut = chunks.join('');
       assert.match(termOut, /2\/10 memories · 2\/5 accounts/, 'Headline progress detail must appear in spinner');
@@ -3336,17 +3406,20 @@ describe('e2e-cleanup session discovery, interrupt banners, multi-row spinners, 
         animate: true,
         color: false,
       });
-      e2eUi.startPhase('🌱', 'Phase: seed', 'seeding 40 memories', ['account 0xacct..1234 · owner 0x2f40..b403']);
-      e2eUi.updateSpinner('batch 1/2 · 20/40 memories created', [
-        'account 0xacct..1234 · owner 0x2f40..b403',
-        'created: blob AbCd1234..wxyz90 · ns renew-e2e-demo-bulk',
-      ]);
-      e2eUi.appendLogLines(
-        'MEMORY_CREATED [seed_batch]: accountId=0xacct1234 owner=0x2f40b403 ns=renew-e2e-demo-bulk blobId=FullBlobAbCd1234 key=suiprivkey1hidden',
-      );
-      e2eUi.warn('Transient 429 rate-limit backoff');
-      e2eUi.completePhase('🌱', 'Phase seed passed', 'seeded bulk=40');
-      e2eUi.close();
+      try {
+        e2eUi.startPhase('🌱', 'Phase: seed', 'seeding 40 memories', ['account 0xacct..1234 · owner 0x2f40..b403']);
+        e2eUi.updateSpinner('batch 1/2 · 20/40 memories created', [
+          'account 0xacct..1234 · owner 0x2f40..b403',
+          'created: blob AbCd1234..wxyz90 · ns renew-e2e-demo-bulk',
+        ]);
+        e2eUi.appendLogLines(
+          'MEMORY_CREATED [seed_batch]: accountId=0xacct1234 owner=0x2f40b403 ns=renew-e2e-demo-bulk blobId=FullBlobAbCd1234 key=suiprivkey1hidden',
+        );
+        e2eUi.warn('Transient 429 rate-limit backoff');
+        e2eUi.completePhase('🌱', 'Phase seed passed', 'seeded bulk=40');
+      } finally {
+        e2eUi.close();
+      }
 
       const e2eOut = e2eChunks.join('');
       assert.match(e2eOut, /batch 1\/2 · 20\/40 memories created/);
@@ -3404,26 +3477,30 @@ describe('e2e-cleanup session discovery, interrupt banners, multi-row spinners, 
       color: false,
     });
     const formatScan = createScanProgressFormatter('blob', 10);
-    prettyUi.startStep('Scan eligible cohort & estimate cost', 'starting...');
-    const plan = await buildLivePlan({
-      db: fakeDb,
-      chain: fakeChain,
-      mode: 'blob',
-      limit: 10,
-      renewalEpochs: 5,
-      maxEndEpoch: null,
-      optOutOwners: new Set(),
-      writers: [makeWriter('w1'), makeWriter('w2')],
-      workers: 4,
-      chainConcurrency: 2,
-      onProgress: (u) => {
-        stages.push(u.stage);
-        const f = formatScan(u);
-        prettyUi.updateStep(f.detail, f.detailLines);
-      },
-    });
-    prettyUi.completeStep('Scan eligible cohort & estimate cost', `${plan.eligibleUniqueBlobs} blobs`);
-    prettyUi.close();
+    let plan: Awaited<ReturnType<typeof buildLivePlan>>;
+    try {
+      prettyUi.startStep('Scan eligible cohort & estimate cost', 'starting...');
+      plan = await buildLivePlan({
+        db: fakeDb,
+        chain: fakeChain,
+        mode: 'blob',
+        limit: 10,
+        renewalEpochs: 5,
+        maxEndEpoch: null,
+        optOutOwners: new Set(),
+        writers: [makeWriter('w1'), makeWriter('w2')],
+        workers: 4,
+        chainConcurrency: 2,
+        onProgress: (u) => {
+          stages.push(u.stage);
+          const f = formatScan(u);
+          prettyUi.updateStep(f.detail, f.detailLines);
+        },
+      });
+      prettyUi.completeStep('Scan eligible cohort & estimate cost', `${plan.eligibleUniqueBlobs} blobs`);
+    } finally {
+      prettyUi.close();
+    }
 
     assert.equal(plan.eligibleUniqueBlobs, 1);
     assert.equal(plan.skipsTotal, 1);
@@ -3797,6 +3874,425 @@ describe('e2e-cleanup session discovery, interrupt banners, multi-row spinners, 
       assert.match(doneEvt.logLine ?? '', /SCAN \[owner_leases_done\]:.*dbBlobs=1 leases=0 pages=55 objs=38674 prov=0/);
     } finally {
       await rm(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces run-tag containment, symlink-safe cleanup removal, dynamic CLI imports, POSIX shellQuote, bulkCount>=2, fatal abort guard, and log-only filtering', async () => {
+    // 1. Dynamic imports in cli.ts & zero upward script imports in rehearsal-seed.ts (safe under --omit=dev).
+    const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const cliSrc = await readFile(path.join(pkgRoot, 'src', 'cli.ts'), 'utf8');
+    assert.equal(/^import\s+.*from\s+['"]\.\/(?:e2e-mode|e2e-cleanup-mode|rehearsal-seed)\.js['"]/m.test(cliSrc), false);
+    assert.match(cliSrc, /await import\(['"]\.\/e2e-mode\.js['"]\)/);
+    assert.match(cliSrc, /await import\(['"]\.\/e2e-cleanup-mode\.js['"]\)/);
+    assert.match(cliSrc, /await import\(['"]\.\/rehearsal-seed\.js['"]\)/);
+    const seedSrc = await readFile(path.join(pkgRoot, 'src', 'rehearsal-seed.ts'), 'utf8');
+    assert.equal(seedSrc.includes('../scripts/e2e/'), false);
+
+    // 2. Strict --run-tag validation blocks traversal, separators, dots, and blanks.
+    assert.equal(validateE2eRunTag('run_1.2-ok'), 'run_1.2-ok');
+    for (const badTag of ['', '   ', '.', '..', '../../escaped', 'sub/nested', 'sub\\nested', 'a..b', '.hidden', 'bad tag', 'tag$(id)']) {
+      assert.throws(() => validateE2eRunTag(badTag), /--run-tag must match/);
+      assert.throws(() => resolveE2eDraftConfig(['--run-tag', badTag], { env: {}, startDirs: [pkgRoot] }), /--run-tag must match/);
+      assert.throws(
+        () => resolveE2eCleanupDraftConfig(['--run-tag', badTag], { env: {}, startDirs: [pkgRoot] }),
+        /--run-tag/,
+      );
+    }
+
+    // 3. Symlink-safe local state removal refuses symlinks, non-dirs, and traversal tags, while resolving real direct children.
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'renewal-safe-rm-'));
+    try {
+      const stateBase = path.join(tmpDir, 'state-e2e');
+      const outsideDir = path.join(tmpDir, 'outside-target');
+      await mkdir(path.join(stateBase, 'real-tag'), { recursive: true });
+      await mkdir(outsideDir, { recursive: true });
+      await writeFile(path.join(stateBase, 'file-tag'), 'not-a-dir');
+      await symlink(outsideDir, path.join(stateBase, 'link-tag'));
+
+      const realTarget = await resolveSafeLocalStateDirForRemoval(stateBase, 'real-tag');
+      assert.ok(realTarget && realTarget.endsWith(path.join('state-e2e', 'real-tag')));
+      assert.equal(await resolveSafeLocalStateDirForRemoval(stateBase, 'missing-tag'), null);
+      await assert.rejects(() => resolveSafeLocalStateDirForRemoval(stateBase, 'link-tag'), /symlinked/);
+      await assert.rejects(() => resolveSafeLocalStateDirForRemoval(stateBase, 'file-tag'), /non-directory/);
+      await assert.rejects(() => resolveSafeLocalStateDirForRemoval(stateBase, '../outside-target'), /--run-tag must match/);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+
+    // 4. POSIX single-quoting prevents bash/zsh expansion and preserves --env-file / --no-env-files.
+    assert.equal(shellQuote('safe-tag_1.0'), 'safe-tag_1.0');
+    assert.equal(shellQuote('$(whoami)`id`$HOME'), "'$(whoami)`id`$HOME'");
+    assert.equal(shellQuote("it's $BAD"), "'it'\\''s $BAD'");
+    const retryCmd = buildE2eRetryCommand({
+      phase: 'all',
+      runTag: 'tag1',
+      envFiles: ['/tmp/my env/$dir.env'],
+    });
+    assert.ok(retryCmd.includes("--env-file '/tmp/my env/$dir.env'"));
+    const cleanupCmd = buildE2eCleanupCommand({
+      runTags: ['$(rm -rf /)'],
+      envFiles: ['/tmp/custom.env'],
+    });
+    assert.ok(cleanupCmd.includes("--run-tag '$(rm -rf /)'"));
+    assert.ok(cleanupCmd.includes('--env-file /tmp/custom.env'));
+    const seedResume = buildRehearsalSeedResumeCommand({
+      seedTag: 'rehearsal-1',
+      count: 100,
+      ownerCount: 10,
+      seedEpochs: 2,
+      stateDir: '/tmp/state dir',
+      envFiles: ['/tmp/seed.env'],
+      noEnvFiles: true,
+    });
+    assert.equal(seedResume.includes('--ci'), false);
+    assert.ok(seedResume.includes("--state-dir '/tmp/state dir'"));
+    assert.ok(seedResume.includes('--env-file /tmp/seed.env'));
+    assert.ok(seedResume.includes('--no-env-files'));
+
+    // 5. Log-only sessions are filtered out of actionable --ci --all cleanup targets.
+    const sessions: E2eSessionInfo[] = [
+      { runTag: 'has-db', dbRowCount: 5, namespaces: [], hasLocalState: false, localStateDir: '/tmp/a', hasLogFile: true, lastActivityAt: null, sources: ['db', 'local-log'] },
+      { runTag: 'local-only', dbRowCount: 0, namespaces: [], hasLocalState: true, localStateDir: '/tmp/b', hasLogFile: true, lastActivityAt: null, sources: ['local-state', 'local-log'] },
+      { runTag: 'log-only', dbRowCount: 0, namespaces: [], hasLocalState: false, localStateDir: '/tmp/c', hasLogFile: true, lastActivityAt: null, sources: ['local-log'] },
+    ];
+    assert.deepEqual(selectActionableCleanupSessions(sessions, false).map((s) => s.runTag), ['has-db']);
+    assert.deepEqual(selectActionableCleanupSessions(sessions, true).map((s) => s.runTag), ['has-db', 'local-only']);
+
+    // 6. bulkCount < 2 rejected for all & stop-resume with --bulk-count error (no deleted --stop-after mention).
+    const emptyWs = await mkdtemp(path.join(os.tmpdir(), 'renewal-e2e-isolation-'));
+    try {
+      const writersFile = path.join(emptyWs, 'writers.json');
+      await writeFile(writersFile, '[]');
+      const baseEnv: NodeJS.ProcessEnv = {
+        DATABASE_URL: 'postgresql://user:pass@ep-dev.aws.neon.tech/memwal',
+        MEMWAL_PRIVATE_KEY: 'suiprivkey1test',
+        MEMWAL_ACCOUNT_ID: '0xacct',
+        E2E_OWNER_ADDRESSES: 'not-a-valid-owner',
+      };
+      // resolveE2eDefaults isolated to startDirs & defers invalid E2E_OWNER_ADDRESSES when CLI --owner overrides it.
+      const isolatedDefaults = resolveE2eDefaults({ env: { ...baseEnv }, startDirs: [emptyWs] });
+      assert.equal(isolatedDefaults.defaultWritersFile, undefined);
+      assert.deepEqual(isolatedDefaults.defaultOwners, []);
+      assert.match(isolatedDefaults.defaultOwnersError ?? '', /Invalid Sui owner address/);
+
+      const overridden = resolveE2eRunConfig(
+        ['--ci', '--phase', 'preflight', '--owner', '0x1234', '--writers-file', writersFile],
+        { env: { ...baseEnv }, startDirs: [emptyWs] },
+      );
+      assert.equal(overridden.owner, normalizeSuiAddress('0x1234'));
+
+      // Without --owner override, --ci surfaces the deferred E2E_OWNER_ADDRESSES validation error.
+      assert.throws(
+        () => resolveE2eRunConfig(['--ci', '--writers-file', writersFile], { env: { ...baseEnv }, startDirs: [emptyWs] }),
+        /Invalid Sui owner address/,
+      );
+
+      for (const phase of ['all', 'stop-resume'] as const) {
+        assert.throws(
+          () =>
+            finalizeE2eConfig(
+              resolveE2eDraftConfig(
+                ['--ci', '--phase', phase, '--bulk-count', '1', '--owner', '0x1234', '--writers-file', writersFile],
+                { env: { ...baseEnv }, startDirs: [emptyWs] },
+              ),
+            ),
+          (err: unknown) => {
+            const msg = String((err as Error)?.message ?? err);
+            assert.match(msg, /--bulk-count/);
+            assert.equal(msg.includes('--stop-after'), false);
+            return true;
+          },
+        );
+      }
+    } finally {
+      await rm(emptyWs, { recursive: true, force: true });
+    }
+
+    // 7. Fatal process error handler aborts runAbort, clears timer, guards re-entrancy on throwing UI, and exits once.
+    const abortCtrl = new AbortController();
+    let timerCleared = false;
+    const dummyTimer = setInterval(() => {}, 60_000);
+    dummyTimer.unref?.();
+    const exits: number[] = [];
+    let uiCalls = 0;
+    const throwingUi = {
+      appendLogLines: () => {
+        uiCalls += 1;
+        throw new Error('ENOSPC: no space left on device');
+      },
+      failPhase: () => {},
+      renderSummary: () => {},
+      close: () => {
+        timerCleared = true;
+      },
+    } as unknown as E2eTerminalUi;
+    const handler = createE2eFatalErrorHandler({
+      runAbort: abortCtrl,
+      getTicker: () => dummyTimer,
+      getUi: () => throwingUi,
+      getActivePhaseLabel: () => 'Phase: stop-resume',
+      scrub: (t) => t,
+      buildSummary: (errorMessage) => ({
+        runTag: 't1',
+        phase: 'stop-resume',
+        network: 'testnet',
+        serverUrl: 'https://relayer.dev.memwal.ai',
+        owners: [],
+        outcome: 'FAILED',
+        durationMs: 10,
+        logPath: '/tmp/x.log',
+        phases: [],
+        errorMessage,
+      }),
+      exit: (code) => {
+        exits.push(code);
+      },
+    });
+    handler('uncaughtException', new Error('boom'));
+    handler('unhandledRejection', new Error('re-entrant'));
+    assert.equal(abortCtrl.signal.aborted, true);
+    assert.equal(uiCalls, 1, 'Re-entrant fatal error must be ignored');
+    assert.equal(timerCleared, true);
+    assert.deepEqual(exits, [1]);
+  });
+
+  it('catches unwritable log paths without crashing, scrubs JSON secrets with quotes/backslashes, persists JSON-mode logs, caps summary rows, and recovers interactive e2e-cleanup DB errors', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'renewal-ui-hardening-'));
+    try {
+      // 1. Unwritable logPath (pointing at an existing directory triggers EISDIR) degrades gracefully with 1 warning.
+      const dirAsLog = path.join(tmpDir, 'already-a-dir');
+      await mkdir(dirAsLog, { recursive: true });
+      const prettyChunks: string[] = [];
+      const badRenewalUi = new RenewalUi({
+        format: 'pretty',
+        stream: { isTTY: true, columns: 100, write: (c) => { prettyChunks.push(c); return true; } },
+        animate: false,
+        color: false,
+        logPath: dirAsLog,
+      });
+      try {
+        badRenewalUi.appendLogLines('line after failure');
+        badRenewalUi.startStep('Step 1');
+        badRenewalUi.completeStep('Step 1', 'ok');
+      } finally {
+        badRenewalUi.close();
+      }
+      const warnMatches = prettyChunks.join('').match(/Log file disabled/g) ?? [];
+      assert.equal(warnMatches.length, 1, 'Log write failure must warn exactly once');
+
+      const e2eBadChunks: string[] = [];
+      const badE2eUi = new E2eTerminalUi({
+        logPath: dirAsLog,
+        scrub: (t) => t,
+        stream: { isTTY: true, columns: 100, write: (c) => { e2eBadChunks.push(c); return true; } },
+        animate: false,
+        color: false,
+      });
+      try {
+        badE2eUi.appendLogLines('ignored after failure');
+        badE2eUi.info('still prints to terminal');
+      } finally {
+        badE2eUi.close();
+      }
+      assert.equal((e2eBadChunks.join('').match(/Log file disabled/g) ?? []).length, 1);
+      assert.match(e2eBadChunks.join(''), /still prints to terminal/);
+
+      // 2. JSON log payloads scrub secrets containing `"` and `\` BEFORE JSON.stringify escaping,
+      // and JSON-mode RenewalUi persists scan_progress, blob_step uploads, and renderRunSummary to disk.
+      const quoteSecret = 'My"Secret\\Pass99';
+      const jsonLogFile = path.join(tmpDir, 'json-run.log');
+      const jsonOut: string[] = [];
+      const jsonUi = new RenewalUi({
+        format: 'json',
+        stream: { isTTY: false, write: (c) => { jsonOut.push(c); return true; } },
+        logPath: jsonLogFile,
+        scrub: (t) => scrubCredentials(t, [quoteSecret]),
+      });
+      try {
+        jsonUi.emitEvent('custom_err', { error: `auth failed: ${quoteSecret}` });
+        jsonUi.emitEvent('scan_progress', {
+          mode: 'blob',
+          stage: 'owner_leases_done',
+          owner: normalizeSuiAddress('0x1'),
+          ownerTargetBlobs: 1,
+          leasesFound: 1,
+          leasePages: 1,
+          leaseObjectsSeen: 5,
+          provenanceChecked: 1,
+          scannedRows: 1,
+          uniqueOwnersScanned: 1,
+          eligibleBlobs: 1,
+          skipsTotal: 0,
+        });
+        jsonUi.emitEvent('blob_step', {
+          owner: normalizeSuiAddress('0x1'),
+          blobId: 'BlobJsonLog1',
+          namespace: 'work',
+          bytes: 512,
+          step: 'upload',
+          status: 'completed',
+          durationMs: 42,
+        });
+        jsonUi.renderRunSummary({
+          runId: 'run-json-1',
+          network: 'testnet',
+          runMode: 'blob',
+          status: 'complete',
+          lastError: `db err ${quoteSecret}`,
+          targetCount: 1,
+          ownersTouched: 1,
+          counts: { totalSeeded: 1, pendingSeeded: 0, migrated: 1, skipped: 0, failedAfterPayment: 0, pendingPrepared: 0, incompleteAccounts: 0 },
+          costAudit: {
+            totalSuiGasMist: '0',
+            totalSuiTipMist: '0',
+            totalSuiMist: '0',
+            totalSui: '0.000000',
+            totalWalFrost: '0',
+            totalWal: '0.000000',
+            writers: [],
+          },
+          performance: {
+            phaseDurationsMs: { preflight: 0, reconcile: 0, prepare: 0, migrate: 0, verify: 0, totalActive: 0 },
+            segments: [],
+            migratedMemoriesPerMinute: 0,
+            endToEndMemoriesPerMinute: 0,
+            sizeMix: { count: 1, totalBytes: 512, avgBytes: 512, minBytes: 512, p50Bytes: 512, p95Bytes: 512, p99Bytes: 512, maxBytes: 512 },
+          },
+          skipsByReason: {},
+        });
+      } finally {
+        jsonUi.close();
+      }
+      const stdoutLines = jsonOut.join('').trim().split('\n');
+      assert.equal(stdoutLines.length, 2, 'JSON stdout must only contain custom_err + run_summary (no scan_progress/blob_step)');
+      for (const l of stdoutLines) {
+        assert.doesNotThrow(() => JSON.parse(l));
+        assert.equal(l.includes('Secret'), false, 'Quote/backslash secret must not leak in JSON stdout');
+      }
+      const diskJsonLog = await readFile(jsonLogFile, 'utf8');
+      assert.equal(diskJsonLog.includes('Secret'), false, 'Quote/backslash secret must not leak escaped in disk log');
+      assert.match(diskJsonLog, /SCAN \[owner_leases_done\]:/);
+      assert.match(diskJsonLog, /BLOB_UPLOAD_COMPLETED:.*BlobJsonLog1/);
+      assert.match(diskJsonLog, /RUN_SUMMARY:.*"runId":"run-json-1"/);
+
+      // 3. E2eTerminalUi scrubs intro/startPhase/failPhase/title before boxing & 120-char truncation and caps >20 diagnostic rows.
+      const straddleSecret = 'VeryLongSecretTokenStraddle99';
+      const capLog = path.join(tmpDir, 'cap-e2e.log');
+      const capOut: string[] = [];
+      const capUi = new E2eTerminalUi({
+        logPath: capLog,
+        scrub: (t) => t.replaceAll(straddleSecret, '[REDACTED]'),
+        stream: { isTTY: true, columns: 100, write: (c) => { capOut.push(c); return true; } },
+        animate: false,
+        color: false,
+      });
+      try {
+        capUi.intro({
+          title: `Intro ${straddleSecret}`,
+          runTag: 'cap1',
+          phase: 'preflight',
+          owners: [normalizeSuiAddress('0x1')],
+          serverUrl: `https://relayer.dev.memwal.ai/${straddleSecret}`,
+          stateDir: `/tmp/${straddleSecret}`,
+          logPath: capLog,
+        });
+        capUi.startPhase('🔍', `Phase ${straddleSecret}`);
+        for (let i = 0; i < 25; i++) {
+          capUi.warn(`warning #${i + 1}`);
+        }
+        // Place secret straddling index 110..139 so pre-slice scrubbing is required to prevent partial prefix leak.
+        capUi.failPhase(`${'x'.repeat(110)}${straddleSecret}`, 'boom');
+        capUi.renderSummary({
+          title: `Summary ${straddleSecret}`,
+          runTag: 'cap1',
+          phase: 'preflight',
+          network: 'testnet',
+          serverUrl: 'https://relayer.dev.memwal.ai',
+          owners: [normalizeSuiAddress('0x1')],
+          outcome: 'FAILED',
+          durationMs: 10,
+          logPath: capLog,
+          phases: [],
+        });
+      } finally {
+        capUi.close();
+      }
+      const capText = capOut.join('');
+      assert.equal(capText.includes('VeryLongSecret'), false, 'Secret must be scrubbed before clack boxing and 120-char slice');
+      assert.match(capText, /⚠️ Warnings \(25\)/);
+      assert.match(capText, /5 more warning\(s\) omitted/);
+
+      // 4. Interactive e2e-cleanup catches DB discovery error (e.g. pooled .env DATABASE_URL), scrubs secret, and lets user fix it.
+      const ws = path.join(tmpDir, 'cleanup-recover');
+      await mkdir(path.join(ws, '.local', 'renewal'), { recursive: true });
+      await writeFile(path.join(ws, 'pnpm-workspace.yaml'), 'packages:\n  - tools/*\n');
+      const leakedPw = 'PooledDbSecretPw99';
+      await writeFile(
+        path.join(ws, '.env'),
+        `DATABASE_URL=postgresql://user:${leakedPw}@ep-foo-pooler.aws.neon.tech/memwal\nMEMWAL_SERVER_URL=https://relayer.dev.memwal.ai\n`,
+      );
+      await writeFile(
+        path.join(ws, '.local', 'renewal', 'e2e-account.env'),
+        'MEMWAL_PRIVATE_KEY=suiprivkey1cleanuptest\nMEMWAL_ACCOUNT_ID=0xacctclean\nE2E_OWNER_ADDRESSES=0x2222\n',
+      );
+      const recoverDraft = resolveE2eCleanupDraftConfig([], { env: {}, startDirs: [ws] });
+      const recIn = new PassThrough();
+      const recOut = new PassThrough();
+      const recChunks: string[] = [];
+      const recWaiter = createPromptOutputWaiter(recOut, recChunks);
+      Object.defineProperty(recIn, 'isTTY', { value: true });
+      (recIn as any).setRawMode = () => recIn;
+      Object.defineProperty(recOut, 'isTTY', { value: false });
+
+      let discoverCalls = 0;
+      const driveRecover = (async () => {
+        // Initial DB discovery fails on pooled URL -> select first option ("Edit database URL or owner")
+        await recWaiter.sendAfter(/Database discovery failed/, ['\r'], recIn);
+        // Confirm existing owner
+        await recWaiter.sendAfter(/Owner address\(es/, ['\r'], recIn);
+        // Enter direct testnet Postgres DATABASE_URL
+        await recWaiter.sendAfter(
+          /Enter direct testnet Postgres DATABASE_URL/,
+          ['postgresql://user:DirectSecretPw99@ep-direct.aws.neon.tech/memwal', '\r'],
+          recIn,
+        );
+        // Pick recovered session & confirm
+        await recWaiter.sendAfter(/Select one or more E2E sessions to clean up:/, [' ', '\r'], recIn);
+        await recWaiter.sendAfter(/Proceed with cleaning up 1 E2E session\(s\)\?/, ['\r'], recIn);
+      })();
+
+      const recovered = await promptInteractiveE2eCleanup(recoverDraft, {
+        input: recIn,
+        output: recOut,
+        interceptStderr: false,
+        discoverSessions: async (d) => {
+          discoverCalls += 1;
+          if (d.databaseUrl?.includes('-pooler')) {
+            throw new Error(`Pooled host rejected for ${d.databaseUrl}`);
+          }
+          return [
+            {
+              runTag: 'recovered-1',
+              dbRowCount: 4,
+              namespaces: [{ suffix: 'bulk', namespace: 'renew-e2e-recovered-1-bulk', rows: 4 }],
+              hasLocalState: false,
+              localStateDir: path.join(ws, '.local', 'renewal', 'state', 'e2e', 'recovered-1'),
+              hasLogFile: false,
+              lastActivityAt: '2026-12-10T11:00:00.000Z',
+              sources: ['db'],
+            },
+          ];
+        },
+      });
+      await driveRecover;
+      recIn.end();
+      assert.ok(recovered);
+      assert.equal(discoverCalls, 2);
+      assert.deepEqual(recovered.config.runTags, ['recovered-1']);
+      assert.equal(recChunks.join('').includes(leakedPw), false, 'Discovery warning must scrub DB password');
+      assert.equal(recChunks.join('').includes('DirectSecretPw99'), false, 'Edited DB password must never echo');
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
     }
   });
 });

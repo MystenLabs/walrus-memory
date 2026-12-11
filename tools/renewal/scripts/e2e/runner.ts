@@ -149,10 +149,17 @@ export function assertSafeRelayerConfig(config: Pick<RelayerConfig, 'network'>):
 }
 
 export function validateStopAfterBounds(phase: string, bulkCount: number, stopAfter: number): void {
-  if ((phase === 'all' || phase === 'stop-resume') && stopAfter >= bulkCount) {
-    throw new Error(
-      `--stop-after (${stopAfter}) must be strictly less than --bulk-count (${bulkCount})`,
-    );
+  if (phase === 'all' || phase === 'stop-resume') {
+    if (bulkCount < 2) {
+      throw new Error(
+        `--bulk-count (${bulkCount}) must be at least 2 for --phase ${phase} so stop/resume has an interrupt threshold strictly less than --bulk-count`,
+      );
+    }
+    if (stopAfter >= bulkCount) {
+      throw new Error(
+        `stopAfter (${stopAfter}) must be strictly less than --bulk-count (${bulkCount})`,
+      );
+    }
   }
 }
 

@@ -48,11 +48,17 @@ export function parsePositiveInt(
   return n;
 }
 
-const SHARED_INTERACTIVE_OPTIONS: readonly CliOptionDef[] = [
-  { name: 'interactive', short: 'i', type: 'boolean', default: false, description: 'Launch interactive setup wizard for this mode' },
-  { name: 'ci', type: 'boolean', default: false, description: 'Force non-interactive execution using flags, env vars, and defaults' },
-  { name: 'help', short: 'h', type: 'boolean', default: false, description: 'Show grouped help for this mode' },
-];
+export const E2E_RUN_TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export function validateE2eRunTag(raw: string, label = '--run-tag'): string {
+  const trimmed = raw.trim();
+  if (!trimmed || !E2E_RUN_TAG_RE.test(trimmed) || trimmed.includes('..')) {
+    throw new Error(
+      `${label} must match /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/ without ".." or path separators, got ${JSON.stringify(raw)}`,
+    );
+  }
+  return trimmed;
+}
 
 export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
   e2e: {
@@ -204,7 +210,12 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
           { name: 'relay-url', type: 'string', valueHint: '<url>', description: 'Override testnet Walrus upload relay URL' },
         ],
       },
-      { title: 'Interaction', options: SHARED_INTERACTIVE_OPTIONS },
+      {
+        title: 'Help',
+        options: [
+          { name: 'help', short: 'h', type: 'boolean', default: false, description: 'Show grouped help for rehearsal-seed mode' },
+        ],
+      },
     ],
   },
 };
@@ -256,9 +267,9 @@ export function formatModeUsage(mode: CliMode): string {
   return lines.join('\n');
 }
 
-function shellQuote(arg: string): string {
-  if (/^[A-Za-z0-9_./:@=-]+$/.test(arg)) return arg;
-  return JSON.stringify(arg);
+export function shellQuote(arg: string): string {
+  if (arg.length > 0 && /^[A-Za-z0-9_./:@%+=,-]+$/.test(arg)) return arg;
+  return `'${arg.replace(/'/g, "'\\''")}'`;
 }
 
 function isSamePath(a: string, b?: string): boolean {
@@ -271,6 +282,7 @@ export function buildE2eRetryCommand(params: {
   owners?: string[];
   writersFile?: string;
   defaultWritersFile?: string;
+  envFiles?: string[];
   bulkCount?: number;
   renewalEpochs?: number;
   concurrencyMaxPerMinute?: number;
@@ -279,14 +291,17 @@ export function buildE2eRetryCommand(params: {
 }): string {
   const parts = [
     'npm --prefix tools/renewal start -- e2e --ci',
-    '--phase', params.phase,
+    '--phase', shellQuote(params.phase),
     '--run-tag', shellQuote(params.runTag),
   ];
   for (const owner of params.owners ?? []) {
-    parts.push('--owner', owner);
+    parts.push('--owner', shellQuote(owner));
   }
   if (params.writersFile && !isSamePath(params.writersFile, params.defaultWritersFile)) {
     parts.push('--writers-file', shellQuote(params.writersFile));
+  }
+  for (const envFile of params.envFiles ?? []) {
+    parts.push('--env-file', shellQuote(envFile));
   }
   if (
     params.bulkCount !== undefined &&
@@ -326,6 +341,7 @@ export function buildE2eCleanupCommand(params: {
   runTags?: string[];
   all?: boolean;
   owners?: string[];
+  envFiles?: string[];
   removeLocalState?: boolean;
 }): string {
   const parts = ['npm --prefix tools/renewal start -- e2e-cleanup --ci'];
@@ -337,7 +353,10 @@ export function buildE2eCleanupCommand(params: {
     }
   }
   for (const owner of params.owners ?? []) {
-    parts.push('--owner', owner);
+    parts.push('--owner', shellQuote(owner));
+  }
+  for (const envFile of params.envFiles ?? []) {
+    parts.push('--env-file', shellQuote(envFile));
   }
   if (params.removeLocalState) {
     parts.push('--remove-local-state');
@@ -358,9 +377,11 @@ export function buildRehearsalSeedResumeCommand(params: {
   stateDir: string;
   defaultStateDir?: string;
   allowRehearsalDb?: boolean;
+  envFiles?: string[];
+  noEnvFiles?: boolean;
 }): string {
   const parts = [
-    'npm --prefix tools/renewal start -- rehearsal-seed --ci',
+    'npm --prefix tools/renewal start -- rehearsal-seed',
     '--seed-tag', shellQuote(params.seedTag),
     '--count', String(params.count),
     '--owner-count', String(params.ownerCount),
@@ -383,6 +404,12 @@ export function buildRehearsalSeedResumeCommand(params: {
   }
   if (params.allowRehearsalDb) {
     parts.push('--allow-rehearsal-db');
+  }
+  for (const envFile of params.envFiles ?? []) {
+    parts.push('--env-file', shellQuote(envFile));
+  }
+  if (params.noEnvFiles) {
+    parts.push('--no-env-files');
   }
   return parts.join(' ');
 }

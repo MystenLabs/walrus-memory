@@ -163,6 +163,7 @@ test('upfront testnet safety guards normalize URLs, block production/non-http(s)
 
   assert.doesNotThrow(() => validateStopAfterBounds('all', 100, 35));
   assert.doesNotThrow(() => validateStopAfterBounds('concurrency', 20, 35));
+  assert.throws(() => validateStopAfterBounds('all', 1, 1), /--bulk-count/);
   assert.throws(() => validateStopAfterBounds('all', 20, 35), /strictly less than --bulk-count/);
   assert.throws(() => validateStopAfterBounds('stop-resume', 20, 20), /strictly less than --bulk-count/);
 });
@@ -622,6 +623,29 @@ test('stale E2E session guard excludes current runTag, flags stale tags, and fai
     },
   );
   assert.equal(balanceCalls, 0, 'preflight should fail fast before querying writer balances');
+
+  // Explicit --owner and --env-file are preserved in StaleE2eSessionsError.cleanupCommand.
+  await assert.rejects(
+    () =>
+      assertNoStaleE2eSessions(
+        {
+          listE2eNamespaces: async () => [
+            { namespace: 'renew-e2e-stale01-bulk', rowCount: 4, lastUpdatedAt: null },
+          ],
+        },
+        OWNER_A,
+        'cur123',
+        { explicitOwners: [OWNER_A], explicitEnvFiles: ['/tmp/my env.env'] },
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof StaleE2eSessionsError);
+      assert.equal(
+        err.cleanupCommand,
+        `npm --prefix tools/renewal start -- e2e-cleanup --ci --run-tag stale01 --owner ${OWNER_A} --env-file '/tmp/my env.env'`,
+      );
+      return true;
+    },
+  );
 
   // When only current runTag rows exist, runPreflightPhase proceeds cleanly.
   const okResult = await runPreflightPhase(

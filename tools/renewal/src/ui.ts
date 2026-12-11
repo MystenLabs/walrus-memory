@@ -5,7 +5,7 @@ import { stripVTControlCharacters, styleText } from 'node:util';
 import * as clack from '@clack/prompts';
 import type { PlanSummary, ScanProgressUpdate } from './cohort.js';
 import type { BlobStepName, ReconcileProgressUpdate } from './renew.js';
-import { jsonStable, type RunMode } from './store.js';
+import type { RunMode } from './store.js';
 import type { RunSummarySnapshot, VerifyProgressUpdate } from './verify.js';
 
 export type OutputFormat = 'auto' | 'pretty' | 'json';
@@ -962,6 +962,8 @@ export class RenewalUi {
   private readonly scrub: (text: string) => string;
   private readonly hasCustomScrub: boolean;
   private logPath: string | null = null;
+  private logDisabled = false;
+  private logWarningEmitted = false;
   private spinnerTimer: NodeJS.Timeout | null = null;
   private spinnerFrame = 0;
   private spinnerRenderedLines = 0;
@@ -1039,18 +1041,43 @@ export class RenewalUi {
     }
   }
 
-  get currentLogPath(): string | null {
-    return this.logPath;
+  private handleLogWriteError(targetPath: string, error: unknown): void {
+    this.logDisabled = true;
+    this.logPath = null;
+    if (this.logWarningEmitted) return;
+    this.logWarningEmitted = true;
+    try {
+      const reason = error instanceof Error ? error.message : String(error);
+      const msg = this.scrub(`Log file disabled (${targetPath}): ${reason}`);
+      if (this.format === 'pretty') {
+        this.stream.write(`\n⚠️ Warning: ${msg}\n`);
+      } else {
+        process.stderr.write(`⚠️ Warning: ${msg}\n`);
+      }
+    } catch {
+      // Ignore broken output stream while warning about log-file write failure.
+    }
   }
 
   setLogPath(logPath: string, runHeader?: string): void {
-    this.logPath = logPath;
-    mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
-    this.appendLogLines(runHeader ?? `MemWal Storage Renewal log started at ${new Date().toISOString()}`);
+    try {
+      mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
+      const header = runHeader ?? `MemWal Storage Renewal log started at ${new Date().toISOString()}`;
+      const clean = this.scrub(stripVTControlCharacters(header));
+      const stamped = clean
+        .split('\n')
+        .map((line) => `[${new Date().toISOString()}] ${line}`)
+        .join('\n');
+      appendFileSync(logPath, `${stamped}\n`, { mode: 0o600 });
+      this.logPath = logPath;
+      this.logDisabled = false;
+    } catch (error) {
+      this.handleLogWriteError(logPath, error);
+    }
   }
 
   private appendLogRaw(raw: string): void {
-    if (!this.logPath) return;
+    if (!this.logPath || this.logDisabled) return;
     const clean = this.scrub(stripVTControlCharacters(raw));
     const lines = clean.split('\n');
     const stamped = lines
@@ -1062,18 +1089,26 @@ export class RenewalUi {
       .filter((line, i, arr) => !(i === arr.length - 1 && line === ''))
       .join('\n');
     if (stamped.length > 0) {
-      appendFileSync(this.logPath, `${stamped}\n`, { mode: 0o600 });
+      try {
+        appendFileSync(this.logPath, `${stamped}\n`, { mode: 0o600 });
+      } catch (error) {
+        this.handleLogWriteError(this.logPath, error);
+      }
     }
   }
 
   appendLogLines(text: string): void {
-    if (!this.logPath) return;
+    if (!this.logPath || this.logDisabled) return;
     const clean = this.scrub(stripVTControlCharacters(text));
     const stamped = clean
       .split('\n')
       .map((line) => `[${new Date().toISOString()}] ${line}`)
       .join('\n');
-    appendFileSync(this.logPath, `${stamped}\n`, { mode: 0o600 });
+    try {
+      appendFileSync(this.logPath, `${stamped}\n`, { mode: 0o600 });
+    } catch (error) {
+      this.handleLogWriteError(this.logPath, error);
+    }
   }
 
   get activeStepLabel(): string | null {
@@ -1107,10 +1142,14 @@ export class RenewalUi {
     this.appendLogRaw(clean);
   }
 
-  private writeJsonLine(payload: unknown): void {
-    const line = this.hasCustomScrub
+  private serializeScrubbedJson(payload: unknown): string {
+    return this.hasCustomScrub
       ? jsonStableScrubbed(payload, this.scrub, scrubCredentials)
       : jsonStableScrubbed(payload, this.scrub, this.scrub);
+  }
+
+  private writeJsonLine(payload: unknown): void {
+    const line = this.serializeScrubbedJson(payload);
     this.stream.write(`${line}\n`);
   }
 
@@ -1276,7 +1315,7 @@ export class RenewalUi {
     this.withPausedSpinner(() => {
       clack.note(
         this.scrub(formatInterruptBannerBody(options)),
-        options.title ?? '🛡️ Safe to Interrupt Anytime',
+        this.scrub(options.title ?? '🛡️ Safe to Interrupt Anytime'),
         { output: this.clackOutput },
       );
       this.writeCopyableCommands(commands);
@@ -1376,9 +1415,50 @@ export class RenewalUi {
     return { owner, blobId, tracker, indexLabel };
   }
 
+  private logBlobStepUpload(data: Record<string, unknown>): void {
+    const step = data.step as BlobStepName;
+    if (step !== 'upload') return;
+    const owner = String(data.owner ?? '');
+    const blobId = String(data.blobId ?? '');
+    const namespace = typeof data.namespace === 'string' && data.namespace ? data.namespace : undefined;
+    const bytes = typeof data.bytes === 'number' && data.bytes > 0 ? data.bytes : undefined;
+    const detail = typeof data.detail === 'string' && data.detail ? data.detail : undefined;
+    const reusedCheckpoint = Boolean(data.reusedCheckpoint);
+    const status = data.status as 'started' | 'progress' | 'completed' | 'skipped' | 'failed';
+    const objPart = data.objectId ? ` objectId=${String(data.objectId)}` : '';
+    const relayPart = data.relay ? ` relay=${String(data.relay)}` : '';
+    const bytesPart = bytes !== undefined ? ` bytes=${bytes}` : '';
+    const durPart = typeof data.durationMs === 'number' ? ` durationMs=${data.durationMs}` : '';
+    const detailPart = detail ? ` detail=${detail}` : '';
+    if (reusedCheckpoint) {
+      if (status === 'completed') {
+        this.appendLogLines(
+          `BLOB_UPLOAD_CACHED: owner=${owner} blobId=${blobId} ns=${namespace ?? ''}${bytesPart}${objPart}`,
+        );
+      }
+    } else {
+      this.appendLogLines(
+        `BLOB_UPLOAD_${status.toUpperCase()}: owner=${owner} blobId=${blobId} ns=${namespace ?? ''}${bytesPart}${objPart}${relayPart}${durPart}${detailPart}`,
+      );
+    }
+  }
+
   emitEvent(event: string, data: Record<string, unknown> = {}): void {
-    if (event !== 'blob_step' && event !== 'scan_progress') {
-      this.appendLogLines(`EVENT ${event}: ${jsonStable(data)}`);
+    let formattedScan: FormattedScanProgress | undefined;
+    if (event === 'scan_progress') {
+      const mode: RunMode = data.mode === 'account' ? 'account' : 'blob';
+      const targetCount = typeof data.targetCount === 'number' ? data.targetCount : undefined;
+      if (!this.scanFormatter) {
+        this.scanFormatter = createScanProgressFormatter(mode, targetCount);
+      }
+      formattedScan = this.scanFormatter(data as unknown as ScanProgressUpdate);
+      if (formattedScan.logLine) {
+        this.appendLogLines(formattedScan.logLine);
+      }
+    } else if (event === 'blob_step') {
+      this.logBlobStepUpload(data);
+    } else {
+      this.appendLogLines(`EVENT ${event}: ${this.serializeScrubbedJson(data)}`);
     }
     if (this.format === 'json') {
       if (event === 'blob_step' || event === 'scan_progress') return;
@@ -1389,21 +1469,12 @@ export class RenewalUi {
     this.ensureIntro();
     switch (event) {
       case 'scan_progress': {
-        const mode: RunMode = data.mode === 'account' ? 'account' : 'blob';
-        const targetCount = typeof data.targetCount === 'number' ? data.targetCount : undefined;
-        if (!this.scanFormatter) {
-          this.scanFormatter = createScanProgressFormatter(mode, targetCount);
-        }
-        const formatted = this.scanFormatter(data as unknown as ScanProgressUpdate);
-        if (formatted.logLine) {
-          this.appendLogLines(formatted.logLine);
-        }
-        if (this.activeBlobs.size === 0) {
+        if (formattedScan && this.activeBlobs.size === 0) {
           const stepLabel = 'Scan eligible cohort';
           if (this.activeStep?.label !== stepLabel) {
-            this.startStep(stepLabel, formatted.detail, formatted.detailLines);
+            this.startStep(stepLabel, formattedScan.detail, formattedScan.detailLines);
           } else {
-            this.updateStep(formatted.detail, formatted.detailLines);
+            this.updateStep(formattedScan.detail, formattedScan.detailLines);
           }
         }
         break;
@@ -1594,24 +1665,6 @@ export class RenewalUi {
         const key = `${owner}\0${blobId}`;
         const step = data.step as BlobStepName;
         const status = data.status as 'started' | 'progress' | 'completed' | 'skipped' | 'failed';
-        if (step === 'upload') {
-          const objPart = data.objectId ? ` objectId=${String(data.objectId)}` : '';
-          const relayPart = data.relay ? ` relay=${String(data.relay)}` : '';
-          const bytesPart = bytes !== undefined ? ` bytes=${bytes}` : '';
-          const durPart = typeof data.durationMs === 'number' ? ` durationMs=${data.durationMs}` : '';
-          const detailPart = detail ? ` detail=${detail}` : '';
-          if (reusedCheckpoint) {
-            if (status === 'completed') {
-              this.appendLogLines(
-                `BLOB_UPLOAD_CACHED: owner=${owner} blobId=${blobId} ns=${namespace ?? ''}${bytesPart}${objPart}`,
-              );
-            }
-          } else {
-            this.appendLogLines(
-              `BLOB_UPLOAD_${status.toUpperCase()}: owner=${owner} blobId=${blobId} ns=${namespace ?? ''}${bytesPart}${objPart}${relayPart}${durPart}${detailPart}`,
-            );
-          }
-        }
         let tracker = this.activeBlobs.get(key);
         if (!tracker) {
           if (status !== 'started' && status !== 'progress' && !reusedCheckpoint) break;
@@ -1794,7 +1847,7 @@ export class RenewalUi {
   }
 
   renderPlanSummary(plan: PlanSummary): void {
-    this.appendLogLines(`PLAN_SUMMARY: ${jsonStable(plan)}`);
+    this.appendLogLines(`PLAN_SUMMARY: ${this.serializeScrubbedJson(plan)}`);
     if (this.format === 'json') {
       this.writeJsonLine(plan);
       return;
@@ -1850,6 +1903,7 @@ export class RenewalUi {
     options: { reportPath?: string; stoppedMidway?: boolean; resumeCommand?: string } = {},
   ): void {
     this.close();
+    this.appendLogLines(`RUN_SUMMARY: ${this.serializeScrubbedJson(snapshot)}`);
     if (this.format === 'json') {
       this.writeJsonLine({ at: new Date().toISOString(), event: 'run_summary', ...snapshot });
       return;
@@ -2043,12 +2097,16 @@ export interface E2eRunSummary {
  * Interactive & non-interactive pretty-print terminal presenter for `e2e` mode backed by
  * `@clack/prompts`. Every message is simultaneously scrubbed and appended to `e2e-<runTag>.log`.
  */
+const MAX_SUMMARY_DIAGNOSTIC_ROWS = 20;
+
 export class E2eTerminalUi {
   private readonly stream: OutputStreamLike;
   private readonly clackOutput: Writable;
   private readonly animateSpinner: boolean;
   private readonly useColor: boolean;
-  private readonly logPath: string;
+  private logPath: string | null = null;
+  private logDisabled = false;
+  private logWarningEmitted = false;
   private readonly scrub: (text: string) => string;
   private spinnerTimer: NodeJS.Timeout | null = null;
   private spinnerFrame = 0;
@@ -2067,7 +2125,6 @@ export class E2eTerminalUi {
     color?: boolean;
     runHeader?: string;
   }) {
-    this.logPath = options.logPath;
     this.scrub = options.scrub;
     this.stream = options.stream ?? process.stdout;
     this.animateSpinner =
@@ -2079,9 +2136,19 @@ export class E2eTerminalUi {
         process.env.NO_COLOR === undefined &&
         process.env.TERM !== 'dumb');
 
-    mkdirSync(path.dirname(this.logPath), { recursive: true, mode: 0o700 });
-    const header = options.runHeader ?? `MemWal E2E Live run started at ${new Date().toISOString()}`;
-    this.appendLogLines(header);
+    try {
+      mkdirSync(path.dirname(options.logPath), { recursive: true, mode: 0o700 });
+      const header = options.runHeader ?? `MemWal E2E Live run started at ${new Date().toISOString()}`;
+      const clean = this.scrub(stripVTControlCharacters(header));
+      const stamped = clean
+        .split('\n')
+        .map((line) => `[${new Date().toISOString()}] ${line}`)
+        .join('\n');
+      appendFileSync(options.logPath, `${stamped}\n`, { mode: 0o600 });
+      this.logPath = options.logPath;
+    } catch (error) {
+      this.handleLogWriteError(options.logPath, error);
+    }
 
     const backingStream = this.stream;
     const teeStream: OutputStreamLike = {
@@ -2105,6 +2172,20 @@ export class E2eTerminalUi {
     }
   }
 
+  private handleLogWriteError(targetPath: string, error: unknown): void {
+    this.logDisabled = true;
+    this.logPath = null;
+    if (this.logWarningEmitted) return;
+    this.logWarningEmitted = true;
+    try {
+      const reason = error instanceof Error ? error.message : String(error);
+      const msg = this.scrub(`Log file disabled (${targetPath}): ${reason}`);
+      this.stream.write(`\n⚠️ Warning: ${msg}\n`);
+    } catch {
+      // Ignore broken output stream while warning about log-file write failure.
+    }
+  }
+
   /** Route captured stderr lines cleanly (separated from active spinner, classified into Warning vs Error). */
   handleCapturedStderrLine(kind: 'warning' | 'error', rawLine: string): void {
     const clean = this.scrub(stripVTControlCharacters(rawLine).trim());
@@ -2113,15 +2194,6 @@ export class E2eTerminalUi {
       this.warn(`Warning: ${clean}`);
     } else {
       this.error(`Error: ${clean}`);
-    }
-  }
-
-  ingestStderrChunk(chunk: string): void {
-    for (const line of chunk.split(/\r?\n/)) {
-      const kind = classifyStderrLine(line);
-      if (kind !== 'ignore') {
-        this.handleCapturedStderrLine(kind, line);
-      }
     }
   }
 
@@ -2161,6 +2233,7 @@ export class E2eTerminalUi {
   }
 
   private appendLogRaw(raw: string): void {
+    if (!this.logPath || this.logDisabled) return;
     const clean = this.scrub(stripVTControlCharacters(raw));
     const lines = clean.split('\n');
     const stamped = lines
@@ -2172,17 +2245,26 @@ export class E2eTerminalUi {
       .filter((line, i, arr) => !(i === arr.length - 1 && line === ''))
       .join('\n');
     if (stamped.length > 0) {
-      appendFileSync(this.logPath, `${stamped}\n`, { mode: 0o600 });
+      try {
+        appendFileSync(this.logPath, `${stamped}\n`, { mode: 0o600 });
+      } catch (error) {
+        this.handleLogWriteError(this.logPath, error);
+      }
     }
   }
 
   appendLogLines(text: string): void {
+    if (!this.logPath || this.logDisabled) return;
     const clean = this.scrub(stripVTControlCharacters(text));
     const stamped = clean
       .split('\n')
       .map((line) => `[${new Date().toISOString()}] ${line}`)
       .join('\n');
-    appendFileSync(this.logPath, `${stamped}\n`, { mode: 0o600 });
+    try {
+      appendFileSync(this.logPath, `${stamped}\n`, { mode: 0o600 });
+    } catch (error) {
+      this.handleLogWriteError(this.logPath, error);
+    }
   }
 
   private clearSpinnerLine(): void {
@@ -2259,7 +2341,9 @@ export class E2eTerminalUi {
     logPath: string;
     reviewTable?: string;
   }): void {
-    const introTitle = params.title ?? `🚀 MemWal E2E Live · phase=${params.phase} · tag=${params.runTag}`;
+    const introTitle = this.scrub(
+      params.title ?? `🚀 MemWal E2E Live · phase=${params.phase} · tag=${params.runTag}`,
+    );
     clack.intro(this.paint(['bold', 'cyan'], introTitle), {
       output: this.clackOutput,
     });
@@ -2270,12 +2354,14 @@ export class E2eTerminalUi {
       });
       return;
     }
-    const meta = [
-      `Relayer:   ${params.serverUrl}`,
-      `Owner(s):  ${params.owners.map((o) => shortIdentifier(o, 10, 6)).join(', ')}`,
-      `State:     ${params.stateDir}`,
-      `Log file:  ${params.logPath}`,
-    ].join('\n');
+    const meta = this.scrub(
+      [
+        `Relayer:   ${params.serverUrl}`,
+        `Owner(s):  ${params.owners.map((o) => shortIdentifier(o, 10, 6)).join(', ')}`,
+        `State:     ${params.stateDir}`,
+        `Log file:  ${params.logPath}`,
+      ].join('\n'),
+    );
     clack.note(meta, 'Run Configuration', { output: this.clackOutput });
   }
 
@@ -2295,7 +2381,7 @@ export class E2eTerminalUi {
     this.withPausedSpinner(() => {
       clack.note(
         this.scrub(formatInterruptBannerBody(options)),
-        options.title ?? '🛡️ Safe to Interrupt Anytime',
+        this.scrub(options.title ?? '🛡️ Safe to Interrupt Anytime'),
         { output: this.clackOutput },
       );
       this.writeCopyableCommands(commands);
@@ -2304,7 +2390,7 @@ export class E2eTerminalUi {
 
   startPhase(emoji: string, label: string, detail = '', detailLines: string[] = []): void {
     this.stopSpinner();
-    const header = emoji ? `${emoji} ${label}` : label;
+    const header = this.scrub(emoji ? `${emoji} ${label}` : label);
     clack.log.step(this.paint(['bold', 'cyan'], header), {
       output: this.clackOutput,
       spacing: 1,
@@ -2380,10 +2466,11 @@ export class E2eTerminalUi {
   failPhase(label: string, errorMessage: string): void {
     const elapsedMs = this.activeSpinner ? Date.now() - this.activeSpinner.startedAtMs : undefined;
     this.stopSpinner();
+    const cleanLabel = this.scrub(label);
     const cleanErr = this.scrub(errorMessage);
-    this.errors.push(`${label}: ${cleanErr}`);
+    this.errors.push(`${cleanLabel}: ${cleanErr}`);
     const timing = elapsedMs !== undefined ? ` (${formatDurationMs(elapsedMs)})` : '';
-    clack.log.error(this.paint('red', `❌ ${this.scrub(label)} failed${timing}: ${cleanErr}`), {
+    clack.log.error(this.paint('red', `❌ ${cleanLabel} failed${timing}: ${cleanErr}`), {
       output: this.clackOutput,
       spacing: 1,
     });
@@ -2407,7 +2494,7 @@ export class E2eTerminalUi {
           ? (['bold', 'yellow'] as const)
           : (['bold', 'red'] as const);
 
-    const summaryLabel = summary.title ?? 'E2E SUMMARY';
+    const summaryLabel = this.scrub(summary.title ?? 'E2E SUMMARY');
     const ruleTitle = `══ ${summaryLabel} (${summary.outcome}) `;
     const header = `${ruleTitle}${'═'.repeat(Math.max(4, this.width - ruleTitle.length))}`;
     clack.log.step(this.paint([...titleColor], `${summary.outcome === 'PASSED' ? '📊' : '🛑'} ${header}`), {
@@ -2450,23 +2537,33 @@ export class E2eTerminalUi {
     }
 
     if (this.warnings.length > 0) {
+      const shownWarnings = this.warnings
+        .slice(0, MAX_SUMMARY_DIAGNOSTIC_ROWS)
+        .map((w, i) => [String(i + 1), this.scrub(w).replace(/\s+/g, ' ').slice(0, 120)]);
+      if (this.warnings.length > MAX_SUMMARY_DIAGNOSTIC_ROWS) {
+        shownWarnings.push([
+          '...',
+          `${this.warnings.length - MAX_SUMMARY_DIAGNOSTIC_ROWS} more warning(s) omitted (see full log)`,
+        ]);
+      }
       clack.log.message(
-        this.renderScrubbedTable(
-          `⚠️ Warnings (${this.warnings.length})`,
-          ['#', 'Warning'],
-          this.warnings.map((w, i) => [String(i + 1), w.replace(/\s+/g, ' ').slice(0, 120)]),
-        ),
+        this.renderScrubbedTable(`⚠️ Warnings (${this.warnings.length})`, ['#', 'Warning'], shownWarnings),
         { output: this.clackOutput, spacing: 1 },
       );
     }
 
     if (this.errors.length > 0) {
+      const shownErrors = this.errors
+        .slice(0, MAX_SUMMARY_DIAGNOSTIC_ROWS)
+        .map((e, i) => [String(i + 1), this.scrub(e).replace(/\s+/g, ' ').slice(0, 120)]);
+      if (this.errors.length > MAX_SUMMARY_DIAGNOSTIC_ROWS) {
+        shownErrors.push([
+          '...',
+          `${this.errors.length - MAX_SUMMARY_DIAGNOSTIC_ROWS} more error(s) omitted (see full log)`,
+        ]);
+      }
       clack.log.message(
-        this.renderScrubbedTable(
-          `❌ Errors (${this.errors.length})`,
-          ['#', 'Error'],
-          this.errors.map((e, i) => [String(i + 1), e.replace(/\s+/g, ' ').slice(0, 120)]),
-        ),
+        this.renderScrubbedTable(`❌ Errors (${this.errors.length})`, ['#', 'Error'], shownErrors),
         { output: this.clackOutput, spacing: 1 },
       );
     }

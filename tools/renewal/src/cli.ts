@@ -12,8 +12,6 @@ import {
   loadTargetOwners,
 } from './cohort.js';
 import { PostgresAdvisoryLock, PostgresRenewalDb } from './db.js';
-import { runE2eCleanupMode } from './e2e-cleanup-mode.js';
-import { runE2eMode } from './e2e-mode.js';
 import { resolveCliEnvDefaults } from './env.js';
 import { MetadataWorkerPool } from './metadata.js';
 import {
@@ -24,7 +22,6 @@ import {
   resolveNetworkConfig,
   type NetworkConfig,
 } from './network.js';
-import { executeRehearsalSeed, parseSeedArgs } from './rehearsal-seed.js';
 import { reconcilePending, runAccountPipeline, runBlobPipeline } from './renew.js';
 import { cleanError } from './retry.js';
 import {
@@ -181,7 +178,9 @@ export function parseCliArgs(argv: string[]): CliOptions {
 
   const command = positionals[0];
   if (command !== 'plan' && command !== 'run' && command !== 'verify' && command !== 'status') {
-    throw new Error(`Unknown command ${JSON.stringify(command)}; expected plan, run, verify, or status`);
+    throw new Error(
+      `Unknown command ${JSON.stringify(command)}; expected plan, run, verify, status, e2e, e2e-cleanup, or rehearsal-seed`,
+    );
   }
 
   const network = values.network;
@@ -267,13 +266,16 @@ export function parseCliArgs(argv: string[]): CliOptions {
 }
 
 function printUsage(): void {
-  console.log(`Usage: npm run renewal -- <plan|run|verify|status> [options]
+  console.log(`Usage: npm run renewal -- <plan|run|verify|status|e2e|e2e-cleanup|rehearsal-seed> [options]
 
 Commands:
-  plan     Read-only cohort scan, skip breakdown, live Walrus WAL cost, SUI estimate, and ETA.
-  run      Preflight, reconcile, prepare, renew, verify, and write sanitized report (--execute required).
-  verify   Re-run live DB, on-chain, and multi-writer cost verification for an existing --run-id.
-  status   Print local SQLite run progress and skip summary (no DB/chain access required).
+  plan            Read-only cohort scan, skip breakdown, live Walrus WAL cost, SUI estimate, and ETA.
+  run             Preflight, reconcile, prepare, renew, verify, and write sanitized report (--execute required).
+  verify          Re-run live DB, on-chain, and multi-writer cost verification for an existing --run-id.
+  status          Print local SQLite run progress and skip summary (no DB/chain access required).
+  e2e             Live dev/testnet E2E orchestrator (run \`e2e --help\` for mode options).
+  e2e-cleanup     Discover and clean dev/testnet E2E sessions (run \`e2e-cleanup --help\` for mode options).
+  rehearsal-seed  Seed synthetic testnet scale rehearsal cohort (run \`rehearsal-seed --help\` for mode options).
 
 Required env:
   DATABASE_URL        Direct Postgres URL (plan/run/verify; secrets stay in env, never written to disk)
@@ -443,14 +445,17 @@ async function verifyRelayerAndGraphqlProvenance(
 async function main(): Promise<void> {
   const rawArgv = process.argv.slice(2);
   if (rawArgv[0] === 'e2e') {
+    const { runE2eMode } = await import('./e2e-mode.js');
     await runE2eMode(rawArgv.slice(1));
     return;
   }
   if (rawArgv[0] === 'e2e-cleanup') {
+    const { runE2eCleanupMode } = await import('./e2e-cleanup-mode.js');
     await runE2eCleanupMode(rawArgv.slice(1));
     return;
   }
   if (rawArgv[0] === 'rehearsal-seed') {
+    const { executeRehearsalSeed, parseSeedArgs } = await import('./rehearsal-seed.js');
     await executeRehearsalSeed(parseSeedArgs(rawArgv.slice(1)));
     return;
   }
@@ -1121,7 +1126,11 @@ const isMain =
   path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isMain) {
   const fatalScrub = (text: string) =>
-    scrubCredentials(text, extractDatabaseSecretTokens(process.env.DATABASE_URL));
+    scrubCredentials(text, [
+      ...extractDatabaseSecretTokens(process.env.DATABASE_URL),
+      ...(process.env.MEMWAL_PRIVATE_KEY ? [process.env.MEMWAL_PRIVATE_KEY] : []),
+      ...(process.env.MEMWAL_OWNER_BEARER_TOKEN ? [process.env.MEMWAL_OWNER_BEARER_TOKEN] : []),
+    ]);
   main().catch((error) => {
     console.error(
       jsonStable({

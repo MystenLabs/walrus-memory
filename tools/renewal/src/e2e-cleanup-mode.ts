@@ -1,15 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readdir, rm, stat } from 'node:fs/promises';
+import { lstat, readdir, realpath, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { parseArgs } from 'node:util';
 import * as clack from '@clack/prompts';
 import {
   CLI_MODE_SPECS,
+  E2E_RUN_TAG_RE,
   buildE2eCleanupCommand,
   buildParseArgsOptions,
   formatModeUsage,
+  validateE2eRunTag,
 } from './cli-modes.js';
 import { maskDatabaseUrl } from './e2e-mode.js';
 import {
@@ -76,6 +78,7 @@ export interface DraftE2eCleanupConfig {
   all: boolean;
   runTags: string[];
   owners: string[];
+  defaultOwnersError?: string;
   removeLocalState: boolean;
   localRenewalDir: string;
   repoRoot: string | null;
@@ -85,6 +88,7 @@ export interface DraftE2eCleanupConfig {
   accountId?: string;
   serverUrl: string;
   ownerBearerToken: string;
+  explicitEnvFiles: string[];
   loadedEnvFiles: string[];
   sources: E2eCleanupParamSources;
 }
@@ -106,6 +110,7 @@ export interface ParsedE2eCleanupConfig {
   accountId: string;
   serverUrl: string;
   ownerBearerToken: string;
+  explicitEnvFiles: string[];
   loadedEnvFiles: string[];
   sources: E2eCleanupParamSources;
 }
@@ -128,18 +133,27 @@ function formatSourceLabel(rawSource: string | undefined, anchorRoot: string | n
   return rawSource;
 }
 
-export function parseRunTagList(rawValues: string[]): string[] {
+export function parseRunTagList(rawValues: string[], label = '--run-tag'): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of rawValues) {
     for (const part of raw.split(',')) {
       const trimmed = part.trim();
-      if (!trimmed || seen.has(trimmed)) continue;
-      seen.add(trimmed);
-      out.push(trimmed);
+      if (!trimmed) continue;
+      const valid = validateE2eRunTag(trimmed, label);
+      if (seen.has(valid)) continue;
+      seen.add(valid);
+      out.push(valid);
     }
   }
   return out;
+}
+
+export function selectActionableCleanupSessions(
+  sessions: E2eSessionInfo[],
+  removeLocalState: boolean,
+): E2eSessionInfo[] {
+  return sessions.filter((s) => s.dbRowCount > 0 || (removeLocalState && s.hasLocalState));
 }
 
 export const parseRunTagFromNamespace = parseE2eNamespace;
@@ -168,6 +182,7 @@ export async function discoverLocalE2eSessions(
     const entries = await readdir(defaultStateBaseDir, { withFileTypes: true }).catch(() => []);
     for (const ent of entries) {
       if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+      if (!E2E_RUN_TAG_RE.test(ent.name) || ent.name.includes('..')) continue;
       const item = ensure(ent.name);
       item.hasLocalState = true;
       const st = await stat(path.join(defaultStateBaseDir, ent.name)).catch(() => null);
@@ -185,7 +200,7 @@ export async function discoverLocalE2eSessions(
       const m = LOCAL_E2E_LOG_FILE_RE.exec(ent.name);
       if (!m) continue;
       const tag = m[1];
-      if (!tag) continue;
+      if (!tag || !E2E_RUN_TAG_RE.test(tag) || tag.includes('..')) continue;
       const item = ensure(tag);
       item.hasLogFile = true;
       const st = await stat(path.join(localRenewalDir, ent.name)).catch(() => null);
@@ -377,10 +392,11 @@ export function resolveE2eCleanupDraftConfig(
   }
 
   const env = options.env ?? process.env;
+  const explicitEnvFiles = (values['env-file'] as string[] | undefined) ?? [];
   const defaults = resolveE2eDefaults({
     env,
     startDirs: options.startDirs,
-    explicitEnvFiles: (values['env-file'] as string[] | undefined) ?? [],
+    explicitEnvFiles,
   });
   const anchorRoot = defaults.repoRoot;
 
@@ -389,6 +405,7 @@ export function resolveE2eCleanupDraftConfig(
     cliOwners.length > 0
       ? parseOwnerAddresses(cliOwners, '--owner', 2)
       : defaults.defaultOwners;
+  const defaultOwnersError = cliOwners.length > 0 ? undefined : defaults.defaultOwnersError;
   const ownersSource =
     cliOwners.length > 0
       ? 'CLI --owner'
@@ -396,7 +413,11 @@ export function resolveE2eCleanupDraftConfig(
         ? `env E2E_OWNER_ADDRESSES (${formatSourceLabel(defaults.envSources.E2E_OWNER_ADDRESSES, anchorRoot)})`
         : 'missing';
 
-  const cliRunTags = parseRunTagList((values['run-tag'] as string[] | undefined) ?? []);
+  const rawCliRunTags = (values['run-tag'] as string[] | undefined) ?? [];
+  const cliRunTags = parseRunTagList(rawCliRunTags, '--run-tag');
+  if (rawCliRunTags.length > 0 && cliRunTags.length === 0) {
+    throw new Error('--run-tag must be a non-empty run tag');
+  }
   const all = Boolean(values.all);
   const removeLocalState = Boolean(values['remove-local-state']);
 
@@ -411,6 +432,7 @@ export function resolveE2eCleanupDraftConfig(
     all,
     runTags: cliRunTags,
     owners,
+    ...(defaultOwnersError ? { defaultOwnersError } : {}),
     removeLocalState,
     localRenewalDir: defaults.localRenewalDir,
     repoRoot: anchorRoot,
@@ -420,6 +442,7 @@ export function resolveE2eCleanupDraftConfig(
     accountId,
     serverUrl,
     ownerBearerToken: env.MEMWAL_OWNER_BEARER_TOKEN?.trim() || '',
+    explicitEnvFiles,
     loadedEnvFiles: defaults.loadedEnvFiles,
     sources: {
       runTags: all ? 'CLI --all' : cliRunTags.length > 0 ? 'CLI --run-tag' : 'pending',
@@ -449,11 +472,16 @@ export function finalizeE2eCleanupConfig(
     return { help: true } as ParsedE2eCleanupConfig;
   }
   if (draft.owners.length === 0) {
+    if (draft.defaultOwnersError) {
+      throw new Error(draft.defaultOwnersError);
+    }
     throw new Error(
       'At least 1 owner address is required via --owner <0x...> or E2E_OWNER_ADDRESSES',
     );
   }
   if (!draft.databaseUrl) throw new Error('DATABASE_URL env var is required (set in env or repo .env)');
+  assertSafeTestnetDatabaseUrl(draft.databaseUrl);
+  assertSafeTestnetServerUrl(draft.serverUrl);
   if (!draft.delegatePrivateKey) {
     throw new Error(
       'MEMWAL_PRIVATE_KEY env var is required (set in env or .local/renewal/e2e-account.env)',
@@ -464,7 +492,7 @@ export function finalizeE2eCleanupConfig(
       'MEMWAL_ACCOUNT_ID env var is required (set in env or .local/renewal/e2e-account.env)',
     );
   }
-  const runTags = parseRunTagList(draft.runTags);
+  const runTags = parseRunTagList(draft.runTags, '--run-tag');
   if (runTags.length === 0 && !(draft.all && options.allowEmptyForAll)) {
     throw new Error('At least 1 E2E run tag is required via --run-tag <tag> or --all');
   }
@@ -495,6 +523,7 @@ export function finalizeE2eCleanupConfig(
     accountId: draft.accountId,
     serverUrl: draft.serverUrl,
     ownerBearerToken: draft.ownerBearerToken,
+    explicitEnvFiles: draft.explicitEnvFiles,
     loadedEnvFiles: draft.loadedEnvFiles,
     sources: draft.sources,
   };
@@ -736,13 +765,17 @@ export async function promptInteractiveE2eCleanup(
           initialValue: updated.runTags.join(', '),
           placeholder: 'e.g. 33a584ee, 91bc04f2',
           validate: (val) => {
-            const parsed = parseRunTagList([val ?? '']);
-            return parsed.length === 0 ? 'Enter at least 1 run tag' : undefined;
+            try {
+              const parsed = parseRunTagList([val ?? ''], 'Run tag');
+              return parsed.length === 0 ? 'Enter at least 1 run tag' : undefined;
+            } catch (err) {
+              return cleanError(err);
+            }
           },
         }),
       );
       if (entered === null) return false;
-      updated.runTags = parseRunTagList([entered]);
+      updated.runTags = parseRunTagList([entered], 'Run tag');
       updated.all = false;
       updated.sources.runTags = 'interactive input';
       return true;
@@ -763,19 +796,57 @@ export async function promptInteractiveE2eCleanup(
     };
 
     // Initial pass: prompt ONLY for missing required values (skip values already loaded from .env).
-    if (updated.owners.length === 0 && !(await promptOwners())) return null;
+    if (updated.owners.length === 0) {
+      if (updated.defaultOwnersError) {
+        clack.log.warn(`⚠️ Ignoring invalid E2E_OWNER_ADDRESSES: ${scrubWizardLine(updated.defaultOwnersError)}`, {
+          ...common,
+          spacing: 1,
+        });
+      }
+      if (!(await promptOwners())) return null;
+    }
     if (!updated.databaseUrl && !(await promptDatabaseUrl())) return null;
     if (!updated.accountId && !(await promptAccountId())) return null;
     if (!updated.delegatePrivateKey && !(await promptPrivateKey())) return null;
 
+    const isSafeTestnetDbConfigured = (): boolean => {
+      if (!updated.databaseUrl) return false;
+      try {
+        assertSafeTestnetDatabaseUrl(updated.databaseUrl);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const isSafeTestnetServerConfigured = (): boolean => {
+      try {
+        assertSafeTestnetServerUrl(updated.serverUrl);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
     const discoverFn = io.discoverSessions ?? defaultDiscoverSessions;
     let sessions: E2eSessionInfo[] = [];
+    let lastDiscoveryError: string | null = null;
     const refreshSessions = async (): Promise<void> => {
       clack.log.info('Scanning Postgres and local .local/renewal/ for E2E run-tag sessions...', {
         ...common,
         spacing: 0,
       });
-      sessions = await discoverFn(updated);
+      lastDiscoveryError = null;
+      try {
+        sessions = await discoverFn(updated);
+      } catch (err) {
+        sessions = [];
+        lastDiscoveryError = scrubWizardLine(cleanError(err));
+        clack.log.warn(`⚠️ Could not discover Postgres E2E sessions: ${lastDiscoveryError}`, {
+          ...common,
+          spacing: 1,
+        });
+        return;
+      }
       if (sessions.length > 0) {
         clack.log.message(renderE2eSessionsTable(sessions), { ...common, spacing: 1 });
       } else {
@@ -828,7 +899,7 @@ export async function promptInteractiveE2eCleanup(
         }),
       );
       if (picked === null) return false;
-      updated.runTags = parseRunTagList(picked);
+      updated.runTags = parseRunTagList(picked, 'Run tag');
       updated.all = false;
       updated.sources.runTags = 'session picker';
       return true;
@@ -836,18 +907,49 @@ export async function promptInteractiveE2eCleanup(
 
     await refreshSessions();
 
-    if (sessions.length > 0) {
-      if (!(await promptSessionPicker())) return null;
-    } else if (updated.runTags.length === 0) {
+    while (true) {
+      if (sessions.length > 0) {
+        if (!(await promptSessionPicker())) return null;
+        break;
+      }
+      if (!lastDiscoveryError && updated.runTags.length > 0 && isSafeTestnetDbConfigured()) {
+        break;
+      }
+      const dbSafe = isSafeTestnetDbConfigured();
+      const emptyOptions: Array<{ value: 'manual' | 'edit' | 'cancel'; label: string; hint: string }> = [];
+      if (lastDiscoveryError) {
+        emptyOptions.push({
+          value: 'edit',
+          label: 'Edit database URL or owner',
+          hint: 'Fix .env DATABASE_URL / owner and re-scan',
+        });
+      }
+      if (dbSafe) {
+        emptyOptions.push({
+          value: 'manual',
+          label: 'Enter run tag(s) manually',
+          hint: 'Forget namespaces for specific tag(s)',
+        });
+      }
+      if (!lastDiscoveryError) {
+        emptyOptions.push({
+          value: 'edit',
+          label: 'Edit owner or database URL',
+          hint: 'Re-scan with different .env parameters',
+        });
+      }
+      emptyOptions.push({
+        value: 'cancel',
+        label: 'Exit',
+        hint: 'Nothing to clean up',
+      });
       const emptyAction = await runPrompt(() =>
         clack.select<'manual' | 'edit' | 'cancel'>({
           ...common,
-          message: 'No E2E sessions discovered. How would you like to proceed?',
-          options: [
-            { value: 'manual', label: 'Enter run tag(s) manually', hint: 'Forget namespaces for specific tag(s)' },
-            { value: 'edit', label: 'Edit owner or database URL', hint: 'Re-scan with different .env parameters' },
-            { value: 'cancel', label: 'Exit', hint: 'Nothing to clean up' },
-          ],
+          message: lastDiscoveryError
+            ? 'Database discovery failed. How would you like to proceed?'
+            : 'No E2E sessions discovered. How would you like to proceed?',
+          options: emptyOptions,
         }),
       );
       if (emptyAction === null || emptyAction === 'cancel') {
@@ -856,12 +958,11 @@ export async function promptInteractiveE2eCleanup(
       }
       if (emptyAction === 'manual') {
         if (!(await promptManualRunTags())) return null;
-      } else {
-        if (!(await promptOwners())) return null;
-        if (!(await promptDatabaseUrl())) return null;
-        await refreshSessions();
-        if (!(await promptSessionPicker())) return null;
+        break;
       }
+      if (!(await promptOwners())) return null;
+      if (!(await promptDatabaseUrl())) return null;
+      await refreshSessions();
     }
 
     type CleanupEditField =
@@ -876,6 +977,20 @@ export async function promptInteractiveE2eCleanup(
       | 'cancel';
 
     while (true) {
+      if (!isSafeTestnetDbConfigured()) {
+        clack.log.warn('⚠️ DATABASE_URL must be a direct non-production testnet Postgres URL.', {
+          ...common,
+          spacing: 1,
+        });
+        if (!(await promptDatabaseUrl())) return null;
+      }
+      if (!isSafeTestnetServerConfigured()) {
+        clack.log.warn('⚠️ MEMWAL_SERVER_URL must be a non-production testnet relayer URL.', {
+          ...common,
+          spacing: 1,
+        });
+        if (!(await promptServerUrl())) return null;
+      }
       const finalized = finalizeE2eCleanupConfig(updated);
       const sessionMap = new Map(sessions.map((s) => [s.runTag, s]));
 
@@ -965,6 +1080,8 @@ export async function promptInteractiveE2eCleanup(
       };
       if (!(await handlers[field]())) return null;
     }
+  } catch (err) {
+    throw new Error(scrubWizardLine(cleanError(err)));
   } finally {
     promptActive = false;
     detachStderr?.();
@@ -972,9 +1089,52 @@ export async function promptInteractiveE2eCleanup(
   }
 }
 
-function isSafeChildPath(baseDir: string, targetPath: string): boolean {
-  const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
-  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+/**
+ * Verify that `runTag` resolves to a real, non-symlink direct child directory inside `baseDir`
+ * before recursive removal. Returns `null` if the directory does not exist, or throws fail-closed
+ * on path traversal, nested separators, symlinks, or escaped realpaths.
+ */
+export async function resolveSafeLocalStateDirForRemoval(
+  baseDir: string,
+  runTag: string,
+): Promise<string | null> {
+  const validTag = validateE2eRunTag(runTag, '--run-tag');
+  const resolvedBase = path.resolve(baseDir);
+  const targetPath = path.resolve(resolvedBase, validTag);
+  if (path.dirname(targetPath) !== resolvedBase || path.basename(targetPath) !== validTag) {
+    throw new Error(`Refusing to remove E2E state path outside base directory: ${targetPath}`);
+  }
+  if (!existsSync(resolvedBase)) {
+    return null;
+  }
+  const realBase = await realpath(resolvedBase);
+  let targetStat;
+  try {
+    targetStat = await lstat(targetPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return null;
+    }
+    throw err;
+  }
+  if (targetStat.isSymbolicLink()) {
+    throw new Error(`Refusing to remove symlinked E2E state path: ${targetPath}`);
+  }
+  if (!targetStat.isDirectory()) {
+    throw new Error(`Refusing to remove non-directory E2E state path: ${targetPath}`);
+  }
+  const realTarget = await realpath(targetPath);
+  const rel = path.relative(realBase, realTarget);
+  if (
+    rel !== validTag ||
+    path.dirname(realTarget) !== realBase ||
+    path.basename(realTarget) !== validTag ||
+    rel.startsWith('..') ||
+    path.isAbsolute(rel)
+  ) {
+    throw new Error(`Refusing to remove E2E state path escaping base directory: ${targetPath}`);
+  }
+  return realTarget;
 }
 
 export async function runE2eCleanupMode(
@@ -1008,36 +1168,28 @@ export async function runE2eCleanupMode(
   ];
   const scrub = (text: string) => scrubSecrets(text, activeForbiddenTokens);
 
-  const client = new E2eMemWalClient({
-    serverUrl: cfg.serverUrl,
-    delegatePrivateKey: cfg.delegatePrivateKey,
-    accountId: cfg.accountId,
-    ownerBearerToken: cfg.ownerBearerToken,
-  });
-  activeForbiddenTokens.push(client.seedHex);
-  const db = new E2eDb(cfg.databaseUrl);
-
   const runAbort = new AbortController();
   const startedAtMs = Date.now();
   const phaseRows: E2eSummaryPhaseRow[] = [];
   let activePhaseLabel = 'Testnet safety verification';
   let signalReceived = false;
 
-  const ui = new E2eTerminalUi({
-    logPath: cfg.logPath,
-    scrub,
-    runHeader: `=== renewal e2e-cleanup mode=${cfg.ci ? 'ci' : 'interactive'} tags=${cfg.all ? 'all' : cfg.runTags.join(',')} owner=${cfg.owner} ===`,
-  });
+  let ui: E2eTerminalUi | null = null;
+  let client: E2eMemWalClient | null = null;
+  let db: E2eDb | null = null;
+  let listenersAttached = false;
 
   const onSignal = (sig: NodeJS.Signals) => {
     if (!signalReceived) {
       signalReceived = true;
-      ui.warn(`${sig} received — stopping after current request and saving summary to ${cfg.logPath}...`);
       runAbort.abort(new Error(`Interrupted by ${sig}`));
+      try {
+        ui?.warn(`${sig} received — stopping after current request and saving summary to ${cfg.logPath}...`);
+      } catch {
+        // Never block signal abort on UI write failure.
+      }
     }
   };
-  process.on('SIGINT', onSignal);
-  process.on('SIGTERM', onSignal);
 
   let targetTags = [...cfg.runTags];
   const completedTags = new Set<string>();
@@ -1051,19 +1203,31 @@ export async function runE2eCleanupMode(
       runTags: remaining.length > 0 ? remaining : targetTags,
       all: remaining.length === 0 && cfg.all,
       owners: explicitOwners,
+      envFiles: cfg.explicitEnvFiles,
       removeLocalState: cfg.removeLocalState,
     });
   };
 
   try {
+    ui = new E2eTerminalUi({
+      logPath: cfg.logPath,
+      scrub,
+      runHeader: `=== renewal e2e-cleanup mode=${cfg.ci ? 'ci' : 'interactive'} tags=${cfg.all ? 'all' : cfg.runTags.join(',')} owner=${cfg.owner} ===`,
+    });
+    const activeUi = ui;
+
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
+    listenersAttached = true;
+
     const reviewTable = renderE2eCleanupReviewTable(
       cfg,
       new Map(discoveredSessions.map((s) => [s.runTag, s])),
     );
     if (!cfg.ci) {
-      ui.appendLogLines(reviewTable);
+      activeUi.appendLogLines(reviewTable);
     }
-    ui.intro({
+    activeUi.intro({
       title: `🧹 MemWal E2E Cleanup · ${cfg.all && targetTags.length === 0 ? 'all sessions' : `${targetTags.length} session(s)`}`,
       runTag: targetTags.join(', ') || 'all',
       phase: 'e2e-cleanup',
@@ -1074,7 +1238,16 @@ export async function runE2eCleanupMode(
       ...(cfg.ci ? { reviewTable } : {}),
     });
 
-    ui.startPhase('🛡️', activePhaseLabel, `verifying ${cfg.serverUrl}`);
+    client = new E2eMemWalClient({
+      serverUrl: cfg.serverUrl,
+      delegatePrivateKey: cfg.delegatePrivateKey,
+      accountId: cfg.accountId,
+      ownerBearerToken: cfg.ownerBearerToken,
+    });
+    activeForbiddenTokens.push(client.seedHex);
+    db = new E2eDb(cfg.databaseUrl);
+
+    activeUi.startPhase('🛡️', activePhaseLabel, `verifying ${cfg.serverUrl}`);
     const probeTag = targetTags[0] ?? 'cleanup';
     const guard = await assertSafeTestnetCleanupTarget({
       serverUrl: cfg.serverUrl,
@@ -1084,7 +1257,7 @@ export async function runE2eCleanupMode(
       client,
       signal: runAbort.signal,
     });
-    ui.completePhase(
+    activeUi.completePhase(
       '🛡️',
       activePhaseLabel,
       `testnet verified (relayer=${guard.serverBaseUrl}, network=${guard.relayerConfig.network})`,
@@ -1092,7 +1265,7 @@ export async function runE2eCleanupMode(
 
     if (cfg.ci && cfg.all) {
       activePhaseLabel = 'Discover E2E sessions';
-      ui.startPhase('🔍', activePhaseLabel, 'scanning Postgres vector_entries & local .local/renewal/ state', [
+      activeUi.startPhase('🔍', activePhaseLabel, 'scanning Postgres vector_entries & local .local/renewal/ state', [
         `owner ${shortIdentifier(cfg.owner, 8, 6)} · state ${cfg.defaultStateBaseDir}`,
       ]);
       discoveredSessions = await discoverE2eSessions({
@@ -1101,16 +1274,19 @@ export async function runE2eCleanupMode(
         localRenewalDir: cfg.localRenewalDir,
         defaultStateBaseDir: cfg.defaultStateBaseDir,
       });
-      targetTags = discoveredSessions.map((s) => s.runTag);
-      const totalRows = discoveredSessions.reduce((acc, s) => acc + s.dbRowCount, 0);
-      ui.completePhase(
+      const actionableSessions = selectActionableCleanupSessions(discoveredSessions, cfg.removeLocalState);
+      targetTags = actionableSessions.map((s) => s.runTag);
+      const totalRows = actionableSessions.reduce((acc, s) => acc + s.dbRowCount, 0);
+      const skippedLogOnly = discoveredSessions.length - actionableSessions.length;
+      const skipNote = skippedLogOnly > 0 ? `, ${skippedLogOnly} log-only skipped` : '';
+      activeUi.completePhase(
         '🔍',
         activePhaseLabel,
-        `${targetTags.length} session(s) discovered (${totalRows} active Postgres rows)`,
+        `${targetTags.length} actionable session(s) discovered (${totalRows} active Postgres rows${skipNote})`,
       );
       if (targetTags.length === 0) {
-        ui.info('No E2E sessions found to clean up.');
-        ui.renderSummary({
+        activeUi.info('No actionable E2E sessions found to clean up.');
+        activeUi.renderSummary({
           title: 'E2E CLEANUP SUMMARY',
           runTag: '(none)',
           phase: 'e2e-cleanup',
@@ -1126,7 +1302,7 @@ export async function runE2eCleanupMode(
       }
     }
 
-    ui.renderInterruptBanner({
+    activeUi.renderInterruptBanner({
       message:
         'Press Ctrl-C once at any time to stop cleanly. Already-forgotten namespaces are idempotent.',
       resumeLabel: 'Retry / resume remaining sessions:',
@@ -1142,7 +1318,7 @@ export async function runE2eCleanupMode(
       activePhaseLabel = `Session [${i + 1}/${targetTags.length}]: ${tag}`;
       const pStart = Date.now();
       const recentForgot: string[] = [];
-      ui.startPhase('🧹', activePhaseLabel, `forgetting renew-e2e-${tag}-* namespaces`, [ownerLine]);
+      activeUi.startPhase('🧹', activePhaseLabel, `forgetting renew-e2e-${tag}-* namespaces`, [ownerLine]);
       try {
         const res = await runCleanupPhase({
           runTag: tag,
@@ -1154,36 +1330,36 @@ export async function runE2eCleanupMode(
             const total = Number(data.total ?? 5);
             const totalDeleted = Number(data.totalDeleted ?? 0);
             if (event === 'cleanup_namespace_start') {
-              ui.updateSpinner(`namespace ${idx}/${total} · deleted=${totalDeleted}`, [
+              activeUi.updateSpinner(`namespace ${idx}/${total} · deleted=${totalDeleted}`, [
                 ownerLine,
                 `forgetting: ${ns}`,
                 ...recentForgot.slice(0, 3),
               ]);
             } else if (event === 'cleanup_namespace') {
               const del = Number(data.deleted ?? 0);
-              ui.appendLogLines(
+              activeUi.appendLogLines(
                 `CLEANUP_NAMESPACE: tag=${tag} owner=${cfg.owner} accountId=${cfg.accountId} ns=${ns} deleted=${del}`,
               );
               recentForgot.unshift(`forgot: ${ns} (deleted=${del})`);
-              ui.updateSpinner(`namespace ${idx}/${total} · deleted=${totalDeleted}`, [
+              activeUi.updateSpinner(`namespace ${idx}/${total} · deleted=${totalDeleted}`, [
                 ownerLine,
                 ...recentForgot.slice(0, 4),
               ]);
-              ui.info(`Forgot ${ns}: deleted=${del}`);
+              activeUi.info(`Forgot ${ns}: deleted=${del}`);
             }
           },
         });
         let localNote = '';
         if (cfg.removeLocalState) {
-          const targetDir = path.join(cfg.defaultStateBaseDir, tag);
-          if (isSafeChildPath(cfg.defaultStateBaseDir, targetDir) && existsSync(targetDir)) {
-            ui.updateSpinner(`removing local state for ${tag}...`, [
+          const safeTargetDir = await resolveSafeLocalStateDirForRemoval(cfg.defaultStateBaseDir, tag);
+          if (safeTargetDir) {
+            activeUi.updateSpinner(`removing local state for ${tag}...`, [
               ownerLine,
-              `rm: ${targetDir}`,
+              `rm: ${safeTargetDir}`,
               ...recentForgot.slice(0, 3),
             ]);
-            await rm(targetDir, { recursive: true, force: true });
-            ui.appendLogLines(`CLEANUP_LOCAL_STATE: tag=${tag} removed=${targetDir}`);
+            await rm(safeTargetDir, { recursive: true, force: true });
+            activeUi.appendLogLines(`CLEANUP_LOCAL_STATE: tag=${tag} removed=${safeTargetDir}`);
             localNote = ' · local state removed';
           }
         }
@@ -1191,17 +1367,17 @@ export async function runE2eCleanupMode(
         const summary = `deleted=${res.totalDeleted} memories${localNote}`;
         completedTags.add(tag);
         phaseRows.push({ phase: tag, status: 'passed', durationMs: dur, summary });
-        ui.completePhase('🧹', `Session ${tag} cleaned`, summary);
+        activeUi.completePhase('🧹', `Session ${tag} cleaned`, summary);
       } catch (err) {
         const dur = Date.now() - pStart;
         const msg = scrub(cleanError(err));
         phaseRows.push({ phase: tag, status: 'failed', durationMs: dur, summary: msg });
-        ui.failPhase(`Session ${tag}`, msg);
+        activeUi.failPhase(`Session ${tag}`, msg);
         throw err;
       }
     }
 
-    ui.renderSummary({
+    activeUi.renderSummary({
       title: 'E2E CLEANUP SUMMARY',
       runTag: targetTags.join(', '),
       phase: 'e2e-cleanup',
@@ -1216,12 +1392,12 @@ export async function runE2eCleanupMode(
   } catch (error) {
     const failureMessage = scrub(cleanError(error));
     const stack = error instanceof Error ? error.stack ?? error.message : String(error);
-    ui.appendLogLines(`ERROR: ${scrub(stack)}`);
+    ui?.appendLogLines(`ERROR: ${scrub(stack)}`);
     const outcome = runAbort.signal.aborted ? 'STOPPED' : 'FAILED';
     if (phaseRows.every((p) => p.status !== 'failed')) {
-      ui.failPhase(activePhaseLabel, failureMessage);
+      ui?.failPhase(activePhaseLabel, failureMessage);
     }
-    ui.renderSummary({
+    ui?.renderSummary({
       title: 'E2E CLEANUP SUMMARY',
       runTag: targetTags.join(', ') || '(none)',
       phase: 'e2e-cleanup',
@@ -1237,10 +1413,12 @@ export async function runE2eCleanupMode(
     });
     process.exitCode = 1;
   } finally {
-    ui.close();
-    process.off('SIGINT', onSignal);
-    process.off('SIGTERM', onSignal);
-    client.destroy();
-    await db.close();
+    ui?.close();
+    if (listenersAttached) {
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
+    }
+    client?.destroy();
+    if (db) await db.close();
   }
 }

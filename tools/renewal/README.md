@@ -11,7 +11,7 @@ Each eligible unique `(owner, blob_id)` pair goes through a resumable 2-transact
 3. **Upload & Certify + Transfer (`renew.certify_transfer`):** Uploads unchanged ciphertext to the Walrus upload relay (with backoff retry), certifies the new `Blob`, and transfers ownership directly to the original memory owner. Unchanged-ciphertext renewals do not invoke `seal_encrypt_fence`, so historical memories from accounts that rotated `access_counter_version` remain renewable.
 4. **Verify & Commit:** Re-reads the certified `Blob` object, attributes, and aggregator bytes, then monotonically updates `vector_entries.end_epoch`, `expires_at`, and `expiry_synced_at` across all sibling rows matching `(owner, blob_id)` without touching `metadata_synced_at` or failing on concurrent user updates/deletes.
 
-All run state, per-memory checkpoints, transaction journals, and skip lists are stored in a **local SQLite database** (`.memwal-renewal/renewal.sqlite`, overridable via `--state-dir` or `MEMWAL_RENEWAL_STATE_DIR`). Read-only commands (`plan`, `status`, `verify`) never create or mutate SQLite. No tables or columns are created in Postgres.
+All run state, per-memory checkpoints, transaction journals, and skip lists are stored in a **local SQLite database** (`.local/renewal/state/renewal.sqlite`, overridable via `--state-dir` or `MEMWAL_RENEWAL_STATE_DIR`). Read-only commands (`plan`, `status`, `verify`) never create or mutate SQLite. No tables or columns are created in Postgres.
 
 ## Prerequisites
 
@@ -111,10 +111,10 @@ Sanitized outputs (`report.json` and `skips.json`) are written under `<state-dir
 
 ### 4. Testnet scale rehearsal seeder
 
-Seeds a synthetic testnet cohort (`scripts/rehearsal-seed.ts`; strictly locked to Sui/Walrus testnet, fails closed on mainnet/non-testnet watermarks or any non-rehearsal database rows):
+Seeds a synthetic testnet cohort (`src/rehearsal-seed.ts`; strictly locked to Sui/Walrus testnet, fails closed on mainnet/non-testnet watermarks or any non-rehearsal database rows):
 
 ```sh
-npm --prefix tools/renewal run rehearsal:seed -- \
+npm --prefix tools/renewal start -- rehearsal-seed \
   --count 10000 \
   --owner-count 100 \
   --seed-epochs 2 \
@@ -124,9 +124,13 @@ npm --prefix tools/renewal run rehearsal:seed -- \
   --allow-rehearsal-db
 ```
 
-## Live E2E Orchestrator (dev/testnet)
+(`npm --prefix tools/renewal run rehearsal:seed -- ...` is an alias for `start -- rehearsal-seed`.)
 
-Runs the full stop/resume (100-memory intentional `SIGINT` interrupt and resume) and live concurrency (SDK recall/remember/forget/restore, Streamable HTTP MCP, Console incremental Read API, and post-expiry survival) flow against a non-production dev/testnet relayer. Every phase checks up front that the relayer (`GET /config` with `trustedBlobUploaderAddresses`), Sui GraphQL chain identity, and `DATABASE_URL` target testnet/non-production before mutating anything:
+## Live E2E Orchestrator & Cleanup (dev/testnet)
+
+Runs the full stop/resume (100-memory intentional `SIGINT` interrupt and resume) and live concurrency (SDK recall/remember/forget/restore, Streamable HTTP MCP, Console incremental Read API, and post-expiry survival) flow against a non-production dev/testnet relayer. Every phase checks up front that the relayer (`GET /config` with `trustedBlobUploaderAddresses`), Sui GraphQL chain identity, and `DATABASE_URL` target testnet/non-production before mutating anything.
+
+`e2e` and `e2e-cleanup` launch an interactive wizard on TTY by default; pass `--ci` for non-interactive runs. Full scrubbed logs are saved automatically under `.local/renewal/e2e-<runTag>.log` and `.local/renewal/e2e-cleanup-<id>.log`:
 
 ```sh
 export DATABASE_URL='postgresql://user:pass@ep-direct-host.aws.neon.tech/memwal?sslmode=require'
@@ -134,14 +138,20 @@ export MEMWAL_SERVER_URL='https://relayer.dev.memwal.ai'
 export MEMWAL_PRIVATE_KEY='...'
 export MEMWAL_ACCOUNT_ID='0x...'
 
-npm --prefix tools/renewal run e2e:live -- \
+npm --prefix tools/renewal start -- e2e --ci \
   --phase all \
   --owner 0xE2E_OWNER \
-  --writers-file ./writers.testnet.json \
-  --out ./e2e-evidence.json
+  --writers-file ./writers.testnet.json
 ```
 
-Individual phases: `preflight`, `seed`, `stop-resume`, `concurrency`, `expiry-verify`, `cleanup`. Use `--phase expiry-verify --run-tag <tag>` ~25 hours later (after 1 Walrus testnet epoch; waits up to `--expiry-sweep-timeout-sec`, default 420s, for the 5-minute relayer expiry sweep) to verify survival and monotonic `end_epoch` after pre-renewal `Blob` objects naturally expire.
+Individual `e2e` phases: `preflight` (default), `all`, `seed`, `stop-resume`, `concurrency`, `expiry-verify`. Use `--phase expiry-verify --run-tag <tag>` ~25 hours later (after 1 Walrus testnet epoch; waits up to `--expiry-sweep-timeout-sec`, default 420s, for the 5-minute relayer expiry sweep) to verify survival and monotonic `end_epoch` after pre-renewal `Blob` objects naturally expire.
+
+Clean up dev/testnet E2E sessions (forgetting `renew-e2e-<tag>-*` namespaces via `/api/forget` and optionally deleting `.local/renewal/state/e2e/<tag>`):
+
+```sh
+npm --prefix tools/renewal start -- e2e-cleanup
+npm --prefix tools/renewal start -- e2e-cleanup --ci --run-tag <tag> --remove-local-state
+```
 
 ## Offline checks
 
