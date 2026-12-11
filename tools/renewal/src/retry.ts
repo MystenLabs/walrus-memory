@@ -155,6 +155,7 @@ function matchesDefaultRetryable(error: unknown, depth = 0): boolean {
   const err = error as {
     code?: unknown;
     status?: unknown;
+    statusCode?: unknown;
     name?: unknown;
     message?: unknown;
     cause?: unknown;
@@ -166,8 +167,20 @@ function matchesDefaultRetryable(error: unknown, depth = 0): boolean {
   ) {
     return true;
   }
-  if (typeof err.status === 'number' && isRetryableHttpStatus(err.status)) {
+  const hasRetryableStatus =
+    (typeof err.status === 'number' && isRetryableHttpStatus(err.status)) ||
+    (typeof err.statusCode === 'number' && isRetryableHttpStatus(err.statusCode));
+  if (hasRetryableStatus) {
     return true;
+  }
+  const hasExplicitNonRetryableStatus =
+    (typeof err.status === 'number' && !isRetryableHttpStatus(err.status)) ||
+    (typeof err.statusCode === 'number' && !isRetryableHttpStatus(err.statusCode));
+  if (hasExplicitNonRetryableStatus) {
+    if (err.cause && err.cause !== error) {
+      return matchesDefaultRetryable(err.cause, depth + 1);
+    }
+    return false;
   }
   const msg = cleanError(error);
   if (
@@ -178,7 +191,7 @@ function matchesDefaultRetryable(error: unknown, depth = 0): boolean {
     return true;
   }
   if (
-    /\b(408|425|429|5\d\d)\b|Too Many Requests|Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|timeout|ECONNRESET|ETIMEDOUT|ENOTFOUND|EPIPE|UND_ERR|CongestedObjects|fetch failed|network error/i.test(
+    /\b(408|425|429|5\d\d)\b|Too Many Requests|Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|timeout|timed out|ECONNRESET|ETIMEDOUT|ENOTFOUND|EPIPE|UND_ERR|CongestedObjects|fetch failed|network error|connection error|connection reset|socket hang up/i.test(
       msg,
     )
   ) {

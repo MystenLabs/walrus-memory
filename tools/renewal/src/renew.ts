@@ -244,25 +244,77 @@ export function shouldInvalidateWalrusOnError(error: unknown): boolean {
   );
 }
 
+function hasTerminalOrExhaustedError(error: unknown, depth = 0): boolean {
+  if (!error || depth > 5) return false;
+  if (
+    error instanceof TransientExhaustedError ||
+    error instanceof SystemicRunError ||
+    error instanceof PerMemorySkipError
+  ) {
+    return true;
+  }
+  if (typeof error === 'object' && 'cause' in error && (error as { cause?: unknown }).cause !== error) {
+    return hasTerminalOrExhaustedError((error as { cause?: unknown }).cause, depth + 1);
+  }
+  return false;
+}
+
+function extractHttpStatusFromError(error: unknown, depth = 0): number | undefined {
+  if (!error || typeof error !== 'object' || depth > 5) return undefined;
+  const err = error as { status?: unknown; statusCode?: unknown; cause?: unknown };
+  if (typeof err.status === 'number') return err.status;
+  if (typeof err.statusCode === 'number') return err.statusCode;
+  if (err.cause && err.cause !== error) {
+    return extractHttpStatusFromError(err.cause, depth + 1);
+  }
+  return undefined;
+}
+
+const TLS_ERROR_RE =
+  /CERT_HAS_EXPIRED|UNABLE_TO_VERIFY_LEAF_SIGNATURE|unable to verify the first certificate|SELF_SIGNED_CERT_IN_CHAIN|DEPTH_ZERO_SELF_SIGNED_CERT|ERR_TLS_|certificate has expired|self[- ]signed certificate/i;
+
 /**
  * Permanent upload-relay tip rejection (stale/expired beyond `tx_freshness_threshold_secs`,
  * wrong tip address/amount/config, or invalid/insufficient tip) that cannot be fixed by
  * retrying the same `txDigest` and instead requires a fresh standalone tip transaction.
  */
 export function isUploadRelayTipRejectionError(error: unknown): boolean {
-  const status =
-    error && typeof error === 'object' && 'status' in error
-      ? (error as { status?: unknown }).status
-      : undefined;
-  if (typeof status === 'number' && isRetryableHttpStatus(status)) {
+  if (hasTerminalOrExhaustedError(error) || isDefaultRetryableError(error)) {
+    return false;
+  }
+  const httpStatus = extractHttpStatusFromError(error);
+  if (httpStatus !== undefined && isRetryableHttpStatus(httpStatus)) {
     return false;
   }
   const msg = errorTextWithContext(error);
-  if (/\b(?:not found|not yet indexed|indexing|unknown transaction|transaction.*unknown)\b/i.test(msg)) {
+  if (
+    TLS_ERROR_RE.test(msg) ||
+    /\b(?:not found|not yet indexed|indexing|unknown transaction|transaction.*unknown)\b|timed out|connection error|connection reset|ECONNREFUSED|socket hang up/i.test(
+      msg,
+    )
+  ) {
     return false;
   }
-  return /freshness|(?:stale|expired|too old).*(?:tip|tx|transaction)|(?:tip|tx|transaction).*(?:stale|expired|too old)|tip.*(?:mismatch|amount|address|config|insufficient|invalid|wrong|missing|rejected|already used)|(?:invalid|insufficient|wrong|missing|bad|rejected)\s+tip/i.test(
-    msg,
+  // Strip the `/v1/tip-config` endpoint URL/path so transport/parse failures loading tip config
+  // cannot match tip-rejection phrases by URL alone.
+  const sanitizedMsg = msg
+    .replace(/https?:\/\/\S*\/v1\/tip-config\S*/gi, '')
+    .replace(/\/v1\/tip-config\b/gi, '');
+  if (
+    /freshness|(?:stale|expired|too old).*(?:tip|tx|transaction)|(?:tip|tx|transaction).*(?:stale|expired|too old)|tip.*(?:mismatch|amount|address|insufficient|invalid|wrong|missing|rejected|already used)|(?:invalid|insufficient|wrong|missing|bad|rejected)\s+tip|tip[\s_-]*config.*(?:mismatch|changed|updated|invalid|wrong|stale|outdated|rejected)|(?:invalid|wrong|stale|outdated|mismatched|changed|bad)\s+tip[\s_-]*config/i.test(
+      sanitizedMsg,
+    )
+  ) {
+    return true;
+  }
+  return (
+    httpStatus !== undefined &&
+    httpStatus >= 400 &&
+    httpStatus < 500 &&
+    httpStatus !== 401 &&
+    httpStatus !== 403 &&
+    httpStatus !== 404 &&
+    /tip[\s_-]*config/i.test(sanitizedMsg)
   );
 }
 
@@ -275,17 +327,34 @@ export function isTransientUploadRelayError(error: unknown): boolean {
   const msg = errorTextWithContext(error);
   return (
     isDefaultRetryableError(error) ||
-    /\b(?:not found|not yet indexed|indexing|unknown transaction|transaction.*unknown)\b|timed out|connection error|connection reset/i.test(
+    /\b(?:not found|not yet indexed|indexing|unknown transaction|transaction.*unknown)\b|timed out|connection error|connection reset|socket hang up/i.test(
       msg,
     )
   );
 }
 
 export function isCertifyCertificateStaleError(error: unknown): boolean {
+  if (isSystemicError(error)) return false;
   const msg = errorTextWithContext(error);
-  return /epoch|committee|certificate|signature|bls|verify_certificate|invalid_certificate|EInvalidCertificate|EInvalidSignature|EInvalidEpoch|EWrongEpoch|ENotEnoughStake|BehindCurrentEpoch|signers_bitmap|::messages::/i.test(
-    msg,
-  );
+  if (
+    TLS_ERROR_RE.test(msg) ||
+    /TransactionExpired|\bkeytool\b|signTransaction|failed to sign|\bsigner\b/i.test(msg)
+  ) {
+    return false;
+  }
+  if (
+    /verify_certificate|invalid_certificate|EInvalidCertificate|EInvalidSignature|EInvalidEpoch|EWrongEpoch|ENotEnoughStake|BehindCurrentEpoch|signers_bitmap|::messages::|::bls_aggregate::/i.test(
+      msg,
+    )
+  ) {
+    return true;
+  }
+  const hasWalrusCertContext =
+    /moveabort|move_abort|::(?:messages|bls_aggregate|committee|system_state_inner)::|::system::certify_blob|(?:On-chain|Finalized) renew\.certify_transfer failed/i.test(
+      msg,
+    );
+  if (!hasWalrusCertContext) return false;
+  return /epoch|committee|certificate|signature|bls/i.test(msg);
 }
 
 async function isPreparedExpired(data: any, chain: ChainClient): Promise<boolean> {
@@ -328,7 +397,12 @@ export function isSystemicError(error: unknown): boolean {
   ) {
     return true;
   }
-  const msg = cleanError(error);
+  const causeMsg =
+    error && typeof error === 'object' && 'cause' in error && (error as { cause?: unknown }).cause
+      ? cleanError((error as { cause?: unknown }).cause)
+      : '';
+  const msg = causeMsg ? `${cleanError(error)} ${causeMsg}` : cleanError(error);
+  if (TLS_ERROR_RE.test(msg)) return true;
   return /Insufficient settled|Insufficient .* address balance|keytool|ECONNREFUSED|ECONNRESET|ETIMEDOUT|CONNECTION_CLOSED|CONNECT_TIMEOUT|too many clients|database|postgres|Shard parameters changed|Chain identifier mismatch|Forbidden service|advisory lock/i.test(
     msg,
   );
@@ -1583,21 +1657,39 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
           return nextUploaded;
         };
 
+        /**
+         * Compare a certificate's Walrus epoch against live chain state.
+         * Because `LiveChainClient.getSystemState()` caches `{ epoch, numShards }` for 30s,
+         * any apparent mismatch (`certEpoch !== liveEpoch`) first invalidates the cached
+         * Walrus/system state, re-reads `freshEpoch` from chain, verifies the registered blob
+         * is still unexpired at `freshEpoch`, and only marks the certificate stale when
+         * `certEpoch !== freshEpoch`.
+         */
+        const checkCertificateEpoch = async (
+          u: UploadedCheckpoint,
+        ): Promise<{ stale: boolean; certEpoch: number | null; liveEpoch: number }> => {
+          const certEpoch = getCertEpoch(u);
+          let liveEpoch = (await deps.chain.getSystemState()).epoch;
+          if (certEpoch === null || certEpoch === liveEpoch) {
+            return { stale: false, certEpoch, liveEpoch };
+          }
+          deps.chain.invalidateWalrusClient();
+          liveEpoch = (await deps.chain.getSystemState()).epoch;
+          await ensureRegisteredBlobUnexpired(liveEpoch);
+          return {
+            stale: certEpoch !== liveEpoch,
+            certEpoch,
+            liveEpoch,
+          };
+        };
+
         if (!justRegistered) {
           await ensureRegisteredBlobUnexpired((await deps.chain.getSystemState()).epoch);
         }
 
         const existingUploaded = getFlowStep(row, 'uploaded') as UploadedCheckpoint | undefined;
-        let uploadedStaleOnResume = false;
-        if (existingUploaded) {
-          const cachedEpoch = getCertEpoch(existingUploaded);
-          if (cachedEpoch !== null) {
-            const liveEpoch = (await deps.chain.getSystemState()).epoch;
-            if (cachedEpoch !== liveEpoch) {
-              uploadedStaleOnResume = true;
-            }
-          }
-        }
+        const resumeCertCheck = existingUploaded ? await checkCertificateEpoch(existingUploaded) : null;
+        const uploadedStaleOnResume = Boolean(resumeCertCheck?.stale);
 
         const uploadStepInfo = {
           ...baseInfo,
@@ -1614,11 +1706,6 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
           if (existingUploaded && !uploadedStaleOnResume) {
             return existingUploaded;
           }
-          if (uploadedStaleOnResume) {
-            const liveEpoch = (await deps.chain.getSystemState()).epoch;
-            await ensureRegisteredBlobUnexpired(liveEpoch);
-            deps.chain.invalidateWalrusClient();
-          }
           return uploadBlobToRelay(uploadStepInfo);
         });
 
@@ -1634,15 +1721,12 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
             let certRefreshAttempts = 0;
             const MAX_CERT_REFRESH_ATTEMPTS = 1;
 
-            const preCertEpoch = (await deps.chain.getSystemState()).epoch;
-            const initialCertEpoch = getCertEpoch(uploaded);
-            if (initialCertEpoch !== null && initialCertEpoch !== preCertEpoch) {
-              await ensureRegisteredBlobUnexpired(preCertEpoch);
-              deps.chain.invalidateWalrusClient();
+            const preCertCheck = await checkCertificateEpoch(uploaded);
+            if (preCertCheck.stale) {
               uploaded = await uploadBlobToRelay({
                 ...uploadStepInfo,
                 reusedCheckpoint: false,
-                detail: `refresh cert (ep ${initialCertEpoch}->${preCertEpoch}) · obj ${shortAddr(registered.blobObjectId)} -> ${relayHost}`,
+                detail: `refresh cert (ep ${preCertCheck.certEpoch}->${preCertCheck.liveEpoch}) · obj ${shortAddr(registered.blobObjectId)} -> ${relayHost}`,
               });
               certRefreshAttempts += 1;
             }
@@ -1683,10 +1767,11 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
                     phase: 'renew.certify_transfer',
                   }).length > 0;
                 const keywordMatched = isCertifyCertificateStaleError(error);
-                const isMoveAbort = /moveabort/i.test(errorTextWithContext(error));
+                const isMoveAbort = /moveabort|move_abort/i.test(errorTextWithContext(error));
                 if (
                   error instanceof RunAbortedError ||
                   shouldStop() ||
+                  isSystemicError(error) ||
                   hasPendingCert ||
                   certRefreshAttempts >= MAX_CERT_REFRESH_ATTEMPTS ||
                   (!keywordMatched && !isMoveAbort)
