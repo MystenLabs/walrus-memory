@@ -1,11 +1,9 @@
-import { appendFileSync, mkdirSync } from 'node:fs';
-import path from 'node:path';
 import { Writable } from 'node:stream';
 import { stripVTControlCharacters, styleText } from 'node:util';
 import * as clack from '@clack/prompts';
 import type { PlanSummary, ScanProgressUpdate } from './cohort.js';
 import type { BlobStepName, ReconcileProgressUpdate } from './renew.js';
-import { jsonStable, type RunMode } from './store.js';
+import type { RunMode } from './store.js';
 import type { RunSummarySnapshot, VerifyProgressUpdate } from './verify.js';
 
 export type OutputFormat = 'auto' | 'pretty' | 'json';
@@ -20,37 +18,6 @@ export interface OutputStreamLike {
 export interface CopyableCommand {
   label: string;
   command: string;
-}
-
-export interface InterruptBannerOptions {
-  title?: string;
-  message: string;
-  resumeLabel?: string;
-  resumeCommand?: string;
-  extraHints?: string[];
-  extraCommands?: CopyableCommand[];
-}
-
-function formatInterruptBannerBody(options: InterruptBannerOptions): string {
-  const lines = [options.message];
-  for (const hint of options.extraHints ?? []) {
-    if (hint) lines.push('', hint);
-  }
-  return lines.join('\n');
-}
-
-function collectInterruptCommands(options: InterruptBannerOptions): CopyableCommand[] {
-  const commands: CopyableCommand[] = [];
-  if (options.resumeCommand) {
-    commands.push({
-      label: options.resumeLabel ?? 'Resume / retry:',
-      command: options.resumeCommand,
-    });
-  }
-  for (const extra of options.extraCommands ?? []) {
-    if (extra.command.trim()) commands.push(extra);
-  }
-  return commands;
 }
 
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
@@ -76,6 +43,77 @@ const STEP_ORDER: readonly BlobStepName[] = [
 const NODE_TRACE_HINT_RE = /^\(Use `node --trace-/i;
 const WARNING_LINE_RE = /(DeprecationWarning|ExperimentalWarning|MaxListenersExceededWarning|Warning:|\[DEP\d+\])/i;
 
+/** Extract raw and URL-decoded password tokens from a Postgres connection URL for redaction. */
+export function extractDatabaseSecretTokens(databaseUrl?: string): string[] {
+  const trimmed = databaseUrl?.trim();
+  if (!trimmed) return [];
+  const tokens = new Set<string>();
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.password) {
+      tokens.add(parsed.password);
+      try {
+        const decoded = decodeURIComponent(parsed.password);
+        if (decoded) tokens.add(decoded);
+      } catch {
+        // Keep raw password token if malformed percent-encoding.
+      }
+    }
+  } catch {
+    // Fall back to pattern scrubbing only.
+  }
+  return [...tokens];
+}
+
+/** Redact common secret patterns (Postgres credentials, Bearer tokens, Sui private keys) and literal tokens. */
+export function scrubCredentials(text: string, extraSecrets: readonly string[] = []): string {
+  let out = text
+    .replace(/suiprivkey1[a-z0-9]+/gi, '[REDACTED]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, '[REDACTED]')
+    .replace(/(postgres(?:ql)?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[REDACTED]@');
+  if (extraSecrets.length > 0) {
+    const sorted = [...new Set(extraSecrets.filter((s) => s.length >= 4))].sort(
+      (a, b) => b.length - a.length,
+    );
+    for (const secret of sorted) {
+      out = out.split(secret).join('[REDACTED]');
+    }
+  }
+  return out;
+}
+
+/** Serialize JSONL/JSON payloads while scrubbing every string/BigInt value before JSON escaping. */
+export function jsonStableScrubbed(value: unknown, scrub: (text: string) => string): string {
+  return JSON.stringify(value, (_k, v) => {
+    if (typeof v === 'bigint') return scrub(v.toString());
+    if (typeof v === 'string') return scrub(v);
+    return v;
+  });
+}
+
+/** Determine whether a run still has unfinished migration/reconcile work that can be resumed. */
+export function hasIncompleteRunWork(
+  source: {
+    pipelineCompleted?: boolean | null;
+    counts: {
+      pendingSeeded: number;
+      pendingPrepared: number;
+      failedAfterPayment: number;
+      incompleteAccounts: number;
+    };
+  },
+  stoppedBySystemicError?: string | null,
+): boolean {
+  return (
+    Boolean(stoppedBySystemicError) ||
+    source.pipelineCompleted === false ||
+    source.counts.pendingSeeded > 0 ||
+    source.counts.pendingPrepared > 0 ||
+    source.counts.failedAfterPayment > 0 ||
+    source.counts.incompleteAccounts > 0
+  );
+}
+
 export function classifyStderrLine(rawLine: string): 'ignore' | 'warning' | 'error' {
   const line = stripVTControlCharacters(rawLine).trim();
   if (!line) return 'ignore';
@@ -89,6 +127,7 @@ export function attachStderrInterceptor(onLine: (kind: 'warning' | 'error', line
   const originalWrite = savedWrite.bind(process.stderr);
   let buffer = '';
   let reentrant = false;
+  let detached = false;
 
   const flushLines = (flushRemainder: boolean) => {
     while (true) {
@@ -107,18 +146,18 @@ export function attachStderrInterceptor(onLine: (kind: 'warning' | 'error', line
     }
   };
 
-  process.stderr.write = ((
+  const wrapped = ((
     chunk: Uint8Array | string,
     encodingOrCb?: BufferEncoding | ((err?: Error | null) => void),
     cb?: (err?: Error | null) => void,
   ): boolean => {
+    if (detached || reentrant) {
+      return originalWrite(chunk as any, encodingOrCb as any, cb);
+    }
     const callback = typeof encodingOrCb === 'function' ? encodingOrCb : cb;
     const encoding = typeof encodingOrCb === 'string' ? encodingOrCb : 'utf8';
     const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString(encoding);
 
-    if (reentrant) {
-      return originalWrite(chunk as any, encodingOrCb as any, cb);
-    }
     reentrant = true;
     try {
       buffer += text;
@@ -130,17 +169,32 @@ export function attachStderrInterceptor(onLine: (kind: 'warning' | 'error', line
     return true;
   }) as typeof process.stderr.write;
 
+  process.stderr.write = wrapped;
+
   return () => {
-    if (buffer.length > 0 && !reentrant) {
-      reentrant = true;
-      try {
-        flushLines(true);
-      } finally {
-        reentrant = false;
+    if (detached) return;
+    detached = true;
+    try {
+      if (buffer.length > 0 && !reentrant) {
+        reentrant = true;
+        try {
+          flushLines(true);
+        } finally {
+          reentrant = false;
+        }
+      }
+    } finally {
+      if (process.stderr.write === wrapped) {
+        process.stderr.write = savedWrite;
       }
     }
-    process.stderr.write = savedWrite;
   };
+}
+
+function normalizePositiveColumns(columns: number | undefined): number | undefined {
+  return typeof columns === 'number' && Number.isFinite(columns) && columns > 0
+    ? Math.floor(columns)
+    : undefined;
 }
 
 function toClackWritable(stream: OutputStreamLike): Writable {
@@ -167,14 +221,25 @@ export function resolveOutputFormat(
 
 export function formatDurationMs(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return '0ms';
-  if (ms < 1_000) return `${Math.round(ms)}ms`;
-  const secs = ms / 1_000;
-  if (secs < 60) return `${secs.toFixed(secs < 10 ? 2 : 1)}s`;
-  const mins = Math.floor(secs / 60);
-  const remSecs = Math.round(secs % 60);
-  if (mins < 60) return `${mins}m ${remSecs}s`;
-  const hrs = Math.floor(mins / 60);
-  const remMins = mins % 60;
+  const roundedMs = Math.round(ms);
+  if (roundedMs < 1_000) return `${roundedMs}ms`;
+
+  const centis = Math.round(ms / 10);
+  if (centis < 1_000) return `${(centis / 100).toFixed(2)}s`;
+
+  const decis = Math.round(ms / 100);
+  if (decis < 600) return `${(decis / 10).toFixed(1)}s`;
+
+  const totalSecs = Math.round(ms / 1_000);
+  if (totalSecs < 3_600) {
+    const mins = Math.floor(totalSecs / 60);
+    const remSecs = totalSecs % 60;
+    return `${mins}m ${remSecs}s`;
+  }
+
+  const totalMins = Math.floor(totalSecs / 60);
+  const hrs = Math.floor(totalMins / 60);
+  const remMins = totalMins % 60;
   return `${hrs}h ${remMins}m`;
 }
 
@@ -184,71 +249,58 @@ export function shortIdentifier(value: string, head = 8, tail = 6): string {
 }
 
 export function formatFrostOrMist(raw: string): string {
-  try {
-    return (Number(BigInt(raw)) / 1e9).toFixed(6);
-  } catch {
-    return raw;
-  }
+  const trimmed = raw.trim();
+  if (!/^[+-]?\d+$/.test(trimmed)) return raw;
+  const value = BigInt(trimmed);
+  const negative = value < 0n;
+  const abs = negative ? -value : value;
+  const roundedMicros = (abs + 500n) / 1_000n;
+  const whole = roundedMicros / 1_000_000n;
+  const frac = (roundedMicros % 1_000_000n).toString().padStart(6, '0');
+  const sign = negative && roundedMicros > 0n ? '-' : '';
+  return `${sign}${whole}.${frac}`;
 }
 
 export const DEFAULT_TABLE_MAX_WIDTH = 120;
 
-const WIDE_DINGBAT_CODEPOINTS = new Set([
-  0x2705, // ✅
-  0x2728, // ✨
-  0x274c, // ❌
-  0x274e, // ❎
-  0x2753, // ❓
-  0x2754, // ❔
-  0x2755, // ❕
-  0x2757, // ❗
-  0x2795, // ➕
-  0x2796, // ➖
-  0x2797, // ➗
-  0x27b0, // ➰
-  0x27bf, // ➿
-]);
+const GRAPHEME_SEGMENTER = new Intl.Segmenter('en', { granularity: 'grapheme' });
+const ZERO_WIDTH_CLUSTER_RE = /^[\p{Cc}\p{Cf}\p{Mn}\p{Me}\p{Default_Ignorable_Code_Point}]+$/u;
+const EMOJI_PRESENTATION_RE = /\p{Emoji_Presentation}/u;
+const REGIONAL_INDICATOR_RE = /\p{Regional_Indicator}/u;
+
+function isWideCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    cp === 0x2329 ||
+    cp === 0x232a ||
+    (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  );
+}
+
+function graphemeWidth(cluster: string): number {
+  if (ZERO_WIDTH_CLUSTER_RE.test(cluster)) return 0;
+  if (
+    cluster.includes('\uFE0F') ||
+    (EMOJI_PRESENTATION_RE.test(cluster) && !cluster.includes('\uFE0E')) ||
+    REGIONAL_INDICATOR_RE.test(cluster) ||
+    isWideCodePoint(cluster.codePointAt(0) ?? 0)
+  ) {
+    return 2;
+  }
+  return 1;
+}
 
 function splitGraphemeClusters(text: string): Array<{ cluster: string; width: number }> {
   const clean = stripVTControlCharacters(text);
-  const chars = [...clean];
   const out: Array<{ cluster: string; width: number }> = [];
-  for (let i = 0; i < chars.length; i++) {
-    let cluster = chars[i];
-    const cp = cluster.codePointAt(0) ?? 0;
-    let hasVs16 = false;
-    while (i + 1 < chars.length) {
-      const nextCp = chars[i + 1].codePointAt(0) ?? 0;
-      if (nextCp === 0xfe0f) {
-        hasVs16 = true;
-        cluster += chars[++i];
-      } else if (nextCp === 0xfe0e || nextCp === 0x200d || (nextCp >= 0x0300 && nextCp <= 0x036f)) {
-        cluster += chars[++i];
-      } else {
-        break;
-      }
-    }
-    let width = 1;
-    if (cp === 0xfe0e || cp === 0xfe0f || cp === 0x200d || (cp >= 0x0300 && cp <= 0x036f)) {
-      width = 0;
-    } else if (
-      hasVs16 ||
-      cp >= 0x1f300 ||
-      WIDE_DINGBAT_CODEPOINTS.has(cp) ||
-      cp === 0x23f3 ||
-      cp === 0x26a1 ||
-      cp === 0x2b50 ||
-      (cp >= 0x1100 && cp <= 0x115f) ||
-      (cp >= 0x2e80 && cp <= 0xa4cf) ||
-      (cp >= 0xac00 && cp <= 0xd7a3) ||
-      (cp >= 0xf900 && cp <= 0xfaff) ||
-      (cp >= 0xfe10 && cp <= 0xfe6f) ||
-      (cp >= 0xff00 && cp <= 0xff60) ||
-      (cp >= 0xffe0 && cp <= 0xffe6)
-    ) {
-      width = 2;
-    }
-    out.push({ cluster, width });
+  for (const { segment } of GRAPHEME_SEGMENTER.segment(clean)) {
+    out.push({ cluster: segment, width: graphemeWidth(segment) });
   }
   return out;
 }
@@ -336,11 +388,8 @@ export function clipDisplayText(text: string, maxWidth: number): string {
   return `${out.trimEnd()}...`;
 }
 
-export function wrapDisplayText(text: string, maxWidth: number): string {
-  return text
-    .split('\n')
-    .flatMap((line) => (line === '' ? [''] : wrapSingleLine(line, maxWidth)))
-    .join('\n');
+function normalizeTableText(text: string): string {
+  return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\t/g, '  ');
 }
 
 export function renderTable(
@@ -354,9 +403,14 @@ export function renderTable(
   const effectiveMaxWidth = Math.max(overhead + cols, maxWidth);
   const contentBudget = effectiveMaxWidth - overhead;
 
-  const widths = headers.map((h, col) => {
+  const normalizedHeaders = headers.map(normalizeTableText);
+  const normalizedRows = rows.map((row) =>
+    normalizedHeaders.map((_, col) => normalizeTableText(row[col] ?? '')),
+  );
+
+  const widths = normalizedHeaders.map((h, col) => {
     let w = Math.max(1, ...h.split('\n').map((l) => displayWidth(l)));
-    for (const r of rows) {
+    for (const r of normalizedRows) {
       const cell = r[col] ?? '';
       for (const line of cell.split('\n')) {
         const lw = displayWidth(line);
@@ -395,12 +449,15 @@ export function renderTable(
     return out;
   };
 
+  const titleLines = normalizeTableText(title)
+    .split('\n')
+    .flatMap((line) => wrapSingleLine(line, effectiveMaxWidth));
   const lines = [
-    ...wrapSingleLine(title, effectiveMaxWidth),
+    ...titleLines,
     border('┌', '┬', '┐'),
-    ...renderRowLines(headers),
+    ...renderRowLines(normalizedHeaders),
     border('├', '┼', '┤'),
-    ...rows.flatMap(renderRowLines),
+    ...normalizedRows.flatMap(renderRowLines),
     border('└', '┴', '┘'),
   ];
   return lines.join('\n');
@@ -440,7 +497,6 @@ const MAX_SPINNER_DETAIL_ROWS = 6;
 export interface FormattedScanProgress {
   detail: string;
   detailLines: string[];
-  logLine?: string;
 }
 
 /**
@@ -453,13 +509,11 @@ export function createScanProgressFormatter(
   defaultTargetCount?: number,
 ): (update: ScanProgressUpdate) => FormattedScanProgress {
   const inFlightOwners = new Map<string, string>();
-  const lastLoggedLeaseProgress = new Map<string, { pages: number; prov: number }>();
   const recentLines: string[] = [];
   const pushRecent = (line: string) => {
     recentLines.unshift(line);
     if (recentLines.length > 3) recentLines.pop();
   };
-  let lastLoggedKey = '';
 
   return (u: ScanProgressUpdate): FormattedScanProgress => {
     const target = u.targetCount ?? defaultTargetCount;
@@ -475,7 +529,6 @@ export function createScanProgressFormatter(
         : '';
 
     if (u.stage === 'owner_leases_start' && u.owner) {
-      lastLoggedLeaseProgress.delete(u.owner);
       inFlightOwners.set(
         u.owner,
         `acct ${shortIdentifier(u.owner, 6, 4)}${targetBlobsSuffix} · querying Sui gRPC & GraphQL leases...`,
@@ -491,7 +544,6 @@ export function createScanProgressFormatter(
       inFlightOwners.set(u.owner, parts.join(' · '));
     } else if (u.stage === 'owner_leases_done' && u.owner) {
       inFlightOwners.delete(u.owner);
-      lastLoggedLeaseProgress.delete(u.owner);
       const extraParts: string[] = [];
       if ((u.leaseObjectsSeen ?? 0) > 0) extraParts.push(`${u.leaseObjectsSeen} objs`);
       if ((u.provenanceChecked ?? 0) > 0) extraParts.push(`${u.provenanceChecked} prov`);
@@ -505,7 +557,6 @@ export function createScanProgressFormatter(
       pushRecent(`matched: blob ${shortIdentifier(u.latestBlobId, 8, 6)}${nsPart}${epPart}`);
     } else if (u.stage === 'account_done' && u.owner) {
       inFlightOwners.delete(u.owner);
-      lastLoggedLeaseProgress.delete(u.owner);
       pushRecent(
         `account: ${shortIdentifier(u.owner, 6, 4)} done · total ${u.eligibleAccounts ?? 0} acct(s), ${u.eligibleBlobs} blobs`,
       );
@@ -521,7 +572,6 @@ export function createScanProgressFormatter(
 
     let detail = '';
     const detailLines: string[] = [];
-    let logLine: string | undefined;
 
     if (u.stage === 'pricing') {
       detail = `pricing ${u.pricedBlobs ?? 0}/${u.totalToPrice ?? u.eligibleBlobs} blobs · est WAL ${u.estimatedWal ?? '0.000000'}`;
@@ -534,7 +584,6 @@ export function createScanProgressFormatter(
           `pricing: blob ${shortIdentifier(u.latestBlobId, 8, 6)}${nsPart} · endEpoch ${u.latestEndEpoch ?? '?'}`,
         );
       }
-      logLine = `SCAN_PRICING: ${detail} · rows=${u.scannedRows} · skips=${u.skipsTotal}`;
     } else {
       const pagePart = u.page ? `p${u.page} · ` : '';
       detail = `${epochPart}${pagePart}rows ${u.scannedRows} · owners ${u.uniqueOwnersScanned} · eligible ${targetLabel}${skipPart}`;
@@ -572,44 +621,9 @@ export function createScanProgressFormatter(
       for (const line of recentLines.slice(0, 3)) {
         detailLines.push(line);
       }
-
-      if (u.stage === 'owner_leases_progress' && u.owner) {
-        const pages = u.leasePages ?? 0;
-        const prov = u.provenanceChecked ?? 0;
-        const prev = lastLoggedLeaseProgress.get(u.owner);
-        const shouldLog =
-          (!prev && (pages >= 5 || prov >= 10)) ||
-          (prev !== undefined && (pages >= prev.pages + 10 || prov >= prev.prov + 25));
-        if (shouldLog) {
-          lastLoggedLeaseProgress.set(u.owner, { pages, prov });
-          const targetPart = u.ownerTargetBlobs !== undefined ? ` dbBlobs=${u.ownerTargetBlobs}` : '';
-          logLine = `SCAN [owner_leases_progress]: owner=${u.owner}${targetPart} pages=${pages} objs=${u.leaseObjectsSeen ?? 0} prov=${prov}`;
-        }
-      } else if (
-        u.stage === 'db_page' ||
-        u.stage === 'owner_leases_done' ||
-        u.stage === 'page_done' ||
-        u.stage === 'account_done'
-      ) {
-        const key = `${u.stage}:${u.page ?? 0}:${u.owner ?? ''}:${u.scannedRows}:${u.eligibleBlobs}:${u.skipsTotal}`;
-        if (key !== lastLoggedKey) {
-          lastLoggedKey = key;
-          const ownerPart = u.owner ? ` owner=${u.owner}` : '';
-          const targetPart =
-            u.stage === 'owner_leases_done' && u.ownerTargetBlobs !== undefined
-              ? ` dbBlobs=${u.ownerTargetBlobs}`
-              : '';
-          const leasePart = u.leasesFound !== undefined ? ` leases=${u.leasesFound}` : '';
-          const statsPart =
-            u.stage === 'owner_leases_done'
-              ? ` pages=${u.leasePages ?? 0} objs=${u.leaseObjectsSeen ?? 0} prov=${u.provenanceChecked ?? 0}`
-              : '';
-          logLine = `SCAN [${u.stage}]:${ownerPart}${targetPart}${leasePart}${statsPart} rows=${u.scannedRows} owners=${u.uniqueOwnersScanned} eligible=${u.eligibleBlobs} skips=${u.skipsTotal}`;
-        }
-      }
     }
 
-    return { detail, detailLines, logLine };
+    return { detail, detailLines };
   };
 }
 
@@ -629,7 +643,6 @@ export function createVerifyProgressFormatter(): (update: VerifyProgressUpdate) 
     const failPart = u.failures > 0 ? ` · failures ${u.failures}` : '';
     const detailLines: string[] = [];
     let detail = '';
-    let logLine: string | undefined;
 
     if (u.step === 'db_audit') {
       if (u.phase === 'fetch_rows') {
@@ -642,9 +655,8 @@ export function createVerifyProgressFormatter(): (update: VerifyProgressUpdate) 
           const acctPart = u.latestOwner ? `acct ${shortIdentifier(u.latestOwner, 6, 4)} · ` : '';
           detailLines.push(`latest: ${acctPart}blob ${shortIdentifier(u.latestBlobId, 8, 6)}`);
         }
-        logLine = `VERIFY [db_audit]: ${detail}`;
       }
-      return { detail, detailLines, logLine };
+      return { detail, detailLines };
     }
 
     if (u.phase === 'fetch_epoch') {
@@ -661,12 +673,10 @@ export function createVerifyProgressFormatter(): (update: VerifyProgressUpdate) 
         ? ` · blob ${shortIdentifier(u.latestBlobId, 8, 6)}${u.latestObjectId ? ` -> obj ${shortIdentifier(u.latestObjectId, 6, 4)}` : ''}`
         : '';
       pushRecent(`done:   batch ${u.batchIndex}/${u.totalBatches} (${u.batchSize ?? 0} objs)${latestPart}`);
-      logLine = `VERIFY [chain_audit]: batch=${u.batchIndex}/${u.totalBatches} checked=${u.checked}/${u.total} deleted=${u.deletedTolerated} failures=${u.failures}`;
     } else if (u.phase === 'item_done' && u.latestBlobId) {
       const acctPart = u.latestOwner ? `acct ${shortIdentifier(u.latestOwner, 6, 4)} · ` : '';
       const objPart = u.latestObjectId ? ` -> obj ${shortIdentifier(u.latestObjectId, 6, 4)}` : '';
       pushRecent(`done:   ${acctPart}blob ${shortIdentifier(u.latestBlobId, 8, 6)}${objPart}`);
-      logLine = `VERIFY [chain_audit]: checked=${u.checked}/${u.total} blob=${u.latestBlobId} failures=${u.failures}`;
     }
 
     for (const active of (u.activeBatches ?? []).slice(0, 3)) {
@@ -678,7 +688,7 @@ export function createVerifyProgressFormatter(): (update: VerifyProgressUpdate) 
     for (const line of recentLines.slice(0, 3)) {
       detailLines.push(line);
     }
-    return { detail, detailLines, logLine };
+    return { detail, detailLines };
   };
 }
 
@@ -710,18 +720,16 @@ export function createReconcileProgressFormatter(): (update: ReconcileProgressUp
     ].join(' · ');
     const txLabel = `${u.phase} · digest ${shortIdentifier(u.digest, 8, 6)} · acct ${shortIdentifier(u.owner, 6, 4)} · blob ${shortIdentifier(u.blobId, 8, 6)}`;
     const detailLines: string[] = [];
-    let logLine: string | undefined;
 
     if (u.stage === 'resolved') {
       pushRecent(`done:   [${u.outcome ?? 'resolved'}] ${txLabel}`);
-      logLine = `RECONCILE [${u.outcome ?? 'resolved'}]: ${u.index}/${u.total} phase=${u.phase} digest=${u.digest} owner=${u.owner} blobId=${u.blobId}`;
     } else {
       detailLines.push(`active: #${u.index}/${u.total} ${txLabel} · ${stageLabels[u.stage]}`);
     }
     for (const line of recentLines.slice(0, 3)) {
       detailLines.push(line);
     }
-    return { detail: counts, detailLines, logLine };
+    return { detail: counts, detailLines };
   };
 }
 
@@ -771,7 +779,6 @@ export class RenewalUi {
   private readonly animateSpinner: boolean;
   private readonly useColor: boolean;
   private readonly scrub: (text: string) => string;
-  private logPath: string | null = null;
   private spinnerTimer: NodeJS.Timeout | null = null;
   private spinnerFrame = 0;
   private spinnerRenderedLines = 0;
@@ -784,8 +791,6 @@ export class RenewalUi {
   private runFailed = 0;
   private runTarget = 0;
   private currentAccountLabel: string | null = null;
-  private readonly warnings: string[] = [];
-  private readonly errors: string[] = [];
   private detachStderr: (() => void) | null = null;
 
   constructor(options: {
@@ -793,26 +798,28 @@ export class RenewalUi {
     stream?: OutputStreamLike;
     animate?: boolean;
     color?: boolean;
-    logPath?: string;
     scrub?: (text: string) => string;
-    runHeader?: string;
   } = {}) {
     this.stream = options.stream ?? process.stdout;
     this.scrub = options.scrub ?? ((text) => text);
     this.format = resolveOutputFormat(options.format ?? 'auto', Boolean(this.stream.isTTY));
-    const teeStream: OutputStreamLike = {
-      isTTY: this.stream.isTTY,
-      columns: this.stream.columns,
+    const backingStream = this.stream;
+    const outputStream: OutputStreamLike = {
+      get isTTY() {
+        return backingStream.isTTY;
+      },
+      get columns() {
+        return normalizePositiveColumns(backingStream.columns);
+      },
       write: (chunk: string) => {
-        this.stream.write(chunk);
-        this.appendLogRaw(chunk);
+        this.writeOutput(chunk);
         return true;
       },
     };
-    this.clackOutput = toClackWritable(teeStream);
+    this.clackOutput = toClackWritable(outputStream);
     this.animateSpinner =
-      options.animate ??
-      (this.format === 'pretty' && Boolean(this.stream.isTTY) && process.env.TERM !== 'dumb');
+      this.format === 'pretty' &&
+      (options.animate ?? (Boolean(this.stream.isTTY) && process.env.TERM !== 'dumb'));
     this.useColor =
       options.color ??
       (this.format === 'pretty' &&
@@ -820,15 +827,11 @@ export class RenewalUi {
         Boolean(this.stream.isTTY) &&
         process.env.NO_COLOR === undefined &&
         process.env.TERM !== 'dumb');
-    if (options.logPath) {
-      this.setLogPath(options.logPath, options.runHeader);
-    }
-    if (this.format === 'pretty' && !options.stream) {
+    if (this.format === 'pretty' && !options.stream && Boolean(process.stderr.isTTY)) {
       this.detachStderr = attachStderrInterceptor((kind, line) => {
         const clean = this.scrub(line);
         this.ensureIntro();
         if (kind === 'warning') {
-          this.warnings.push(clean);
           this.withPausedSpinner(() => {
             clack.log.warn(this.paint('yellow', `⚠️ Warning: ${clean}`), {
               output: this.clackOutput,
@@ -836,7 +839,6 @@ export class RenewalUi {
             });
           });
         } else {
-          this.errors.push(clean);
           this.withPausedSpinner(() => {
             clack.log.error(this.paint('red', `❌ Error: ${clean}`), {
               output: this.clackOutput,
@@ -848,63 +850,58 @@ export class RenewalUi {
     }
   }
 
-  get currentLogPath(): string | null {
-    return this.logPath;
+  get activeStepLabel(): string | null {
+    return this.activeStep?.label ?? null;
   }
 
-  setLogPath(logPath: string, runHeader?: string): void {
-    this.logPath = logPath;
-    mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
-    this.appendLogLines(runHeader ?? `MemWal Storage Renewal log started at ${new Date().toISOString()}`);
-  }
-
-  private appendLogRaw(raw: string): void {
-    if (!this.logPath) return;
-    const clean = this.scrub(stripVTControlCharacters(raw));
-    const lines = clean.split('\n');
-    const stamped = lines
-      .map((line, i) => {
-        if (i === lines.length - 1 && line === '') return '';
-        const trimmed = line.replace(/\r/g, '');
-        return `[${new Date().toISOString()}] ${trimmed}`;
-      })
-      .filter((line, i, arr) => !(i === arr.length - 1 && line === ''))
-      .join('\n');
-    if (stamped.length > 0) {
-      appendFileSync(this.logPath, `${stamped}\n`, { mode: 0o600 });
-    }
-  }
-
-  appendLogLines(text: string): void {
-    if (!this.logPath) return;
-    const clean = this.scrub(stripVTControlCharacters(text));
-    const stamped = clean
-      .split('\n')
-      .map((line) => `[${new Date().toISOString()}] ${line}`)
-      .join('\n');
-    appendFileSync(this.logPath, `${stamped}\n`, { mode: 0o600 });
+  private get terminalColumns(): number {
+    return normalizePositiveColumns(this.stream.columns) ?? 78;
   }
 
   private get width(): number {
-    return Math.max(20, Math.min(96, (this.stream.columns ?? process.stdout.columns ?? 78) - 6));
+    return Math.max(20, Math.min(96, this.terminalColumns - 6));
   }
 
   private get spinnerMaxColumns(): number {
-    return Math.max(1, (this.stream.columns ?? process.stdout.columns ?? 78) - 1);
+    return Math.max(1, this.terminalColumns - 1);
+  }
+
+  private get tableMaxWidth(): number {
+    // Reserve 4 columns for clack's `│  ` prefix (3 cols) plus 1-column wrap margin.
+    return Math.min(DEFAULT_TABLE_MAX_WIDTH, Math.max(20, this.terminalColumns - 4));
   }
 
   private paint(format: Parameters<typeof styleText>[0], text: string): string {
     return this.useColor ? styleText(format, text) : text;
   }
 
+  private writeOutput(chunk: string): void {
+    this.stream.write(this.scrub(chunk));
+  }
+
+  private writeJsonLine(payload: unknown): void {
+    this.stream.write(`${jsonStableScrubbed(payload, this.scrub)}\n`);
+  }
+
+  private renderScrubbedTable(title: string, headers: string[], rows: string[][]): string {
+    return renderTable(
+      this.scrub(title),
+      headers.map((h) => this.scrub(h)),
+      rows.map((row) => row.map((cell) => this.scrub(cell))),
+      this.tableMaxWidth,
+    );
+  }
+
   private clearSpinnerLine(): void {
-    if (this.animateSpinner && this.spinnerRenderedLines > 0) {
-      this.stream.write(formatSpinnerClearSequence(this.spinnerRenderedLines));
-      this.spinnerRenderedLines = 0;
-    }
+    if (this.format !== 'pretty' || !this.animateSpinner || this.spinnerRenderedLines <= 0) return;
+    const rendered = this.spinnerRenderedLines;
+    this.spinnerRenderedLines = 0;
+    this.stream.write(formatSpinnerClearSequence(rendered));
   }
 
   private clearActiveWork(): void {
+    this.activeStep = null;
+    this.scanFormatter = null;
     this.activeBlobs.clear();
     this.currentAccountLabel = null;
     this.maybeStopSpinnerTimer();
@@ -932,7 +929,7 @@ export class RenewalUi {
   }
 
   private ensureSpinnerTimer(): void {
-    if (!this.animateSpinner || this.spinnerTimer) return;
+    if (this.format !== 'pretty' || !this.animateSpinner || this.spinnerTimer) return;
     this.spinnerTimer = setInterval(() => {
       this.spinnerFrame = (this.spinnerFrame + 1) % SPINNER_FRAMES.length;
       this.redrawSpinner();
@@ -951,7 +948,7 @@ export class RenewalUi {
   }
 
   private redrawSpinner(): void {
-    if (!this.animateSpinner) return;
+    if (this.format !== 'pretty' || !this.animateSpinner) return;
     const rawFrame = SPINNER_FRAMES[this.spinnerFrame];
     let headline = '';
     const detailLines: string[] = [];
@@ -969,7 +966,9 @@ export class RenewalUi {
         const elapsedMs = b.stepStartedAtMs !== undefined ? Date.now() - b.stepStartedAtMs : 0;
         const elapsedPart = elapsedMs >= 1_000 ? ` (${formatDurationMs(elapsedMs)})` : '';
         detailLines.push(
-          `#${b.index}/${b.total || '?'} acct ${shortIdentifier(b.owner, 6, 4)} · blob ${shortIdentifier(b.blobId, 6, 4)}${nsPart}${sizePart} · ${stepPart}${elapsedPart}`,
+          this.scrub(
+            `#${b.index}/${b.total || '?'} acct ${shortIdentifier(b.owner, 6, 4)} · blob ${shortIdentifier(b.blobId, 6, 4)}${nsPart}${sizePart} · ${stepPart}${elapsedPart}`,
+          ),
         );
       }
       if (activeList.length > shown.length) {
@@ -999,17 +998,21 @@ export class RenewalUi {
   }
 
   close(): void {
-    this.detachStderr?.();
+    const detach = this.detachStderr;
     this.detachStderr = null;
-    this.activeStep = null;
-    this.scanFormatter = null;
-    this.activeBlobs.clear();
-    this.currentAccountLabel = null;
-    if (this.spinnerTimer) {
-      clearInterval(this.spinnerTimer);
-      this.spinnerTimer = null;
+    try {
+      detach?.();
+    } finally {
+      this.activeStep = null;
+      this.scanFormatter = null;
+      this.activeBlobs.clear();
+      this.currentAccountLabel = null;
+      if (this.spinnerTimer) {
+        clearInterval(this.spinnerTimer);
+        this.spinnerTimer = null;
+      }
+      this.clearSpinnerLine();
     }
-    this.clearSpinnerLine();
   }
 
   section(stepLabel: string): void {
@@ -1024,11 +1027,6 @@ export class RenewalUi {
     });
   }
 
-  private writeTee(chunk: string): void {
-    this.stream.write(chunk);
-    this.appendLogRaw(chunk);
-  }
-
   private writeCopyableCommands(commands: CopyableCommand[]): void {
     const items = commands.filter((c) => c.command.trim().length > 0);
     if (items.length === 0) return;
@@ -1037,21 +1035,7 @@ export class RenewalUi {
       const cmd = this.scrub(item.command.trim());
       return `\n${label}\n${cmd}\n`;
     });
-    this.writeTee(blocks.join(''));
-  }
-
-  renderInterruptBanner(options: InterruptBannerOptions): void {
-    if (this.format !== 'pretty') return;
-    this.ensureIntro();
-    const commands = collectInterruptCommands(options);
-    this.withPausedSpinner(() => {
-      clack.note(
-        formatInterruptBannerBody(options),
-        options.title ?? '🛡️ Safe to Interrupt Anytime',
-        { output: this.clackOutput },
-      );
-      this.writeCopyableCommands(commands);
-    });
+    this.writeOutput(blocks.join(''));
   }
 
   stepSeparator(): void {
@@ -1067,14 +1051,13 @@ export class RenewalUi {
 
   startStep(label: string, detail = '', detailLines: string[] = []): void {
     this.activeStep = { label, detail, detailLines: [...detailLines], startedAtMs: Date.now() };
-    this.appendLogLines(`STEP_START: ${label}${detail ? ` — ${detail}` : ''}`);
     if (this.format !== 'pretty') return;
     this.ensureIntro();
     if (this.animateSpinner) {
       this.ensureSpinnerTimer();
     } else {
       const suffix = detail ? ` — ${detail}` : '';
-      clack.log.info(`[..] ${label}${suffix}`, { output: this.clackOutput, spacing: 0 });
+      clack.log.info(this.scrub(`[..] ${label}${suffix}`), { output: this.clackOutput, spacing: 0 });
     }
   }
 
@@ -1084,7 +1067,7 @@ export class RenewalUi {
     if (detailLines !== undefined) {
       this.activeStep.detailLines = [...detailLines];
     }
-    if (this.animateSpinner) {
+    if (this.format === 'pretty' && this.animateSpinner) {
       this.redrawSpinner();
     }
   }
@@ -1098,14 +1081,9 @@ export class RenewalUi {
       this.activeStep = null;
     }
     this.maybeStopSpinnerTimer();
-    if (this.format !== 'pretty') {
-      const suffix = detail ? ` — ${detail}` : '';
-      const timing = elapsedMs !== undefined ? ` (${formatDurationMs(elapsedMs)})` : '';
-      this.appendLogLines(`STEP_OK: ${label}${suffix}${timing}`);
-      return;
-    }
-    const parts = [this.paint('green', `[OK] ${label}`)];
-    if (detail) parts.push(`— ${detail}`);
+    if (this.format !== 'pretty') return;
+    const parts = [this.paint('green', this.scrub(`[OK] ${label}`))];
+    if (detail) parts.push(`— ${this.scrub(detail)}`);
     if (elapsedMs !== undefined) parts.push(this.paint('dim', `(${formatDurationMs(elapsedMs)})`));
     this.withPausedSpinner(() => {
       clack.log.success(parts.join(' '), { output: this.clackOutput, spacing: 0 });
@@ -1114,15 +1092,13 @@ export class RenewalUi {
 
   failStep(label: string, error: string): void {
     const elapsedMs = this.activeStep ? Date.now() - this.activeStep.startedAtMs : undefined;
-    this.activeStep = null;
     this.clearActiveWork();
+    if (this.format !== 'pretty') return;
     const timing = elapsedMs !== undefined ? ` (${formatDurationMs(elapsedMs)})` : '';
-    if (this.format !== 'pretty') {
-      this.appendLogLines(`STEP_ERR: ${label}${timing}: ${error}`);
-      return;
-    }
+    const cleanLabel = this.scrub(label);
+    const cleanErr = this.scrub(error);
     this.withPausedSpinner(() => {
-      clack.log.error(this.paint('red', `❌ [ERR] ${label}${timing}: ${error}`), {
+      clack.log.error(this.paint('red', `❌ [ERR] ${cleanLabel}${timing}: ${cleanErr}`), {
         output: this.clackOutput,
         spacing: 0,
       });
@@ -1147,12 +1123,9 @@ export class RenewalUi {
   }
 
   emitEvent(event: string, data: Record<string, unknown> = {}): void {
-    if (event !== 'blob_step' && event !== 'scan_progress') {
-      this.appendLogLines(`EVENT ${event}: ${jsonStable(data)}`);
-    }
     if (this.format === 'json') {
       if (event === 'blob_step' || event === 'scan_progress') return;
-      this.stream.write(`${jsonStable({ at: new Date().toISOString(), event, ...data })}\n`);
+      this.writeJsonLine({ at: new Date().toISOString(), event, ...data });
       return;
     }
 
@@ -1165,9 +1138,6 @@ export class RenewalUi {
           this.scanFormatter = createScanProgressFormatter(mode, targetCount);
         }
         const formatted = this.scanFormatter(data as unknown as ScanProgressUpdate);
-        if (formatted.logLine) {
-          this.appendLogLines(formatted.logLine);
-        }
         if (this.activeBlobs.size === 0) {
           const stepLabel = 'Scan eligible cohort';
           if (this.activeStep?.label !== stepLabel) {
@@ -1364,24 +1334,6 @@ export class RenewalUi {
         const key = `${owner}\0${blobId}`;
         const step = data.step as BlobStepName;
         const status = data.status as 'started' | 'progress' | 'completed' | 'skipped' | 'failed';
-        if (step === 'upload') {
-          const objPart = data.objectId ? ` objectId=${String(data.objectId)}` : '';
-          const relayPart = data.relay ? ` relay=${String(data.relay)}` : '';
-          const bytesPart = bytes !== undefined ? ` bytes=${bytes}` : '';
-          const durPart = typeof data.durationMs === 'number' ? ` durationMs=${data.durationMs}` : '';
-          const detailPart = detail ? ` detail=${detail}` : '';
-          if (reusedCheckpoint) {
-            if (status === 'completed') {
-              this.appendLogLines(
-                `BLOB_UPLOAD_CACHED: owner=${owner} blobId=${blobId} ns=${namespace ?? ''}${bytesPart}${objPart}`,
-              );
-            }
-          } else {
-            this.appendLogLines(
-              `BLOB_UPLOAD_${status.toUpperCase()}: owner=${owner} blobId=${blobId} ns=${namespace ?? ''}${bytesPart}${objPart}${relayPart}${durPart}${detailPart}`,
-            );
-          }
-        }
         let tracker = this.activeBlobs.get(key);
         if (!tracker) {
           if (status !== 'started' && status !== 'progress' && !reusedCheckpoint) break;
@@ -1423,7 +1375,9 @@ export class RenewalUi {
             const sizePart = tracker.bytes ? ` [${formatByteSize(tracker.bytes)}]` : '';
             const detailSuffix = detail ? `: ${detail}` : '...';
             clack.log.info(
-              `[..] Blob [${tracker.index}/${tracker.total}] acct ${shortIdentifier(owner, 6, 4)} · ${shortIdentifier(blobId)}${nsPart}${sizePart} · ${STEP_LABELS[step]}${detailSuffix}`,
+              this.scrub(
+                `[..] Blob [${tracker.index}/${tracker.total}] acct ${shortIdentifier(owner, 6, 4)} · ${shortIdentifier(blobId)}${nsPart}${sizePart} · ${STEP_LABELS[step]}${detailSuffix}`,
+              ),
               { output: this.clackOutput, spacing: 0 },
             );
           }
@@ -1478,7 +1432,7 @@ export class RenewalUi {
             { output: this.clackOutput, spacing: 0 },
           );
           clack.log.warn(
-            `[-] Skipped (${String(data.reason ?? 'unknown')}): ${String(data.error ?? '')}`,
+            this.scrub(`[-] Skipped (${String(data.reason ?? 'unknown')}): ${String(data.error ?? '')}`),
             { output: this.clackOutput, spacing: 0 },
           );
         });
@@ -1502,10 +1456,13 @@ export class RenewalUi {
             ),
             { output: this.clackOutput, spacing: 0 },
           );
-          clack.log.error(`❌ [ERR] ${event}: ${String(data.error ?? '')}`, {
-            output: this.clackOutput,
-            spacing: 0,
-          });
+          clack.log.error(
+            this.scrub(`❌ [ERR] ${event}: ${String(data.error ?? '')}`),
+            {
+              output: this.clackOutput,
+              spacing: 0,
+            },
+          );
         });
         break;
       }
@@ -1559,9 +1516,8 @@ export class RenewalUi {
   }
 
   renderPlanSummary(plan: PlanSummary): void {
-    this.appendLogLines(`PLAN_SUMMARY: ${jsonStable(plan)}`);
     if (this.format === 'json') {
-      this.stream.write(`${jsonStable(plan)}\n`);
+      this.writeJsonLine(plan);
       return;
     }
 
@@ -1572,7 +1528,7 @@ export class RenewalUi {
       spacing: 1,
     });
     clack.log.message(
-      renderTable(
+      this.renderScrubbedTable(
         'Cohort & Cost Estimate',
         ['Metric', 'Value'],
         [
@@ -1596,7 +1552,7 @@ export class RenewalUi {
     const skipEntries = Object.entries(plan.skipsByReason);
     if (skipEntries.length > 0) {
       clack.log.message(
-        renderTable(
+        this.renderScrubbedTable(
           `Skips (${plan.skipsTotal} total)`,
           ['Reason', 'Count'],
           skipEntries.map(([reason, count]) => [reason, String(count)]),
@@ -1604,58 +1560,7 @@ export class RenewalUi {
         { output: this.clackOutput, spacing: 1 },
       );
     }
-    if (this.logPath) {
-      clack.note(`Full log: ${this.logPath}`, 'Artifacts', { output: this.clackOutput });
-    }
     clack.outro(this.paint('green', '✅ Read-only plan complete'), { output: this.clackOutput });
-  }
-
-  renderLogArtifactNote(title = 'Log Artifact'): void {
-    if (this.format !== 'pretty' || !this.logPath) return;
-    this.ensureIntro();
-    this.withPausedSpinner(() => {
-      clack.note(`Full log saved to: ${this.logPath}`, title, { output: this.clackOutput });
-    });
-  }
-
-  renderCancelled(options: {
-    title: string;
-    reason: string;
-    summaryLines?: string[];
-    retryLabel?: string;
-    retryCommand?: string;
-  }): void {
-    this.close();
-    const lines = (options.summaryLines ?? []).filter((l) => l.trim().length > 0);
-    this.appendLogLines(
-      `CANCELLED [${options.title}]: ${options.reason}${lines.length > 0 ? ` · ${lines.join(' · ')}` : ''}`,
-    );
-    if (this.format === 'json') {
-      this.stream.write(
-        `${jsonStable({
-          at: new Date().toISOString(),
-          event: 'cancelled',
-          title: options.title,
-          reason: options.reason,
-          ...(this.logPath ? { logPath: this.logPath } : {}),
-        })}\n`,
-      );
-      return;
-    }
-    this.ensureIntro();
-    const noteLines = [...lines];
-    if (this.logPath) {
-      noteLines.push(`Full log saved to: ${this.logPath}`);
-    }
-    if (noteLines.length > 0) {
-      clack.note(noteLines.join('\n'), 'Cancelled Summary', { output: this.clackOutput });
-    }
-    clack.cancel(`⚠️ ${options.title}`, { output: this.clackOutput });
-    if (options.retryCommand) {
-      this.writeCopyableCommands([
-        { label: options.retryLabel ?? 'Retry command:', command: options.retryCommand },
-      ]);
-    }
   }
 
   renderRunSummary(
@@ -1664,13 +1569,18 @@ export class RenewalUi {
   ): void {
     this.close();
     if (this.format === 'json') {
-      this.stream.write(`${jsonStable({ at: new Date().toISOString(), event: 'run_summary', ...snapshot })}\n`);
+      this.writeJsonLine({ at: new Date().toISOString(), event: 'run_summary', ...snapshot });
       return;
     }
 
     this.ensureIntro();
     const auditFailed = snapshot.audit ? !snapshot.audit.passed : false;
-    const outcome = options.stoppedMidway
+    const isPureAuditFailure =
+      auditFailed &&
+      !hasIncompleteRunWork(snapshot) &&
+      Boolean(snapshot.audit && (snapshot.audit.dbFailures > 0 || snapshot.audit.chainFailures > 0));
+    const stoppedMidway = Boolean(options.stoppedMidway) && !isPureAuditFailure;
+    const outcome = stoppedMidway
       ? 'STOPPED MIDWAY'
       : auditFailed
         ? 'FAILED'
@@ -1700,18 +1610,18 @@ export class RenewalUi {
     if (snapshot.lastError) {
       overviewRows.push([
         'Stop Reason',
-        snapshot.lastError.replace(/\s+/g, ' ').slice(0, 120),
+        this.scrub(snapshot.lastError).replace(/\s+/g, ' ').slice(0, 120),
       ]);
     }
 
-    const headerStyle: Parameters<typeof styleText>[0] = options.stoppedMidway
+    const headerStyle: Parameters<typeof styleText>[0] = stoppedMidway
       ? ['bold', 'yellow']
       : outcome === 'FAILED'
         ? ['bold', 'red']
         : outcome === 'RUNNING'
           ? ['bold', 'cyan']
           : ['bold', 'green'];
-    const headerIcon = options.stoppedMidway
+    const headerIcon = stoppedMidway
       ? '⚠️'
       : outcome === 'FAILED'
         ? '❌'
@@ -1723,7 +1633,7 @@ export class RenewalUi {
       this.paint(headerStyle, `${headerIcon} ${this.rule('═', `RUN SUMMARY (${outcome})`)}`),
       { output: this.clackOutput, spacing: 1 },
     );
-    clack.log.message(renderTable('Run Overview', ['Metric', 'Value'], overviewRows), {
+    clack.log.message(this.renderScrubbedTable('Run Overview', ['Metric', 'Value'], overviewRows), {
       output: this.clackOutput,
       spacing: 1,
     });
@@ -1738,7 +1648,7 @@ export class RenewalUi {
       String(snapshot.counts.migrated),
       formatDurationMs(snapshot.performance.phaseDurationsMs.totalActive),
     ]);
-    clack.log.message(renderTable('Phase Timings', ['Phase', 'Items', 'Duration'], phaseRows), {
+    clack.log.message(this.renderScrubbedTable('Phase Timings', ['Phase', 'Items', 'Duration'], phaseRows), {
       output: this.clackOutput,
       spacing: 1,
     });
@@ -1746,7 +1656,7 @@ export class RenewalUi {
     const skipEntries = Object.entries(snapshot.skipsByReason);
     if (skipEntries.length > 0) {
       clack.log.message(
-        renderTable(
+        this.renderScrubbedTable(
           'Skips by Reason',
           ['Reason', 'Count'],
           skipEntries.map(([reason, count]) => [reason, String(count)]),
@@ -1772,13 +1682,13 @@ export class RenewalUi {
       snapshot.costAudit.totalWal,
     ]);
     clack.log.message(
-      renderTable('Writer Cost Summary', ['Writer', 'Reg', 'Cert', 'Fail', 'SUI', 'WAL'], writerRows),
+      this.renderScrubbedTable('Writer Cost Summary', ['Writer', 'Reg', 'Cert', 'Fail', 'SUI', 'WAL'], writerRows),
       { output: this.clackOutput, spacing: 1 },
     );
 
     if (snapshot.audit) {
       clack.log.message(
-        renderTable(
+        this.renderScrubbedTable(
           'Verification Audit',
           ['Check', 'Result'],
           [
@@ -1793,21 +1703,18 @@ export class RenewalUi {
 
     const notes: string[] = [];
     if (options.reportPath) {
-      notes.push(`Report: ${options.reportPath}`);
+      notes.push(`Report: ${this.scrub(options.reportPath)}`);
     }
-    if (this.logPath) {
-      notes.push(`Full log: ${this.logPath}`);
-    }
-    if (options.stoppedMidway && !options.resumeCommand) {
+    if (stoppedMidway && !options.resumeCommand) {
       notes.push(`Resume: re-run with --run-id ${snapshot.runId} (without --new-run) to finish remaining items cleanly.`);
     }
     if (notes.length > 0) {
-      clack.note(notes.join('\n'), options.stoppedMidway && !options.resumeCommand ? 'Next Steps' : 'Artifacts', {
+      clack.note(notes.join('\n'), stoppedMidway && !options.resumeCommand ? 'Next Steps' : 'Artifacts', {
         output: this.clackOutput,
       });
     }
 
-    if (options.stoppedMidway) {
+    if (stoppedMidway) {
       clack.cancel(`⚠️ Run stopped (${outcome})`, { output: this.clackOutput });
     } else if (outcome === 'FAILED') {
       clack.cancel(`❌ Run failed (${outcome})`, { output: this.clackOutput });
@@ -1816,466 +1723,10 @@ export class RenewalUi {
     } else {
       clack.outro(this.paint('green', `✅ Run finished (${outcome})`), { output: this.clackOutput });
     }
-    if (options.stoppedMidway && options.resumeCommand) {
+    if (stoppedMidway && options.resumeCommand) {
       this.writeCopyableCommands([
         { label: 'Resume / retry command:', command: options.resumeCommand },
       ]);
-    }
-  }
-}
-
-export interface E2eSummaryPhaseRow {
-  phase: string;
-  status: 'passed' | 'failed' | 'skipped';
-  durationMs: number;
-  summary: string;
-}
-
-export interface E2eRunSummary {
-  title?: string;
-  runTag: string;
-  phase: string;
-  network: string;
-  serverUrl: string;
-  owners: string[];
-  outcome: 'PASSED' | 'FAILED' | 'STOPPED';
-  durationMs: number;
-  logPath: string;
-  phases: E2eSummaryPhaseRow[];
-  errorMessage?: string;
-  retryCommand?: string;
-  cleanupCommand?: string;
-}
-
-/**
- * Interactive & non-interactive pretty-print terminal presenter for `e2e` mode backed by
- * `@clack/prompts`. Every message is simultaneously scrubbed and appended to `e2e-<runTag>.log`.
- */
-export class E2eTerminalUi {
-  private readonly stream: OutputStreamLike;
-  private readonly clackOutput: Writable;
-  private readonly animateSpinner: boolean;
-  private readonly useColor: boolean;
-  private readonly logPath: string;
-  private readonly scrub: (text: string) => string;
-  private spinnerTimer: NodeJS.Timeout | null = null;
-  private spinnerFrame = 0;
-  private spinnerRenderedLines = 0;
-  private activeSpinner: { label: string; detail: string; lines: string[]; startedAtMs: number } | null = null;
-  private summaryRendered = false;
-  private readonly warnings: string[] = [];
-  private readonly errors: string[] = [];
-  private detachStderr: (() => void) | null = null;
-
-  constructor(options: {
-    logPath: string;
-    scrub: (text: string) => string;
-    stream?: OutputStreamLike;
-    animate?: boolean;
-    color?: boolean;
-    runHeader?: string;
-  }) {
-    this.logPath = options.logPath;
-    this.scrub = options.scrub;
-    this.stream = options.stream ?? process.stdout;
-    this.animateSpinner =
-      options.animate ?? (Boolean(this.stream.isTTY) && process.env.TERM !== 'dumb');
-    this.useColor =
-      options.color ??
-      (!options.stream &&
-        Boolean(this.stream.isTTY) &&
-        process.env.NO_COLOR === undefined &&
-        process.env.TERM !== 'dumb');
-
-    mkdirSync(path.dirname(this.logPath), { recursive: true, mode: 0o700 });
-    const header = options.runHeader ?? `MemWal E2E Live run started at ${new Date().toISOString()}`;
-    this.appendLogLines(header);
-
-    const teeStream: OutputStreamLike = {
-      isTTY: this.stream.isTTY,
-      columns: this.stream.columns,
-      write: (chunk: string) => {
-        this.stream.write(chunk);
-        this.appendLogRaw(chunk);
-        return true;
-      },
-    };
-    this.clackOutput = toClackWritable(teeStream);
-
-    if (!options.stream) {
-      this.detachStderr = attachStderrInterceptor((kind, line) => {
-        this.handleCapturedStderrLine(kind, line);
-      });
-    }
-  }
-
-  /** Route captured stderr lines cleanly (separated from active spinner, classified into Warning vs Error). */
-  handleCapturedStderrLine(kind: 'warning' | 'error', rawLine: string): void {
-    const clean = this.scrub(stripVTControlCharacters(rawLine).trim());
-    if (!clean) return;
-    if (kind === 'warning') {
-      this.warn(`Warning: ${clean}`);
-    } else {
-      this.error(`Error: ${clean}`);
-    }
-  }
-
-  ingestStderrChunk(chunk: string): void {
-    for (const line of chunk.split(/\r?\n/)) {
-      const kind = classifyStderrLine(line);
-      if (kind !== 'ignore') {
-        this.handleCapturedStderrLine(kind, line);
-      }
-    }
-  }
-
-  private get width(): number {
-    return Math.max(20, Math.min(96, (this.stream.columns ?? process.stdout.columns ?? 80) - 6));
-  }
-
-  private get spinnerMaxColumns(): number {
-    return Math.max(1, (this.stream.columns ?? process.stdout.columns ?? 78) - 1);
-  }
-
-  private paint(format: Parameters<typeof styleText>[0], text: string): string {
-    return this.useColor ? styleText(format, text) : text;
-  }
-
-  private appendLogRaw(raw: string): void {
-    const clean = this.scrub(stripVTControlCharacters(raw));
-    const lines = clean.split('\n');
-    const stamped = lines
-      .map((line, i) => {
-        if (i === lines.length - 1 && line === '') return '';
-        const trimmed = line.replace(/\r/g, '');
-        return `[${new Date().toISOString()}] ${trimmed}`;
-      })
-      .filter((line, i, arr) => !(i === arr.length - 1 && line === ''))
-      .join('\n');
-    if (stamped.length > 0) {
-      appendFileSync(this.logPath, `${stamped}\n`, { mode: 0o600 });
-    }
-  }
-
-  appendLogLines(text: string): void {
-    const clean = this.scrub(stripVTControlCharacters(text));
-    const stamped = clean
-      .split('\n')
-      .map((line) => `[${new Date().toISOString()}] ${line}`)
-      .join('\n');
-    appendFileSync(this.logPath, `${stamped}\n`, { mode: 0o600 });
-  }
-
-  private clearSpinnerLine(): void {
-    if (this.animateSpinner && this.spinnerRenderedLines > 0) {
-      this.stream.write(formatSpinnerClearSequence(this.spinnerRenderedLines));
-      this.spinnerRenderedLines = 0;
-    }
-  }
-
-  private withPausedSpinner(fn: () => void): void {
-    this.clearSpinnerLine();
-    fn();
-    this.redrawSpinner();
-  }
-
-  private ensureSpinnerTimer(): void {
-    if (!this.animateSpinner || this.spinnerTimer) return;
-    this.spinnerTimer = setInterval(() => {
-      this.spinnerFrame = (this.spinnerFrame + 1) % SPINNER_FRAMES.length;
-      this.redrawSpinner();
-    }, 90);
-    this.spinnerTimer.unref?.();
-    this.redrawSpinner();
-  }
-
-  private redrawSpinner(): void {
-    if (!this.animateSpinner || !this.activeSpinner) return;
-    const rawFrame = SPINNER_FRAMES[this.spinnerFrame];
-    const elapsed = formatDurationMs(Date.now() - this.activeSpinner.startedAtMs);
-    const detail = this.activeSpinner.detail ? ` — ${this.activeSpinner.detail}` : '';
-    const body = `${this.activeSpinner.label}${detail} (${elapsed})`;
-    const maxCols = this.spinnerMaxColumns;
-    const rendered = [
-      formatClippedSpinnerLine(rawFrame, this.scrub(body), maxCols, (f) => this.paint('magenta', f)),
-      ...this.activeSpinner.lines
-        .filter((l) => l.trim().length > 0)
-        .slice(0, MAX_SPINNER_DETAIL_ROWS)
-        .map((line) => formatClippedDetailLine(this.scrub(line), maxCols, (t) => this.paint('dim', t))),
-    ];
-    const clearSeq =
-      this.spinnerRenderedLines > 0
-        ? formatSpinnerClearSequence(this.spinnerRenderedLines)
-        : '\r\x1b[2K';
-    this.stream.write(`${clearSeq}${rendered.join('\n')}`);
-    this.spinnerRenderedLines = rendered.length;
-  }
-
-  private stopSpinner(): void {
-    this.activeSpinner = null;
-    if (this.spinnerTimer) {
-      clearInterval(this.spinnerTimer);
-      this.spinnerTimer = null;
-    }
-    this.clearSpinnerLine();
-  }
-
-  close(): void {
-    this.detachStderr?.();
-    this.detachStderr = null;
-    this.stopSpinner();
-  }
-
-  intro(params: {
-    title?: string;
-    runTag: string;
-    phase: string;
-    owners: string[];
-    serverUrl: string;
-    stateDir: string;
-    logPath: string;
-    reviewTable?: string;
-  }): void {
-    const introTitle = params.title ?? `🚀 MemWal E2E Live · phase=${params.phase} · tag=${params.runTag}`;
-    clack.intro(this.paint(['bold', 'cyan'], introTitle), {
-      output: this.clackOutput,
-    });
-    if (params.reviewTable) {
-      clack.log.message(this.scrub(params.reviewTable), {
-        output: this.clackOutput,
-        spacing: 1,
-      });
-      return;
-    }
-    const meta = [
-      `Relayer:   ${params.serverUrl}`,
-      `Owner(s):  ${params.owners.map((o) => shortIdentifier(o, 10, 6)).join(', ')}`,
-      `State:     ${params.stateDir}`,
-      `Log file:  ${params.logPath}`,
-    ].join('\n');
-    clack.note(meta, 'Run Configuration', { output: this.clackOutput });
-  }
-
-  private writeTee(chunk: string): void {
-    this.stream.write(chunk);
-    this.appendLogRaw(chunk);
-  }
-
-  private writeCopyableCommands(commands: CopyableCommand[]): void {
-    const items = commands.filter((c) => c.command.trim().length > 0);
-    if (items.length === 0) return;
-    const blocks = items.map((item) => {
-      const label = this.paint('dim', this.scrub(item.label));
-      const cmd = this.scrub(item.command.trim());
-      return `\n${label}\n${cmd}\n`;
-    });
-    this.writeTee(blocks.join(''));
-  }
-
-  renderInterruptBanner(options: InterruptBannerOptions): void {
-    const commands = collectInterruptCommands(options);
-    this.withPausedSpinner(() => {
-      clack.note(
-        this.scrub(formatInterruptBannerBody(options)),
-        options.title ?? '🛡️ Safe to Interrupt Anytime',
-        { output: this.clackOutput },
-      );
-      this.writeCopyableCommands(commands);
-    });
-  }
-
-  startPhase(emoji: string, label: string, detail = '', detailLines: string[] = []): void {
-    this.stopSpinner();
-    const header = emoji ? `${emoji} ${label}` : label;
-    clack.log.step(this.paint(['bold', 'cyan'], header), {
-      output: this.clackOutput,
-      spacing: 1,
-    });
-    this.activeSpinner = { label, detail, lines: [...detailLines], startedAtMs: Date.now() };
-    if (this.animateSpinner) {
-      this.ensureSpinnerTimer();
-    } else {
-      const suffix = detail ? ` — ${detail}` : '';
-      clack.log.info(`${label}${suffix}`, { output: this.clackOutput, spacing: 0 });
-    }
-  }
-
-  updateSpinner(detail: string, detailLines?: string[]): void {
-    if (!this.activeSpinner) return;
-    this.activeSpinner.detail = detail;
-    if (detailLines !== undefined) {
-      this.activeSpinner.lines = [...detailLines];
-    }
-    if (this.animateSpinner) {
-      this.redrawSpinner();
-    }
-  }
-
-  info(message: string): void {
-    this.withPausedSpinner(() => {
-      clack.log.info(this.scrub(message), { output: this.clackOutput, spacing: 0 });
-    });
-  }
-
-  success(message: string): void {
-    this.withPausedSpinner(() => {
-      clack.log.success(this.paint('green', this.scrub(message)), {
-        output: this.clackOutput,
-        spacing: 0,
-      });
-    });
-  }
-
-  warn(message: string): void {
-    const clean = this.scrub(message);
-    this.warnings.push(clean);
-    const display = clean.startsWith('⚠️') ? clean : `⚠️ ${clean}`;
-    this.withPausedSpinner(() => {
-      clack.log.warn(this.paint('yellow', display), {
-        output: this.clackOutput,
-        spacing: 1,
-      });
-    });
-  }
-
-  error(message: string): void {
-    const clean = this.scrub(message);
-    this.errors.push(clean);
-    const display = clean.startsWith('❌') ? clean : `❌ ${clean}`;
-    this.withPausedSpinner(() => {
-      clack.log.error(this.paint('red', display), {
-        output: this.clackOutput,
-        spacing: 1,
-      });
-    });
-  }
-
-  completePhase(_emoji: string, label: string, detail?: string): void {
-    const elapsedMs = this.activeSpinner ? Date.now() - this.activeSpinner.startedAtMs : undefined;
-    this.stopSpinner();
-    const parts = [this.paint('green', label)];
-    if (detail) parts.push(`— ${this.scrub(detail)}`);
-    if (elapsedMs !== undefined) parts.push(this.paint('dim', `(${formatDurationMs(elapsedMs)})`));
-    clack.log.success(parts.join(' '), { output: this.clackOutput, spacing: 0 });
-  }
-
-  failPhase(label: string, errorMessage: string): void {
-    const elapsedMs = this.activeSpinner ? Date.now() - this.activeSpinner.startedAtMs : undefined;
-    this.stopSpinner();
-    const cleanErr = this.scrub(errorMessage);
-    this.errors.push(`${label}: ${cleanErr}`);
-    const timing = elapsedMs !== undefined ? ` (${formatDurationMs(elapsedMs)})` : '';
-    clack.log.error(this.paint('red', `❌ ${label} failed${timing}: ${cleanErr}`), {
-      output: this.clackOutput,
-      spacing: 1,
-    });
-  }
-
-  renderSummary(summary: E2eRunSummary): void {
-    if (this.summaryRendered) return;
-    this.summaryRendered = true;
-    this.detachStderr?.();
-    this.detachStderr = null;
-    this.stopSpinner();
-
-    const badge =
-      summary.outcome === 'PASSED'
-        ? '✅ PASSED'
-        : summary.outcome === 'STOPPED'
-          ? '⚠️ STOPPED'
-          : '❌ FAILED';
-    const titleColor =
-      summary.outcome === 'PASSED'
-        ? (['bold', 'green'] as const)
-        : summary.outcome === 'STOPPED'
-          ? (['bold', 'yellow'] as const)
-          : (['bold', 'red'] as const);
-
-    const summaryLabel = summary.title ?? 'E2E SUMMARY';
-    const ruleTitle = `══ ${summaryLabel} (${summary.outcome}) `;
-    const header = `${ruleTitle}${'═'.repeat(Math.max(4, this.width - ruleTitle.length))}`;
-    clack.log.step(this.paint([...titleColor], `${summary.outcome === 'PASSED' ? '📊' : '🛑'} ${header}`), {
-      output: this.clackOutput,
-      spacing: 1,
-    });
-
-    const overviewRows: string[][] = [
-      ['Outcome', badge],
-      ['Run Tag / Phase', `${summary.runTag} / ${summary.phase}`],
-      ['Network / Relayer', `${summary.network} · ${summary.serverUrl}`],
-      ['Owner(s)', summary.owners.map((o) => shortIdentifier(o, 10, 6)).join(', ')],
-      ['Total Duration', formatDurationMs(summary.durationMs)],
-      ['Warnings / Errors', `${this.warnings.length} warning(s) · ${this.errors.length} error(s)`],
-      ['Saved Log', summary.logPath],
-    ];
-    if (summary.errorMessage) {
-      overviewRows.push(['Failure Reason', this.scrub(summary.errorMessage).replace(/\s+/g, ' ').slice(0, 120)]);
-    }
-
-    clack.log.message(renderTable('Run Overview', ['Metric', 'Value'], overviewRows), {
-      output: this.clackOutput,
-      spacing: 1,
-    });
-
-    if (summary.phases.length > 0) {
-      const phaseRows = summary.phases.map((p) => [
-        p.status === 'passed' ? `✅ ${p.phase}` : p.status === 'failed' ? `❌ ${p.phase}` : `⏭️ ${p.phase}`,
-        p.status.toUpperCase(),
-        formatDurationMs(p.durationMs),
-        this.scrub(p.summary),
-      ]);
-      clack.log.message(renderTable('Phase Results', ['Phase', 'Status', 'Duration', 'Details'], phaseRows), {
-        output: this.clackOutput,
-        spacing: 1,
-      });
-    }
-
-    if (this.warnings.length > 0) {
-      clack.log.message(
-        renderTable(
-          `⚠️ Warnings (${this.warnings.length})`,
-          ['#', 'Warning'],
-          this.warnings.map((w, i) => [String(i + 1), w.replace(/\s+/g, ' ').slice(0, 120)]),
-        ),
-        { output: this.clackOutput, spacing: 1 },
-      );
-    }
-
-    if (this.errors.length > 0) {
-      clack.log.message(
-        renderTable(
-          `❌ Errors (${this.errors.length})`,
-          ['#', 'Error'],
-          this.errors.map((e, i) => [String(i + 1), e.replace(/\s+/g, ' ').slice(0, 120)]),
-        ),
-        { output: this.clackOutput, spacing: 1 },
-      );
-    }
-
-    const footerNotes = [`Full log saved to: ${summary.logPath}`];
-    const footerCommands: CopyableCommand[] = [];
-    if (summary.outcome !== 'PASSED' && summary.retryCommand) {
-      footerCommands.push({ label: 'Retry / resume command:', command: summary.retryCommand });
-    }
-    if (summary.outcome !== 'PASSED' && summary.cleanupCommand) {
-      footerCommands.push({ label: 'Cleanup test namespaces:', command: summary.cleanupCommand });
-    }
-    clack.note(footerNotes.join('\n'), 'Log Artifact', {
-      output: this.clackOutput,
-    });
-
-    if (summary.outcome === 'PASSED') {
-      clack.outro(this.paint('green', `✅ All checks passed in ${formatDurationMs(summary.durationMs)}`), {
-        output: this.clackOutput,
-      });
-    } else {
-      clack.cancel(
-        `❌ ${summaryLabel} ${summary.outcome.toLowerCase()} after ${formatDurationMs(summary.durationMs)} — inspect ${summary.logPath}`,
-        { output: this.clackOutput },
-      );
-    }
-    if (footerCommands.length > 0) {
-      this.writeCopyableCommands(footerCommands);
     }
   }
 }

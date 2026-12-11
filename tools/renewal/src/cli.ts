@@ -36,6 +36,10 @@ import {
   createReconcileProgressFormatter,
   createScanProgressFormatter,
   createVerifyProgressFormatter,
+  extractDatabaseSecretTokens,
+  hasIncompleteRunWork,
+  jsonStableScrubbed,
+  scrubCredentials,
 } from './ui.js';
 import { buildRunSummarySnapshot, verifyRun } from './verify.js';
 import {
@@ -418,7 +422,9 @@ async function verifyRelayerAndGraphqlProvenance(
 
 async function main(): Promise<void> {
   const opts = parseCliArgs(process.argv.slice(2));
-  const ui = new RenewalUi({ format: 'auto' });
+  const extraSecrets = extractDatabaseSecretTokens(process.env.DATABASE_URL);
+  const scrub = (text: string) => scrubCredentials(text, extraSecrets);
+  const ui = new RenewalUi({ format: 'auto', scrub });
   const emit = (event: string, data: Record<string, unknown> = {}) => ui.emitEvent(event, data);
 
   try {
@@ -437,33 +443,38 @@ async function main(): Promise<void> {
         const snapshot = buildRunSummarySnapshot({ store, runId: run.runId });
         if (!snapshot) return;
         if (ui.format === 'pretty') {
-          ui.renderRunSummary(snapshot, { stoppedMidway: run.status === 'failed' });
+          ui.renderRunSummary(snapshot, {
+            stoppedMidway: run.status === 'failed' && hasIncompleteRunWork(snapshot),
+          });
           return;
         }
         const skipsTotal = Object.values(snapshot.skipsByReason).reduce((a, b) => a + b, 0);
         console.log(
-          jsonStable({
-            runId: run.runId,
-            network: run.network,
-            runMode: run.runMode,
-            status: run.status,
-            renewalEpochs: run.renewalEpochs,
-            maxEndEpoch: run.maxEndEpoch,
-            targetCount: run.targetCount,
-            writerCount: run.writers.length,
-            counts: {
-              total: snapshot.counts.totalSeeded,
-              seeded: snapshot.counts.pendingSeeded,
-              migrated: snapshot.counts.migrated,
-              skipped: snapshot.counts.skipped,
-              failedAfterPayment: snapshot.counts.failedAfterPayment,
+          jsonStableScrubbed(
+            {
+              runId: run.runId,
+              network: run.network,
+              runMode: run.runMode,
+              status: run.status,
+              renewalEpochs: run.renewalEpochs,
+              maxEndEpoch: run.maxEndEpoch,
+              targetCount: run.targetCount,
+              writerCount: run.writers.length,
+              counts: {
+                total: snapshot.counts.totalSeeded,
+                seeded: snapshot.counts.pendingSeeded,
+                migrated: snapshot.counts.migrated,
+                skipped: snapshot.counts.skipped,
+                failedAfterPayment: snapshot.counts.failedAfterPayment,
+              },
+              ownersTouched: snapshot.ownersTouched,
+              ...(snapshot.accounts ? { accounts: snapshot.accounts } : {}),
+              pendingPrepared: snapshot.counts.pendingPrepared,
+              skipsTotal,
+              lastError: run.lastError,
             },
-            ownersTouched: snapshot.ownersTouched,
-            ...(snapshot.accounts ? { accounts: snapshot.accounts } : {}),
-            pendingPrepared: snapshot.counts.pendingPrepared,
-            skipsTotal,
-            lastError: run.lastError,
-          }),
+            scrub,
+          ),
         );
         return;
       } finally {
@@ -473,6 +484,9 @@ async function main(): Promise<void> {
 
     if (opts.command === 'run' && !opts.execute) {
       throw new Error('Mutating `run` requires --execute (use `plan` for read-only estimation)');
+    }
+    if (opts.command === 'verify' && !opts.runId) {
+      throw new Error('verify requires --run-id <id>');
     }
     if (opts.network === 'mainnet' && opts.skipProvenanceCheck) {
       throw new Error('--skip-provenance-check is not allowed on mainnet');
@@ -499,6 +513,7 @@ async function main(): Promise<void> {
       rpcReadConcurrency,
     );
 
+    let stepFailed = false;
     try {
       ui.section('Preflight');
       const netStep = 'Verify Sui RPC chain identity';
@@ -568,18 +583,18 @@ async function main(): Promise<void> {
       }
 
       if (opts.command === 'verify') {
-        if (!opts.runId) throw new Error('verify requires --run-id <id>');
+        const verifyRunId = opts.runId!;
         const store = new RenewalStore(opts.stateDir, { readOnly: true });
         try {
-          ui.section(`Verify Run (${opts.runId})`);
-          const runDir = path.join(opts.stateDir, 'runs', opts.runId);
+          ui.section(`Verify Run (${verifyRunId})`);
+          const runDir = path.join(opts.stateDir, 'runs', verifyRunId);
           const reportPath = path.join(runDir, 'report.json');
           const formatVerify = createVerifyProgressFormatter();
           const report = await verifyRun({
             db,
             chain,
             store,
-            runId: opts.runId,
+            runId: verifyRunId,
             runDir,
             chainAuditConcurrency: opts.verifyConcurrency,
             onStep: (step, status, detail) => {
@@ -593,16 +608,16 @@ async function main(): Promise<void> {
             },
           });
           if (ui.format === 'pretty') {
-            const snapshot = buildRunSummarySnapshot({ store, runId: opts.runId, report });
+            const snapshot = buildRunSummarySnapshot({ store, runId: verifyRunId, report });
             if (snapshot) {
               ui.renderRunSummary(snapshot, {
                 reportPath,
-                stoppedMidway: snapshot.status === 'failed',
+                stoppedMidway: hasIncompleteRunWork(report),
               });
             }
           } else {
             const { records: _records, ...summary } = report;
-            console.log(jsonStable({ ...summary, reportPath }));
+            console.log(jsonStableScrubbed({ ...summary, reportPath }, scrub));
           }
           if (!report.passed) process.exitCode = 1;
           return;
@@ -968,7 +983,7 @@ async function main(): Promise<void> {
                 reason,
                 reportPath,
               });
-              renderSummaryNow(true, report);
+              renderSummaryNow(hasIncompleteRunWork(report, pipelineRes.stoppedBySystemicError), report);
               process.exitCode = 1;
             } else {
               store.markRunStatus(activeRunId, 'complete', null);
@@ -989,6 +1004,7 @@ async function main(): Promise<void> {
         }
       } catch (error) {
         ui.failStep('Run aborted', cleanError(error));
+        stepFailed = true;
         if (store && runCreated && activeRunId) {
           const reason =
             advisoryLockLossReason ??
@@ -1025,6 +1041,11 @@ async function main(): Promise<void> {
         store?.close();
         if (localLockAcquired) localLock.release();
       }
+    } catch (error) {
+      if (!stepFailed) {
+        ui.failStep(ui.activeStepLabel ?? `${opts.command} failed`, cleanError(error));
+      }
+      throw error;
     } finally {
       await db.close();
     }
@@ -1037,8 +1058,16 @@ const isMain =
   process.argv[1] &&
   path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isMain) {
+  const fatalScrub = (text: string) =>
+    scrubCredentials(text, extractDatabaseSecretTokens(process.env.DATABASE_URL));
   main().catch((error) => {
-    console.error(jsonStable({ at: new Date().toISOString(), event: 'fatal', error: cleanError(error) }));
+    console.error(
+      jsonStable({
+        at: new Date().toISOString(),
+        event: 'fatal',
+        error: fatalScrub(cleanError(error)),
+      }),
+    );
     process.exit(1);
   });
 }

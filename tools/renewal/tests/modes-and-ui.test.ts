@@ -18,8 +18,15 @@ import { fetchBlobWithRetry } from '../src/retry.js';
 import { RenewalStore } from '../src/store.js';
 import {
   RenewalUi,
+  attachStderrInterceptor,
   displayWidth,
+  extractDatabaseSecretTokens,
+  formatDurationMs,
+  formatFrostOrMist,
+  hasIncompleteRunWork,
+  renderTable,
   resolveOutputFormat,
+  scrubCredentials,
 } from '../src/ui.js';
 import { buildRunSummarySnapshot, verifyRun } from '../src/verify.js';
 import { AddressBalanceLedger, writersFingerprint } from '../src/writers.js';
@@ -574,36 +581,40 @@ describe('blob and account execution pipelines', () => {
         animate: true,
         color: false,
       });
-      const res2 = await runBlobPipeline(
-        {
-          db: h.db,
-          chain: h.chain,
-          store,
-          metadataPool: makeStubMetadataPool(9),
-          signers: new Map([
-            [w1.spec.fundingAddress, w1.signer],
-            [w2.spec.fundingAddress, w2.signer],
-          ]),
-          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h.chain),
-          runId,
-          runDir,
-          renewalEpochs: 15,
-          workers: 2,
-          chainConcurrency: 2,
-          execute: true,
-          retryOptions: { fetchImpl: h.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1 },
-          onMetric: (event, data) => wiredUi.emitEvent(event, data),
-        },
-        {
-          trustedUploaders: new Set(writers.map((w) => w.fundingAddress)),
-          limit: 3,
-          maxEndEpoch: 60,
-          optOutOwners: new Set(),
-          writers,
-        },
-      );
-      wiredUi.section('Verify Run');
-      wiredUi.close();
+      let res2: Awaited<ReturnType<typeof runBlobPipeline>>;
+      try {
+        res2 = await runBlobPipeline(
+          {
+            db: h.db,
+            chain: h.chain,
+            store,
+            metadataPool: makeStubMetadataPool(9),
+            signers: new Map([
+              [w1.spec.fundingAddress, w1.signer],
+              [w2.spec.fundingAddress, w2.signer],
+            ]),
+            ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h.chain),
+            runId,
+            runDir,
+            renewalEpochs: 15,
+            workers: 2,
+            chainConcurrency: 2,
+            execute: true,
+            retryOptions: { fetchImpl: h.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1 },
+            onMetric: (event, data) => wiredUi.emitEvent(event, data),
+          },
+          {
+            trustedUploaders: new Set(writers.map((w) => w.fundingAddress)),
+            limit: 3,
+            maxEndEpoch: 60,
+            optOutOwners: new Set(),
+            writers,
+          },
+        );
+        wiredUi.section('Verify Run');
+      } finally {
+        wiredUi.close();
+      }
 
       assert.equal(res2.migrated, 3);
       assert.equal(store.getRun(runId)?.pipelineCompleted, true);
@@ -797,51 +808,55 @@ describe('blob and account execution pipelines', () => {
         animate: false,
         color: false,
       });
-      resumeUi.emitEvent('run_resumed', {
-        runId,
-        runMode: 'account',
-        alreadyMigrated: 1,
-        alreadySkipped: 0,
-        pendingCheckpoints: 0,
-        completedAccounts: 0,
-        inProgressAccounts: 1,
-      });
       const resumeEvents: Array<{ event: string; data: Record<string, unknown> }> = [];
-      const res2 = await runAccountPipeline(
-        {
-          db: h.db,
-          chain: h.chain,
-          store,
-          metadataPool: makeStubMetadataPool(5),
-          signers: new Map([
-            [w1.spec.fundingAddress, w1.signer],
-            [w2.spec.fundingAddress, w2.signer],
-          ]),
-          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h.chain),
+      let res2: Awaited<ReturnType<typeof runAccountPipeline>>;
+      try {
+        resumeUi.emitEvent('run_resumed', {
           runId,
-          runDir,
-          renewalEpochs: 15,
-          workers: 2,
-          chainConcurrency: 2,
-          execute: true,
-          retryOptions: { fetchImpl: h.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1 },
-          onMetric: (event, data) => {
-            resumeEvents.push({ event, data });
-            resumeUi.emitEvent(event, data);
-            if (event === 'account_started' || event === 'account_completed') {
-              executionLog.push(`${event}:${String(data.owner)}`);
-            }
+          runMode: 'account',
+          alreadyMigrated: 1,
+          alreadySkipped: 0,
+          pendingCheckpoints: 0,
+          completedAccounts: 0,
+          inProgressAccounts: 1,
+        });
+        res2 = await runAccountPipeline(
+          {
+            db: h.db,
+            chain: h.chain,
+            store,
+            metadataPool: makeStubMetadataPool(5),
+            signers: new Map([
+              [w1.spec.fundingAddress, w1.signer],
+              [w2.spec.fundingAddress, w2.signer],
+            ]),
+            ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h.chain),
+            runId,
+            runDir,
+            renewalEpochs: 15,
+            workers: 2,
+            chainConcurrency: 2,
+            execute: true,
+            retryOptions: { fetchImpl: h.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1 },
+            onMetric: (event, data) => {
+              resumeEvents.push({ event, data });
+              resumeUi.emitEvent(event, data);
+              if (event === 'account_started' || event === 'account_completed') {
+                executionLog.push(`${event}:${String(data.owner)}`);
+              }
+            },
           },
-        },
-        {
-          trustedUploaders: new Set(writers.map((w) => w.fundingAddress)),
-          limit: 2,
-          maxEndEpoch: 60,
-          optOutOwners: new Set([ownerOptOut]),
-          writers,
-        },
-      );
-      resumeUi.close();
+          {
+            trustedUploaders: new Set(writers.map((w) => w.fundingAddress)),
+            limit: 2,
+            maxEndEpoch: 60,
+            optOutOwners: new Set([ownerOptOut]),
+            writers,
+          },
+        );
+      } finally {
+        resumeUi.close();
+      }
 
       assert.equal(res2.migrated, 4);
       const acctAResumeStart = resumeEvents.find((e) => e.event === 'account_started' && e.data.owner === ownerA);
@@ -1594,43 +1609,45 @@ describe('RenewalUi progress indicators, separators, and summary tables', () => 
       },
     };
     const ui = new RenewalUi({ format: 'auto', stream: ttyStream, animate: true });
-    assert.equal(ui.format, 'pretty');
-
-    ui.section('Preflight');
-    ui.startStep('Check chain identity');
-    await new Promise((r) => setTimeout(r, 110));
-    ui.completeStep('Check chain identity', 'mainnet');
-    ui.stepSeparator();
-
-    const ownerA = normalizeSuiAddress('0x1234');
-    const blob1 = blobIdFromInt(4001n);
-    ui.emitEvent('account_started', { accountIndex: 1, accountTotal: 2, owner: ownerA, eligibleBlobs: 2 });
-    ui.emitEvent('blob_step', { owner: ownerA, blobId: blob1, index: 1, total: 2, step: 'fetch', status: 'started' });
-    ui.emitEvent('blob_step', { owner: ownerA, blobId: blob1, index: 1, total: 2, step: 'fetch', status: 'completed', durationMs: 12 });
-    ui.emitEvent('blob_step', { owner: ownerA, blobId: blob1, index: 1, total: 2, step: 'certify', status: 'completed', durationMs: 35 });
-    ui.emitEvent('migrated', {
-      owner: ownerA,
-      blobId: blob1,
-      oldObjectId: normalizeSuiAddress('0xabc1'),
-      newObjectId: normalizeSuiAddress('0xdef2'),
-      oldEndEpoch: 52,
-      newEndEpoch: 67,
-      writer: normalizeSuiAddress('0x9999'),
-      updatedVectorEntries: 3,
-    });
-    ui.emitEvent('shutdown_signal_received', { signal: 'SIGINT' });
-
-    const out = chunks.join('');
-    assert.match(out, /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/, 'Expected animated TTY spinner frame');
-    assert.match(out, /══ Preflight /, 'Expected heavy section separator');
-    assert.match(out, /──{4,}/, 'Expected step/blob separator');
-    assert.match(out, /━━ Account \[1\/2\]/, 'Expected account separator');
-    assert.match(out, /Steps: fetch ✓ 12ms \| certify ✓ 35ms/, 'Expected per-blob step summary');
-
-    // Verify summary table renders clearly when stopped midway (both pretty and json modes)
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-ui-summary-'));
-    const store = new RenewalStore(dir);
+    let dir: string | undefined;
+    let store: RenewalStore | undefined;
     try {
+      assert.equal(ui.format, 'pretty');
+
+      ui.section('Preflight');
+      ui.startStep('Check chain identity');
+      await new Promise((r) => setTimeout(r, 110));
+      ui.completeStep('Check chain identity', 'mainnet');
+      ui.stepSeparator();
+
+      const ownerA = normalizeSuiAddress('0x1234');
+      const blob1 = blobIdFromInt(4001n);
+      ui.emitEvent('account_started', { accountIndex: 1, accountTotal: 2, owner: ownerA, eligibleBlobs: 2 });
+      ui.emitEvent('blob_step', { owner: ownerA, blobId: blob1, index: 1, total: 2, step: 'fetch', status: 'started' });
+      ui.emitEvent('blob_step', { owner: ownerA, blobId: blob1, index: 1, total: 2, step: 'fetch', status: 'completed', durationMs: 12 });
+      ui.emitEvent('blob_step', { owner: ownerA, blobId: blob1, index: 1, total: 2, step: 'certify', status: 'completed', durationMs: 35 });
+      ui.emitEvent('migrated', {
+        owner: ownerA,
+        blobId: blob1,
+        oldObjectId: normalizeSuiAddress('0xabc1'),
+        newObjectId: normalizeSuiAddress('0xdef2'),
+        oldEndEpoch: 52,
+        newEndEpoch: 67,
+        writer: normalizeSuiAddress('0x9999'),
+        updatedVectorEntries: 3,
+      });
+      ui.emitEvent('shutdown_signal_received', { signal: 'SIGINT' });
+
+      const out = chunks.join('');
+      assert.match(out, /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/, 'Expected animated TTY spinner frame');
+      assert.match(out, /══ Preflight /, 'Expected heavy section separator');
+      assert.match(out, /──{4,}/, 'Expected step/blob separator');
+      assert.match(out, /━━ Account \[1\/2\]/, 'Expected account separator');
+      assert.match(out, /Steps: fetch ✓ 12ms \| certify ✓ 35ms/, 'Expected per-blob step summary');
+
+      // Verify summary table renders clearly when stopped midway (both pretty and json modes)
+      dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-ui-summary-'));
+      store = new RenewalStore(dir);
       const w1 = makeWriter('w1');
       const w2 = makeWriter('w2');
       store.createOrResumeRun({
@@ -1685,7 +1702,8 @@ describe('RenewalUi progress indicators, separators, and summary tables', () => 
       assert.match(summaryOut, /Resume: re-run with --run-id ui-stop-1/);
 
       chunks.length = 0;
-      const stoppedResumeCmd = 'npm --prefix tools/renewal start -- run --ci --network mainnet --mode account --count 2 --renewal-epochs 15 --run-id ui-stop-1 --execute';
+      const stoppedResumeCmd =
+        'npm --prefix tools/renewal run renewal -- run --network mainnet --mode account --count 2 --renewal-epochs 15 --run-id ui-stop-1 --execute';
       ui.renderRunSummary(snap, { stoppedMidway: true, resumeCommand: stoppedResumeCmd });
       const summaryWithCmdOut = stripVTControlCharacters(chunks.join(''));
       const summaryWithCmdLines = summaryWithCmdOut.split('\n');
@@ -1705,8 +1723,11 @@ describe('RenewalUi progress indicators, separators, and summary tables', () => 
         format: 'json',
         stream: { isTTY: true, write: (c) => { jsonChunks.push(c); return true; } },
       });
-      jsonUi.renderRunSummary(snap, { stoppedMidway: true });
-      jsonUi.close();
+      try {
+        jsonUi.renderRunSummary(snap, { stoppedMidway: true });
+      } finally {
+        jsonUi.close();
+      }
       const parsed = JSON.parse(jsonChunks.join('').trim());
       assert.equal(parsed.event, 'run_summary');
       assert.equal(parsed.runId, 'ui-stop-1');
@@ -1747,14 +1768,32 @@ describe('RenewalUi progress indicators, separators, and summary tables', () => 
         animate: false,
         color: false,
       });
-      liveUi.renderRunSummary(liveBlobSnap, { stoppedMidway: false });
+      try {
+        liveUi.renderRunSummary(liveBlobSnap, { stoppedMidway: false });
+      } finally {
+        liveUi.close();
+      }
       const liveOut = liveChunks.join('');
       assert.match(liveOut, /RUN SUMMARY \(RUNNING\)/);
       assert.equal(liveOut.includes('STOPPED MIDWAY'), false);
       assert.match(liveOut, /Owners Touched\s+│\s+1/);
       assert.equal(liveOut.includes('in-progress'), false);
 
-      store.markRunStatus('ui-blob-done', 'complete', null);
+      store.markMemoryMigrated({
+        runId: 'ui-blob-done',
+        owner: ownerA,
+        blobId: blob1,
+        newObjectId: normalizeSuiAddress('0x202'),
+        newEndEpoch: 67,
+        registerDigest: 'reg-2',
+        certifyDigest: 'cert-2',
+        registerGasMist: '1000',
+        certifyGasMist: '2000',
+        suiTipMist: '500',
+        walCostFrost: '50000',
+      });
+      store.markPipelineCompleted('ui-blob-done', true);
+      store.markRunStatus('ui-blob-done', 'failed', 'Verification incomplete (dbFailures=1)');
       const failedAuditSnap = buildRunSummarySnapshot({ store, runId: 'ui-blob-done' })!;
       failedAuditSnap.audit = {
         passed: false,
@@ -1764,6 +1803,8 @@ describe('RenewalUi progress indicators, separators, and summary tables', () => 
         chainFailures: 0,
         deletedTolerated: 0,
       };
+      assert.equal(hasIncompleteRunWork(failedAuditSnap), false);
+
       const auditChunks: string[] = [];
       const auditUi = new RenewalUi({
         format: 'pretty',
@@ -1771,10 +1812,44 @@ describe('RenewalUi progress indicators, separators, and summary tables', () => 
         animate: false,
         color: false,
       });
-      auditUi.renderRunSummary(failedAuditSnap, { stoppedMidway: false });
+      try {
+        // Even if caller passes stoppedMidway=true, pure post-run audit failure must render FAILED without resume hint.
+        auditUi.renderRunSummary(failedAuditSnap, { stoppedMidway: true });
+      } finally {
+        auditUi.close();
+      }
       const auditOut = auditChunks.join('');
       assert.match(auditOut, /RUN SUMMARY \(FAILED\)/);
-      assert.equal(auditOut.includes('Resume: re-run'), false, 'Must not suggest resuming an already-complete run');
+      assert.equal(auditOut.includes('STOPPED MIDWAY'), false);
+      assert.equal(auditOut.includes('Resume: re-run'), false, 'Must not suggest resuming a pure post-run audit failure');
+
+      // Interrupted pipelined run (pipelineCompleted=false, 0 pending, 0 DB/chain failures) still renders STOPPED MIDWAY.
+      const interruptedSnap = {
+        ...failedAuditSnap,
+        pipelineCompleted: false,
+        audit: {
+          passed: false,
+          dbChecked: 1,
+          dbFailures: 0,
+          chainChecked: 1,
+          chainFailures: 0,
+          deletedTolerated: 0,
+        },
+      };
+      assert.equal(hasIncompleteRunWork(interruptedSnap), true);
+      const interruptedChunks: string[] = [];
+      const interruptedUi = new RenewalUi({
+        format: 'pretty',
+        stream: { isTTY: true, columns: 80, write: (c) => { interruptedChunks.push(c); return true; } },
+        animate: false,
+        color: false,
+      });
+      try {
+        interruptedUi.renderRunSummary(interruptedSnap, { stoppedMidway: true });
+      } finally {
+        interruptedUi.close();
+      }
+      assert.match(interruptedChunks.join(''), /RUN SUMMARY \(STOPPED MIDWAY\)/);
 
       // Narrow TTY spinner clamping, TERM=dumb animation guard, and unconditional failStep cleanup.
       const narrowChunks: string[] = [];
@@ -1787,25 +1862,28 @@ describe('RenewalUi progress indicators, separators, and summary tables', () => 
         },
       };
       const narrowUi = new RenewalUi({ format: 'pretty', stream: narrowStream, animate: true, color: true });
-      narrowUi.startStep('A very long step label that would otherwise wrap on narrow terminals');
-      narrowUi.emitEvent('blob_step', { owner: ownerA, blobId: blob1, index: 1, total: 10, step: 'encode', status: 'started' });
-      await new Promise((r) => setTimeout(r, 110));
-      for (const chunk of narrowChunks) {
-        if (chunk.includes('\r\x1b[2K') || chunk.includes('\r\x1b[J')) {
-          const visible = stripVTControlCharacters(chunk);
-          for (const line of visible.split('\n')) {
-            const w = displayWidth(line);
-            assert.ok(w <= 31, `Spinner line exceeded cols-1 (31): width=${w} "${line}"`);
+      try {
+        narrowUi.startStep('A very long step label that would otherwise wrap on narrow terminals');
+        narrowUi.emitEvent('blob_step', { owner: ownerA, blobId: blob1, index: 1, total: 10, step: 'encode', status: 'started' });
+        await new Promise((r) => setTimeout(r, 110));
+        for (const chunk of narrowChunks) {
+          if (chunk.includes('\r\x1b[2K') || chunk.includes('\r\x1b[J')) {
+            const visible = stripVTControlCharacters(chunk);
+            for (const line of visible.split('\n')) {
+              const w = displayWidth(line);
+              assert.ok(w <= 31, `Spinner line exceeded cols-1 (31): width=${w} "${line}"`);
+            }
           }
         }
+        narrowChunks.length = 0;
+        narrowUi.failStep('Run aborted', 'unexpected failure');
+        await new Promise((r) => setTimeout(r, 110));
+        const failOut = stripVTControlCharacters(narrowChunks.join(''));
+        assert.match(failOut, /❌ \[ERR\] Run aborted \(\d+(?:\.\d+)?(?:ms|s)\): unexpected failure/);
+        assert.equal(failOut.includes('#1/10'), false, 'failStep must unconditionally clear activeBlobs and stop repainting spinner');
+      } finally {
+        narrowUi.close();
       }
-      narrowChunks.length = 0;
-      narrowUi.failStep('Run aborted', 'unexpected failure');
-      await new Promise((r) => setTimeout(r, 110));
-      const failOut = stripVTControlCharacters(narrowChunks.join(''));
-      assert.match(failOut, /❌ \[ERR\] Run aborted \(\d+(?:ms|s)\): unexpected failure/);
-      assert.equal(failOut.includes('#1/10'), false, 'failStep must unconditionally clear activeBlobs and stop repainting spinner');
-      narrowUi.close();
 
       const prevTerm = process.env.TERM;
       try {
@@ -1815,10 +1893,13 @@ describe('RenewalUi progress indicators, separators, and summary tables', () => 
           format: 'pretty',
           stream: { isTTY: true, columns: 80, write: (c) => { dumbChunks.push(c); return true; } },
         });
-        dumbUi.startStep('Dumb term step');
-        await new Promise((r) => setTimeout(r, 110));
-        dumbUi.completeStep('Dumb term step');
-        dumbUi.close();
+        try {
+          dumbUi.startStep('Dumb term step');
+          await new Promise((r) => setTimeout(r, 110));
+          dumbUi.completeStep('Dumb term step');
+        } finally {
+          dumbUi.close();
+        }
         assert.equal(dumbChunks.some((c) => c.includes('\r\x1b[2K')), false, 'TERM=dumb must disable spinner animation');
       } finally {
         if (prevTerm === undefined) delete process.env.TERM;
@@ -1826,9 +1907,325 @@ describe('RenewalUi progress indicators, separators, and summary tables', () => 
       }
     } finally {
       ui.close();
-      store.close();
-      await rm(dir, { recursive: true, force: true });
+      store?.close();
+      if (dir) await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it('restores process.stderr.write safely on throw/overlap and skips non-TTY stderr hijacking', () => {
+    const origWrite = process.stderr.write;
+    const seen: Array<{ kind: string; line: string }> = [];
+    let shouldThrow = false;
+    const detach1 = attachStderrInterceptor((kind, line) => {
+      if (shouldThrow) throw new Error('Simulated EPIPE on stdout');
+      seen.push({ kind, line });
+    });
+    try {
+      process.stderr.write('(node:1) DeprecationWarning: old api\n');
+      process.stderr.write('partial line without newline');
+      assert.deepEqual(seen, [{ kind: 'warning', line: '(node:1) DeprecationWarning: old api' }]);
+
+      // Even if onLine throws during detach flush, process.stderr.write MUST be restored in finally.
+      shouldThrow = true;
+      assert.throws(() => detach1(), /Simulated EPIPE on stdout/);
+      assert.equal(process.stderr.write, origWrite, 'stderr.write must be restored even when flush throws');
+      // Idempotent second detach call must be a no-op.
+      assert.doesNotThrow(() => detach1());
+    } finally {
+      if (process.stderr.write !== origWrite) process.stderr.write = origWrite;
+    }
+
+    // Overlapping interceptors: detaching outer first must not clobber inner's active hook.
+    const seenInner: string[] = [];
+    const detachOuter = attachStderrInterceptor(() => {});
+    const detachInner = attachStderrInterceptor((_k, line) => seenInner.push(line));
+    try {
+      const innerWrapped = process.stderr.write;
+      detachOuter();
+      assert.equal(process.stderr.write, innerWrapped, 'Detaching stale outer interceptor must not overwrite newer hook');
+      process.stderr.write('inner error line\n');
+      assert.deepEqual(seenInner, ['inner error line']);
+      detachInner();
+      assert.notEqual(process.stderr.write, innerWrapped);
+    } finally {
+      detachInner();
+      detachOuter();
+      process.stderr.write = origWrite;
+    }
+
+    // Non-TTY stderr (e.g., redirected 2>err.log) must NOT be hijacked by RenewalUi.
+    const origIsTTYDesc = Object.getOwnPropertyDescriptor(process.stderr, 'isTTY');
+    Object.defineProperty(process.stderr, 'isTTY', { configurable: true, value: false });
+    const ui = new RenewalUi({ format: 'pretty' });
+    try {
+      assert.equal(
+        process.stderr.write,
+        origWrite,
+        'RenewalUi must not hijack process.stderr.write when stderr is non-TTY',
+      );
+    } finally {
+      ui.close();
+      if (origIsTTYDesc) Object.defineProperty(process.stderr, 'isTTY', origIsTTYDesc);
+      else delete (process.stderr as { isTTY?: boolean }).isTTY;
+    }
+  });
+
+  it('clears orphaned scan spinner on stepSeparator/section, guards JSONL from animate:true, and scrubs all stdout paths', async () => {
+    // 1. Orphaned scan spinner cleared by stepSeparator() and section()
+    const scanChunks: string[] = [];
+    const scanUi = new RenewalUi({
+      format: 'pretty',
+      stream: { isTTY: true, columns: 80, write: (c) => { scanChunks.push(c); return true; } },
+      animate: true,
+      color: false,
+    });
+    try {
+      scanUi.emitEvent('scan_progress', {
+        mode: 'account',
+        stage: 'db_page',
+        page: 1,
+        scannedRows: 10,
+        uniqueOwnersScanned: 2,
+        eligibleBlobs: 0,
+        eligibleAccounts: 0,
+        skipsTotal: 0,
+      });
+      assert.equal(scanUi.activeStepLabel, 'Scan eligible cohort');
+      scanChunks.length = 0;
+      scanUi.stepSeparator();
+      assert.equal(scanUi.activeStepLabel, null, 'stepSeparator must clear orphaned activeStep');
+      await new Promise((r) => setTimeout(r, 120));
+      const afterSep = stripVTControlCharacters(scanChunks.join(''));
+      assert.equal(afterSep.includes('Scan eligible cohort'), false, 'Zombie scan spinner must not repaint after stepSeparator');
+    } finally {
+      scanUi.close();
+    }
+
+    // 2. JSONL mode ignores animate:true and never emits ANSI escape sequences
+    const jsonChunks: string[] = [];
+    const jsonUi = new RenewalUi({
+      format: 'json',
+      animate: true,
+      scrub: (t) => scrubCredentials(t, extractDatabaseSecretTokens('postgres://admin:S3cr3tPass!@db.internal:5432/memwal')),
+      stream: { isTTY: true, columns: 80, write: (c) => { jsonChunks.push(c); return true; } },
+    });
+    try {
+      jsonUi.startStep('Check DB', 'postgres://admin:S3cr3tPass!@db.internal:5432/memwal');
+      jsonUi.updateStep('still running');
+      jsonUi.emitEvent('blob_step', {
+        owner: normalizeSuiAddress('0x1'),
+        blobId: blobIdFromInt(1n),
+        index: 1,
+        total: 1,
+        step: 'fetch',
+        status: 'started',
+        detail: 'Bearer tok_verysecret_1234567890',
+      });
+      await new Promise((r) => setTimeout(r, 120));
+      jsonUi.completeStep('Check DB');
+      jsonUi.emitEvent('systemic_stop', {
+        error: 'failed against postgres://admin:S3cr3tPass!@db.internal:5432/memwal with Bearer tok_verysecret_1234567890 and suiprivkey1qqqqqq123456',
+      });
+    } finally {
+      jsonUi.close();
+    }
+    const rawJsonOut = jsonChunks.join('');
+    assert.equal(rawJsonOut.includes('\x1b['), false, 'JSONL mode must never emit ANSI spinner sequences even when animate:true');
+    assert.equal(rawJsonOut.includes('S3cr3tPass!'), false, 'JSONL output must scrub DB credentials');
+    assert.equal(rawJsonOut.includes('tok_verysecret_1234567890'), false, 'JSONL output must scrub Bearer tokens');
+    assert.equal(rawJsonOut.includes('suiprivkey1'), false, 'JSONL output must scrub Sui private keys');
+    const parsedLine = JSON.parse(rawJsonOut.trim());
+    assert.equal(parsedLine.event, 'systemic_stop');
+    assert.match(parsedLine.error, /postgres:\/\/\[REDACTED\]@db\.internal:5432\/memwal/);
+
+    // 3. Pretty mode scrubs every stdout path (steps, blob_step, skips, errors, animated activeBlobs)
+    const secretDbUrl = 'postgres://svc:TopSecretPw99@pg.internal:5432/memwal';
+    const prettyChunks: string[] = [];
+    const prettyUi = new RenewalUi({
+      format: 'pretty',
+      animate: false,
+      color: false,
+      scrub: (t) => scrubCredentials(t, extractDatabaseSecretTokens(secretDbUrl)),
+      stream: { isTTY: true, columns: 48, write: (c) => { prettyChunks.push(c); return true; } },
+    });
+    try {
+      prettyUi.startStep('Connect', secretDbUrl);
+      prettyUi.completeStep('Connect', `ok ${secretDbUrl}`);
+      prettyUi.emitEvent('blob_step', {
+        owner: normalizeSuiAddress('0x2'),
+        blobId: blobIdFromInt(2n),
+        index: 1,
+        total: 1,
+        step: 'fetch',
+        status: 'started',
+        detail: `auth Bearer abcdef1234567890 via ${secretDbUrl}`,
+      });
+      prettyUi.emitEvent('memory_skipped', {
+        owner: normalizeSuiAddress('0x2'),
+        blobId: blobIdFromInt(2n),
+        reason: 'err',
+        error: `bad url ${secretDbUrl} and TopSecretPw99`,
+      });
+      prettyUi.emitEvent('systemic_stop', {
+        owner: normalizeSuiAddress('0x2'),
+        blobId: blobIdFromInt(2n),
+        error: `fatal ${secretDbUrl}`,
+      });
+      prettyUi.failStep('Preflight', `failed ${secretDbUrl}`);
+    } finally {
+      prettyUi.close();
+    }
+    const prettyOut = stripVTControlCharacters(prettyChunks.join(''));
+    assert.equal(prettyOut.includes('TopSecretPw99'), false, 'Pretty output must scrub DB password on all stdout paths');
+    assert.equal(prettyOut.includes('abcdef1234567890'), false, 'Pretty output must scrub Bearer tokens on all stdout paths');
+    assert.match(prettyOut, /postgres:\/\/\[REDACTED\]@pg\.internal:5432\/memwal/);
+
+    // 4. Animated activeBlobs spinner detail lines scrub secrets BEFORE clipping (both narrow & wide)
+    const animStream = {
+      isTTY: true,
+      columns: 80,
+      chunks: [] as string[],
+      write(c: string) {
+        this.chunks.push(c);
+        return true;
+      },
+    };
+    const animUi = new RenewalUi({
+      format: 'pretty',
+      animate: true,
+      color: false,
+      scrub: (t) => scrubCredentials(t, extractDatabaseSecretTokens(secretDbUrl)),
+      stream: animStream,
+    });
+    try {
+      animUi.emitEvent('blob_step', {
+        owner: normalizeSuiAddress('0x3'),
+        blobId: blobIdFromInt(3n),
+        index: 1,
+        total: 1,
+        step: 'upload',
+        status: 'started',
+        detail: `relay ${secretDbUrl}`,
+      });
+      const narrowAnimOut = stripVTControlCharacters(animStream.chunks.join(''));
+      assert.equal(narrowAnimOut.includes('TopSecretPw99'), false, 'Clipped animated spinner must never leak password');
+      assert.equal(narrowAnimOut.includes('svc:'), false, 'Clipped animated spinner must redact credentials before clipping');
+
+      animStream.columns = 140;
+      animStream.chunks.length = 0;
+      animUi.emitEvent('blob_step', {
+        owner: normalizeSuiAddress('0x3'),
+        blobId: blobIdFromInt(3n),
+        index: 1,
+        total: 1,
+        step: 'upload',
+        status: 'progress',
+        detail: `relay ${secretDbUrl}`,
+      });
+    } finally {
+      animUi.close();
+    }
+    const wideAnimOut = stripVTControlCharacters(animStream.chunks.join(''));
+    assert.equal(wideAnimOut.includes('TopSecretPw99'), false, 'Animated activeBlobs spinner must scrub credentials');
+    assert.match(wideAnimOut, /postgres:\/\/\[REDACTED\]@pg\.internal/);
+  });
+
+  it('clamps renderTable to narrow & dynamic terminal widths, sanitizes CRLF/tabs, handles columns=0, and formats durations/BigInt cleanly', () => {
+    // 1. renderTable sanitizes \r\n, \r, and \t and stays within maxWidth
+    const table = renderTable(
+      'Title\r\nLine2',
+      ['Col A', 'Col B'],
+      [['a\r\nb\tc', 'value\rwith\tcr\tand\tlong-unbroken-segment-0123456789abcdef0123456789']],
+      44,
+    );
+    assert.equal(table.includes('\r'), false, 'renderTable must strip CR');
+    assert.equal(table.includes('\t'), false, 'renderTable must expand tabs');
+    const borderedLines = table.split('\n').filter((l) => l.startsWith('┌') || l.startsWith('│') || l.startsWith('├') || l.startsWith('└'));
+    const expectedBorderWidth = displayWidth(borderedLines[0]);
+    assert.ok(expectedBorderWidth <= 44, `Table width ${expectedBorderWidth} exceeded maxWidth=44`);
+    for (const line of borderedLines) {
+      assert.equal(displayWidth(line), expectedBorderWidth, `Misaligned table row: "${line}"`);
+    }
+
+    // 2. RenewalUi clamps renderPlanSummary tables to dynamic stream.columns and handles columns=0
+    const dynamicStream = {
+      isTTY: true,
+      columns: 0 as number,
+      chunks: [] as string[],
+      write(chunk: string) {
+        this.chunks.push(chunk);
+        return true;
+      },
+    };
+    const dynUi = new RenewalUi({ format: 'pretty', stream: dynamicStream, animate: true, color: false });
+    try {
+      // columns === 0 must fall back to 78 (not collapse spinnerMaxColumns to 1)
+      dynUi.startStep('Zero-column PTY step');
+      const zeroOut = stripVTControlCharacters(dynamicStream.chunks.join(''));
+      assert.match(zeroOut, /Zero-column PTY step/, 'columns=0 must not collapse spinner width to 1');
+
+      // Resize stream to 50 cols (simulating SIGWINCH) and render plan summary tables
+      dynamicStream.columns = 50;
+      dynamicStream.chunks.length = 0;
+      dynUi.renderPlanSummary({
+        network: 'mainnet',
+        mode: 'blob',
+        currentEpoch: 50,
+        epochDurationMs: 1_209_600_000,
+        renewalEpochs: 15,
+        maxEndEpoch: 60,
+        targetCount: 100,
+        targetOwnersCount: 0,
+        scannedRows: 500,
+        eligibleAccounts: 12,
+        eligibleUniqueBlobs: 100,
+        eligibleVectorEntries: 250,
+        totalCiphertextBytes: 1_048_576,
+        avgCiphertextBytes: 10_485,
+        estimatedWalFrost: '123456789000',
+        estimatedWal: '123.456789',
+        estimatedSuiMist: '5000000000',
+        estimatedSui: '5.000000',
+        writerCount: 4,
+        workers: 8,
+        chainConcurrency: 4,
+        estimatedMinutes: 3.5,
+        skipsTotal: 2,
+        skipsByReason: { already_long_enough_for_this_target_epoch: 2 },
+        note: 'test',
+      });
+      const planOut = stripVTControlCharacters(dynamicStream.chunks.join(''));
+      for (const line of planOut.split('\n')) {
+        if (line.includes('┌') || line.includes('├') || line.includes('└') || /│\s+│/.test(line)) {
+          assert.ok(
+            displayWidth(line) <= 50,
+            `Table line overflowed 50-col terminal: width=${displayWidth(line)} "${line}"`,
+          );
+        }
+      }
+    } finally {
+      dynUi.close();
+    }
+
+    // 3. formatDurationMs carry-over edge cases
+    assert.equal(formatDurationMs(-5), '0ms');
+    assert.equal(formatDurationMs(0), '0ms');
+    assert.equal(formatDurationMs(999.4), '999ms');
+    assert.equal(formatDurationMs(999.6), '1.00s');
+    assert.equal(formatDurationMs(9_995), '10.0s');
+    assert.equal(formatDurationMs(59_950), '1m 0s');
+    assert.equal(formatDurationMs(119_500), '2m 0s');
+    assert.equal(formatDurationMs(3_599_500), '1h 0m');
+
+    // 4. formatFrostOrMist blank rejection and exact BigInt division
+    assert.equal(formatFrostOrMist(''), '');
+    assert.equal(formatFrostOrMist('   '), '   ');
+    assert.equal(formatFrostOrMist('abc'), 'abc');
+    assert.equal(formatFrostOrMist('0'), '0.000000');
+    assert.equal(formatFrostOrMist('499'), '0.000000');
+    assert.equal(formatFrostOrMist('500'), '0.000001');
+    assert.equal(formatFrostOrMist('-1500000000'), '-1.500000');
+    assert.equal(formatFrostOrMist('9007199254740993123456'), '9007199254740.993123');
   });
 });
 
