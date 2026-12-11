@@ -166,6 +166,188 @@ export function parseEd25519Seed(raw: string): {
   return { seedHex: seed.toString('hex'), publicKeyHex: spki.subarray(-32).toString('hex'), privKey };
 }
 
+export interface RememberBulkBatchProgress {
+  batchIndex: number;
+  totalBatches: number;
+  status: 'submitted' | 'polling' | 'completed';
+  batchSize: number;
+  completedCount: number;
+  totalCount: number;
+  namespaces: string[];
+  jobIds: string[];
+  batchDone?: number;
+  batchUploaded?: number;
+  batchRunning?: number;
+  batchPending?: number;
+  batchFailed?: number;
+  newlyCompleted?: Array<{ jobId: string; namespace: string; blobId: string }>;
+  memories?: Array<{ jobId: string; namespace: string; blobId: string }>;
+}
+
+export interface PollRememberJobsResult {
+  results: Array<{
+    id: string;
+    blob_id: string;
+    status: 'done' | 'failed' | 'timeout';
+    namespace: string;
+    error?: string;
+  }>;
+  total: number;
+  succeeded: number;
+  failed: number;
+}
+
+/**
+ * Poll bulk remember jobs via `sdk.getRememberBulkStatus` with AbortSignal-aware sleep,
+ * transient 429/5xx backoff, and live per-poll status/completion callbacks so callers
+ * can display real-time progress inside long-running 20-item Walrus upload batches.
+ */
+export async function pollRememberJobsWithProgress(
+  sdk: Pick<MemWal, 'getRememberBulkStatus'>,
+  jobIds: string[],
+  namespaces: string[],
+  opts: {
+    timeoutMs?: number;
+    pollIntervalMs?: number;
+    signal?: AbortSignal;
+    onPoll?: (info: {
+      done: number;
+      uploaded: number;
+      running: number;
+      pending: number;
+      failed: number;
+      total: number;
+      newlyCompleted: Array<{ jobId: string; namespace: string; blobId: string }>;
+    }) => void;
+  } = {},
+): Promise<PollRememberJobsResult> {
+  const timeoutMs = opts.timeoutMs ?? 180_000;
+  const pollIntervalMs = opts.pollIntervalMs ?? 3_000;
+  const deadline = Date.now() + timeoutMs;
+
+  const results: PollRememberJobsResult['results'] = jobIds.map((jobId, idx) => ({
+    id: jobId,
+    blob_id: '',
+    status: 'timeout',
+    namespace: namespaces[idx] ?? '',
+    error: `polling timed out after ${timeoutMs}ms`,
+  }));
+  const liveStates: Array<'pending' | 'running' | 'uploaded' | 'done' | 'failed'> = jobIds.map(
+    () => 'pending',
+  );
+  const pendingSet = new Set(jobIds);
+  let retryAfterMs = 0;
+
+  while (pendingSet.size > 0) {
+    if (opts.signal?.aborted) {
+      throw makeAbortError('SDK pollRememberJobs', opts.signal);
+    }
+    const remainingBeforeSleep = Math.max(0, deadline - Date.now());
+    if (remainingBeforeSleep <= 0) break;
+    const delay = Math.min(retryAfterMs > 0 ? retryAfterMs : pollIntervalMs, remainingBeforeSleep);
+    retryAfterMs = 0;
+    if (delay > 0) {
+      await sleepWithSignal(delay, opts.signal);
+    }
+
+    const pendingIds = [...new Set(jobIds.filter((id) => pendingSet.has(id)))];
+    if (pendingIds.length === 0) break;
+
+    let batchStatus: Awaited<ReturnType<MemWal['getRememberBulkStatus']>>;
+    try {
+      const reqTimeout = Math.max(5_000, Math.min(30_000, Math.max(0, deadline - Date.now())));
+      batchStatus = await raceWithAbort(
+        'SDK getRememberBulkStatus',
+        sdk.getRememberBulkStatus(pendingIds, { timeoutMs: reqTimeout }),
+        opts.signal,
+      );
+    } catch (err) {
+      if (opts.signal?.aborted) throw err;
+      const status = (err as { status?: number })?.status ?? 0;
+      const isTransient =
+        isRelayerRateLimitError(err) || status === 502 || status === 503 || status === 504;
+      if (!isTransient || Date.now() >= deadline) {
+        throw err;
+      }
+      retryAfterMs = Math.max(
+        pollIntervalMs,
+        parseRateLimitWaitMs(err, 1, pollIntervalMs * 2, 30_000),
+      );
+      continue;
+    }
+
+    const statusById = new Map<string, typeof batchStatus.results>();
+    for (const item of batchStatus.results) {
+      const bucket = statusById.get(item.job_id);
+      if (bucket) bucket.push(item);
+      else statusById.set(item.job_id, [item]);
+    }
+
+    const newlyCompleted: Array<{ jobId: string; namespace: string; blobId: string }> = [];
+    for (const jobId of pendingIds) {
+      const st = statusById.get(jobId)?.shift();
+      if (!st) continue;
+      const terminal = st.status === 'done' || st.status === 'failed' || st.status === 'not_found';
+      for (let idx = 0; idx < jobIds.length; idx++) {
+        if (jobIds[idx] !== jobId) continue;
+        const ns = namespaces[idx] || st.namespace || '';
+        if (st.status === 'done') {
+          const wasDone = liveStates[idx] === 'done';
+          liveStates[idx] = 'done';
+          results[idx] = { id: jobId, blob_id: st.blob_id ?? '', status: 'done', namespace: ns };
+          if (!wasDone && st.blob_id) {
+            newlyCompleted.push({ jobId, namespace: ns, blobId: st.blob_id });
+          }
+        } else if (st.status === 'failed' || st.status === 'not_found') {
+          liveStates[idx] = 'failed';
+          results[idx] = {
+            id: jobId,
+            blob_id: '',
+            status: 'failed',
+            namespace: ns,
+            error: st.status === 'not_found' ? 'job not found' : (st.error ?? 'unknown error'),
+          };
+        } else {
+          liveStates[idx] = st.status;
+        }
+      }
+      if (terminal) {
+        pendingSet.delete(jobId);
+      }
+    }
+
+    let done = 0;
+    let uploaded = 0;
+    let running = 0;
+    let pending = 0;
+    let failed = 0;
+    for (const s of liveStates) {
+      if (s === 'done') done += 1;
+      else if (s === 'uploaded') uploaded += 1;
+      else if (s === 'running') running += 1;
+      else if (s === 'failed') failed += 1;
+      else pending += 1;
+    }
+    opts.onPoll?.({
+      done,
+      uploaded,
+      running,
+      pending,
+      failed,
+      total: jobIds.length,
+      newlyCompleted,
+    });
+  }
+
+  const succeeded = results.filter((r) => r.status === 'done').length;
+  return {
+    results,
+    total: results.length,
+    succeeded,
+    failed: results.length - succeeded,
+  };
+}
+
 export class E2eMemWalClient {
   readonly serverUrl: string;
   readonly accountId: string;
@@ -250,29 +432,76 @@ export class E2eMemWalClient {
 
   async rememberBulkItemsAndWait(
     items: Array<{ namespace: string; text: string }>,
-    opts: { timeoutMs?: number; signal?: AbortSignal } = {},
+    opts: {
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      onBatchProgress?: (info: RememberBulkBatchProgress) => void;
+    } = {},
   ): Promise<string[]> {
     const timeoutMs = opts.timeoutMs ?? 180_000;
     const blobIds: string[] = [];
-    for (let offset = 0; offset < items.length; offset += MAX_BULK_BATCH) {
+    const totalBatches = Math.max(1, Math.ceil(items.length / MAX_BULK_BATCH));
+    for (let offset = 0, batchIndex = 1; offset < items.length; offset += MAX_BULK_BATCH, batchIndex += 1) {
       const batch = items.slice(offset, offset + MAX_BULK_BATCH);
+      const batchNamespaces = [...new Set(batch.map((item) => item.namespace))];
       const accepted = await withRateLimitRetry(
         () => raceWithAbort('SDK rememberBulkAsync', this.sdk.rememberBulkAsync(batch), opts.signal),
         { signal: opts.signal },
       );
-      const result = await withRateLimitRetry(
-        () =>
-          raceWithAbort(
-            'SDK waitForRememberJobs',
-            this.sdk.waitForRememberJobs(
+      opts.onBatchProgress?.({
+        batchIndex,
+        totalBatches,
+        status: 'submitted',
+        batchSize: batch.length,
+        completedCount: blobIds.length,
+        totalCount: items.length,
+        namespaces: batchNamespaces,
+        jobIds: accepted.job_ids,
+      });
+      const batchItemNamespaces = batch.map((item) => item.namespace);
+      const baseCompletedCount = blobIds.length;
+      const result =
+        typeof this.sdk.getRememberBulkStatus === 'function'
+          ? await pollRememberJobsWithProgress(
+              this.sdk,
               accepted.job_ids,
-              batch.map((item) => item.namespace),
-              { timeoutMs, pollIntervalMs: 3_000 },
-            ),
-            opts.signal,
-          ),
-        { signal: opts.signal },
-      );
+              batchItemNamespaces,
+              {
+                timeoutMs,
+                pollIntervalMs: 3_000,
+                signal: opts.signal,
+                onPoll: (poll) => {
+                  opts.onBatchProgress?.({
+                    batchIndex,
+                    totalBatches,
+                    status: 'polling',
+                    batchSize: batch.length,
+                    completedCount: baseCompletedCount + poll.done,
+                    totalCount: items.length,
+                    namespaces: batchNamespaces,
+                    jobIds: accepted.job_ids,
+                    batchDone: poll.done,
+                    batchUploaded: poll.uploaded,
+                    batchRunning: poll.running,
+                    batchPending: poll.pending,
+                    batchFailed: poll.failed,
+                    newlyCompleted: poll.newlyCompleted,
+                  });
+                },
+              },
+            )
+          : await withRateLimitRetry(
+              () =>
+                raceWithAbort(
+                  'SDK waitForRememberJobs',
+                  this.sdk.waitForRememberJobs(accepted.job_ids, batchItemNamespaces, {
+                    timeoutMs,
+                    pollIntervalMs: 3_000,
+                  }),
+                  opts.signal,
+                ),
+              { signal: opts.signal },
+            );
       if (result.failed > 0) {
         const failed = result.results.filter((r) => r.status !== 'done');
         throw new Error(
@@ -282,10 +511,28 @@ export class E2eMemWalClient {
             .join(', ')}`,
         );
       }
-      for (const item of result.results) {
+      const createdMemories: Array<{ jobId: string; namespace: string; blobId: string }> = [];
+      for (let i = 0; i < result.results.length; i++) {
+        const item = result.results[i];
         assert.ok(item.blob_id, `Bulk remember job ${item.id} completed without blob_id`);
         blobIds.push(item.blob_id);
+        createdMemories.push({
+          jobId: item.id,
+          namespace: batch[i]?.namespace ?? batchNamespaces[0] ?? '',
+          blobId: item.blob_id,
+        });
       }
+      opts.onBatchProgress?.({
+        batchIndex,
+        totalBatches,
+        status: 'completed',
+        batchSize: batch.length,
+        completedCount: blobIds.length,
+        totalCount: items.length,
+        namespaces: batchNamespaces,
+        jobIds: accepted.job_ids,
+        memories: createdMemories,
+      });
     }
     return blobIds;
   }
@@ -295,10 +542,11 @@ export class E2eMemWalClient {
     items: Array<{ text: string }>,
     timeoutMs = 180_000,
     signal?: AbortSignal,
+    onBatchProgress?: (info: RememberBulkBatchProgress) => void,
   ): Promise<string[]> {
     return this.rememberBulkItemsAndWait(
       items.map((item) => ({ namespace, text: item.text })),
-      { timeoutMs, signal },
+      { timeoutMs, signal, onBatchProgress },
     );
   }
 

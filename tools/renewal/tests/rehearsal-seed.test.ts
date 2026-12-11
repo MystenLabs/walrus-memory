@@ -5,11 +5,12 @@ import {
   assignSkewedOwnerIndex,
   buildRehearsalCohortPlan,
   cohortVectorIdRegex,
+  executeRehearsalSeed,
   generateDeterministicCiphertext,
   parseSeedArgs,
   truncateRehearsalCohort,
   type SqlQueryable,
-} from '../scripts/rehearsal-seed.js';
+} from '../src/rehearsal-seed.js';
 
 describe('testnet rehearsal seeder: cohort shape, skewed owners, arg validation, and fail-closed DB guards', () => {
   it('generates multi-bucket synthetic size distribution and deterministic distinct ciphertext', () => {
@@ -59,6 +60,13 @@ describe('testnet rehearsal seeder: cohort shape, skewed owners, arg validation,
     assert.throws(() => parseSeedArgs(['--seed-tag', 'bad_tag']), /--seed-tag must match/);
     assert.throws(() => parseSeedArgs(['--state-dir', '']), /--state-dir must be a non-empty/);
     assert.throws(() => parseSeedArgs(['--state-dir', '   ']), /--state-dir must be a non-empty/);
+    assert.throws(() => parseSeedArgs(['-i']), /Unknown option/);
+    assert.throws(() => parseSeedArgs(['--interactive']), /Unknown option/);
+    assert.throws(() => parseSeedArgs(['--ci']), /Unknown option/);
+    await assert.rejects(
+      () => executeRehearsalSeed(parseSeedArgs(['--dry-run', '--env-file', '/nonexistent-rehearsal-seed.env'])),
+      /Explicit --env-file does not exist/,
+    );
 
     // Strict numeric-suffix regex prevents --seed-tag test from truncating rehearsal-test-10k-000000!
     const re = new RegExp(cohortVectorIdRegex('test'));
