@@ -1176,8 +1176,8 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
       | undefined;
     let certReceipt = existingCert;
 
-    if (certReceipt) {
-      if (!certified) {
+    if (certReceipt || certified) {
+      if (certReceipt && !certified) {
         certified = {
           blobId: encoded.blobId,
           blobObjectId: registered.blobObjectId,
@@ -1213,28 +1213,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
         reusedCheckpoint: true,
         durationMs: 0,
       });
-    } else if (certified) {
-      if (getFlowStep(row, 'uploaded')) {
-        deps.onMetric?.('blob_step', {
-          ...baseInfo,
-          bytes: bytes.length,
-          objectId: registered.blobObjectId,
-          step: 'upload',
-          status: 'completed',
-          reusedCheckpoint: true,
-          durationMs: 0,
-        });
-      }
-      deps.onMetric?.('blob_step', {
-        ...baseInfo,
-        bytes: bytes.length,
-        objectId: registered.blobObjectId,
-        step: 'certify',
-        status: 'completed',
-        reusedCheckpoint: true,
-        durationMs: 0,
-      });
-    } else if (!certified) {
+    } else {
       let isAlreadyTransferredAndCertified = false;
       if (!justRegistered) {
         const preCertObj = await deps.chain.getObject(registered.blobObjectId, {
@@ -1751,6 +1730,39 @@ async function runWorkQueue<T>(params: {
   return counts;
 }
 
+function createMigrateProgressReporter(params: {
+  runId: string;
+  onMetric?: (event: string, data: Record<string, unknown>) => void;
+  workQueueLength: number;
+  alreadyMigrated: number;
+  initiallySkipped: number;
+  total: number;
+  owner?: string;
+}): (counts: WorkQueueCounts) => void {
+  const startedAtMs = Date.now();
+  let lastProgressAtMs = startedAtMs;
+  const progressEvery = params.workQueueLength >= 1_000 ? 100 : 25;
+  return (c) => {
+    const nowMs = Date.now();
+    if (c.migrated % progressEvery === 0 || nowMs - lastProgressAtMs >= 30_000) {
+      lastProgressAtMs = nowMs;
+      const elapsedMs = Math.max(1, nowMs - startedAtMs);
+      params.onMetric?.('migrate_progress', {
+        runId: params.runId,
+        ...(params.owner ? { owner: params.owner } : {}),
+        migrated: params.alreadyMigrated + c.migrated,
+        migratedThisAttempt: c.migrated,
+        total: params.total,
+        remaining: Math.max(0, params.workQueueLength - c.migrated - c.skipped - c.failedAfterPayment),
+        skipped: params.initiallySkipped + c.skipped,
+        failedAfterPayment: c.failedAfterPayment,
+        elapsedMs,
+        memoriesPerMinute: Math.round((c.migrated / (elapsedMs / 60_000)) * 10) / 10,
+      });
+    }
+  };
+}
+
 /**
  * Execute the full renewal loop for all seeded / failed_after_payment memories in a run.
  * - Explicit `PerMemorySkipError` before any registration attempt skips cleanly and continues.
@@ -1767,9 +1779,6 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
   const initiallySkipped = memories.filter((m) => m.stage === 'skipped').length;
 
   const execCtx = createRenewalExecutionContext(deps);
-  const batchStartedAtMs = Date.now();
-  let lastProgressAtMs = batchStartedAtMs;
-  const progressEvery = workQueue.length >= 1_000 ? 100 : 25;
 
   let counts: WorkQueueCounts;
   try {
@@ -1778,24 +1787,14 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
       workers: deps.workers,
       shouldStop: execCtx.shouldStop,
       processItem: (row, index, total) => execCtx.runSingleItem({ kind: 'memory', row }, { index, total }),
-      onMigrated: (c) => {
-        const nowMs = Date.now();
-        if (c.migrated % progressEvery === 0 || nowMs - lastProgressAtMs >= 30_000) {
-          lastProgressAtMs = nowMs;
-          const elapsedMs = Math.max(1, nowMs - batchStartedAtMs);
-          deps.onMetric?.('migrate_progress', {
-            runId: deps.runId,
-            migrated: alreadyMigrated + c.migrated,
-            migratedThisAttempt: c.migrated,
-            total: memories.length,
-            remaining: Math.max(0, workQueue.length - c.migrated - c.skipped - c.failedAfterPayment),
-            skipped: initiallySkipped + c.skipped,
-            failedAfterPayment: c.failedAfterPayment,
-            elapsedMs,
-            memoriesPerMinute: Math.round((c.migrated / (elapsedMs / 60_000)) * 10) / 10,
-          });
-        }
-      },
+      onMigrated: createMigrateProgressReporter({
+        runId: deps.runId,
+        onMetric: deps.onMetric,
+        workQueueLength: workQueue.length,
+        alreadyMigrated,
+        initiallySkipped,
+        total: memories.length,
+      }),
     });
   } finally {
     execCtx.cleanup();
@@ -1944,9 +1943,6 @@ export async function runBlobPipeline(
       };
     }
 
-    const batchStartedAtMs = Date.now();
-    let lastProgressAtMs = batchStartedAtMs;
-    const progressEvery = workQueue.length >= 1_000 ? 100 : 25;
     const priorProcessed = alreadyMigrated + initiallySkipped;
     const totalBlobs = priorProcessed + workQueue.length;
 
@@ -1967,24 +1963,14 @@ export async function runBlobPipeline(
               },
           { index: priorProcessed + index, total: totalBlobs },
         ),
-      onMigrated: (c) => {
-        const nowMs = Date.now();
-        if (c.migrated % progressEvery === 0 || nowMs - lastProgressAtMs >= 30_000) {
-          lastProgressAtMs = nowMs;
-          const elapsedMs = Math.max(1, nowMs - batchStartedAtMs);
-          deps.onMetric?.('migrate_progress', {
-            runId: deps.runId,
-            migrated: alreadyMigrated + c.migrated,
-            migratedThisAttempt: c.migrated,
-            total: alreadyMigrated + initiallySkipped + workQueue.length,
-            remaining: Math.max(0, workQueue.length - c.migrated - c.skipped - c.failedAfterPayment),
-            skipped: initiallySkipped + c.skipped,
-            failedAfterPayment: c.failedAfterPayment,
-            elapsedMs,
-            memoriesPerMinute: Math.round((c.migrated / (elapsedMs / 60_000)) * 10) / 10,
-          });
-        }
-      },
+      onMigrated: createMigrateProgressReporter({
+        runId: deps.runId,
+        onMetric: deps.onMetric,
+        workQueueLength: workQueue.length,
+        alreadyMigrated,
+        initiallySkipped,
+        total: totalBlobs,
+      }),
     });
 
     const completedCleanly =
@@ -2006,7 +1992,7 @@ export async function runBlobPipeline(
       stoppedBySystemicError: execCtx.systemicError() ? cleanError(execCtx.systemicError()) : null,
       scannedRows,
       scanDurationMs,
-      newlyStaged: newlyEligible.length,
+      newlyStaged: Math.max(0, finalMemories.length - existingTotal),
     };
   } finally {
     execCtx.cleanup();
@@ -2048,6 +2034,7 @@ export async function runAccountPipeline(
     runAccounts = deps.store.listRunAccounts(deps.runId);
   }
 
+  const existingMemoryOwners = new Set(existingMemories.map((m) => normalizeOwnerKey(m.owner)));
   const startedOrDoneOwners = new Set(runAccounts.map((a) => normalizeOwnerKey(a.owner)));
   const completedAccounts = runAccounts.filter((a) => a.status === 'complete');
   const incompleteAccounts = runAccounts.filter((a) => a.status !== 'complete');
@@ -2072,9 +2059,11 @@ export async function runAccountPipeline(
       return { started: false, completed: false };
     }
     const normOwner = normalizeOwnerKey(owner);
-    const ownerMemories = deps.store
-      .listMemories(deps.runId)
-      .filter((m) => normalizeOwnerKey(m.owner) === normOwner);
+    const alreadyStarted = startedOrDoneOwners.has(normOwner);
+    const ownerMemories =
+      alreadyStarted || existingMemoryOwners.has(normOwner)
+        ? deps.store.listMemoriesForOwner(deps.runId, normOwner)
+        : [];
     const alreadyMigratedForOwner = ownerMemories.filter((m) => m.stage === 'migrated').length;
     const alreadySkippedForOwner = ownerMemories.filter((m) => m.stage === 'skipped').length;
     const pendingMemories = ownerMemories.filter(
@@ -2134,7 +2123,6 @@ export async function runAccountPipeline(
       ...ownerScan.eligible.map((candidate) => ({ kind: 'candidate' as const, candidate })),
     ];
 
-    const alreadyStarted = startedOrDoneOwners.has(normOwner);
     if (!alreadyStarted && workQueue.length === 0) {
       return { started: false, completed: true };
     }
@@ -2185,6 +2173,15 @@ export async function runAccountPipeline(
             ownerTotal: accountTargetTotal,
           },
         ),
+      onMigrated: createMigrateProgressReporter({
+        runId: deps.runId,
+        onMetric: deps.onMetric,
+        workQueueLength: workQueue.length,
+        alreadyMigrated: alreadyMigratedForOwner,
+        initiallySkipped: alreadySkippedForOwner,
+        total: totalBlobsForOwner,
+        owner: normOwner,
+      }),
     });
 
     migratedNow += accountCounts.migrated;

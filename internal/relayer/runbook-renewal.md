@@ -118,7 +118,7 @@ Owner leases are resolved directly via single-pass Sui gRPC (`SUI_GRPC_URL`) + a
 Verify cohort size, skips, live WAL pricing, and writer set without touching Postgres or creating SQLite:
 
 ```sh
-npm --prefix tools/renewal start -- plan \
+npm --prefix tools/renewal run renewal -- plan \
   --network mainnet \
   --count 10000 \
   --renewal-epochs 15 \
@@ -136,11 +136,11 @@ Confirm before proceeding:
 
 ### Step 2: Execute the batch (`~2–4h` per 10k batch)
 
-Launch in a persistent `tmux` / `screen` session with `set -o pipefail` so any runner error propagates out of the `tee` pipeline (piping through `tee` emits JSONL automatically, while interactive TTY runs render spinners, separators, and summary tables; pass `--mode account` instead of `--mode blob` to finish all eligible blobs of each owner account before moving to the next, with `--count` capping accounts rather than blobs):
+Launch in a persistent `tmux` / `screen` session with `set -o pipefail` so any runner error propagates out of the `tee` pipeline (pass `--mode account` instead of `--mode blob` to finish all eligible blobs of each owner account before moving to the next, with `--count` capping accounts rather than blobs):
 
 ```sh
 set -o pipefail
-npm --prefix tools/renewal start -- run \
+npm --prefix tools/renewal run renewal -- run \
   --network mainnet \
   --mode blob \
   --count 10000 \
@@ -157,14 +157,14 @@ npm --prefix tools/renewal start -- run \
   --execute 2>&1 | tee -a "$MEMWAL_RENEWAL_STATE_DIR/run-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
 ```
 
-Pass `--new-run` only when starting the **next** batch after the previous batch reaches `status: "complete"`. Once `<EARLIEST_EXPIRING_EPOCH>` is exhausted (`plan` returns `eligibleUniqueBlobs: 0`, or a batch with `eligibleUniqueBlobs < --count` completes with `migrated: 0` and all remaining eligible blobs match previously audited `unavailable` skips), increment `--max-end-epoch` and repeat. On an interactive TTY, `run` prints a full summary table even when stopped midway (`SIGINT`/`SIGTERM`, lock loss, or systemic stop).
+Pass `--new-run` only when starting the **next** batch after the previous batch reaches `status: "complete"`. Once `<EARLIEST_EXPIRING_EPOCH>` is exhausted (`plan` returns `eligibleUniqueBlobs: 0`, or a batch with `eligibleUniqueBlobs < --count` completes with `migrated: 0` and all remaining eligible blobs match previously audited `unavailable` skips), increment `--max-end-epoch` and repeat.
 
 ### Step 3: Monitor while running
 
 From a second terminal, inspect read-only SQLite progress at any time without interfering with locks:
 
 ```sh
-npm --prefix tools/renewal start -- status \
+npm --prefix tools/renewal run renewal -- status \
   --network mainnet \
   --state-dir "$MEMWAL_RENEWAL_STATE_DIR"
 ```
@@ -194,7 +194,7 @@ If the process dies abruptly, `run.lock` remains on disk and up to `chainConcurr
    Never delete `run.lock` while `<PID_FROM_LOCK>` is still alive.
 2. **Inspect read-only SQLite status** to confirm `pendingPrepared` count and last progress:
    ```sh
-   npm --prefix tools/renewal start -- status \
+   npm --prefix tools/renewal run renewal -- status \
      --network mainnet \
      --state-dir "$MEMWAL_RENEWAL_STATE_DIR"
    ```
@@ -216,7 +216,7 @@ If a run stops with `failedAfterPayment > 0` or a systemic RPC/DB error, resolve
 `run` automatically executes `verify` upon completing migration, writing sanitized `report.json` (including per-writer `balanceBefore` and `balanceAfter`) and `skips.json` under `$MEMWAL_RENEWAL_STATE_DIR/runs/<run-id>/`. You can also re-run read-only verification independently (`~20s` per 10,000 memories); archive the `run`-generated `report.json` first if you need to keep `balanceBefore`/`balanceAfter`, because standalone `verify` overwrites `report.json` without those before/after snapshots:
 
 ```sh
-npm --prefix tools/renewal start -- verify \
+npm --prefix tools/renewal run renewal -- verify \
   --network mainnet \
   --run-id <RUN_ID> \
   --state-dir "$MEMWAL_RENEWAL_STATE_DIR" \

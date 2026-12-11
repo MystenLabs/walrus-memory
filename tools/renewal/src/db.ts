@@ -278,9 +278,56 @@ export class PostgresRenewalDb implements RenewalDb {
   private readonly sql: ReturnType<typeof postgres>;
   private hasDeleteTrackingTable: boolean | null = null;
   private hasUpdatedXidColumn: boolean | null = null;
+  private nonCanonicalOwnersPromise: Promise<Map<string, string[]>> | null = null;
 
-  constructor(databaseUrl: string, maxConnections = 8) {
-    this.sql = postgres(databaseUrl, { max: Math.max(2, maxConnections), idle_timeout: 20 });
+  constructor(databaseUrl: string, maxConnections = 8, sqlFactory: typeof postgres = postgres) {
+    this.sql = sqlFactory(databaseUrl, { max: Math.max(2, maxConnections), idle_timeout: 20 });
+  }
+
+  /**
+   * Cache any non-canonical raw `vector_entries.owner` spellings (uppercase or unpadded hex)
+   * keyed by canonical Sui address so `v.owner = ANY($ownerFilter)` keeps using
+   * `idx_vector_entries_owner` while matching every raw spelling in Postgres (including on
+   * resume when SQLite only persisted the canonical address).
+   */
+  private loadNonCanonicalOwnersByCanonical(): Promise<Map<string, string[]>> {
+    if (!this.nonCanonicalOwnersPromise) {
+      this.nonCanonicalOwnersPromise = (async () => {
+        const rows = await this.sql`
+          SELECT DISTINCT owner
+          FROM vector_entries
+          WHERE owner !~ '^0x[0-9a-f]{64}$'
+        `;
+        const byNorm = new Map<string, string[]>();
+        for (const row of rows) {
+          const raw = String(row.owner);
+          const norm = normalizeOwnerKey(raw);
+          const list = byNorm.get(norm);
+          if (list) list.push(raw);
+          else byNorm.set(norm, [raw]);
+        }
+        return byNorm;
+      })().catch((error) => {
+        this.nonCanonicalOwnersPromise = null;
+        throw error;
+      });
+    }
+    return this.nonCanonicalOwnersPromise;
+  }
+
+  private async expandOwnerFilter(owners: string[]): Promise<string[]> {
+    const out = new Set<string>();
+    const nonCanonical = await this.loadNonCanonicalOwnersByCanonical();
+    for (const o of owners) {
+      const norm = normalizeOwnerKey(o);
+      out.add(o);
+      out.add(norm);
+      const aliases = nonCanonical.get(norm);
+      if (aliases) {
+        for (const raw of aliases) out.add(raw);
+      }
+    }
+    return [...out];
   }
 
   async serverVersion(): Promise<string> {
@@ -304,16 +351,20 @@ export class PostgresRenewalDb implements RenewalDb {
     }
     if (!this.hasDeleteTrackingTable) return new Set();
 
-    const uniqueOwners = [
-      ...new Set(pairs.flatMap((p) => [p.owner, normalizeOwnerKey(p.owner)])),
-    ];
+    const canonicalOwners = [...new Set(pairs.map((p) => normalizeOwnerKey(p.owner)))];
     const uniqueBlobIds = [...new Set(pairs.map((p) => p.blobId))];
     const rows = await this.sql`
       SELECT owner, blob_id
       FROM delete_blobs_tracking
-      WHERE owner = ANY(${uniqueOwners})
-        AND blob_id = ANY(${uniqueBlobIds})
+      WHERE blob_id = ANY(${uniqueBlobIds})
         AND state = ANY(${DELETE_TRACKING_SKIP_STATES as unknown as string[]})
+        AND (
+          CASE
+            WHEN owner ~ '^0x[0-9a-fA-F]{1,64}$'
+            THEN '0x' || lpad(lower(substring(owner FROM 3)), 64, '0')
+            ELSE owner
+          END
+        ) = ANY(${canonicalOwners})
     `;
     const set = new Set<string>();
     for (const row of rows) {
@@ -330,7 +381,7 @@ export class PostgresRenewalDb implements RenewalDb {
   }): Promise<VectorCandidateRow[]> {
     const ownerFilter =
       params.owners && params.owners.length > 0
-        ? [...new Set(params.owners.flatMap((o) => [o, normalizeOwnerKey(o)]))]
+        ? await this.expandOwnerFilter(params.owners)
         : null;
     const rows = ownerFilter
       ? await this.sql`
@@ -382,38 +433,56 @@ export class PostgresRenewalDb implements RenewalDb {
   }): Promise<string[]> {
     const ownerFilter =
       params.owners && params.owners.length > 0
-        ? [...new Set(params.owners.flatMap((o) => [o, normalizeOwnerKey(o)]))]
+        ? await this.expandOwnerFilter(params.owners)
         : null;
+    const normAfterOwner =
+      params.afterOwner !== null ? normalizeOwnerKey(params.afterOwner) : null;
     const rows = ownerFilter
       ? await this.sql`
-          SELECT DISTINCT v.owner
-          FROM vector_entries v
-          LEFT JOIN memory_tombstones t ON t.memory_id = v.id
-          WHERE t.memory_id IS NULL
-            AND v.owner = ANY(${ownerFilter})
-            AND (${params.afterOwner}::text IS NULL OR v.owner > ${params.afterOwner})
-            AND (${params.maxEndEpoch}::int IS NULL OR v.end_epoch IS NULL OR v.end_epoch <= ${params.maxEndEpoch})
-          ORDER BY v.owner ASC
+          SELECT canonical_owner
+          FROM (
+            SELECT DISTINCT
+              CASE
+                WHEN v.owner ~ '^0x[0-9a-fA-F]{1,64}$'
+                THEN '0x' || lpad(lower(substring(v.owner FROM 3)), 64, '0')
+                ELSE v.owner
+              END AS canonical_owner
+            FROM vector_entries v
+            LEFT JOIN memory_tombstones t ON t.memory_id = v.id
+            WHERE t.memory_id IS NULL
+              AND v.owner = ANY(${ownerFilter})
+              AND (${params.maxEndEpoch}::int IS NULL OR v.end_epoch IS NULL OR v.end_epoch <= ${params.maxEndEpoch})
+          ) owners
+          WHERE (${normAfterOwner}::text IS NULL OR owners.canonical_owner > ${normAfterOwner})
+          ORDER BY owners.canonical_owner ASC
           LIMIT ${params.limit}
         `
       : await this.sql`
-          SELECT DISTINCT v.owner
-          FROM vector_entries v
-          LEFT JOIN memory_tombstones t ON t.memory_id = v.id
-          WHERE t.memory_id IS NULL
-            AND (${params.afterOwner}::text IS NULL OR v.owner > ${params.afterOwner})
-            AND (${params.maxEndEpoch}::int IS NULL OR v.end_epoch IS NULL OR v.end_epoch <= ${params.maxEndEpoch})
-          ORDER BY v.owner ASC
+          SELECT canonical_owner
+          FROM (
+            SELECT DISTINCT
+              CASE
+                WHEN v.owner ~ '^0x[0-9a-fA-F]{1,64}$'
+                THEN '0x' || lpad(lower(substring(v.owner FROM 3)), 64, '0')
+                ELSE v.owner
+              END AS canonical_owner
+            FROM vector_entries v
+            LEFT JOIN memory_tombstones t ON t.memory_id = v.id
+            WHERE t.memory_id IS NULL
+              AND (${params.maxEndEpoch}::int IS NULL OR v.end_epoch IS NULL OR v.end_epoch <= ${params.maxEndEpoch})
+          ) owners
+          WHERE (${normAfterOwner}::text IS NULL OR owners.canonical_owner > ${normAfterOwner})
+          ORDER BY owners.canonical_owner ASC
           LIMIT ${params.limit}
         `;
-    return rows.map((r: any) => String(r.owner));
+    return rows.map((r: any) => String(r.canonical_owner));
   }
 
   async fetchOwnerCandidateBlobIds(params: {
     owners: string[];
     maxEndEpoch: number | null;
   }): Promise<string[]> {
-    const ownerFilter = [...new Set(params.owners.flatMap((o) => [o, normalizeOwnerKey(o)]))];
+    const ownerFilter = await this.expandOwnerFilter(params.owners);
     if (ownerFilter.length === 0) return [];
     const rows = await this.sql`
       SELECT DISTINCT v.blob_id

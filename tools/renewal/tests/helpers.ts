@@ -3,7 +3,7 @@ import { Ed25519Keypair } from '@mysten/sui/keypairs/ed25519';
 import { normalizeStructTag, normalizeSuiAddress } from '@mysten/sui/utils';
 import type { ChainClient } from '../src/chain.js';
 import type { RenewalDb, VectorCandidateRow } from '../src/db.js';
-import { ownerBlobKey } from '../src/db.js';
+import { normalizeOwnerKey, ownerBlobKey } from '../src/db.js';
 import type { MetadataWorkerPool } from '../src/metadata.js';
 import { SUI_COIN_TYPE, resolveNetworkConfig } from '../src/network.js';
 
@@ -39,24 +39,25 @@ export function makeStubDb(
       return out;
     },
     async fetchCandidateOwners({ afterOwner, limit, maxEndEpoch, owners }) {
-      const ownerSet = owners && owners.length > 0 ? new Set(owners.map((o) => normalizeSuiAddress(o))) : null;
+      const ownerSet = owners && owners.length > 0 ? new Set(owners.map((o) => normalizeOwnerKey(o))) : null;
+      const normAfter = afterOwner !== null ? normalizeOwnerKey(afterOwner) : null;
       const matchingOwners = [
         ...new Set(
           rows
-            .filter((r) => !ownerSet || ownerSet.has(normalizeSuiAddress(r.owner)))
+            .filter((r) => !ownerSet || ownerSet.has(normalizeOwnerKey(r.owner)))
             .filter((r) => maxEndEpoch === null || r.end_epoch === null || r.end_epoch <= maxEndEpoch)
-            .map((r) => r.owner),
+            .map((r) => normalizeOwnerKey(r.owner)),
         ),
       ].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
       return matchingOwners
-        .filter((o) => afterOwner === null || o > afterOwner)
+        .filter((o) => normAfter === null || o > normAfter)
         .slice(0, limit);
     },
     async fetchCandidateBatch({ afterId, limit, maxEndEpoch, owners }) {
-      const ownerSet = owners && owners.length > 0 ? new Set(owners.map((o) => normalizeSuiAddress(o))) : null;
+      const ownerSet = owners && owners.length > 0 ? new Set(owners.map((o) => normalizeOwnerKey(o))) : null;
       return rows
         .filter((r) => afterId === null || r.id > afterId)
-        .filter((r) => !ownerSet || ownerSet.has(normalizeSuiAddress(r.owner)))
+        .filter((r) => !ownerSet || ownerSet.has(normalizeOwnerKey(r.owner)))
         .filter((r) => maxEndEpoch === null || r.end_epoch === null || r.end_epoch <= maxEndEpoch)
         .slice(0, limit);
     },

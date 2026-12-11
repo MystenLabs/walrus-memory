@@ -10,9 +10,10 @@ import { blobIdFromInt, blobIdToInt } from '@mysten/walrus';
 import type { ChainClient } from '../src/chain.js';
 import { parseCliArgs } from '../src/cli.js';
 import { buildLivePlan, iterateCandidateOwners } from '../src/cohort.js';
-import type { RenewalDb, VectorCandidateRow, VectorVerificationRow } from '../src/db.js';
+import { PostgresRenewalDb, normalizeOwnerKey, type RenewalDb, type VectorCandidateRow, type VectorVerificationRow } from '../src/db.js';
 import { SUI_COIN_TYPE, resolveNetworkConfig } from '../src/network.js';
 import { runAccountPipeline, runBlobPipeline } from '../src/renew.js';
+import { fetchBlobWithRetry } from '../src/retry.js';
 import { RenewalStore } from '../src/store.js';
 import { buildRunSummarySnapshot, verifyRun } from '../src/verify.js';
 import { AddressBalanceLedger, writersFingerprint } from '../src/writers.js';
@@ -1106,6 +1107,7 @@ describe('blob and account execution pipelines', () => {
         },
       );
       assert.equal(res4.migrated, 1);
+      assert.equal(res4.newlyStaged, 1, 'newlyStaged must reflect actual staged rows when stopping early');
       assert.ok(res4.stoppedBySystemicError, 'Stage error must trigger systemic stop');
       const v4 = await verifyRun({ db: h4.db, chain: h4.chain, store: c4.store, runId: runId4, runDir: runDir4 });
       assert.equal(v4.counts.pendingSeeded, 0);
@@ -1132,6 +1134,337 @@ describe('blob and account execution pipelines', () => {
       assert.equal(ownerPagesFetched, 1, 'Lazy owner generator must stop after first page once limit is satisfied');
     } finally {
       for (const s of stores) s.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('matches non-canonical raw Postgres v.owner across page boundaries and on account resume, avoids quadratic SQLite scans, reports HTTP retries and migrate_progress', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-noncanon-'));
+    const store = new RenewalStore(dir);
+    try {
+      // Strict exact-equality Postgres simulator for PostgresRenewalDb.
+      const rawShortOwner = '0xabc';
+      const rawUpperOwner = normalizeSuiAddress('0xabc').toUpperCase().replace(/^0X/, '0x');
+      const normAbc = normalizeSuiAddress('0xabc');
+      const otherOwner = normalizeSuiAddress('0x0001');
+      const blobShort = blobIdFromInt(7001n);
+      const blobUpper = blobIdFromInt(7002n);
+      const blobOther = blobIdFromInt(7003n);
+      const pgRows: VectorCandidateRow[] = [
+        { id: 'v1', owner: rawShortOwner, namespace: 'ns', blob_id: blobShort, end_epoch: 52, blob_size_bytes: 120 },
+        { id: 'v2', owner: rawUpperOwner, namespace: 'ns', blob_id: blobUpper, end_epoch: 52, blob_size_bytes: 120 },
+        { id: 'v3', owner: otherOwner, namespace: 'ns', blob_id: blobOther, end_epoch: 52, blob_size_bytes: 120 },
+      ];
+
+      const canonicalSqlOwner = (raw: string) =>
+        /^0x[0-9a-fA-F]{1,64}$/.test(raw) ? normalizeOwnerKey(raw) : raw;
+
+      const fakeSqlFactory = (() => {
+        const sqlFn: any = async (strings: TemplateStringsArray, ...values: any[]) => {
+          const text = strings.join('?');
+          if (text.includes("WHERE owner !~ '^0x[0-9a-f]{64}$'")) {
+            const nonCanon = [...new Set(pgRows.map((r) => r.owner).filter((o) => !/^0x[0-9a-f]{64}$/.test(o)))];
+            return nonCanon.map((owner) => ({ owner }));
+          }
+          if (text.includes('SELECT canonical_owner')) {
+            const hasOwnerFilter = text.includes('AND v.owner = ANY(');
+            const ownerFilter: string[] | null = hasOwnerFilter ? values[0] : null;
+            const maxEndEpoch: number | null = hasOwnerFilter ? values[1] : values[0];
+            const afterOwner: string | null = hasOwnerFilter ? values[3] : values[2];
+            const limit: number = hasOwnerFilter ? values[5] : values[4];
+            const filtered = pgRows
+              .filter((r) => !ownerFilter || ownerFilter.includes(r.owner))
+              .filter((r) => maxEndEpoch === null || r.end_epoch === null || r.end_epoch <= maxEndEpoch);
+            const canonicals = [...new Set(filtered.map((r) => canonicalSqlOwner(r.owner)))].sort();
+            return canonicals
+              .filter((c) => afterOwner === null || c > afterOwner)
+              .slice(0, limit)
+              .map((canonical_owner) => ({ canonical_owner }));
+          }
+          if (text.includes('SELECT DISTINCT v.blob_id')) {
+            const ownerFilter: string[] = values[0];
+            const maxEndEpoch: number | null = values[1];
+            const blobs = [
+              ...new Set(
+                pgRows
+                  .filter((r) => ownerFilter.includes(r.owner))
+                  .filter((r) => maxEndEpoch === null || r.end_epoch === null || r.end_epoch <= maxEndEpoch)
+                  .map((r) => r.blob_id),
+              ),
+            ];
+            return blobs.map((blob_id) => ({ blob_id }));
+          }
+          if (text.includes('SELECT v.id,')) {
+            const hasOwnerFilter = text.includes('AND v.owner = ANY(');
+            const ownerFilter: string[] | null = hasOwnerFilter ? values[0] : null;
+            const afterId: string | null = hasOwnerFilter ? values[1] : values[0];
+            const maxEndEpoch: number | null = hasOwnerFilter ? values[3] : values[2];
+            const limit: number = hasOwnerFilter ? values[5] : values[4];
+            return pgRows
+              .filter((r) => !ownerFilter || ownerFilter.includes(r.owner))
+              .filter((r) => afterId === null || r.id > afterId)
+              .filter((r) => maxEndEpoch === null || r.end_epoch === null || r.end_epoch <= maxEndEpoch)
+              .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+              .slice(0, limit);
+          }
+          if (text.includes('to_regclass')) {
+            return [{ exists: false }];
+          }
+          throw new Error(`Unexpected fake SQL query: ${text}`);
+        };
+        sqlFn.end = async () => {};
+        return sqlFn;
+      }) as any;
+
+      const pgDb = new PostgresRenewalDb('postgres://localhost/test', 2, fakeSqlFactory);
+
+      // 1. Cross-page fetchCandidateOwners returns canonical distinct owners with zero dropped spellings.
+      const streamedOwners: string[] = [];
+      for await (const entry of iterateCandidateOwners({ db: pgDb, maxEndEpoch: 60, pageSize: 1 })) {
+        streamedOwners.push(entry.owner);
+      }
+      assert.deepEqual(streamedOwners, [otherOwner, normAbc]);
+
+      // 2. Querying by canonical owner alone expands to BOTH raw non-canonical spellings in Postgres.
+      const batchForAbc = await pgDb.fetchCandidateBatch({
+        afterId: null,
+        limit: 10,
+        maxEndEpoch: 60,
+        owners: [normAbc],
+      });
+      assert.deepEqual(
+        batchForAbc.map((r) => r.id),
+        ['v1', 'v2'],
+        'Canonical owner filter must match both short-hex and uppercase raw Postgres rows',
+      );
+      const blobIdsForAbc = await pgDb.fetchOwnerCandidateBlobIds({
+        owners: [normAbc],
+        maxEndEpoch: 60,
+      });
+      assert.deepEqual(blobIdsForAbc.sort(), [blobShort, blobUpper].sort());
+
+      // 3. Resuming an incomplete account in runAccountPipeline finds unstaged non-canonical raw Postgres rows.
+      const w1 = makeSigner('w-nc1');
+      const w2 = makeSigner('w-nc2');
+      const writers = [w1.spec, w2.spec];
+      const runId = 'resume-noncanon-acct';
+      const runDir = path.join(dir, 'runs', runId);
+      await mkdir(path.join(runDir, 'ciphertext'), { recursive: true });
+      store.createOrResumeRun({
+        runId,
+        network: 'mainnet',
+        runMode: 'account',
+        renewalEpochs: 15,
+        maxEndEpoch: 60,
+        targetCount: 2,
+        writersFingerprint: writersFingerprint(writers),
+        writers,
+      });
+      // Seed only v1 as already migrated and mark normAbc account as running (interrupted mid-account before v2 was staged).
+      store.createOrResumeAccount({ runId, owner: normAbc, eligibleBlobs: 2 });
+      store.seedMemory({
+        runId,
+        seq: 1,
+        owner: normAbc,
+        blobId: blobShort,
+        vectorEntryIds: ['v1'],
+        namespace: 'ns',
+        sourceObjectId: normalizeSuiAddress('0xaa01'),
+        sourceEndEpoch: 52,
+        ciphertextSha256: 'deadbeef',
+        ciphertextBytes: 120,
+        sourceMetadata: { memwal_namespace: 'ns' },
+        writerAddress: w1.spec.fundingAddress,
+      });
+      store.markMemoryMigrated({
+        runId,
+        owner: normAbc,
+        blobId: blobShort,
+        newObjectId: normalizeSuiAddress('0xbb01'),
+        newEndEpoch: 65,
+        registerDigest: 'reg-1',
+        certifyDigest: 'cert-1',
+        registerGasMist: '1',
+        certifyGasMist: '1',
+        suiTipMist: '0',
+        walCostFrost: '1',
+      });
+
+      const blobBytes = new Map<string, Uint8Array>([
+        [blobShort, new Uint8Array([1, 2, 3])],
+        [blobUpper, new Uint8Array([4, 5, 6])],
+        [blobOther, new Uint8Array([7, 8, 9])],
+      ]);
+      const leases = [
+        { owner: normAbc, blobId: blobShort, objectId: normalizeSuiAddress('0xaa01'), storageEndEpoch: 52 },
+        { owner: normAbc, blobId: blobUpper, objectId: normalizeSuiAddress('0xaa02'), storageEndEpoch: 52 },
+        { owner: otherOwner, blobId: blobOther, objectId: normalizeSuiAddress('0xaa03'), storageEndEpoch: 52 },
+      ];
+      const harness = makePipelineTestHarness({
+        rows: pgRows,
+        blobBytes,
+        leases,
+        writers: [w1, w2],
+      });
+      // Combine real PostgresRenewalDb (for candidate/owner reads) with harness DB (for updateRenewedEntries/verify).
+      const combinedDb: RenewalDb = {
+        ...harness.db,
+        fetchCandidateBatch: (p) => pgDb.fetchCandidateBatch(p),
+        fetchCandidateOwners: (p) => pgDb.fetchCandidateOwners(p),
+        fetchOwnerCandidateBlobIds: (p) => pgDb.fetchOwnerCandidateBlobIds(p),
+        fetchDeleteTrackedKeys: (p) => pgDb.fetchDeleteTrackedKeys(p),
+      };
+
+      // Spy on store.listMemories vs listMemoriesForOwner to verify O(1) owner-scoped lookups.
+      let listMemoriesCalls = 0;
+      let listMemoriesForOwnerCalls = 0;
+      const origListMemories = store.listMemories.bind(store);
+      const origListMemoriesForOwner = store.listMemoriesForOwner.bind(store);
+      store.listMemories = (...args) => {
+        listMemoriesCalls += 1;
+        return origListMemories(...args);
+      };
+      store.listMemoriesForOwner = (...args) => {
+        listMemoriesForOwnerCalls += 1;
+        return origListMemoriesForOwner(...args);
+      };
+
+      const resumeRes = await runAccountPipeline(
+        {
+          db: combinedDb,
+          chain: harness.chain,
+          store,
+          metadataPool: makeStubMetadataPool(7),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), harness.chain),
+          runId,
+          runDir,
+          renewalEpochs: 15,
+          workers: 2,
+          chainConcurrency: 2,
+          execute: true,
+          retryOptions: { fetchImpl: harness.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1 },
+        },
+        {
+          trustedUploaders: new Set(writers.map((w) => w.fundingAddress)),
+          limit: 2,
+          maxEndEpoch: 60,
+          optOutOwners: new Set(),
+          writers,
+        },
+      );
+      store.listMemories = origListMemories;
+      store.listMemoriesForOwner = origListMemoriesForOwner;
+
+      assert.equal(resumeRes.migrated, 3, 'Resume must migrate unstaged non-canonical blobUpper + otherOwner blob');
+      assert.equal(store.getMemory(runId, normAbc, blobUpper)?.stage, 'migrated');
+      assert.equal(store.getRunAccount(runId, normAbc)?.status, 'complete');
+      assert.equal(store.getRunAccount(runId, otherOwner)?.status, 'complete');
+      // Only 2 full listMemories calls (start + end of runAccountPipeline); 1 owner-scoped lookup for resumed normAbc, 0 for brand-new otherOwner.
+      assert.equal(listMemoriesCalls, 2);
+      assert.equal(listMemoriesForOwnerCalls, 1);
+
+      // 4. fetchBlobWithRetry emits options.onRetry on retryable HTTP statuses (e.g. 503).
+      let httpAttempts = 0;
+      const retryEvents: Array<{ attempt: number; error: string }> = [];
+      const fetched = await fetchBlobWithRetry('https://agg.example/v1/blobs/test', {
+        maxAttempts: 3,
+        baseDelayMs: 1,
+        sleep: async () => {},
+        onRetry: (info) => retryEvents.push({ attempt: info.attempt, error: info.error }),
+        fetchImpl: (async () => {
+          httpAttempts += 1;
+          if (httpAttempts === 1) return new Response('busy', { status: 503 });
+          return new Response(new Uint8Array([9, 8, 7]), { status: 200 });
+        }) as typeof fetch,
+      });
+      assert.equal(fetched.status, 'ok');
+      assert.deepEqual(retryEvents, [{ attempt: 1, error: 'HTTP 503' }]);
+
+      // 5. runAccountPipeline emits migrate_progress on large single-owner accounts (>= 25 blobs).
+      const bigOwner = normalizeSuiAddress('0x7777');
+      const bigRows: VectorCandidateRow[] = [];
+      const bigBytes = new Map<string, Uint8Array>();
+      const bigLeases: Array<{ owner: string; blobId: string; objectId: string; storageEndEpoch: number }> = [];
+      for (let i = 0; i < 26; i++) {
+        const bid = blobIdFromInt(8000n + BigInt(i));
+        bigRows.push({
+          id: `big-${String(i).padStart(2, '0')}`,
+          owner: bigOwner,
+          namespace: 'ns',
+          blob_id: bid,
+          end_epoch: 52,
+          blob_size_bytes: 16,
+        });
+        bigBytes.set(bid, new Uint8Array([i + 1, 2, 3, 4]));
+        bigLeases.push({
+          owner: bigOwner,
+          blobId: bid,
+          objectId: normalizeSuiAddress(`0x99${String(i).padStart(2, '0')}`),
+          storageEndEpoch: 52,
+        });
+      }
+      const bigHarness = makePipelineTestHarness({
+        rows: bigRows,
+        blobBytes: bigBytes,
+        leases: bigLeases,
+        writers: [w1, w2],
+      });
+      const bigRunId = 'big-acct-progress';
+      const bigRunDir = path.join(dir, 'runs', bigRunId);
+      await mkdir(path.join(bigRunDir, 'ciphertext'), { recursive: true });
+      store.createOrResumeRun({
+        runId: bigRunId,
+        network: 'mainnet',
+        runMode: 'account',
+        renewalEpochs: 15,
+        maxEndEpoch: 60,
+        targetCount: 1,
+        writersFingerprint: writersFingerprint(writers),
+        writers,
+      });
+      const progressEvents: Array<Record<string, unknown>> = [];
+      const bigRes = await runAccountPipeline(
+        {
+          db: bigHarness.db,
+          chain: bigHarness.chain,
+          store,
+          metadataPool: makeStubMetadataPool(3),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), bigHarness.chain),
+          runId: bigRunId,
+          runDir: bigRunDir,
+          renewalEpochs: 15,
+          workers: 4,
+          chainConcurrency: 4,
+          execute: true,
+          retryOptions: { fetchImpl: bigHarness.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1 },
+          onMetric: (event, data) => {
+            if (event === 'migrate_progress') progressEvents.push(data);
+          },
+        },
+        {
+          trustedUploaders: new Set(writers.map((w) => w.fundingAddress)),
+          limit: 1,
+          maxEndEpoch: 60,
+          optOutOwners: new Set(),
+          writers,
+        },
+      );
+      assert.equal(bigRes.migrated, 26);
+      assert.ok(progressEvents.length >= 1, 'runAccountPipeline must emit migrate_progress heartbeats on large accounts');
+      assert.equal(progressEvents[0].owner, bigOwner);
+      assert.equal(progressEvents[0].migrated, 25);
+
+      await pgDb.close();
+    } finally {
+      store.close();
       await rm(dir, { recursive: true, force: true });
     }
   });

@@ -258,6 +258,24 @@ export async function scanEligibleCohort(params: {
   let page = 0;
   let afterId: string | null = null;
   let latestMatched: { blobId: string; namespace: string; endEpoch: number } | null = null;
+  const emitScanProgress = (
+    stage: ScanProgressUpdate['stage'],
+    extra: Partial<Omit<ScanProgressUpdate, 'stage'>> = {},
+  ) => {
+    params.onProgress?.({
+      stage,
+      page,
+      scannedRows,
+      uniqueOwnersScanned: scannedOwners.size,
+      eligibleBlobs: eligibleByKey.size,
+      eligibleAccounts: eligibleOwners.size,
+      targetCount: finiteTarget,
+      skipsTotal: skips.length,
+      skipsByReason: { ...skipsByReason },
+      currentEpoch,
+      ...extra,
+    });
+  };
 
   while (eligibleByKey.size < remainingNeeded && !params.signal?.aborted) {
     const batch = await params.db.fetchCandidateBatch({
@@ -381,17 +399,7 @@ export async function scanEligibleCohort(params: {
     }
 
     const ownerTasks = [...ownersToQuery];
-    params.onProgress?.({
-      stage: 'db_page',
-      page,
-      scannedRows,
-      uniqueOwnersScanned: scannedOwners.size,
-      eligibleBlobs: eligibleByKey.size,
-      eligibleAccounts: eligibleOwners.size,
-      targetCount: finiteTarget,
-      skipsTotal: skips.length,
-      skipsByReason: { ...skipsByReason },
-      currentEpoch,
+    emitScanProgress('db_page', {
       ownersCompletedInPage: 0,
       ownersTotalInPage: ownerTasks.length,
     });
@@ -445,19 +453,9 @@ export async function scanEligibleCohort(params: {
                 }
                 const ownerTargetBlobs = requestedBlobIds?.length;
 
-                params.onProgress?.({
-                  stage: 'owner_leases_start',
-                  page,
+                emitScanProgress('owner_leases_start', {
                   owner,
                   ownerTargetBlobs,
-                  scannedRows,
-                  uniqueOwnersScanned: scannedOwners.size,
-                  eligibleBlobs: eligibleByKey.size,
-                  eligibleAccounts: eligibleOwners.size,
-                  targetCount: finiteTarget,
-                  skipsTotal: skips.length,
-                  skipsByReason: { ...skipsByReason },
-                  currentEpoch,
                   ownersInFlight: [...ownersInFlight],
                   ownersCompletedInPage,
                   ownersTotalInPage: ownerTasks.length,
@@ -473,19 +471,9 @@ export async function scanEligibleCohort(params: {
                     lastLeasePages = lp.pages;
                     lastLeaseObjects = lp.objectsSeen;
                     lastProvenanceChecked = lp.provenanceChecked;
-                    params.onProgress?.({
-                      stage: 'owner_leases_progress',
-                      page,
+                    emitScanProgress('owner_leases_progress', {
                       owner,
                       ownerTargetBlobs,
-                      scannedRows,
-                      uniqueOwnersScanned: scannedOwners.size,
-                      eligibleBlobs: eligibleByKey.size,
-                      eligibleAccounts: eligibleOwners.size,
-                      targetCount: finiteTarget,
-                      skipsTotal: skips.length,
-                      skipsByReason: { ...skipsByReason },
-                      currentEpoch,
                       leasePages: lp.pages,
                       leaseObjectsSeen: lp.objectsSeen,
                       provenanceChecked: lp.provenanceChecked,
@@ -533,23 +521,13 @@ export async function scanEligibleCohort(params: {
                 }
                 ownersInFlight.delete(owner);
                 ownersCompletedInPage += 1;
-                params.onProgress?.({
-                  stage: 'owner_leases_done',
-                  page,
+                emitScanProgress('owner_leases_done', {
                   owner,
                   ownerTargetBlobs,
                   leasesFound: response.leasesByBlobId.size,
                   leasePages: lastLeasePages,
                   leaseObjectsSeen: lastLeaseObjects,
                   provenanceChecked: lastProvenanceChecked,
-                  scannedRows,
-                  uniqueOwnersScanned: scannedOwners.size,
-                  eligibleBlobs: eligibleByKey.size,
-                  eligibleAccounts: eligibleOwners.size,
-                  targetCount: finiteTarget,
-                  skipsTotal: skips.length,
-                  skipsByReason: { ...skipsByReason },
-                  currentEpoch,
                   ownersInFlight: [...ownersInFlight],
                   ownersCompletedInPage,
                   ownersTotalInPage: ownerTasks.length,
@@ -660,25 +638,16 @@ export async function scanEligibleCohort(params: {
       latestMatched = { blobId: row.blob_id, namespace: row.namespace, endEpoch: chainEnd };
     }
 
-    params.onProgress?.({
-      stage: 'page_done',
-      page,
-      scannedRows,
-      uniqueOwnersScanned: scannedOwners.size,
-      eligibleBlobs: eligibleByKey.size,
-      eligibleAccounts: eligibleOwners.size,
-      targetCount: finiteTarget,
-      skipsTotal: skips.length,
-      skipsByReason: { ...skipsByReason },
-      currentEpoch,
-      ...(latestMatched
+    emitScanProgress(
+      'page_done',
+      latestMatched
         ? {
             latestBlobId: latestMatched.blobId,
             latestNamespace: latestMatched.namespace,
             latestEndEpoch: latestMatched.endEpoch,
           }
-        : {}),
-    });
+        : {},
+    );
 
     if (batch.length < pageSize) break;
   }
@@ -710,59 +679,21 @@ export async function listCandidateOwners(params: {
   targetOwners?: string[];
   signal?: AbortSignal;
 }): Promise<Array<{ owner: string; rawOwners: string[] }>> {
-  const byNorm = new Map<string, Set<string>>();
-  const addOwner = (raw: string) => {
-    const norm = normalizeOwnerKey(raw);
-    let variants = byNorm.get(norm);
-    if (!variants) {
-      variants = new Set<string>();
-      byNorm.set(norm, variants);
-    }
-    variants.add(raw);
-    variants.add(norm);
-  };
-
-  if (typeof params.db.fetchCandidateOwners === 'function') {
-    const pageSize = 500;
-    let afterOwner: string | null = null;
-    while (!params.signal?.aborted) {
-      const batch = await params.db.fetchCandidateOwners({
-        afterOwner,
-        limit: pageSize,
-        maxEndEpoch: params.maxEndEpoch,
-        owners: params.targetOwners && params.targetOwners.length > 0 ? params.targetOwners : undefined,
-      });
-      if (batch.length === 0) break;
-      afterOwner = batch[batch.length - 1];
-      for (const raw of batch) addOwner(raw);
-      if (batch.length < pageSize) break;
-    }
-  } else {
-    const pageSize = 1_000;
-    let afterId: string | null = null;
-    while (!params.signal?.aborted) {
-      const batch = await params.db.fetchCandidateBatch({
-        afterId,
-        limit: pageSize,
-        maxEndEpoch: params.maxEndEpoch,
-        owners: params.targetOwners && params.targetOwners.length > 0 ? params.targetOwners : undefined,
-      });
-      if (batch.length === 0) break;
-      afterId = batch[batch.length - 1].id;
-      for (const row of batch) addOwner(row.owner);
-      if (batch.length < pageSize) break;
-    }
+  const out: Array<{ owner: string; rawOwners: string[] }> = [];
+  for await (const entry of iterateCandidateOwners(params)) {
+    out.push(entry);
   }
-
-  return [...byNorm.entries()]
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .map(([owner, variants]) => ({ owner, rawOwners: [...variants] }));
+  return out.sort((a, b) => (a.owner < b.owner ? -1 : a.owner > b.owner ? 1 : 0));
 }
 
 /**
  * Stream distinct candidate owners from Postgres lazily in ascending keyset pages
  * so `--mode account --count N` stops as soon as `N` eligible accounts are found
  * instead of draining all distinct owners upfront.
+ *
+ * `PostgresRenewalDb.fetchCandidateOwners` canonicalizes `v.owner` on the DB side so
+ * non-canonical raw spellings cannot be split across page boundaries; the fallback path
+ * aggregates all raw variants for custom test stubs without `fetchCandidateOwners`.
  */
 export async function* iterateCandidateOwners(params: {
   db: RenewalDb;
@@ -806,9 +737,35 @@ export async function* iterateCandidateOwners(params: {
     return;
   }
 
-  for (const entry of await listCandidateOwners(params)) {
+  const byNorm = new Map<string, Set<string>>();
+  const pageSize = 1_000;
+  let afterId: string | null = null;
+  while (!params.signal?.aborted) {
+    const batch = await params.db.fetchCandidateBatch({
+      afterId,
+      limit: pageSize,
+      maxEndEpoch: params.maxEndEpoch,
+      owners: params.targetOwners && params.targetOwners.length > 0 ? params.targetOwners : undefined,
+    });
+    if (batch.length === 0) break;
+    afterId = batch[batch.length - 1].id;
+    for (const row of batch) {
+      const norm = normalizeOwnerKey(row.owner);
+      let variants = byNorm.get(norm);
+      if (!variants) {
+        variants = new Set<string>();
+        byNorm.set(norm, variants);
+      }
+      variants.add(row.owner);
+      variants.add(norm);
+    }
+    if (batch.length < pageSize) break;
+  }
+
+  const sorted = [...byNorm.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const [owner, variants] of sorted) {
     if (params.signal?.aborted) return;
-    yield entry;
+    yield { owner, rawOwners: [...variants] };
   }
 }
 
@@ -833,6 +790,16 @@ export async function scanEligibleAccounts(params: {
   const accountCohorts: Array<{ owner: string; rawOwners: string[]; scan: CohortScanResult }> = [];
   let scannedRows = 0;
   let uniqueOwnersScanned = 0;
+  if (params.signal?.aborted || params.accountLimit <= 0) {
+    return {
+      eligible,
+      skips,
+      scannedRows,
+      uniqueOwnersScanned,
+      currentEpoch: 0,
+      accountCohorts,
+    };
+  }
   let currentEpoch = (await params.chain.getSystemState()).epoch;
 
   const mergeSkips = (extra?: Record<string, number>): Record<string, number> => {
@@ -851,17 +818,30 @@ export async function scanEligibleAccounts(params: {
   const onOuterAbort = () => {
     if (!windowAbort.signal.aborted) windowAbort.abort(params.signal?.reason);
   };
-  params.signal?.addEventListener('abort', onOuterAbort, { once: true });
+  if (params.signal?.aborted) {
+    onOuterAbort();
+  } else {
+    params.signal?.addEventListener('abort', onOuterAbort, { once: true });
+  }
 
   type OwnerEntry = { owner: string; rawOwners: string[] };
-  type PendingAccountTask = { entry: OwnerEntry; promise: Promise<CohortScanResult> };
+  type TaskOutcome =
+    | { ok: true; scan: CohortScanResult }
+    | { ok: false; error: unknown };
+  type PendingAccountTask = {
+    entry: OwnerEntry;
+    settled: Promise<TaskOutcome>;
+    countsTowardNeeded: boolean;
+  };
 
   const activeOwners = new Set<string>();
   const queue: PendingAccountTask[] = [];
   let runningCount = 0;
+  let potentiallyEligibleCount = 0;
   let iteratorDone = false;
-  let firstError: unknown = null;
+  let iteratorError: unknown = null;
   let refillPromise: Promise<void> | null = null;
+  let refillToken: object | null = null;
 
   const ownerIter = iterateCandidateOwners({
     db: params.db,
@@ -873,7 +853,17 @@ export async function scanEligibleAccounts(params: {
   const startOwnerTask = (entry: OwnerEntry): PendingAccountTask => {
     activeOwners.add(entry.owner);
     runningCount += 1;
-    const promise = scanEligibleCohort({
+    potentiallyEligibleCount += 1;
+    const task: PendingAccountTask = {
+      entry,
+      settled: Promise.resolve({
+        ok: true,
+        scan: { eligible: [], skips: [], scannedRows: 0, uniqueOwnersScanned: 0, currentEpoch },
+      }),
+      countsTowardNeeded: true,
+    };
+    // Defer per-task errors until FIFO consumption so a later/speculative failure never aborts healthy earlier accounts.
+    task.settled = scanEligibleCohort({
       db: params.db,
       chain: params.chain,
       store: params.store,
@@ -903,73 +893,99 @@ export async function scanEligibleAccounts(params: {
             });
           }
         : undefined,
-    }).finally(() => {
-      activeOwners.delete(entry.owner);
-      runningCount -= 1;
-      void ensureRefill();
-    });
-    // Prevent unhandled rejections if an earlier worker errors or accountLimit aborts speculative prefetches.
-    promise.catch((err) => {
-      if (!windowAbort.signal.aborted && !firstError) {
-        firstError = err;
-        windowAbort.abort(err);
-      }
-    });
-    return { entry, promise };
+    }).then(
+      (scan): TaskOutcome => {
+        activeOwners.delete(entry.owner);
+        runningCount -= 1;
+        if (scan.eligible.length === 0 && task.countsTowardNeeded) {
+          task.countsTowardNeeded = false;
+          potentiallyEligibleCount -= 1;
+        }
+        void ensureRefill();
+        return { ok: true, scan };
+      },
+      (error): TaskOutcome => {
+        activeOwners.delete(entry.owner);
+        runningCount -= 1;
+        return { ok: false, error };
+      },
+    );
+    return task;
   };
 
   const ensureRefill = (): Promise<void> => {
     if (refillPromise) return refillPromise;
+    const token = {};
+    let settled = false;
+    refillToken = token;
     const p = (async () => {
       try {
-        while (
-          !iteratorDone &&
-          !windowAbort.signal.aborted &&
-          accountCohorts.length < params.accountLimit &&
-          runningCount < accountScanConcurrency &&
-          queue.length < maxBuffered
-        ) {
+        while (!iteratorDone && !windowAbort.signal.aborted && !params.signal?.aborted) {
+          const remainingNeeded = params.accountLimit - accountCohorts.length;
+          if (remainingNeeded <= 0) break;
+          if (potentiallyEligibleCount >= remainingNeeded) break;
+          if (runningCount >= accountScanConcurrency) break;
+          if (queue.length >= maxBuffered) break;
+
           const next = await ownerIter.next();
           if (next.done) {
             iteratorDone = true;
             break;
           }
-          if (windowAbort.signal.aborted || accountCohorts.length >= params.accountLimit) {
+          const remainingAfterAwait = params.accountLimit - accountCohorts.length;
+          if (
+            windowAbort.signal.aborted ||
+            params.signal?.aborted ||
+            remainingAfterAwait <= 0
+          ) {
             break;
           }
           queue.push(startOwnerTask(next.value));
         }
       } catch (err) {
-        if (!windowAbort.signal.aborted && !firstError) {
-          firstError = err;
-          windowAbort.abort(err);
+        iteratorDone = true;
+        if (!params.signal?.aborted && !windowAbort.signal.aborted && !iteratorError) {
+          iteratorError = err;
+        }
+      } finally {
+        settled = true;
+        if (refillToken === token) {
+          refillToken = null;
+          refillPromise = null;
         }
       }
     })();
-    refillPromise = p;
-    void p.finally(() => {
-      if (refillPromise === p) refillPromise = null;
-    });
+    if (!settled && refillToken === token) {
+      refillPromise = p;
+    }
     return p;
   };
 
   try {
-    await ensureRefill();
+    if (!windowAbort.signal.aborted) {
+      await ensureRefill();
+    }
     while (accountCohorts.length < params.accountLimit && !params.signal?.aborted) {
       if (queue.length === 0) {
         if (iteratorDone) break;
         await ensureRefill();
         if (queue.length === 0) {
-          if (iteratorDone || firstError || windowAbort.signal.aborted) break;
+          if (iteratorDone || windowAbort.signal.aborted || params.signal?.aborted) break;
           await ensureRefill();
           if (queue.length === 0) break;
         }
       }
       const head = queue.shift()!;
-      void ensureRefill();
-      const scan = await head.promise;
-      if (firstError) throw firstError;
+      const outcome = await head.settled;
+      if (head.countsTowardNeeded) {
+        head.countsTowardNeeded = false;
+        potentiallyEligibleCount -= 1;
+      }
       if (params.signal?.aborted) break;
+      if (!outcome.ok) {
+        throw outcome.error;
+      }
+      const scan = outcome.scan;
 
       scannedRows += scan.scannedRows;
       uniqueOwnersScanned += scan.uniqueOwnersScanned;
@@ -1004,8 +1020,11 @@ export async function scanEligibleAccounts(params: {
           : {}),
       });
       if (accountCohorts.length >= params.accountLimit) break;
+      void ensureRefill();
     }
-    if (firstError) throw firstError;
+    if (accountCohorts.length < params.accountLimit && iteratorError && !params.signal?.aborted) {
+      throw iteratorError;
+    }
   } finally {
     if (!windowAbort.signal.aborted) {
       windowAbort.abort(new Error('Account scan window closed'));
@@ -1014,7 +1033,7 @@ export async function scanEligibleAccounts(params: {
     if (refillPromise) {
       await Promise.resolve(refillPromise).catch(() => {});
     }
-    await Promise.allSettled(queue.map((t) => t.promise));
+    await Promise.allSettled(queue.map((t) => t.settled));
     await ownerIter.return?.(undefined).catch(() => {});
   }
 

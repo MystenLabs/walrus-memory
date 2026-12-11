@@ -732,6 +732,35 @@ export class RenewalStore {
     return rows.map((r) => this.mapMemoryRow(r, vecMap.get(`${r.owner}\0${r.blob_id}`) ?? []));
   }
 
+  listMemoriesForOwner(runId: string, owner: string, stages?: MemoryStage[]): MemoryRecord[] {
+    if (!this.db) return [];
+    const normOwner = normalizeSuiAddress(owner);
+    const rows =
+      stages && stages.length > 0
+        ? (this.db
+            .prepare(
+              `SELECT * FROM memories WHERE run_id = ? AND owner = ? AND stage IN (${stages.map(() => '?').join(',')}) ORDER BY seq ASC`,
+            )
+            .all(runId, normOwner, ...stages) as Array<Record<string, any>>)
+        : (this.db
+            .prepare(`SELECT * FROM memories WHERE run_id = ? AND owner = ? ORDER BY seq ASC`)
+            .all(runId, normOwner) as Array<Record<string, any>>);
+    if (rows.length === 0) return [];
+    const vecMap = new Map<string, string[]>();
+    const vecRows = this.db
+      .prepare(
+        `SELECT blob_id, vector_entry_id FROM memory_vector_entries WHERE run_id = ? AND owner = ? ORDER BY vector_entry_id ASC`,
+      )
+      .all(runId, normOwner) as Array<{ blob_id: string; vector_entry_id: string }>;
+    for (const r of vecRows) {
+      const bid = String(r.blob_id);
+      const list = vecMap.get(bid) ?? [];
+      list.push(String(r.vector_entry_id));
+      vecMap.set(bid, list);
+    }
+    return rows.map((r) => this.mapMemoryRow(r, vecMap.get(String(r.blob_id)) ?? []));
+  }
+
   getMemory(runId: string, owner: string, blobId: string): MemoryRecord | null {
     if (!this.db) return null;
     const normOwner = normalizeSuiAddress(owner);

@@ -602,6 +602,12 @@ function parseLeaseFields(obj: RawBlobObj, ignoreMalformed: boolean): BlobLease 
  * filtered to `blobIds` and/or certified deletable Blobs), verifies archival GraphQL
  * creation provenance against `trustedUploaders`, reduces duplicate leases by max
  * `storageEndEpoch`, and reads the current Walrus epoch.
+ *
+ * When `minStorageEndEpoch` is set, objects with `storageEndEpoch >= minStorageEndEpoch`
+ * are verified first; expired objects (`storageEndEpoch < minStorageEndEpoch`) whose
+ * `blobId` already has a verified active lease skip provenance checks, while expired-only
+ * candidates still undergo `trustedUploaders` provenance verification before populating
+ * `expiredMaxEndEpochByBlobId`.
  */
 export async function queryTrustedOwnerBlobLeases(params: {
   suiClient: OwnedBlobListClient;
@@ -651,9 +657,8 @@ export async function queryTrustedOwnerBlobLeases(params: {
   });
 
   type ParsedCandidate = RawBlobObj & { parsedLease: BlobLease };
-  const parsedCandidates: ParsedCandidate[] = [];
-  const expiredMaxEndEpochByBlobId =
-    params.minStorageEndEpoch !== undefined ? new Map<string, number>() : undefined;
+  const activeCandidates: ParsedCandidate[] = [];
+  const expiredCandidates: ParsedCandidate[] = [];
   const ignoreMalformed = Boolean(params.ignoreMalformed);
   for (const obj of rawCandidates) {
     const parsedLease = parseLeaseFields(obj, ignoreMalformed);
@@ -662,53 +667,66 @@ export async function queryTrustedOwnerBlobLeases(params: {
       params.minStorageEndEpoch !== undefined &&
       parsedLease.storageEndEpoch < params.minStorageEndEpoch
     ) {
-      if (ownerMatchesRecipient(obj.owner, normOwner)) {
-        const prevEnd = expiredMaxEndEpochByBlobId!.get(parsedLease.blobId);
-        if (prevEnd === undefined || parsedLease.storageEndEpoch > prevEnd) {
-          expiredMaxEndEpochByBlobId!.set(parsedLease.blobId, parsedLease.storageEndEpoch);
-        }
-      }
+      expiredCandidates.push({ ...obj, parsedLease });
       continue;
     }
-    parsedCandidates.push({ ...obj, parsedLease });
+    activeCandidates.push({ ...obj, parsedLease });
   }
 
-  let verifiedCandidates: ParsedCandidate[];
-  if (params.trustedUploaders) {
-    const normalizedTrusted = new Set(
-      [...params.trustedUploaders].map((addr) => normalizeSuiAddressHex(addr)),
+  const normalizedTrusted = params.trustedUploaders
+    ? new Set([...params.trustedUploaders].map((addr) => normalizeSuiAddressHex(addr)))
+    : null;
+
+  const verifyCandidates = async (candidates: ParsedCandidate[]): Promise<ParsedCandidate[]> => {
+    if (candidates.length === 0) return [];
+    if (normalizedTrusted) {
+      return filterTrustedBlobList<ParsedCandidate>({
+        candidates,
+        recipient: normOwner,
+        trustedUploaders: normalizedTrusted,
+        concurrency: params.concurrency ?? 8,
+        signal: params.signal,
+        wrapError: params.wrapError,
+        creationProvenance: (blob, workerSignal) => {
+          const client = params.historyClientForSignal
+            ? params.historyClientForSignal(workerSignal)
+            : params.historyClient;
+          if (!client) {
+            throw new Error('queryTrustedOwnerBlobLeases requires historyClient when trustedUploaders is set');
+          }
+          return params.provenanceCache.resolve(blob, client);
+        },
+      });
+    }
+    return candidates.filter((obj) => ownerMatchesRecipient(obj.owner, normOwner));
+  };
+
+  const verifiedActive = await verifyCandidates(activeCandidates);
+  const leasesByBlobId = reduceBlobLeases(verifiedActive.map((obj) => obj.parsedLease));
+
+  let expiredMaxEndEpochByBlobId: Map<string, number> | undefined;
+  if (params.minStorageEndEpoch !== undefined && expiredCandidates.length > 0) {
+    const expiredOnlyCandidates = expiredCandidates.filter(
+      (obj) => !leasesByBlobId.has(obj.parsedLease.blobId),
     );
-    verifiedCandidates = await filterTrustedBlobList<ParsedCandidate>({
-      candidates: parsedCandidates,
-      recipient: normOwner,
-      trustedUploaders: normalizedTrusted,
-      concurrency: params.concurrency ?? 8,
-      signal: params.signal,
-      wrapError: params.wrapError,
-      creationProvenance: (blob, workerSignal) => {
-        const client = params.historyClientForSignal
-          ? params.historyClientForSignal(workerSignal)
-          : params.historyClient;
-        if (!client) {
-          throw new Error('queryTrustedOwnerBlobLeases requires historyClient when trustedUploaders is set');
+    if (expiredOnlyCandidates.length > 0) {
+      const verifiedExpired = await verifyCandidates(expiredOnlyCandidates);
+      if (verifiedExpired.length > 0) {
+        expiredMaxEndEpochByBlobId = new Map<string, number>();
+        for (const obj of verifiedExpired) {
+          const prevEnd = expiredMaxEndEpochByBlobId.get(obj.parsedLease.blobId);
+          if (prevEnd === undefined || obj.parsedLease.storageEndEpoch > prevEnd) {
+            expiredMaxEndEpochByBlobId.set(obj.parsedLease.blobId, obj.parsedLease.storageEndEpoch);
+          }
         }
-        return params.provenanceCache.resolve(blob, client);
-      },
-    });
-  } else {
-    verifiedCandidates = parsedCandidates.filter((obj) => ownerMatchesRecipient(obj.owner, normOwner));
+      }
+    }
   }
 
   if (params.signal?.aborted) {
     throw abortErrorFromSignal(params.signal, 'Owner Blob lease lookup aborted');
   }
   const currentEpoch = strictWalrusEpoch(await params.getCurrentEpoch(), 'current Walrus epoch');
-  const leasesByBlobId = reduceBlobLeases(verifiedCandidates.map((obj) => obj.parsedLease));
-  if (expiredMaxEndEpochByBlobId) {
-    for (const activeBlobId of leasesByBlobId.keys()) {
-      expiredMaxEndEpochByBlobId.delete(activeBlobId);
-    }
-  }
   return {
     leasesByBlobId,
     currentEpoch,

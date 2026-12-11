@@ -344,13 +344,19 @@ export async function fetchBlobWithRetry(
         );
       }
       if (attempt < maxAttempts) {
-        const delay = retryDelayMs(
+        const delayMs = retryDelayMs(
           attempt,
           baseDelayMs,
           maxDelayMs,
           response.headers.get('retry-after'),
         );
-        await sleep(delay);
+        options.onRetry?.({
+          attempt,
+          maxAttempts,
+          delayMs,
+          error: `HTTP ${response.status}`,
+        });
+        await sleep(delayMs);
         continue;
       }
       throw new TransientExhaustedError(
@@ -363,13 +369,13 @@ export async function fetchBlobWithRetry(
       lastError = error;
       if (attempt < maxAttempts) {
         const delayMs = retryDelayMs(attempt, baseDelayMs, maxDelayMs);
-      options.onRetry?.({
-        attempt,
-        maxAttempts,
-        delayMs,
-        error: cleanError(error),
-      });
-      await sleep(delayMs);
+        options.onRetry?.({
+          attempt,
+          maxAttempts,
+          delayMs,
+          error: cleanError(error),
+        });
+        await sleep(delayMs);
         continue;
       }
       const detail = cleanError(error);
