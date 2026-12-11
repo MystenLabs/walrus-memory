@@ -1920,12 +1920,18 @@ export class RenewalUi {
   renderLogArtifactNote(title = 'Log Artifact'): void {
     const activeLogPath = this.activeLogPath;
     if (this.format !== 'pretty' || !activeLogPath) return;
-    this.ensureIntro();
-    this.withPausedSpinner(() => {
-      clack.note(`Full log saved to: ${this.scrub(activeLogPath)}`, this.scrub(title), {
-        output: this.clackOutput,
+    try {
+      this.ensureIntro();
+      this.withPausedSpinner(() => {
+        const currentLogPath = this.activeLogPath;
+        if (!currentLogPath) return;
+        clack.note(`Full log saved to: ${this.scrub(currentLogPath)}`, this.scrub(title), {
+          output: this.clackOutput,
+        });
       });
-    });
+    } catch {
+      // Ignore broken output stream when emitting best-effort log note.
+    }
   }
 
   renderCancelled(options: {
@@ -1935,35 +1941,45 @@ export class RenewalUi {
     retryLabel?: string;
     retryCommand?: string;
   }): void {
-    this.close();
     const lines = (options.summaryLines ?? []).filter((l) => l.trim().length > 0);
+    // Persist the cancellation line to disk BEFORE closing/writing to stdout so EPIPE cannot lose it.
     this.appendLogLines(
       `CANCELLED [${options.title}]: ${options.reason}${lines.length > 0 ? ` · ${lines.join(' · ')}` : ''}`,
     );
-    const activeLogPath = this.activeLogPath;
-    if (this.format === 'json') {
-      this.writeJsonLine({
-        at: new Date().toISOString(),
-        event: 'cancelled',
-        title: options.title,
-        reason: options.reason,
-        ...(activeLogPath ? { logPath: activeLogPath } : {}),
-      });
-      return;
+    try {
+      this.close();
+    } catch {
+      // Ignore broken output stream while clearing spinner/stderr teardown.
     }
-    this.ensureIntro();
-    const noteLines = lines.map((l) => this.scrub(l));
-    if (activeLogPath) {
-      noteLines.push(`Full log saved to: ${this.scrub(activeLogPath)}`);
-    }
-    if (noteLines.length > 0) {
-      clack.note(noteLines.join('\n'), 'Cancelled Summary', { output: this.clackOutput });
-    }
-    clack.cancel(`⚠️ ${this.scrub(options.title)}`, { output: this.clackOutput });
-    if (options.retryCommand) {
-      this.writeCopyableCommands([
-        { label: options.retryLabel ?? 'Retry command:', command: options.retryCommand },
-      ]);
+    try {
+      if (this.format === 'json') {
+        const activeLogPath = this.activeLogPath;
+        this.writeJsonLine({
+          at: new Date().toISOString(),
+          event: 'cancelled',
+          title: options.title,
+          reason: options.reason,
+          ...(activeLogPath ? { logPath: activeLogPath } : {}),
+        });
+        return;
+      }
+      this.ensureIntro();
+      const noteLines = lines.map((l) => this.scrub(l));
+      const activeLogPath = this.activeLogPath;
+      if (activeLogPath) {
+        noteLines.push(`Full log saved to: ${this.scrub(activeLogPath)}`);
+      }
+      if (noteLines.length > 0) {
+        clack.note(noteLines.join('\n'), 'Cancelled Summary', { output: this.clackOutput });
+      }
+      clack.cancel(`⚠️ ${this.scrub(options.title)}`, { output: this.clackOutput });
+      if (options.retryCommand) {
+        this.writeCopyableCommands([
+          { label: options.retryLabel ?? 'Retry command:', command: options.retryCommand },
+        ]);
+      }
+    } catch {
+      // Preserve caller control flow on broken stdout (e.g. EPIPE).
     }
   }
 
@@ -2241,6 +2257,10 @@ export class E2eTerminalUi {
     }
   }
 
+  private get activeLogPath(): string | null {
+    return this.logPath && !this.logDisabled ? this.logPath : null;
+  }
+
   private handleLogWriteError(targetPath: string, error: unknown): void {
     this.logDisabled = true;
     this.logPath = null;
@@ -2424,14 +2444,13 @@ export class E2eTerminalUi {
       });
       return;
     }
-    const activeLogPath = this.logPath && !this.logDisabled ? this.logPath : null;
     const metaLines = [
       `Relayer:   ${params.serverUrl}`,
       `Owner(s):  ${params.owners.map((o) => shortIdentifier(o, 10, 6)).join(', ')}`,
       `State:     ${params.stateDir}`,
     ];
-    if (activeLogPath) {
-      metaLines.push(`Log file:  ${activeLogPath}`);
+    if (this.activeLogPath) {
+      metaLines.push(`Log file:  ${this.activeLogPath}`);
     }
     const meta = this.scrub(metaLines.join('\n'));
     clack.note(meta, 'Run Configuration', { output: this.clackOutput });
@@ -2574,7 +2593,6 @@ export class E2eTerminalUi {
       spacing: 1,
     });
 
-    const activeLogPath = this.logPath && !this.logDisabled ? this.logPath : null;
     const overviewRows: string[][] = [
       ['Outcome', badge],
       ['Run Tag / Phase', `${summary.runTag} / ${summary.phase}`],
@@ -2583,8 +2601,8 @@ export class E2eTerminalUi {
       ['Total Duration', formatDurationMs(summary.durationMs)],
       ['Warnings / Errors', `${this.warnings.length} warning(s) · ${this.errors.length} error(s)`],
     ];
-    if (activeLogPath) {
-      overviewRows.push(['Saved Log', activeLogPath]);
+    if (this.activeLogPath) {
+      overviewRows.push(['Saved Log', this.activeLogPath]);
     }
     if (summary.errorMessage) {
       overviewRows.push(['Failure Reason', this.scrub(summary.errorMessage).replace(/\s+/g, ' ').slice(0, 120)]);
@@ -2650,8 +2668,9 @@ export class E2eTerminalUi {
     if (summary.outcome !== 'PASSED' && summary.cleanupCommand) {
       footerCommands.push({ label: 'Cleanup test namespaces:', command: summary.cleanupCommand });
     }
-    if (activeLogPath) {
-      clack.note(`Full log saved to: ${this.scrub(activeLogPath)}`, 'Log Artifact', {
+    const footerLogPath = this.activeLogPath;
+    if (footerLogPath) {
+      clack.note(`Full log saved to: ${this.scrub(footerLogPath)}`, 'Log Artifact', {
         output: this.clackOutput,
       });
     }
@@ -2661,7 +2680,8 @@ export class E2eTerminalUi {
         output: this.clackOutput,
       });
     } else {
-      const inspectSuffix = activeLogPath ? ` — inspect ${this.scrub(activeLogPath)}` : '';
+      const cancelLogPath = this.activeLogPath;
+      const inspectSuffix = cancelLogPath ? ` — inspect ${this.scrub(cancelLogPath)}` : '';
       clack.cancel(
         `❌ ${summaryLabel} ${summary.outcome.toLowerCase()} after ${formatDurationMs(summary.durationMs)}${inspectSuffix}`,
         { output: this.clackOutput },

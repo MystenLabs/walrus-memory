@@ -40,10 +40,6 @@ export interface CliModeSpec {
   optionGroups: readonly CliOptionGroup[];
 }
 
-export function isCliMode(value: string | undefined): value is CliMode {
-  return value !== undefined && (CLI_MODES as readonly string[]).includes(value);
-}
-
 export function parsePositiveInt(
   raw: string | undefined,
   fallback: number,
@@ -526,6 +522,41 @@ function isSamePath(a: string, b?: string): boolean {
   return Boolean(b && path.resolve(a) === path.resolve(b));
 }
 
+export interface EndpointOverrideCommandParams {
+  relayerUrl?: string;
+  suiGrpcUrl?: string;
+  suiGraphqlUrl?: string;
+  walrusPackageId?: string;
+  walCoinType?: string;
+  relayUrl?: string;
+  walrusAggregatorUrl?: string;
+}
+
+function appendFundingKeyPairArgs(
+  parts: string[],
+  fundingAliases?: string[],
+  fundingPublicKeys?: string[],
+): void {
+  if (!fundingAliases || !fundingPublicKeys) return;
+  const count = Math.min(fundingAliases.length, fundingPublicKeys.length);
+  for (let i = 0; i < count; i++) {
+    parts.push('--funding-alias', shellQuote(fundingAliases[i]));
+    parts.push('--funding-public-key', shellQuote(fundingPublicKeys[i]));
+  }
+}
+
+function appendEndpointOverrideArgs(parts: string[], params: EndpointOverrideCommandParams): void {
+  if (params.relayerUrl) parts.push('--relayer-url', shellQuote(params.relayerUrl));
+  if (params.suiGrpcUrl) parts.push('--sui-grpc-url', shellQuote(params.suiGrpcUrl));
+  if (params.suiGraphqlUrl) parts.push('--sui-graphql-url', shellQuote(params.suiGraphqlUrl));
+  if (params.walrusPackageId) parts.push('--walrus-package-id', shellQuote(params.walrusPackageId));
+  if (params.walCoinType) parts.push('--wal-coin-type', shellQuote(params.walCoinType));
+  if (params.relayUrl) parts.push('--relay-url', shellQuote(params.relayUrl));
+  if (params.walrusAggregatorUrl) {
+    parts.push('--walrus-aggregator-url', shellQuote(params.walrusAggregatorUrl));
+  }
+}
+
 export function buildPlanRetryCommand(params: {
   network: 'mainnet' | 'testnet';
   mode: 'blob' | 'account';
@@ -538,6 +569,8 @@ export function buildPlanRetryCommand(params: {
   defaultStateDir?: string;
   writersFile?: string;
   defaultWritersFile?: string;
+  fundingAliases?: string[];
+  fundingPublicKeys?: string[];
   owners?: string[];
   ownersFile?: string;
   optOutFile?: string;
@@ -546,7 +579,7 @@ export function buildPlanRetryCommand(params: {
   allowProduction?: boolean;
   allowSingleWriter?: boolean;
   skipProvenanceCheck?: boolean;
-}): string {
+} & EndpointOverrideCommandParams): string {
   const parts = [
     'npm --prefix tools/renewal start -- plan --ci',
     '--network', params.network,
@@ -557,8 +590,12 @@ export function buildPlanRetryCommand(params: {
   if (params.maxEndEpoch !== null) {
     parts.push('--max-end-epoch', String(params.maxEndEpoch));
   }
-  if (params.writersFile && !isSamePath(params.writersFile, params.defaultWritersFile)) {
-    parts.push('--writers-file', shellQuote(params.writersFile));
+  if (params.writersFile) {
+    if (!isSamePath(params.writersFile, params.defaultWritersFile)) {
+      parts.push('--writers-file', shellQuote(params.writersFile));
+    }
+  } else {
+    appendFundingKeyPairArgs(parts, params.fundingAliases, params.fundingPublicKeys);
   }
   for (const owner of params.owners ?? []) {
     parts.push('--owner', shellQuote(owner));
@@ -593,6 +630,7 @@ export function buildPlanRetryCommand(params: {
   if (params.skipProvenanceCheck) {
     parts.push('--skip-provenance-check');
   }
+  appendEndpointOverrideArgs(parts, params);
   return parts.join(' ');
 }
 
@@ -605,6 +643,11 @@ export function buildVerifyRetryCommand(params: {
   envFiles?: string[];
   noEnvFiles?: boolean;
   allowProduction?: boolean;
+  suiGrpcUrl?: string;
+  suiGraphqlUrl?: string;
+  walrusPackageId?: string;
+  walCoinType?: string;
+  walrusAggregatorUrl?: string;
 }): string {
   const parts = [
     'npm --prefix tools/renewal start -- verify --ci',
@@ -626,6 +669,7 @@ export function buildVerifyRetryCommand(params: {
   if (params.allowProduction) {
     parts.push('--allow-production');
   }
+  appendEndpointOverrideArgs(parts, params);
   return parts.join(' ');
 }
 
@@ -640,6 +684,8 @@ export function buildRenewalResumeCommand(params: {
   defaultStateDir?: string;
   writersFile?: string;
   defaultWritersFile?: string;
+  fundingAliases?: string[];
+  fundingPublicKeys?: string[];
   owners?: string[];
   ownersFile?: string;
   optOutFile?: string;
@@ -652,8 +698,9 @@ export function buildRenewalResumeCommand(params: {
   noEnvFiles?: boolean;
   allowProduction?: boolean;
   allowSingleWriter?: boolean;
+  useAdvisoryLock?: boolean;
   skipProvenanceCheck?: boolean;
-}): string {
+} & EndpointOverrideCommandParams): string {
   const parts = [
     'npm --prefix tools/renewal start -- run --ci',
     '--network', params.network,
@@ -664,8 +711,12 @@ export function buildRenewalResumeCommand(params: {
   if (params.maxEndEpoch !== null) {
     parts.push('--max-end-epoch', String(params.maxEndEpoch));
   }
-  if (params.writersFile && !isSamePath(params.writersFile, params.defaultWritersFile)) {
-    parts.push('--writers-file', shellQuote(params.writersFile));
+  if (params.writersFile) {
+    if (!isSamePath(params.writersFile, params.defaultWritersFile)) {
+      parts.push('--writers-file', shellQuote(params.writersFile));
+    }
+  } else {
+    appendFundingKeyPairArgs(parts, params.fundingAliases, params.fundingPublicKeys);
   }
   for (const owner of params.owners ?? []) {
     parts.push('--owner', shellQuote(owner));
@@ -707,9 +758,13 @@ export function buildRenewalResumeCommand(params: {
   if (params.allowSingleWriter) {
     parts.push('--allow-single-writer');
   }
+  if (params.useAdvisoryLock === false) {
+    parts.push('--no-advisory-lock');
+  }
   if (params.skipProvenanceCheck) {
     parts.push('--skip-provenance-check');
   }
+  appendEndpointOverrideArgs(parts, params);
   parts.push('--execute');
   return parts.join(' ');
 }

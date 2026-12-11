@@ -13,7 +13,7 @@ Each eligible unique `(owner, blob_id)` pair goes through a resumable 2-transact
 
 All run state, per-memory checkpoints, transaction journals, and skip lists are stored in a **local SQLite database** (`.local/renewal/state/renewal.sqlite`, overridable via `--state-dir` or `MEMWAL_RENEWAL_STATE_DIR`). Read-only commands (`plan`, `status`, `verify`) never create or mutate SQLite. No tables or columns are created in Postgres.
 
-All modes write scrubbed logs under `.local/renewal/` by default (`plan-<id>.log`, `run-<runId>.log`, `verify-<runId>.log`, `e2e-<runTag>.log`, `e2e-cleanup-<id>.log`, `rehearsal-seed-<seedTag>.log`; when a custom `--state-dir` or `MEMWAL_RENEWAL_STATE_DIR` is used, `plan`/`run`/`verify`/`rehearsal-seed` write `<mode>-<id>.log` inside that state directory).
+All six execution and audit modes write scrubbed logs under `.local/renewal/` by default (`plan-<id>.log`, `run-<runId>.log`, `verify-<runId>.log`, `e2e-<runTag>.log`, `e2e-cleanup-<id>.log`, `rehearsal-seed-<seedTag>.log`); `status` is offline read-only and writes no log file. When a custom `--state-dir` (or `MEMWAL_RENEWAL_STATE_DIR` for `plan`/`run`/`verify`) is used, `plan`/`run`/`verify` write `<mode>-<id>.log` inside that state directory, while `rehearsal-seed` honors `--state-dir` only.
 
 ## Prerequisites
 

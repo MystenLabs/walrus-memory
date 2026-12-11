@@ -76,6 +76,24 @@ import {
 
 const exec = promisify(execFile);
 
+const extraFatalSecrets = new Set<string>();
+
+export function registerFatalSecrets(databaseUrl?: string): void {
+  for (const token of extractDatabaseSecretTokens(databaseUrl)) {
+    extraFatalSecrets.add(token);
+  }
+}
+
+export function scrubFatalText(text: string, env: NodeJS.ProcessEnv = process.env): string {
+  const tokens = new Set<string>(extraFatalSecrets);
+  for (const token of extractDatabaseSecretTokens(env.DATABASE_URL)) {
+    tokens.add(token);
+  }
+  if (env.MEMWAL_PRIVATE_KEY) tokens.add(env.MEMWAL_PRIVATE_KEY);
+  if (env.MEMWAL_OWNER_BEARER_TOKEN) tokens.add(env.MEMWAL_OWNER_BEARER_TOKEN);
+  return scrubCredentials(text, [...tokens]);
+}
+
 export { parsePositiveInt };
 
 export interface CliOptions {
@@ -86,6 +104,7 @@ export interface CliOptions {
   mode: RunMode;
   count: number;
   renewalEpochs: number;
+  renewalEpochsExplicit?: boolean;
   maxEndEpoch: number | null;
   workers: number;
   chainConcurrency: number;
@@ -211,6 +230,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
       '--renewal-epochs',
       MAX_WALRUS_EPOCHS,
     ),
+    renewalEpochsExplicit: values['renewal-epochs'] !== undefined,
     maxEndEpoch: parseOptionalNonNegInt(values['max-end-epoch'] as string | undefined, '--max-end-epoch'),
     workers,
     chainConcurrency,
@@ -374,6 +394,7 @@ function formatVerifyStepDetail(detail?: Record<string, unknown>): string | unde
 async function executeRenewalCommand(opts: CliOptions): Promise<void> {
   const extraSecrets: string[] = [];
   const registerDbSecrets = (url?: string) => {
+    registerFatalSecrets(url);
     for (const token of extractDatabaseSecretTokens(url)) {
       if (!extraSecrets.includes(token)) extraSecrets.push(token);
     }
@@ -486,11 +507,9 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
 
     let stepFailed = false;
     const defaultStateDir = resolveDefaultStateDir();
-    let planLogPath: string | undefined;
-    let verifyLogPath: string | undefined;
     if (opts.command === 'plan') {
       const planId = `${networkConfig.network}-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
-      planLogPath = resolveRenewalLogPath({
+      const planLogPath = resolveRenewalLogPath({
         mode: 'plan',
         id: planId,
         stateDir: opts.stateDir,
@@ -501,7 +520,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
         `=== renewal plan id=${planId} network=${networkConfig.network} mode=${opts.mode} count=${opts.count} epochs=${opts.renewalEpochs} ===`,
       );
     } else if (opts.command === 'verify') {
-      verifyLogPath = resolveRenewalLogPath({
+      const verifyLogPath = resolveRenewalLogPath({
         mode: 'verify',
         id: opts.runId!,
         stateDir: opts.stateDir,
@@ -562,6 +581,8 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
             defaultStateDir,
             writersFile: opts.writersFile,
             defaultWritersFile: envDefaults.defaultTestnetWritersFile,
+            fundingAliases: opts.fundingAliases,
+            fundingPublicKeys: opts.fundingPublicKeys,
             owners: opts.owners,
             ownersFile: opts.ownersFile,
             optOutFile: opts.optOutFile,
@@ -570,6 +591,13 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
             allowProduction: opts.allowProduction,
             allowSingleWriter: opts.allowSingleWriter,
             skipProvenanceCheck: opts.skipProvenanceCheck,
+            relayerUrl: opts.relayerUrl,
+            suiGrpcUrl: opts.suiGrpcUrl,
+            suiGraphqlUrl: opts.suiGraphqlUrl,
+            walrusPackageId: opts.walrusPackageId,
+            walCoinType: opts.walCoinType,
+            relayUrl: opts.relayUrl,
+            walrusAggregatorUrl: opts.walrusAggregatorUrl,
           });
           ui.renderInterruptBanner({
             message:
@@ -581,9 +609,14 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           const scanStep = 'Scan eligible cohort & estimate cost';
           const planAbort = new AbortController();
           const onPlanSignal = (sig: NodeJS.Signals) => {
-            if (!planAbort.signal.aborted) {
-              ui.appendLogLines(`SIGNAL: ${sig} received — cancelling read-only plan scan`);
-              planAbort.abort(new Error(`Interrupted by ${sig}`));
+            const firstSignal = !planAbort.signal.aborted;
+            planAbort.abort(new Error(`Interrupted by ${sig}`));
+            if (firstSignal) {
+              try {
+                ui.appendLogLines(`SIGNAL: ${sig} received — cancelling read-only plan scan`);
+              } catch {
+                // Ignore log/stream errors while handling signal.
+              }
             }
           };
           process.on('SIGINT', onPlanSignal);
@@ -622,7 +655,11 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           } catch (err) {
             const msg = cleanError(err);
             stepFailed = true;
-            ui.failStep(scanStep, msg);
+            try {
+              ui.failStep(scanStep, msg);
+            } catch {
+              // Preserve cancellation/error flow on broken stdout (e.g. EPIPE).
+            }
             if (planAbort.signal.aborted) {
               const summaryLines: string[] = [];
               if (lastScanProgress) {
@@ -662,9 +699,14 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
         const store = new RenewalStore(opts.stateDir, { readOnly: true });
         const verifyAbort = new AbortController();
         const onVerifySignal = (sig: NodeJS.Signals) => {
-          if (!verifyAbort.signal.aborted) {
-            ui.appendLogLines(`SIGNAL: ${sig} received — cancelling read-only verification`);
-            verifyAbort.abort(new Error(`Interrupted by ${sig}`));
+          const firstSignal = !verifyAbort.signal.aborted;
+          verifyAbort.abort(new Error(`Interrupted by ${sig}`));
+          if (firstSignal) {
+            try {
+              ui.appendLogLines(`SIGNAL: ${sig} received — cancelling read-only verification`);
+            } catch {
+              // Ignore log/stream errors while handling signal.
+            }
           }
         };
         process.on('SIGINT', onVerifySignal);
@@ -681,6 +723,11 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
             envFiles: opts.envFiles,
             noEnvFiles: opts.noEnvFiles,
             allowProduction: opts.allowProduction,
+            suiGrpcUrl: opts.suiGrpcUrl,
+            suiGraphqlUrl: opts.suiGraphqlUrl,
+            walrusPackageId: opts.walrusPackageId,
+            walCoinType: opts.walCoinType,
+            walrusAggregatorUrl: opts.walrusAggregatorUrl,
           });
           ui.renderInterruptBanner({
             message: 'Read-only audit: press Ctrl-C anytime to cancel.',
@@ -715,7 +762,11 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           } catch (err) {
             const msg = cleanError(err);
             stepFailed = true;
-            ui.failStep('Verify Run', msg);
+            try {
+              ui.failStep('Verify Run', msg);
+            } catch {
+              // Preserve cancellation/error flow on broken stdout (e.g. EPIPE).
+            }
             if (verifyAbort.signal.aborted) {
               ui.renderCancelled({
                 title: 'Verification cancelled by user',
@@ -789,22 +840,33 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
       const advisoryLock = opts.useAdvisoryLock
         ? new PostgresAdvisoryLock(databaseUrl, (reason) => {
             advisoryLockLossReason = reason;
-            emit('advisory_lock_lost', { reason });
             abortController.abort(new Error(reason));
+            try {
+              emit('advisory_lock_lost', { reason });
+            } catch {
+              // Ignore output stream errors while aborting after advisory lock loss.
+            }
           })
         : null;
 
       let signalReceived = false;
       const onSignal = (sig: NodeJS.Signals) => {
-        if (!signalReceived) {
-          signalReceived = true;
-          emit('shutdown_signal_received', {
-            signal: sig,
-            note: 'Draining in-flight work and releasing locks cleanly',
-          });
+        const firstSignal = !signalReceived;
+        signalReceived = true;
+        if (firstSignal) {
           abortController.abort(new Error(`Interrupted by ${sig}`));
-        } else {
-          emit('shutdown_signal_ignored', { signal: sig, note: 'Cleanup already in progress' });
+        }
+        try {
+          if (firstSignal) {
+            emit('shutdown_signal_received', {
+              signal: sig,
+              note: 'Draining in-flight work and releasing locks cleanly',
+            });
+          } else {
+            emit('shutdown_signal_ignored', { signal: sig, note: 'Cleanup already in progress' });
+          }
+        } catch {
+          // Ignore output stream errors during signal handling.
         }
       };
       process.on('SIGINT', onSignal);
@@ -923,6 +985,8 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           defaultStateDir,
           writersFile: opts.writersFile,
           defaultWritersFile: envDefaults.defaultTestnetWritersFile,
+          fundingAliases: opts.fundingAliases,
+          fundingPublicKeys: opts.fundingPublicKeys,
           owners: opts.owners,
           ownersFile: opts.ownersFile,
           optOutFile: opts.optOutFile,
@@ -935,12 +999,28 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           noEnvFiles: opts.noEnvFiles,
           allowProduction: opts.allowProduction,
           allowSingleWriter: opts.allowSingleWriter,
+          useAdvisoryLock: opts.useAdvisoryLock,
           skipProvenanceCheck: opts.skipProvenanceCheck,
+          relayerUrl: opts.relayerUrl,
+          suiGrpcUrl: opts.suiGrpcUrl,
+          suiGraphqlUrl: opts.suiGraphqlUrl,
+          walrusPackageId: opts.walrusPackageId,
+          walCoinType: opts.walCoinType,
+          relayUrl: opts.relayUrl,
+          walrusAggregatorUrl: opts.walrusAggregatorUrl,
         });
-        const statusCommand =
-          path.resolve(opts.stateDir) !== path.resolve(defaultStateDir)
-            ? `npm --prefix tools/renewal start -- status --network ${networkConfig.network} --state-dir ${shellQuote(opts.stateDir)}`
-            : `npm --prefix tools/renewal start -- status --network ${networkConfig.network}`;
+        const statusParts = [
+          'npm --prefix tools/renewal start -- status',
+          '--network', networkConfig.network,
+          '--run-id', shellQuote(activeRunId),
+        ];
+        if (path.resolve(opts.stateDir) !== path.resolve(defaultStateDir)) {
+          statusParts.push('--state-dir', shellQuote(opts.stateDir));
+        }
+        if (opts.noEnvFiles) {
+          statusParts.push('--no-env-files');
+        }
+        const statusCommand = statusParts.join(' ');
         ui.renderInterruptBanner({
           message:
             'Press Ctrl-C once at any time to pause cleanly (drains in-flight TXs & releases locks with zero double-spend).',
@@ -1234,9 +1314,13 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
         }
       }
       if (opts.command === 'plan' || opts.command === 'verify') {
-        const stack = error instanceof Error ? error.stack ?? error.message : String(error);
-        ui.appendLogLines(`${opts.command.toUpperCase()}_ERROR: ${stack}`);
-        ui.renderLogArtifactNote('Log Artifact');
+        try {
+          const stack = error instanceof Error ? error.stack ?? error.message : String(error);
+          ui.appendLogLines(`${opts.command.toUpperCase()}_ERROR: ${stack}`);
+          ui.renderLogArtifactNote('Log Artifact');
+        } catch {
+          // Preserve original exception on broken stdout or log errors.
+        }
       }
       throw error;
     } finally {
@@ -1251,6 +1335,7 @@ async function runModeInteractive(
   mode: 'plan' | 'run' | 'verify' | 'status' | 'e2e' | 'e2e-cleanup' | 'rehearsal-seed',
   subArgs: string[],
   skipIntro: boolean,
+  preParsedOpts?: CliOptions,
 ): Promise<void> {
   if (mode === 'e2e') {
     const { runE2eMode } = await import('./e2e-mode.js');
@@ -1274,16 +1359,18 @@ async function runModeInteractive(
       process.exitCode = 1;
       return;
     }
+    registerFatalSecrets(configured.databaseUrlOverride);
     await executeRehearsalSeed(configured);
     return;
   }
-  const initial = parseCliArgs([mode, ...subArgs]);
+  const initial = preParsedOpts ?? parseCliArgs([mode, ...subArgs]);
   if (mode === 'plan' || mode === 'run') {
     const res = await promptInteractivePlanOrRun(mode, initial, { skipIntro });
     if (!res) {
       process.exitCode = 1;
       return;
     }
+    registerFatalSecrets(res.databaseUrl);
     await executeRenewalCommand({ ...res.opts, databaseUrlOverride: res.databaseUrl });
     return;
   }
@@ -1293,6 +1380,7 @@ async function runModeInteractive(
       process.exitCode = 1;
       return;
     }
+    registerFatalSecrets(res.databaseUrl);
     await executeRenewalCommand({ ...res.opts, databaseUrlOverride: res.databaseUrl });
     return;
   }
@@ -1357,12 +1445,7 @@ async function main(): Promise<void> {
     const wantsInteractive =
       seedOpts.interactive || (rest.length === 0 && Boolean(process.stdin.isTTY) && !seedOpts.ci);
     if (wantsInteractive) {
-      const configured = await promptInteractiveRehearsalSeed(seedOpts);
-      if (!configured) {
-        process.exitCode = 1;
-        return;
-      }
-      await executeRehearsalSeed(configured);
+      await runModeInteractive('rehearsal-seed', rest, false);
       return;
     }
     await executeRehearsalSeed(seedOpts);
@@ -1378,7 +1461,7 @@ async function main(): Promise<void> {
     const bareNeedsPrompt =
       rest.length === 0 && first !== 'status' && Boolean(process.stdin.isTTY) && !opts.ci;
     if (opts.interactive || bareNeedsPrompt) {
-      await runModeInteractive(first, rest, false);
+      await runModeInteractive(first, rest, false, opts);
       return;
     }
     await executeRenewalCommand(opts);
@@ -1393,12 +1476,6 @@ const isMain =
   process.argv[1] &&
   path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isMain) {
-  const fatalScrub = (text: string) =>
-    scrubCredentials(text, [
-      ...extractDatabaseSecretTokens(process.env.DATABASE_URL),
-      ...(process.env.MEMWAL_PRIVATE_KEY ? [process.env.MEMWAL_PRIVATE_KEY] : []),
-      ...(process.env.MEMWAL_OWNER_BEARER_TOKEN ? [process.env.MEMWAL_OWNER_BEARER_TOKEN] : []),
-    ]);
   main().catch((error) => {
     console.error(
       jsonStableScrubbed(
@@ -1407,7 +1484,7 @@ if (isMain) {
           event: 'fatal',
           error: cleanError(error),
         },
-        fatalScrub,
+        scrubFatalText,
       ),
     );
     process.exit(1);

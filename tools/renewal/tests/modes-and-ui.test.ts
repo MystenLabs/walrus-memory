@@ -46,7 +46,7 @@ import {
   validateE2eRunTag,
 } from '../src/cli-modes.js';
 import type { ChainClient } from '../src/chain.js';
-import { parseCliArgs } from '../src/cli.js';
+import { parseCliArgs, registerFatalSecrets, scrubFatalText } from '../src/cli.js';
 import {
   promptInteractivePlanOrRun,
   promptInteractiveRehearsalSeed,
@@ -110,6 +110,7 @@ import {
 
 function createPromptOutputWaiter(stream: PassThrough, chunks: string[]) {
   let cursor = 0;
+  let disposed = false;
   const waiters: Array<{
     pattern: RegExp;
     fromIndex: number;
@@ -118,6 +119,7 @@ function createPromptOutputWaiter(stream: PassThrough, chunks: string[]) {
     timer: NodeJS.Timeout;
   }> = [];
   const checkAll = () => {
+    if (disposed) return;
     const full = stripVTControlCharacters(chunks.join(''));
     for (let i = waiters.length - 1; i >= 0; i--) {
       const w = waiters[i];
@@ -136,6 +138,9 @@ function createPromptOutputWaiter(stream: PassThrough, chunks: string[]) {
     checkAll();
   });
   const waitFor = (pattern: RegExp, timeoutMs = 5_000): Promise<void> => {
+    if (disposed) {
+      return Promise.reject(new Error(`Prompt output waiter already disposed before waiting for ${pattern}`));
+    }
     const fromIndex = cursor;
     const full = stripVTControlCharacters(chunks.join(''));
     const slice = full.slice(fromIndex);
@@ -155,6 +160,7 @@ function createPromptOutputWaiter(stream: PassThrough, chunks: string[]) {
     });
   };
   const dispose = () => {
+    disposed = true;
     while (waiters.length > 0) {
       const w = waiters.pop()!;
       clearTimeout(w.timer);
@@ -164,7 +170,9 @@ function createPromptOutputWaiter(stream: PassThrough, chunks: string[]) {
   const sendAfter = async (pattern: RegExp, keys: string[], input: PassThrough): Promise<void> => {
     await waitFor(pattern);
     for (const key of keys) {
+      if (disposed || input.writableEnded) return;
       await new Promise<void>((r) => setImmediate(r));
+      if (disposed || input.writableEnded) return;
       input.write(key);
     }
   };
@@ -178,6 +186,7 @@ async function runDrivenPrompt<T>(
     input: PassThrough,
     chunks: string[],
   ) => Promise<void>,
+  postDriveTimeoutMs = 2_000,
 ): Promise<{ result: T; chunks: string[] }> {
   const input = new PassThrough();
   const output = new PassThrough();
@@ -186,18 +195,54 @@ async function runDrivenPrompt<T>(
   Object.defineProperty(input, 'isTTY', { value: true });
   (input as any).setRawMode = () => input;
   Object.defineProperty(output, 'isTTY', { value: false });
-  const promptPromise = promptFn({ input, output });
-  const drivePromise = driveFn(waiter, input, chunks).catch((err) => {
-    if (!input.writableEnded) {
-      input.write('\u0003');
-      input.end();
-    }
-    throw err;
+  let promptSettled = false;
+  let postDriveTimer: NodeJS.Timeout | undefined;
+  let resolvePromptDone!: () => void;
+  const promptDone = new Promise<void>((resolve) => {
+    resolvePromptDone = resolve;
   });
+  const promptPromise = promptFn({ input, output }).finally(() => {
+    promptSettled = true;
+    if (postDriveTimer) {
+      clearTimeout(postDriveTimer);
+      postDriveTimer = undefined;
+    }
+    waiter.dispose();
+    resolvePromptDone();
+  });
+  const drivePromise = (async () => {
+    try {
+      await driveFn(waiter, input, chunks);
+      if (!promptSettled) {
+        await new Promise<void>((resolve, reject) => {
+          postDriveTimer = setTimeout(() => {
+            if (!input.writableEnded) {
+              input.write('\u0003');
+              input.end();
+            }
+            const tail = stripVTControlCharacters(chunks.join('')).slice(-400);
+            reject(
+              new Error(
+                `Prompt did not settle within ${postDriveTimeoutMs}ms after driver finished (tail: ${JSON.stringify(tail)})`,
+              ),
+            );
+          }, postDriveTimeoutMs);
+          promptDone.then(resolve);
+        });
+      }
+    } catch (err) {
+      if (!input.writableEnded) {
+        input.write('\u0003');
+        input.end();
+      }
+      throw err;
+    }
+  })();
   try {
     const [result] = await Promise.all([promptPromise, drivePromise]);
     return { result, chunks };
   } finally {
+    if (postDriveTimer) clearTimeout(postDriveTimer);
     waiter.dispose();
     if (!input.writableEnded) input.end();
     await Promise.allSettled([promptPromise, drivePromise]);
@@ -4771,6 +4816,403 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       assert.deepEqual(recovered.config.runTags, ['recovered-1']);
       assert.equal(recChunks.join('').includes(leakedPw), false, 'Discovery warning must scrub DB password');
       assert.equal(recChunks.join('').includes('DirectSecretPw99'), false, 'Edited DB password must never echo');
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces mainnet run safety defaults, explicit renewal-epochs, DB validation/re-confirm, run-id/stateDir hydration, CLI flag propagation, fatal scrub, and EPIPE-safe cancel logs', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'renewal-wiz-hardening-'));
+    try {
+      const ws = path.join(tmpDir, 'ws');
+      await mkdir(ws, { recursive: true });
+      await writeFile(path.join(ws, 'pnpm-workspace.yaml'), 'packages:\n  - tools/*\n');
+      const writersFile = path.join(ws, 'writers.testnet.json');
+      await writeFile(writersFile, '[]\n');
+
+      // 1. Mainnet `run --network mainnet --execute --renewal-epochs 5 -i` with CLI funding key pairs:
+      // - preserves explicit 5 epochs (never triples to 15)
+      // - skips upfront --writers-file prompt when matched --funding-alias/--funding-public-key are provided
+      // - defaults --allow-production to false on mainnet (Enter -> offers re-enter/cancel instead of crashing)
+      // - re-confirms remote host on edit & clears allowProduction when switching to localhost
+      // - defaults final Proceed on live mainnet run to false (Enter opens Edit menu; Left+Enter proceeds)
+      const mainnetRemotePw = 'MainnetWizSecret99';
+      const mainnetRemote2Pw = 'MainnetWizSecond88';
+      const mainnetInitial = parseCliArgs([
+        'run',
+        '--network', 'mainnet',
+        '--execute',
+        '--renewal-epochs', '5',
+        '--funding-alias', 'writer-a',
+        '--funding-public-key', 'AA==',
+        '--funding-alias', 'writer-b',
+        '--funding-public-key', 'AB==',
+        '--opt-out-file', '/tmp/opt-out.txt',
+      ]);
+      assert.equal(mainnetInitial.renewalEpochsExplicit, true);
+      const { result: mainnetRes, chunks: mainnetChunks } = await runDrivenPrompt(
+        ({ input, output }) =>
+          promptInteractivePlanOrRun('run', mainnetInitial, {
+            input,
+            output,
+            interceptStderr: false,
+            skipIntro: true,
+            env: {
+              DATABASE_URL: `postgresql://ops:${mainnetRemotePw}@db-prod-1.example.com/memwal`,
+            },
+            startDirs: [ws],
+          }),
+        async (waiter, input) => {
+          // Network (mainnet), strategy, count, renewalEpochs (stays 5!), maxEndEpoch, owners
+          await waiter.sendAfter(/Target network:/, ['\r'], input);
+          await waiter.sendAfter(/Execution strategy \(--mode\):/, ['\r'], input);
+          await waiter.sendAfter(/Target --count/, ['\r'], input);
+          await waiter.sendAfter(/Renewal epochs \(--renewal-epochs/, ['\r'], input);
+          await waiter.sendAfter(/Max end epoch cap/, ['\r'], input);
+          await waiter.sendAfter(/Target owner address/, ['\r'], input);
+          // --allow-production defaults to false on mainnet -> press Enter (No) -> select "Enter a different DATABASE_URL"
+          await waiter.sendAfter(/--allow-production\?/, ['\r'], input);
+          await waiter.sendAfter(/What next\?/, ['\r'], input);
+          // Enter second remote DB -> re-prompts --allow-production (default false) -> toggle Left to Yes + Enter
+          await waiter.sendAfter(
+            /Enter direct mainnet Postgres DATABASE_URL/,
+            [`postgresql://ops:${mainnetRemote2Pw}@db-prod-2.example.com/memwal`, '\r'],
+            input,
+          );
+          await waiter.sendAfter(/--allow-production\?/, ['\x1b[D', '\r'], input);
+          // Workers & chain concurrency
+          await waiter.sendAfter(/Concurrent workers/, ['\r'], input);
+          await waiter.sendAfter(/Chain concurrency/, ['\r'], input);
+          // Final live-mainnet Proceed defaults to false -> press Enter (No) -> opens Edit menu -> edit DB to localhost
+          await waiter.sendAfter(/LIVE MAINNET RUN/, ['\r'], input);
+          await waiter.sendAfter(/Which parameter would you like to edit\?/, ['\r'], input);
+          await waiter.sendAfter(
+            /Enter direct mainnet Postgres DATABASE_URL/,
+            ['postgresql://ops:localpass@127.0.0.1:5432/memwal', '\r'],
+            input,
+          );
+          // Back at Review -> explicitly toggle Proceed from default No -> Yes (Left arrow + Enter)
+          await waiter.sendAfter(/LIVE MAINNET RUN/, ['\x1b[D', '\r'], input);
+        },
+      );
+      assert.ok(mainnetRes);
+      assert.equal(mainnetRes.opts.network, 'mainnet');
+      assert.equal(mainnetRes.opts.renewalEpochs, 5, 'Explicit --renewal-epochs 5 on mainnet must not be tripled to 15');
+      assert.equal(mainnetRes.opts.writersFile, undefined, 'Matched CLI funding key pairs must not be overridden by writersFile');
+      assert.deepEqual(mainnetRes.opts.fundingAliases, ['writer-a', 'writer-b']);
+      assert.equal(mainnetRes.opts.allowProduction, false, 'Switching DB back to localhost must clear stale --allow-production');
+      assert.equal(mainnetRes.databaseUrl, 'postgresql://ops:localpass@127.0.0.1:5432/memwal');
+      const mainnetOut = stripVTControlCharacters(mainnetChunks.join(''));
+      assert.match(mainnetOut, /Opt-Out File\s+│\s+\/tmp\/opt-out\.txt/);
+      assert.match(mainnetOut, /CLI --funding-alias \(2\)/);
+      assert.equal(mainnetOut.includes('Public writers JSON file'), false, 'Matched CLI funding pairs must skip upfront writers file prompt');
+      assert.equal(mainnetOut.includes(mainnetRemotePw), false);
+      assert.equal(mainnetOut.includes(mainnetRemote2Pw), false);
+
+      // 2. Pooled `.env` DATABASE_URL on `run` (advisory lock enabled) is caught upfront with scrubbed warning & re-prompted.
+      const pooledPw = 'PooledRunSecret77';
+      const runPooledInitial = parseCliArgs(['run', '--writers-file', writersFile]);
+      const { result: pooledRunRes, chunks: pooledRunChunks } = await runDrivenPrompt(
+        ({ input, output }) =>
+          promptInteractivePlanOrRun('run', runPooledInitial, {
+            input,
+            output,
+            interceptStderr: false,
+            skipIntro: true,
+            env: {
+              DATABASE_URL: `postgresql://dev:${pooledPw}@ep-bad-pooler.aws.neon.tech/memwal`,
+            },
+            startDirs: [ws],
+          }),
+        async (waiter, input) => {
+          await waiter.sendAfter(/Target network:/, ['\r'], input);
+          await waiter.sendAfter(/Execution strategy \(--mode\):/, ['\r'], input);
+          await waiter.sendAfter(/Target --count/, ['\r'], input);
+          await waiter.sendAfter(/Renewal epochs \(--renewal-epochs/, ['\r'], input);
+          await waiter.sendAfter(/Max end epoch cap/, ['\r'], input);
+          await waiter.sendAfter(/Target owner address/, ['\r'], input);
+          // Invalid -pooler env DB triggers upfront re-prompt; enter localhost direct DB
+          await waiter.sendAfter(
+            /Enter direct testnet Postgres DATABASE_URL/,
+            ['postgresql://dev:directpw@127.0.0.1:5432/memwal', '\r'],
+            input,
+          );
+          await waiter.sendAfter(/Concurrent workers/, ['\r'], input);
+          await waiter.sendAfter(/Chain concurrency/, ['\r'], input);
+          await waiter.sendAfter(/Enable --execute/, ['\r'], input);
+          await waiter.sendAfter(/Proceed with `renewal run`\?/, ['\r'], input);
+        },
+      );
+      assert.ok(pooledRunRes);
+      assert.equal(pooledRunRes.databaseUrl, 'postgresql://dev:directpw@127.0.0.1:5432/memwal');
+      const pooledOut = stripVTControlCharacters(pooledRunChunks.join(''));
+      assert.match(pooledOut, /Invalid DATABASE_URL/);
+      assert.match(pooledOut, /connection pooler/);
+      assert.equal(pooledOut.includes(pooledPw), false, 'Invalid DB warning must never leak password');
+
+      // 3. `run --run-id <existing> -i` hydrates & locks saved cohort fields, clears --owners-file, rejects wrong-network / completed runs upfront,
+      // and editing State Dir re-queries RenewalStore without leaking stale saved-run state.
+      const stateDirWithRun = path.join(tmpDir, 'state-with-run');
+      const stateDirEmpty = path.join(tmpDir, 'state-empty');
+      await mkdir(stateDirWithRun, { recursive: true });
+      await mkdir(stateDirEmpty, { recursive: true });
+      const w1 = makeWriter('w1');
+      const w2 = makeWriter('w2');
+      const setupStore = new RenewalStore(stateDirWithRun, { readOnly: false });
+      try {
+        setupStore.createOrResumeRun({
+          runId: 'inc-run-1',
+          network: 'testnet',
+          runMode: 'account',
+          renewalEpochs: 7,
+          maxEndEpoch: 42,
+          targetCount: 12,
+          targetOwners: [normalizeSuiAddress('0xabc')],
+          writersFingerprint: writersFingerprint([w1, w2]),
+          writers: [w1, w2],
+          pipelined: true,
+        });
+        setupStore.createOrResumeRun({
+          runId: 'done-run-1',
+          network: 'testnet',
+          runMode: 'blob',
+          renewalEpochs: 5,
+          maxEndEpoch: null,
+          targetCount: 1,
+          targetOwners: [],
+          writersFingerprint: writersFingerprint([w1, w2]),
+          writers: [w1, w2],
+          pipelined: true,
+        });
+        setupStore.markRunStatus('done-run-1', 'complete', null);
+      } finally {
+        setupStore.close();
+      }
+
+      // 3a. Completed --run-id fails upfront before prompting cohort/execute.
+      const doneInitial = parseCliArgs([
+        'run', '--state-dir', stateDirWithRun, '--run-id', 'done-run-1', '--writers-file', writersFile,
+      ]);
+      await assert.rejects(
+        () =>
+          runDrivenPrompt(
+            ({ input, output }) =>
+              promptInteractivePlanOrRun('run', doneInitial, {
+                input,
+                output,
+                interceptStderr: false,
+                skipIntro: true,
+                env: { DATABASE_URL: 'postgresql://dev:pw@127.0.0.1:5432/memwal' },
+                startDirs: [ws],
+              }),
+            async (waiter, input) => {
+              await waiter.sendAfter(/Target network:/, ['\r'], input);
+            },
+          ),
+        /already complete/,
+      );
+
+      // 3b. Existing incomplete --run-id hydrates saved run (mode=account, count=12, epochs=7, maxEndEpoch=42) and clears --owners-file.
+      const hydrateInitial = parseCliArgs([
+        'run',
+        '--state-dir', stateDirWithRun,
+        '--run-id', 'inc-run-1',
+        '--owners-file', '/tmp/stale-owners.txt',
+        '--writers-file', writersFile,
+        '--execute',
+      ]);
+      const { result: hydratedRes } = await runDrivenPrompt(
+        ({ input, output }) =>
+          promptInteractivePlanOrRun('run', hydrateInitial, {
+            input,
+            output,
+            interceptStderr: false,
+            skipIntro: true,
+            env: { DATABASE_URL: 'postgresql://dev:pw@127.0.0.1:5432/memwal' },
+            startDirs: [ws],
+          }),
+        async (waiter, input) => {
+          await waiter.sendAfter(/Target network:/, ['\r'], input);
+          // Skips all cohort prompts because saved run was hydrated! Goes straight to workers -> chain -> Proceed.
+          await waiter.sendAfter(/Concurrent workers/, ['\r'], input);
+          await waiter.sendAfter(/Chain concurrency/, ['\r'], input);
+          await waiter.sendAfter(/Proceed with `renewal run`\?/, ['\r'], input);
+        },
+      );
+      assert.ok(hydratedRes);
+      assert.equal(hydratedRes.opts.runId, 'inc-run-1');
+      assert.equal(hydratedRes.opts.mode, 'account');
+      assert.equal(hydratedRes.opts.count, 12);
+      assert.equal(hydratedRes.opts.renewalEpochs, 7);
+      assert.equal(hydratedRes.opts.maxEndEpoch, 42);
+      assert.deepEqual(hydratedRes.opts.owners, [normalizeSuiAddress('0xabc')]);
+      assert.equal(hydratedRes.opts.ownersFile, undefined, 'Hydrated saved run must clear stale --owners-file');
+
+      // 3c. Editing State Dir from stateDirWithRun -> stateDirEmpty resets stale hydrated runId & unlocks cohort fields.
+      const switchDirInitial = parseCliArgs([
+        'run',
+        '--state-dir', stateDirWithRun,
+        '--writers-file', writersFile,
+        '--execute',
+      ]);
+      const { result: switchedDirRes } = await runDrivenPrompt(
+        ({ input, output }) =>
+          promptInteractivePlanOrRun('run', switchDirInitial, {
+            input,
+            output,
+            interceptStderr: false,
+            skipIntro: true,
+            env: { DATABASE_URL: 'postgresql://dev:pw@127.0.0.1:5432/memwal' },
+            startDirs: [ws],
+          }),
+        async (waiter, input) => {
+          await waiter.sendAfter(/Target network:/, ['\r'], input);
+          // Resume inc-run-1 initially
+          await waiter.sendAfter(/Incomplete testnet run found \(inc-run-1\):/, ['\r'], input);
+          await waiter.sendAfter(/Concurrent workers/, ['\r'], input);
+          await waiter.sendAfter(/Chain concurrency/, ['\r'], input);
+          // Review -> No -> Edit State Dir (Down 2x: databaseUrl -> writersFile -> stateDir) -> append "-empty-alt"
+          await waiter.sendAfter(/Proceed with `renewal run`\?/, ['\x1b[C', '\r'], input);
+          await waiter.sendAfter(/Which parameter would you like to edit\?/, ['\x1b[B', '\x1b[B', '\r'], input);
+          await waiter.sendAfter(/Local SQLite state directory/, ['-empty-alt', '\r'], input);
+          // Proceed on updated Review table (runId cleared & cohort reset to defaults)
+          await waiter.sendAfter(/Proceed with `renewal run`\?/, ['\r'], input);
+        },
+      );
+      assert.ok(switchedDirRes);
+      assert.equal(switchedDirRes.opts.stateDir, path.resolve(`${stateDirWithRun}-empty-alt`));
+      assert.equal(switchedDirRes.opts.runId, undefined, 'Switching to empty State Dir must clear stale saved runId');
+      assert.equal(switchedDirRes.opts.mode, 'blob', 'Switching to empty State Dir must reset stale saved run mode');
+      assert.equal(switchedDirRes.opts.count, 100);
+
+      // 4. Live (non-dry-run) `promptInteractiveRehearsalSeed` confirms --allow-rehearsal-db, shows it in Review,
+      // and re-confirms when editing to a new remote DB host.
+      const liveSeedPw = 'LiveSeedSecret66';
+      const liveSeedInitial = parseSeedArgs(['--writers-file', writersFile]);
+      const { result: liveSeedRes, chunks: liveSeedChunks } = await runDrivenPrompt(
+        ({ input, output }) =>
+          promptInteractiveRehearsalSeed(liveSeedInitial, {
+            input,
+            output,
+            interceptStderr: false,
+            skipIntro: true,
+            env: {
+              DATABASE_URL: `postgresql://seed:${liveSeedPw}@rehearsal-db.example.com/memwal`,
+            },
+            startDirs: [ws],
+          }),
+        async (waiter, input) => {
+          // Select Live testnet seed (default first option)
+          await waiter.sendAfter(/Seeding action:/, ['\r'], input);
+          await waiter.sendAfter(/Cohort --seed-tag/, ['\r'], input);
+          await waiter.sendAfter(/Synthetic memories --count/, ['\r'], input);
+          await waiter.sendAfter(/Synthetic owners --owner-count/, ['\r'], input);
+          await waiter.sendAfter(/Initial testnet lease epochs/, ['\r'], input);
+          // Remote DB triggers --allow-rehearsal-db confirm (default true)
+          await waiter.sendAfter(/--allow-rehearsal-db\?/, ['\r'], input);
+          // Truncate existing, workers, chain concurrency, Proceed
+          await waiter.sendAfter(/Truncate existing/, ['\r'], input);
+          await waiter.sendAfter(/Seeding workers/, ['\r'], input);
+          await waiter.sendAfter(/Chain concurrency/, ['\r'], input);
+          await waiter.sendAfter(/Proceed with rehearsal seed\?/, ['\r'], input);
+        },
+      );
+      assert.ok(liveSeedRes);
+      assert.equal(liveSeedRes.dryRun, false);
+      assert.equal(liveSeedRes.allowRehearsalDb, true);
+      assert.equal(liveSeedRes.databaseUrlOverride, `postgresql://seed:${liveSeedPw}@rehearsal-db.example.com/memwal`);
+      const liveSeedOut = stripVTControlCharacters(liveSeedChunks.join(''));
+      assert.match(liveSeedOut, /Allow Rehearsal DB\s+│\s+YES \(--allow-rehearsal-db\)/);
+      assert.equal(liveSeedOut.includes(liveSeedPw), false);
+
+      // 5. Top-level fatal scrubber scrubs interactively registered DB passwords even when not in process.env.DATABASE_URL.
+      const interactiveOnlyPw = 'InteractiveFatalSecret9182';
+      registerFatalSecrets(`postgresql://u:${interactiveOnlyPw}@ep-custom.example.com/memwal`);
+      const scrubbedFatal = scrubFatalText(`Crash outside URI containing ${interactiveOnlyPw}`, {});
+      assert.equal(scrubbedFatal.includes(interactiveOnlyPw), false);
+      assert.match(scrubbedFatal, /\[REDACTED\]/);
+
+      // 6. Retry/resume command builders preserve --funding-alias/--funding-public-key, --no-advisory-lock,
+      // --no-env-files, and CLI endpoint overrides (POSIX single-quoted).
+      const planFundingCmd = buildPlanRetryCommand({
+        network: 'mainnet',
+        mode: 'blob',
+        count: 10,
+        renewalEpochs: 15,
+        maxEndEpoch: null,
+        fundingAliases: ['writer one'],
+        fundingPublicKeys: ['AA+key=='],
+        noEnvFiles: true,
+        relayerUrl: 'https://relayer.custom.example',
+        suiGrpcUrl: 'https://grpc.custom.example',
+        suiGraphqlUrl: 'https://gql.custom.example',
+        walrusPackageId: '0x1234',
+        walCoinType: '0x2::wal::WAL',
+        relayUrl: 'https://relay.custom.example',
+        walrusAggregatorUrl: 'https://agg.custom.example',
+      });
+      assert.ok(planFundingCmd.includes("--funding-alias 'writer one' --funding-public-key AA+key=="));
+      assert.ok(planFundingCmd.includes('--no-env-files'));
+      assert.ok(planFundingCmd.includes('--relayer-url https://relayer.custom.example'));
+      assert.ok(planFundingCmd.includes('--wal-coin-type 0x2::wal::WAL'));
+
+      const verifyOverrideCmd = buildVerifyRetryCommand({
+        network: 'testnet',
+        runId: 'run-42',
+        noEnvFiles: true,
+        suiGrpcUrl: 'https://grpc.verify.example',
+        walrusAggregatorUrl: 'https://agg.verify.example',
+      });
+      assert.ok(verifyOverrideCmd.includes('--no-env-files'));
+      assert.ok(verifyOverrideCmd.includes('--sui-grpc-url https://grpc.verify.example'));
+      assert.ok(verifyOverrideCmd.includes('--walrus-aggregator-url https://agg.verify.example'));
+
+      const runResumeFullCmd = buildRenewalResumeCommand({
+        network: 'mainnet',
+        mode: 'account',
+        count: 5,
+        renewalEpochs: 15,
+        maxEndEpoch: 100,
+        runId: 'run-99',
+        stateDir: '/tmp/state dir',
+        fundingAliases: ['w1', 'w2'],
+        fundingPublicKeys: ['pk1', 'pk2'],
+        useAdvisoryLock: false,
+        noEnvFiles: true,
+        relayerUrl: 'https://relayer.run.example',
+      });
+      assert.ok(runResumeFullCmd.includes('--funding-alias w1 --funding-public-key pk1 --funding-alias w2 --funding-public-key pk2'));
+      assert.ok(runResumeFullCmd.includes('--no-advisory-lock'));
+      assert.ok(runResumeFullCmd.includes('--no-env-files'));
+      assert.ok(runResumeFullCmd.includes('--relayer-url https://relayer.run.example'));
+
+      // 7. renderCancelled persists CANCELLED line to disk BEFORE close()/stdout even when stdout throws EPIPE,
+      // and renderLogArtifactNote survives EPIPE without throwing.
+      const epipeLog = path.join(tmpDir, 'epipe-cancel.log');
+      const epipeUi = new RenewalUi({
+        format: 'pretty',
+        logPath: epipeLog,
+        stream: {
+          isTTY: true,
+          columns: 80,
+          write: () => {
+            throw new Error('EPIPE');
+          },
+        },
+        animate: false,
+        color: false,
+      });
+      assert.doesNotThrow(() => epipeUi.renderLogArtifactNote('Log Artifact'));
+      assert.doesNotThrow(() =>
+        epipeUi.renderCancelled({
+          title: 'Plan cancelled by user',
+          reason: 'Interrupted by SIGINT',
+          summaryLines: ['rows=10'],
+          retryCommand: 'npm --prefix tools/renewal start -- plan --ci',
+        }),
+      );
+      const epipeDiskLog = await readFile(epipeLog, 'utf8');
+      assert.match(epipeDiskLog, /CANCELLED \[Plan cancelled by user\]: Interrupted by SIGINT · rows=10/);
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }
