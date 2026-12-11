@@ -10,7 +10,7 @@ import { SUI_ADDRESS_LENGTH, normalizeSuiAddress } from '@mysten/sui/utils';
 import { blobIdFromInt, blobIdToInt } from '@mysten/walrus';
 import { LiveChainClient } from '../src/chain.js';
 import { parseCliArgs, resolveNetworkOverridesFromEnv } from '../src/cli.js';
-import { prepareLiveCohort, scanEligibleCohort } from '../src/cohort.js';
+import { prepareLiveCohort, scanEligibleAccounts, scanEligibleCohort } from '../src/cohort.js';
 import type { VectorCandidateRow } from '../src/db.js';
 import { MetadataWorkerPool } from '../src/metadata.js';
 import { SUI_COIN_TYPE, resolveNetworkConfig } from '../src/network.js';
@@ -214,11 +214,13 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
     assert.equal(await client.getGraphqlChainIdentifier(), net.chainId);
 
     let pages = 0;
+    let seenListLimit = 0;
     let sysStateCalls = 0;
     let grpcGetTxCalls = 0;
     (client.sui as any).core = {
-      listOwnedObjects: async ({ cursor }: { cursor: string | null }) => {
+      listOwnedObjects: async ({ cursor, limit }: { cursor: string | null; limit: number }) => {
         pages += 1;
+        seenListLimit = limit;
         if (!cursor) {
           return {
             hasNextPage: true,
@@ -388,6 +390,7 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
       /operator cancelled/,
     );
     assert.equal(sysStateCalls, sysCallsBeforeAbort, 'must not call getSystemState() after abort');
+    assert.equal(seenListLimit, 1_000, 'LiveChainClient.listOwnerLeases must request 1000-object gRPC pages');
   });
 
   it('caches per-owner leases across DB pages so heavy owners are scanned only once', async () => {
@@ -438,6 +441,255 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
     assert.equal(seenTrusted, trusted, 'trustedUploaders must forward into listOwnerLeases');
     assert.equal(listCallsByOwner.get(whale), 1, 'whale owner must be scanned at most once across DB pages');
     assert.equal(listCallsByOwner.get(small), 1);
+  });
+
+  it('filters listOwnerLeases by owner Postgres candidate blobIds across single-page, multi-page, and delta writes', async () => {
+    const ownerSingle = normalizeSuiAddress('0x2001');
+    const ownerMulti = normalizeSuiAddress('0x2002');
+
+    // 1. Single-page / final-page scan (batch.length < pageSize): passes exact batch blobIds with zero extra DB queries.
+    const singleCalls: Array<{ owner: string; blobIds?: readonly string[] }> = [];
+    let extraDbBlobQueries = 0;
+    const singleDb = {
+      ...makeStubDb([
+        { id: '01', owner: ownerSingle, namespace: 'ns', blob_id: 'only-blob', end_epoch: 52, blob_size_bytes: 500 },
+      ]),
+      async fetchOwnerCandidateBlobIds() {
+        extraDbBlobQueries += 1;
+        return ['only-blob'];
+      },
+    };
+    const singleChain = makeStubChain({
+      currentEpoch: 50,
+      overrides: {
+        async listOwnerLeases({ owner, blobIds }) {
+          singleCalls.push({ owner, blobIds });
+          const map = new Map();
+          if (!blobIds || blobIds.includes('only-blob')) {
+            map.set('only-blob', { blobId: 'only-blob', objectId: '0xonly', storageEndEpoch: 52 });
+          }
+          return { leasesByBlobId: map, currentEpoch: 50 };
+        },
+      },
+    });
+    const singleScan = await scanEligibleCohort({
+      db: singleDb,
+      chain: singleChain,
+      limit: 10,
+      renewalEpochs: 5,
+      maxEndEpoch: 60,
+      optOutOwners: new Set(),
+      pageSize: 50,
+    });
+    assert.equal(singleScan.eligible.length, 1);
+    assert.equal(extraDbBlobQueries, 0, 'Final/single DB page must not issue an extra fetchOwnerCandidateBlobIds query');
+    assert.deepEqual(singleCalls, [{ owner: ownerSingle, blobIds: ['only-blob'] }]);
+
+    // 2. Multi-page scan with fetchOwnerCandidateBlobIds: fetches owner blobIds once on page 1,
+    // reuses cache on page 2, and performs a targeted delta lookup if a newly inserted blob_id appears later.
+    const multiRows: VectorCandidateRow[] = [
+      { id: '01', owner: ownerMulti, namespace: 'ns', blob_id: 'm1', end_epoch: 52, blob_size_bytes: 500 },
+      { id: '02', owner: ownerMulti, namespace: 'ns', blob_id: 'm2', end_epoch: 52, blob_size_bytes: 500 },
+      { id: '03', owner: ownerMulti, namespace: 'ns', blob_id: 'm3-late', end_epoch: 52, blob_size_bytes: 500 },
+    ];
+    let ownerBlobIdFetches = 0;
+    const multiCalls: Array<{ owner: string; blobIds?: readonly string[] }> = [];
+    const multiDb = {
+      ...makeStubDb(multiRows),
+      async fetchOwnerCandidateBlobIds() {
+        ownerBlobIdFetches += 1;
+        // Simulate m3-late being inserted concurrently after page 1's snapshot.
+        return ['m1', 'm2'];
+      },
+    };
+    const multiChain = makeStubChain({
+      currentEpoch: 50,
+      overrides: {
+        async listOwnerLeases({ owner, blobIds }) {
+          multiCalls.push({ owner, blobIds });
+          const filter = blobIds ? new Set(blobIds) : null;
+          const map = new Map();
+          for (const bid of ['m1', 'm2', 'm3-late']) {
+            if (!filter || filter.has(bid)) {
+              map.set(bid, { blobId: bid, objectId: `0x${bid}`, storageEndEpoch: 52 });
+            }
+          }
+          return { leasesByBlobId: map, currentEpoch: 50 };
+        },
+      },
+    });
+    const multiScan = await scanEligibleCohort({
+      db: multiDb,
+      chain: multiChain,
+      limit: 10,
+      renewalEpochs: 5,
+      maxEndEpoch: 60,
+      optOutOwners: new Set(),
+      pageSize: 2,
+    });
+    assert.equal(multiScan.eligible.length, 3);
+    assert.equal(ownerBlobIdFetches, 1, 'Multi-page scan should fetch owner candidate blobIds once');
+    assert.equal(multiCalls.length, 2, 'Initial owner scan + targeted delta scan for concurrently inserted blob');
+    assert.deepEqual([...(multiCalls[0].blobIds ?? [])].sort(), ['m1', 'm2']);
+    assert.deepEqual(multiCalls[1].blobIds, ['m3-late']);
+  });
+
+  it('skips GraphQL provenance on already-expired Blobs while keeping expired skip reasons and parallelizes scanEligibleAccounts deterministically', async () => {
+    const net = resolveNetworkConfig('testnet');
+    const owner = normalizeSuiAddress('0x3001');
+    const trustedSender = normalizeSuiAddress('0x8888');
+    const expiredBlob = blobIdFromInt(5001n);
+    const activeBlob = blobIdFromInt(5002n);
+    const expiredObj = normalizeSuiAddress('0xe001');
+    const activeObj = normalizeSuiAddress('0xe002');
+
+    const queriedProvenanceObjIds: string[] = [];
+    const mockFetch = (async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      const objectId = body?.variables?.objectId;
+      if (objectId) {
+        queriedProvenanceObjIds.push(normalizeSuiAddress(objectId));
+        return new Response(
+          JSON.stringify({
+            data: {
+              object: {
+                previousTransaction: { digest: `tx-${objectId}`, effects: { timestamp: '2026-04-01T00:00:00Z' } },
+                objectVersionsBefore: { nodes: [] },
+              },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      const digest = String(body?.variables?.digest ?? '');
+      const createdId = digest.replace(/^tx-/, '');
+      return new Response(
+        JSON.stringify({
+          data: {
+            transaction: makeGraphqlTransactionPayload({
+              digest,
+              sender: trustedSender,
+              createdObjectId: createdId,
+              owner,
+            }),
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const client = new LiveChainClient(net, mockFetch);
+    (client.sui as any).core = {
+      listOwnedObjects: async () => ({
+        hasNextPage: false,
+        cursor: null,
+        objects: [
+          {
+            objectId: expiredObj,
+            owner: { AddressOwner: owner },
+            json: {
+              blob_id: blobIdToInt(expiredBlob).toString(),
+              deletable: true,
+              certified_epoch: 40,
+              storage: { end_epoch: 50 },
+            },
+          },
+          {
+            objectId: activeObj,
+            owner: { AddressOwner: owner },
+            json: {
+              blob_id: blobIdToInt(activeBlob).toString(),
+              deletable: true,
+              certified_epoch: 45,
+              storage: { end_epoch: 55 },
+            },
+          },
+        ],
+      }),
+    };
+    (client as any).getWalrusClient = () => ({
+      systemState: async () => ({ committee: { epoch: 50, n_shards: 1000 } }),
+    });
+
+    const leaseRes = await client.listOwnerLeases({
+      owner,
+      blobIds: [expiredBlob, activeBlob],
+      minStorageEndEpoch: 51,
+      trustedUploaders: new Set([trustedSender]),
+    });
+    assert.deepEqual(
+      queriedProvenanceObjIds,
+      [activeObj],
+      'GraphQL provenance must run ONLY on unexpired Blobs (never on end_epoch <= currentEpoch)',
+    );
+    assert.equal(leaseRes.leasesByBlobId.size, 1);
+    assert.equal(leaseRes.leasesByBlobId.get(activeBlob)?.objectId, activeObj);
+    assert.equal(leaseRes.expiredMaxEndEpochByBlobId?.get(expiredBlob), 50);
+
+    // scanEligibleCohort preserves accurate `expired` skip classification using expiredMaxEndEpochByBlobId.
+    const scanWithExpired = await scanEligibleCohort({
+      db: makeStubDb([
+        { id: '01', owner, namespace: 'ns', blob_id: expiredBlob, end_epoch: 50, blob_size_bytes: 500 },
+        { id: '02', owner, namespace: 'ns', blob_id: activeBlob, end_epoch: 55, blob_size_bytes: 500 },
+      ]),
+      chain: client,
+      trustedUploaders: new Set([trustedSender]),
+      limit: 10,
+      renewalEpochs: 5,
+      maxEndEpoch: null,
+      optOutOwners: new Set(),
+    });
+    assert.equal(scanWithExpired.eligible.length, 1);
+    assert.equal(scanWithExpired.eligible[0].blobId, activeBlob);
+    assert.equal(scanWithExpired.skips.length, 1);
+    assert.equal(scanWithExpired.skips[0].reason, 'expired');
+
+    // Parallel scanEligibleAccounts runs multiple owners concurrently while returning deterministic ascending order.
+    const owners = [1, 2, 3, 4, 5, 6].map((n) => normalizeSuiAddress(`0x400${n}`));
+    const acctRows: VectorCandidateRow[] = owners.map((o, i) => ({
+      id: `row-${i}`,
+      owner: o,
+      namespace: 'ns',
+      blob_id: `blob-${i}`,
+      end_epoch: 52,
+      blob_size_bytes: 500,
+    }));
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const parallelChain = makeStubChain({
+      currentEpoch: 50,
+      overrides: {
+        async listOwnerLeases({ owner: o, blobIds }) {
+          inFlight += 1;
+          if (inFlight > maxInFlight) maxInFlight = inFlight;
+          // Reverse delay so later owners finish before earlier ones, proving deterministic ordering.
+          const idx = owners.indexOf(o);
+          await new Promise((r) => setTimeout(r, (6 - idx) * 15));
+          inFlight -= 1;
+          const map = new Map();
+          // Make owners[0] and owners[2] expired/ineligible; owners[1], owners[3], owners[4], owners[5] eligible.
+          const bid = blobIds?.[0] ?? `blob-${idx}`;
+          if (idx !== 0 && idx !== 2) {
+            map.set(bid, { blobId: bid, objectId: `0xobj${idx}`, storageEndEpoch: 52 });
+          }
+          return { leasesByBlobId: map, currentEpoch: 50 };
+        },
+      },
+    });
+    const acctScan = await scanEligibleAccounts({
+      db: makeStubDb(acctRows),
+      chain: parallelChain,
+      accountLimit: 3,
+      renewalEpochs: 5,
+      maxEndEpoch: null,
+      optOutOwners: new Set(),
+    });
+    assert.ok(maxInFlight >= 2, `Expected concurrent account scans (maxInFlight=${maxInFlight})`);
+    assert.deepEqual(
+      acctScan.accountCohorts.map((c) => c.owner),
+      [owners[1], owners[3], owners[4]],
+      'Parallel account scan must return first accountLimit eligible owners in deterministic ascending order',
+    );
   });
 
   it('prepareLiveCohort runs concurrently, aborts siblings fast on worker failure, and returns cleanly on SIGINT abort', async () => {

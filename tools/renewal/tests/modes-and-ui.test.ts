@@ -1,0 +1,1139 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { describe, it } from 'node:test';
+import { Transaction, coinWithBalance } from '@mysten/sui/transactions';
+import { normalizeStructTag, normalizeSuiAddress } from '@mysten/sui/utils';
+import { blobIdFromInt, blobIdToInt } from '@mysten/walrus';
+import type { ChainClient } from '../src/chain.js';
+import { parseCliArgs } from '../src/cli.js';
+import { buildLivePlan, iterateCandidateOwners } from '../src/cohort.js';
+import type { RenewalDb, VectorCandidateRow, VectorVerificationRow } from '../src/db.js';
+import { SUI_COIN_TYPE, resolveNetworkConfig } from '../src/network.js';
+import { runAccountPipeline, runBlobPipeline } from '../src/renew.js';
+import { RenewalStore } from '../src/store.js';
+import { buildRunSummarySnapshot, verifyRun } from '../src/verify.js';
+import { AddressBalanceLedger, writersFingerprint } from '../src/writers.js';
+import {
+  makeOfflineResolveSuiClient,
+  makeSigner,
+  makeStubMetadataPool,
+  makeWriter,
+} from './helpers.js';
+
+function decodeMockTxMeta(bytes: Uint8Array): {
+  kind: string;
+  blobId: string;
+  size?: number;
+  epochs?: number;
+  blobObjectId?: string;
+  sender: string;
+} {
+  const data = Transaction.from(bytes).getData();
+  const mockCmd = data.commands.find(
+    (c: any) => c.$kind === 'MoveCall' && c.MoveCall?.module === 'mock_walrus',
+  ) as any;
+  assert.ok(mockCmd, 'Expected mock_walrus MoveCall in transaction');
+  const pureInputIdx = mockCmd.MoveCall.arguments[0].Input;
+  const pureInput = data.inputs[pureInputIdx] as any;
+  const rawBytes = Buffer.from(pureInput.Pure.bytes, 'base64');
+  let lenBytes = 0;
+  while (lenBytes < rawBytes.length && (rawBytes[lenBytes] & 0x80) !== 0) lenBytes++;
+  const meta = JSON.parse(rawBytes.subarray(lenBytes + 1).toString('utf8'));
+  return { ...meta, sender: normalizeSuiAddress(String(data.sender)) };
+}
+
+function makePipelineTestHarness(params: {
+  rows: VectorCandidateRow[];
+  blobBytes: Map<string, Uint8Array>;
+  leases: Array<{ owner: string; blobId: string; objectId: string; storageEndEpoch: number }>;
+  writers: ReturnType<typeof makeSigner>[];
+  onFetchBlob?: (blobId: string) => void;
+  onExecuteRegister?: (blobId: string, owner: string) => void;
+  onListOwnerLeases?: (owner: string) => Promise<void> | void;
+  onFetchCandidateBatch?: (ownerFilter?: string[]) => void;
+  onFetchCandidateOwnersPage?: (afterOwner: string | null) => void;
+  tamperCertifyBlobId?: string;
+}) {
+  const net = resolveNetworkConfig('mainnet');
+  const dbState = new Map<string, VectorVerificationRow>();
+  const onChainObjects = new Map<string, any>();
+  const objectOwnerByBlobId = new Map<string, string>();
+  const executedTxMap = new Map<string, any>();
+  const leaseMap = new Map(
+    params.leases.map((l) => [`${normalizeSuiAddress(l.owner)}|${l.blobId}`, l]),
+  );
+  let nextObjCounter = 900;
+
+  for (const r of params.rows) {
+    dbState.set(r.id, {
+      id: r.id,
+      owner: r.owner,
+      namespace: r.namespace,
+      blob_id: r.blob_id,
+      end_epoch: r.end_epoch,
+      expires_at: null,
+      created_at: new Date().toISOString(),
+    });
+    const lease = leaseMap.get(`${normalizeSuiAddress(r.owner)}|${r.blob_id}`);
+    if (lease) {
+      const bytes = params.blobBytes.get(r.blob_id) ?? new Uint8Array([1, 2, 3, 4]);
+      objectOwnerByBlobId.set(r.blob_id, normalizeSuiAddress(r.owner));
+      onChainObjects.set(lease.objectId, {
+        objectId: lease.objectId,
+        objectType: `${net.walrusPackageId}::blob::Blob`,
+        owner: { AddressOwner: normalizeSuiAddress(r.owner) },
+        json: {
+          blob_id: blobIdToInt(r.blob_id).toString(),
+          size: String(bytes.length),
+          deletable: true,
+          certified_epoch: 40,
+          storage: { end_epoch: lease.storageEndEpoch },
+        },
+      });
+    }
+  }
+
+  const db: RenewalDb = {
+    async serverVersion() {
+      return 'PostgreSQL 17.0 stub';
+    },
+    async fetchDeleteTrackedKeys() {
+      return new Set();
+    },
+    async fetchCandidateOwners({ afterOwner, limit, maxEndEpoch, owners }) {
+      params.onFetchCandidateOwnersPage?.(afterOwner);
+      const ownerSet = owners && owners.length > 0 ? new Set(owners.map((o) => normalizeSuiAddress(o))) : null;
+      const matching = [
+        ...new Set(
+          params.rows
+            .filter((r) => !ownerSet || ownerSet.has(normalizeSuiAddress(r.owner)))
+            .filter((r) => maxEndEpoch === null || r.end_epoch === null || r.end_epoch <= maxEndEpoch)
+            .map((r) => r.owner),
+        ),
+      ].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      return matching.filter((o) => afterOwner === null || o > afterOwner).slice(0, limit);
+    },
+    async fetchCandidateBatch({ afterId, limit, maxEndEpoch, owners }) {
+      params.onFetchCandidateBatch?.(owners);
+      const ownerSet = owners && owners.length > 0 ? new Set(owners.map((o) => normalizeSuiAddress(o))) : null;
+      return params.rows
+        .filter((r) => afterId === null || r.id > afterId)
+        .filter((r) => !ownerSet || ownerSet.has(normalizeSuiAddress(r.owner)))
+        .filter((r) => maxEndEpoch === null || r.end_epoch === null || r.end_epoch <= maxEndEpoch)
+        .slice(0, limit);
+    },
+    async updateRenewedEntries({ vectorEntryIds, newEndEpoch, expiresAt }) {
+      const updatedIds: string[] = [];
+      const missingIds: string[] = [];
+      for (const vid of vectorEntryIds) {
+        const existing = dbState.get(vid);
+        if (!existing) {
+          missingIds.push(vid);
+          continue;
+        }
+        existing.end_epoch = newEndEpoch;
+        existing.expires_at = expiresAt.toISOString();
+        updatedIds.push(vid);
+      }
+      return { updatedIds, missingIds, mismatchedIds: [] };
+    },
+    async fetchEntriesByIds(ids) {
+      return ids.map((id) => dbState.get(id)).filter((r): r is VectorVerificationRow => Boolean(r));
+    },
+    async fetchTombstoneIds() {
+      return new Set();
+    },
+    async close() {},
+  };
+
+  const fakeWalrus: any = {
+    sendUploadRelayTip: () => (t: Transaction) => {
+      t.add(coinWithBalance({ type: SUI_COIN_TYPE, balance: 200_000n }));
+    },
+    registerBlob:
+      ({ blobId, size, epochs }: { blobId: string; size: number; epochs: number }) =>
+      (t: Transaction) => {
+        const walCoin = t.add(coinWithBalance({ type: net.walCoinType, balance: 1_000_000n }));
+        return t.moveCall({
+          target: '0x2::mock_walrus::register',
+          arguments: [
+            t.pure.string(JSON.stringify({ kind: 'register', blobId, size, epochs })),
+            walCoin,
+          ],
+        });
+      },
+    writeBlobToUploadRelay: async ({ blobId }: { blobId: string }) => ({
+      blobId,
+      certificate: {
+        signers: [0, 1],
+        serializedMessage: new Uint8Array([1, 2]),
+        signature: new Uint8Array([3, 4]),
+      },
+    }),
+    certifyBlobTransaction: ({ blobId, blobObjectId }: { blobId: string; blobObjectId: string }) => {
+      const tx = new Transaction();
+      tx.moveCall({
+        target: '0x2::mock_walrus::certify',
+        arguments: [tx.pure.string(JSON.stringify({ kind: 'certify', blobId, blobObjectId }))],
+      });
+      return tx;
+    },
+  };
+
+  const fakeSui = makeOfflineResolveSuiClient(new Map());
+  const writerAddrs = params.writers.map((w) => w.spec.fundingAddress);
+  const chain: ChainClient = {
+    network: net,
+    sui: fakeSui as any,
+    getWalrusClient() {
+      return fakeWalrus;
+    },
+    invalidateWalrusClient() {},
+    async getChainIdentifier() {
+      return net.chainId;
+    },
+    async getCurrentSuiEpoch() {
+      return 50n;
+    },
+    async getEpochSchedule() {
+      return { epoch: 50, durationMs: 1_209_600_000, observedAt: new Date() };
+    },
+    async getSystemState() {
+      return { epoch: 50, numShards: 1000 };
+    },
+    async estimateStorageCost(bytes, epochs) {
+      const storageCost = BigInt(bytes) * BigInt(epochs) * 100n;
+      const writeCost = 500_000n;
+      return { storageCost, writeCost, totalCost: storageCost + writeCost };
+    },
+    async getAddressBalance() {
+      return 100_000_000_000n;
+    },
+    async getWriterBalances(addrs) {
+      return Object.fromEntries(
+        addrs.map((a) => [normalizeSuiAddress(a), { suiMist: '100000000000', walFrost: '100000000000' }]),
+      );
+    },
+    async getObject(objectId) {
+      const obj = onChainObjects.get(objectId);
+      if (!obj) throw Object.assign(new Error(`Object ${objectId} not found`), { code: 'NOT_FOUND' });
+      return obj;
+    },
+    async fetchBlobMetadata(objectId) {
+      const obj = onChainObjects.get(objectId);
+      const owner = obj?.owner?.AddressOwner ?? normalizeSuiAddress('0x0');
+      return { memwal_owner: owner, memwal_namespace: 'default' };
+    },
+    async getTransactionOrNull(digest) {
+      return executedTxMap.get(digest) ?? null;
+    },
+    async executeTransaction(bytes) {
+      const built = Transaction.from(bytes);
+      const digest = await built.getDigest();
+      const meta = decodeMockTxMeta(bytes);
+      let createdId: string | null = null;
+      const expectedOwner = objectOwnerByBlobId.get(meta.blobId) ?? normalizeSuiAddress('0x0');
+      if (meta.kind === 'register') {
+        params.onExecuteRegister?.(meta.blobId, expectedOwner);
+        createdId = normalizeSuiAddress(`0x${(nextObjCounter++).toString(16)}`);
+        onChainObjects.set(createdId, {
+          objectId: createdId,
+          objectType: `${net.walrusPackageId}::blob::Blob`,
+          owner: { AddressOwner: meta.sender },
+          json: {
+            blob_id: blobIdToInt(meta.blobId).toString(),
+            size: String(meta.size),
+            deletable: true,
+            certified_epoch: null,
+            storage: { end_epoch: 50 + meta.epochs! },
+          },
+        });
+      } else if (meta.kind === 'certify') {
+        const obj = onChainObjects.get(meta.blobObjectId!);
+        obj.json.certified_epoch = 50;
+        obj.owner = { AddressOwner: expectedOwner };
+        if (params.tamperCertifyBlobId && meta.blobId === params.tamperCertifyBlobId) {
+          // Force a post-payment verify_db assertion failure without triggering systemic stop.
+          obj.json.storage.end_epoch = 51;
+        }
+      }
+      const wrapped = {
+        Transaction: {
+          digest,
+          status: { success: true },
+          effects: {
+            bcs: new Uint8Array([1, 2, 3, 4]),
+            status: { success: true },
+            gasUsed: { computationCost: '1500000', storageCost: '2000000', storageRebate: '500000' },
+            changedObjects: createdId
+              ? [{ objectId: createdId, idOperation: 'Created', outputState: 'ObjectWrite' }]
+              : [],
+          },
+          objectTypes: createdId
+            ? { [createdId]: normalizeStructTag(`${net.walrusPackageId}::blob::Blob`) }
+            : {},
+          events: [],
+        },
+      };
+      executedTxMap.set(digest, wrapped);
+      return wrapped;
+    },
+    async waitForTransaction(digest) {
+      return executedTxMap.get(digest);
+    },
+    async checkRelayerConfig() {
+      return { network: 'mainnet', trustedBlobUploaderAddresses: writerAddrs };
+    },
+    async listOwnerLeases({ owner, blobIds }) {
+      await params.onListOwnerLeases?.(owner);
+      const normOwner = normalizeSuiAddress(owner);
+      const map = new Map();
+      const filter = blobIds ? new Set(blobIds) : null;
+      for (const lease of params.leases) {
+        if (normalizeSuiAddress(lease.owner) !== normOwner) continue;
+        if (filter && !filter.has(lease.blobId)) continue;
+        map.set(lease.blobId, {
+          blobId: lease.blobId,
+          objectId: lease.objectId,
+          storageEndEpoch: lease.storageEndEpoch,
+        });
+      }
+      return { leasesByBlobId: map, currentEpoch: 50 };
+    },
+  };
+
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const blobId = decodeURIComponent(url.split('/').pop() ?? '');
+    params.onFetchBlob?.(blobId);
+    const bytes = params.blobBytes.get(blobId);
+    if (!bytes) return new Response('not found', { status: 404 });
+    return new Response(Buffer.from(bytes), { status: 200 });
+  };
+
+  return { db, chain, fetchImpl, dbState };
+}
+
+describe('CLI --mode flag parsing and validation', () => {
+  it('parses defaults and validates --mode values', () => {
+    const def = parseCliArgs(['plan', '--network', 'testnet']);
+    assert.equal(def.mode, 'blob');
+
+    const acc = parseCliArgs(['run', '--network', 'mainnet', '--mode', 'account', '--count', '5']);
+    assert.equal(acc.mode, 'account');
+    assert.equal(acc.count, 5);
+
+    assert.throws(() => parseCliArgs(['run', '--mode', 'invalid']), /--mode must be blob or account/);
+  });
+});
+
+describe('RenewalStore run_mode and run_accounts persistence & legacy upgrade', () => {
+  it('enforces runMode on resume, upgrades legacy SQLite schemas, and tracks account completion', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-store-mode-'));
+    try {
+      const legacyPath = path.join(dir, 'renewal.sqlite');
+      const rawDb = new DatabaseSync(legacyPath);
+      rawDb.exec(`
+        CREATE TABLE runs (
+          run_id TEXT PRIMARY KEY,
+          network TEXT NOT NULL,
+          renewal_epochs INTEGER NOT NULL,
+          max_end_epoch INTEGER NULL,
+          target_count INTEGER NOT NULL,
+          writers_fingerprint TEXT NOT NULL,
+          writers_json TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'running',
+          created_at TEXT NOT NULL,
+          completed_at TEXT NULL,
+          last_error TEXT NULL
+        );
+      `);
+      const writers = [makeWriter('w1'), makeWriter('w2')];
+      const fp = writersFingerprint(writers);
+      rawDb
+        .prepare(
+          `INSERT INTO runs (run_id, network, renewal_epochs, max_end_epoch, target_count, writers_fingerprint, writers_json, status, created_at)
+           VALUES ('legacy-1', 'testnet', 5, 60, 10, ?, ?, 'failed', '2026-01-01T00:00:00Z')`,
+        )
+        .run(fp, JSON.stringify(writers));
+      rawDb.close();
+
+      // Read-only open on legacy DB lacking run_mode / run_accounts succeeds safely.
+      const roStore = new RenewalStore(dir, { readOnly: true });
+      const roRun = roStore.getRun('legacy-1');
+      assert.equal(roRun?.runMode, 'blob');
+      assert.deepEqual(roStore.listRunAccounts('legacy-1'), []);
+      roStore.close();
+
+      // Writable open migrates legacy DB cleanly, enforcing runMode match on resume.
+      const rwStore = new RenewalStore(dir, { readOnly: false });
+      assert.throws(
+        () =>
+          rwStore.createOrResumeRun({
+            runId: 'legacy-1',
+            network: 'testnet',
+            runMode: 'account',
+            renewalEpochs: 5,
+            maxEndEpoch: 60,
+            targetCount: 10,
+            writersFingerprint: fp,
+            writers,
+          }),
+        /bound to mode=blob, cannot resume with --mode account/,
+      );
+
+      rwStore.createOrResumeRun({
+        runId: 'acct-run-1',
+        network: 'testnet',
+        runMode: 'account',
+        renewalEpochs: 5,
+        maxEndEpoch: 60,
+        targetCount: 2,
+        writersFingerprint: fp,
+        writers,
+      });
+
+      const ownerA = normalizeSuiAddress('0x1111');
+      const acct1 = rwStore.createOrResumeAccount({ runId: 'acct-run-1', owner: ownerA, eligibleBlobs: 3 });
+      assert.equal(acct1.status, 'running');
+      assert.equal(acct1.eligibleBlobs, 3);
+      rwStore.markAccountCompleted('acct-run-1', ownerA);
+      const done = rwStore.getRunAccount('acct-run-1', ownerA);
+      assert.equal(done?.status, 'complete');
+      assert.ok(done?.completedAt);
+      assert.equal(rwStore.listRunAccounts('acct-run-1').length, 1);
+      rwStore.close();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('blob and account execution pipelines', () => {
+  it('runBlobPipeline pipelines each blob end-to-end, supports mid-run abort & resume, and passes verifyRun', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-blob-pipe-'));
+    const store = new RenewalStore(dir);
+    try {
+      const w1 = makeSigner('w1');
+      const w2 = makeSigner('w2');
+      const writers = [w1.spec, w2.spec];
+      const ownerA = normalizeSuiAddress('0xaaa1');
+      const ownerB = normalizeSuiAddress('0xbbb2');
+      const b1 = blobIdFromInt(2001n);
+      const b2 = blobIdFromInt(2002n);
+      const b3 = blobIdFromInt(2003n);
+
+      const rows: VectorCandidateRow[] = [
+        { id: 'v1', owner: ownerA, namespace: 'default', blob_id: b1, end_epoch: 52, blob_size_bytes: 4 },
+        { id: 'v2', owner: ownerA, namespace: 'default', blob_id: b1, end_epoch: 52, blob_size_bytes: 4 },
+        { id: 'v3', owner: ownerB, namespace: 'default', blob_id: b2, end_epoch: 53, blob_size_bytes: 5 },
+        { id: 'v4', owner: ownerB, namespace: 'default', blob_id: b3, end_epoch: 53, blob_size_bytes: 6 },
+      ];
+      const blobBytes = new Map([
+        [b1, new Uint8Array([1, 2, 3, 4])],
+        [b2, new Uint8Array([5, 6, 7, 8, 9])],
+        [b3, new Uint8Array([10, 11, 12, 13, 14, 15])],
+      ]);
+      const leases = [
+        { owner: ownerA, blobId: b1, objectId: normalizeSuiAddress('0x201'), storageEndEpoch: 52 },
+        { owner: ownerB, blobId: b2, objectId: normalizeSuiAddress('0x202'), storageEndEpoch: 53 },
+        { owner: ownerB, blobId: b3, objectId: normalizeSuiAddress('0x203'), storageEndEpoch: 53 },
+      ];
+
+      const runId = 'blob-pipe-1';
+      const runDir = path.join(dir, 'runs', runId);
+      await mkdir(path.join(runDir, 'ciphertext'), { recursive: true });
+      store.createOrResumeRun({
+        runId,
+        network: 'mainnet',
+        runMode: 'blob',
+        renewalEpochs: 15,
+        maxEndEpoch: 60,
+        targetCount: 3,
+        writersFingerprint: writersFingerprint(writers),
+        writers,
+      });
+
+      const registerCalls: string[] = [];
+      const abort1 = new AbortController();
+      // Share a single harness across abort + resume so verifyRun audits every minted object and DB row.
+      const h = makePipelineTestHarness({
+        rows,
+        blobBytes,
+        leases,
+        writers: [w1, w2],
+        onExecuteRegister: (blobId) => registerCalls.push(blobId),
+      });
+
+      const events1: Array<{ event: string; data: Record<string, unknown> }> = [];
+      const res1 = await runBlobPipeline(
+        {
+          db: h.db,
+          chain: h.chain,
+          store,
+          metadataPool: makeStubMetadataPool(9),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h.chain),
+          runId,
+          runDir,
+          renewalEpochs: 15,
+          workers: 1,
+          chainConcurrency: 1,
+          execute: true,
+          retryOptions: { fetchImpl: h.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1, signal: abort1.signal },
+          signal: abort1.signal,
+          onMetric: (event, data) => {
+            events1.push({ event, data });
+            if (event === 'migrated') {
+              abort1.abort(new Error('Simulated mid-run SIGINT'));
+            }
+          },
+        },
+        {
+          trustedUploaders: new Set(writers.map((w) => w.fundingAddress)),
+          limit: 3,
+          maxEndEpoch: 60,
+          optOutOwners: new Set(),
+          writers,
+        },
+      );
+
+      assert.equal(res1.migrated, 1);
+      assert.equal(abort1.signal.aborted, true);
+      assert.equal(store.getRun(runId)?.pipelineCompleted, false);
+      assert.ok(events1.some((e) => e.event === 'cohort_scanned'));
+      const stepNames = new Set(
+        events1.filter((e) => e.event === 'blob_step').map((e) => String(e.data.step)),
+      );
+      for (const s of ['fetch', 'verify_source', 'encode', 'register', 'upload', 'certify', 'verify_db']) {
+        assert.ok(stepNames.has(s), `Expected blob_step event for ${s}`);
+      }
+      // Verify fetch is emitted ONCE per candidate (not duplicated with 0ms) and verify_db completes BEFORE migrated!
+      const fetchStarts = events1.filter((e) => e.event === 'blob_step' && e.data.step === 'fetch' && e.data.status === 'started');
+      assert.equal(fetchStarts.length, 1, 'Candidate must emit fetch step only once');
+      const verifyDbDoneIdx = events1.findIndex(
+        (e) => e.event === 'blob_step' && e.data.step === 'verify_db' && e.data.status === 'completed',
+      );
+      const migratedIdx = events1.findIndex((e) => e.event === 'migrated');
+      assert.ok(verifyDbDoneIdx >= 0 && migratedIdx > verifyDbDoneIdx, 'migrated must fire after verify_db completed');
+
+      // Incomplete pipelined run MUST NOT pass verifyRun even when pendingSeeded === 0!
+      const incompleteReport = await verifyRun({
+        db: h.db,
+        chain: h.chain,
+        store,
+        runId,
+        runDir,
+      });
+      assert.equal(incompleteReport.passed, false, 'Interrupted pipelined run must fail verifyRun');
+      assert.equal(incompleteReport.pipelineCompleted, false);
+
+      // Resume pass finishes the remaining 2 blobs without re-registering b1!
+      const migratedSoFar = store.listMemories(runId).filter((m) => m.stage === 'migrated');
+      assert.equal(migratedSoFar.length, 1);
+      const resumeEvents: Array<{ event: string; data: Record<string, unknown> }> = [];
+      const res2 = await runBlobPipeline(
+        {
+          db: h.db,
+          chain: h.chain,
+          store,
+          metadataPool: makeStubMetadataPool(9),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h.chain),
+          runId,
+          runDir,
+          renewalEpochs: 15,
+          workers: 2,
+          chainConcurrency: 2,
+          execute: true,
+          retryOptions: { fetchImpl: h.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1 },
+          onMetric: (event, data) => resumeEvents.push({ event, data }),
+        },
+        {
+          trustedUploaders: new Set(writers.map((w) => w.fundingAddress)),
+          limit: 3,
+          maxEndEpoch: 60,
+          optOutOwners: new Set(),
+          writers,
+        },
+      );
+
+      assert.equal(res2.migrated, 3);
+      assert.equal(store.getRun(runId)?.pipelineCompleted, true);
+      assert.equal(registerCalls.length, 3, 'Each unique blob registered exactly once across abort+resume');
+      assert.equal(new Set(registerCalls).size, 3);
+      assert.equal(h.dbState.get('v1')?.end_epoch, 65);
+      assert.equal(h.dbState.get('v2')?.end_epoch, 65);
+      assert.equal(h.dbState.get('v3')?.end_epoch, 65);
+      assert.equal(h.dbState.get('v4')?.end_epoch, 65);
+
+      const migratedEvents = resumeEvents.filter((e) => e.event === 'migrated');
+      assert.equal(migratedEvents.length, 2);
+      for (const me of migratedEvents) {
+        const mIdx = resumeEvents.indexOf(me);
+        const verifyDoneIdx = resumeEvents.findIndex(
+          (e) =>
+            e.event === 'blob_step' &&
+            e.data.blobId === me.data.blobId &&
+            e.data.step === 'verify_db' &&
+            e.data.status === 'completed',
+        );
+        assert.ok(
+          verifyDoneIdx >= 0 && verifyDoneIdx < mIdx,
+          'blob_step verify_db completed must be emitted before migrated',
+        );
+      }
+
+      const report = await verifyRun({
+        db: h.db,
+        chain: h.chain,
+        store,
+        runId,
+        runDir,
+      });
+      assert.equal(report.passed, true, 'Completed blob pipeline run must pass verifyRun on shared state');
+      assert.equal(report.pipelineCompleted, true);
+      assert.equal(report.counts.migrated, 3);
+
+      const snapshot = buildRunSummarySnapshot({ store, runId, report });
+      assert.equal(snapshot?.runMode, 'blob');
+      assert.equal(snapshot?.counts.migrated, 3);
+      assert.equal(snapshot?.accounts, undefined, 'Blob mode must not emit account completion counts');
+      assert.equal(snapshot?.ownersTouched, 2);
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('runAccountPipeline completes Account A before starting Account B, respects --count in account units, and resumes cleanly', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-account-pipe-'));
+    const store = new RenewalStore(dir);
+    try {
+      const w1 = makeSigner('w1');
+      const w2 = makeSigner('w2');
+      const writers = [w1.spec, w2.spec];
+      const ownerA = normalizeSuiAddress('0x0001');
+      const ownerOptOut = normalizeSuiAddress('0x0002');
+      const ownerB = normalizeSuiAddress('0x0003');
+      const ownerC = normalizeSuiAddress('0x0004');
+
+      const a1 = blobIdFromInt(3001n);
+      const a2 = blobIdFromInt(3002n);
+      const optBlob = blobIdFromInt(3003n);
+      const b1 = blobIdFromInt(3004n);
+      const b2 = blobIdFromInt(3005n);
+      const c1 = blobIdFromInt(3006n);
+
+      const rows: VectorCandidateRow[] = [
+        { id: 'va1', owner: ownerA, namespace: 'default', blob_id: a1, end_epoch: 52, blob_size_bytes: 4 },
+        { id: 'va2', owner: ownerA, namespace: 'default', blob_id: a2, end_epoch: 52, blob_size_bytes: 4 },
+        { id: 'vo1', owner: ownerOptOut, namespace: 'default', blob_id: optBlob, end_epoch: 52, blob_size_bytes: 4 },
+        { id: 'vb1', owner: ownerB, namespace: 'default', blob_id: b1, end_epoch: 52, blob_size_bytes: 4 },
+        { id: 'vb2', owner: ownerB, namespace: 'default', blob_id: b2, end_epoch: 52, blob_size_bytes: 4 },
+        { id: 'vc1', owner: ownerC, namespace: 'default', blob_id: c1, end_epoch: 52, blob_size_bytes: 4 },
+      ];
+      const blobBytes = new Map([
+        [a1, new Uint8Array([1, 1, 1, 1])],
+        [a2, new Uint8Array([2, 2, 2, 2])],
+        [optBlob, new Uint8Array([3, 3, 3, 3])],
+        [b1, new Uint8Array([4, 4, 4, 4])],
+        [b2, new Uint8Array([5, 5, 5, 5])],
+        [c1, new Uint8Array([6, 6, 6, 6])],
+      ]);
+      const leases = [
+        { owner: ownerA, blobId: a1, objectId: normalizeSuiAddress('0x301'), storageEndEpoch: 52 },
+        { owner: ownerA, blobId: a2, objectId: normalizeSuiAddress('0x302'), storageEndEpoch: 52 },
+        { owner: ownerOptOut, blobId: optBlob, objectId: normalizeSuiAddress('0x303'), storageEndEpoch: 52 },
+        { owner: ownerB, blobId: b1, objectId: normalizeSuiAddress('0x304'), storageEndEpoch: 52 },
+        { owner: ownerB, blobId: b2, objectId: normalizeSuiAddress('0x305'), storageEndEpoch: 52 },
+        { owner: ownerC, blobId: c1, objectId: normalizeSuiAddress('0x306'), storageEndEpoch: 52 },
+      ];
+
+      // 1. Plan in account mode with limit=2 should pick 2 eligible accounts (ownerA + ownerB => 4 blobs) and NOT consume a slot on ownerOptOut!
+      const hPlan = makePipelineTestHarness({ rows, blobBytes, leases, writers: [w1, w2] });
+      const plan = await buildLivePlan({
+        db: hPlan.db,
+        chain: hPlan.chain,
+        trustedUploaders: new Set(writers.map((w) => w.fundingAddress)),
+        mode: 'account',
+        limit: 2,
+        renewalEpochs: 15,
+        maxEndEpoch: 60,
+        optOutOwners: new Set([ownerOptOut]),
+        writers,
+        workers: 2,
+        chainConcurrency: 2,
+      });
+      assert.equal(plan.mode, 'account');
+      assert.equal(plan.eligibleAccounts, 2);
+      assert.equal(plan.eligibleUniqueBlobs, 4);
+      assert.equal(plan.skipsByReason.opted_out, 1);
+
+      // 2. Run account pipeline with limit=2, abort right after the 1st blob (a1) of ownerA!
+      const runId = 'acct-pipe-1';
+      const runDir = path.join(dir, 'runs', runId);
+      await mkdir(path.join(runDir, 'ciphertext'), { recursive: true });
+      store.createOrResumeRun({
+        runId,
+        network: 'mainnet',
+        runMode: 'account',
+        renewalEpochs: 15,
+        maxEndEpoch: 60,
+        targetCount: 2,
+        writersFingerprint: writersFingerprint(writers),
+        writers,
+      });
+
+      const executionLog: string[] = [];
+      const abort1 = new AbortController();
+      // Share one harness across pass 1 (abort) + pass 2 (resume) so verifyRun checks all 4 minted blobs.
+      const h = makePipelineTestHarness({
+        rows,
+        blobBytes,
+        leases,
+        writers: [w1, w2],
+        onExecuteRegister: (blobId, owner) => executionLog.push(`reg:${owner}:${blobId}`),
+      });
+
+      const events1: Array<{ event: string; data: Record<string, unknown> }> = [];
+      const res1 = await runAccountPipeline(
+        {
+          db: h.db,
+          chain: h.chain,
+          store,
+          metadataPool: makeStubMetadataPool(5),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h.chain),
+          runId,
+          runDir,
+          renewalEpochs: 15,
+          workers: 1,
+          chainConcurrency: 1,
+          execute: true,
+          retryOptions: { fetchImpl: h.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1, signal: abort1.signal },
+          signal: abort1.signal,
+          onMetric: (event, data) => {
+            events1.push({ event, data });
+            if (event === 'account_started' || event === 'account_completed') {
+              executionLog.push(`${event}:${String(data.owner)}`);
+            }
+            if (event === 'migrated') {
+              abort1.abort(new Error('Simulated mid-run SIGINT'));
+            }
+          },
+        },
+        {
+          trustedUploaders: new Set(writers.map((w) => w.fundingAddress)),
+          limit: 2,
+          maxEndEpoch: 60,
+          optOutOwners: new Set([ownerOptOut]),
+          writers,
+        },
+      );
+
+      assert.equal(res1.migrated, 1);
+      assert.equal(abort1.signal.aborted, true);
+      assert.equal(store.getRunAccount(runId, ownerA)?.status, 'running');
+      assert.equal(store.getRunAccount(runId, ownerB), null, 'Account B must NOT start while Account A is incomplete');
+
+      // Incomplete account run MUST fail verifyRun even though pendingSeeded === 0!
+      const midReport = await verifyRun({
+        db: h.db,
+        chain: h.chain,
+        store,
+        runId,
+        runDir,
+      });
+      assert.equal(midReport.passed, false, 'Interrupted account run with running run_accounts must fail verifyRun');
+      assert.equal(midReport.counts.incompleteAccounts, 1);
+      assert.equal(midReport.pipelineCompleted, false);
+
+      // 3. Resume account pipeline: MUST acknowledge already-migrated blob a1, finish a2 BEFORE starting ownerB, and MUST NOT touch ownerC!
+      const resumeEvents: Array<{ event: string; data: Record<string, unknown> }> = [];
+      const res2 = await runAccountPipeline(
+        {
+          db: h.db,
+          chain: h.chain,
+          store,
+          metadataPool: makeStubMetadataPool(5),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h.chain),
+          runId,
+          runDir,
+          renewalEpochs: 15,
+          workers: 2,
+          chainConcurrency: 2,
+          execute: true,
+          retryOptions: { fetchImpl: h.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1 },
+          onMetric: (event, data) => {
+            resumeEvents.push({ event, data });
+            if (event === 'account_started' || event === 'account_completed') {
+              executionLog.push(`${event}:${String(data.owner)}`);
+            }
+          },
+        },
+        {
+          trustedUploaders: new Set(writers.map((w) => w.fundingAddress)),
+          limit: 2,
+          maxEndEpoch: 60,
+          optOutOwners: new Set([ownerOptOut]),
+          writers,
+        },
+      );
+
+      assert.equal(res2.migrated, 4);
+      const acctAResumeStart = resumeEvents.find((e) => e.event === 'account_started' && e.data.owner === ownerA);
+      assert.equal(acctAResumeStart?.data.alreadyMigrated, 1, 'Resumed account_started must report alreadyMigrated=1');
+      assert.equal(acctAResumeStart?.data.eligibleBlobs, 2, 'Resumed account_started must report cumulative total blobs=2');
+      assert.equal(acctAResumeStart?.data.remainingBlobs, 1);
+      const acctAResumeDone = resumeEvents.find((e) => e.event === 'account_completed' && e.data.owner === ownerA);
+      assert.equal(acctAResumeDone?.data.totalMigrated, 2);
+      assert.equal(store.getRun(runId)?.pipelineCompleted, true);
+      assert.equal(store.getRunAccount(runId, ownerA)?.status, 'complete');
+      assert.equal(store.getRunAccount(runId, ownerB)?.status, 'complete');
+      assert.equal(store.getRunAccount(runId, ownerC), null, 'Account C must remain untouched when --count=2');
+
+      const completedAIdx = executionLog.indexOf(`account_completed:${ownerA}`);
+      const startedBIdx = executionLog.indexOf(`account_started:${ownerB}`);
+      assert.ok(completedAIdx >= 0 && startedBIdx > completedAIdx, `Expected Account A completion before Account B start, log=${JSON.stringify(executionLog)}`);
+
+      // Verify full on-chain + DB consistency across ALL 4 migrated blobs on shared state.
+      const migratedMemories = store.listMemories(runId).filter((m) => m.stage === 'migrated');
+      assert.equal(migratedMemories.length, 4);
+      const report = await verifyRun({
+        db: h.db,
+        chain: h.chain,
+        store,
+        runId,
+        runDir,
+      });
+      assert.equal(report.passed, true, 'Completed account pipeline run must pass verifyRun on shared state');
+      assert.equal(report.counts.incompleteAccounts, 0);
+      assert.equal(report.pipelineCompleted, true);
+      const snap = buildRunSummarySnapshot({ store, runId, report });
+      assert.equal(snap?.accounts?.completed, 2);
+      assert.equal(snap?.accounts?.total, 2);
+      assert.equal(snap?.counts.migrated, 4);
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles mid-scan abort without phantom run_accounts or unhandled AbortError, and halts account pipeline on failed_after_payment', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-acct-guards-'));
+    const openCaseStore = async (name: string) => {
+      const caseDir = path.join(dir, name);
+      await mkdir(caseDir, { recursive: true });
+      return { caseDir, store: new RenewalStore(caseDir) };
+    };
+    const stores: RenewalStore[] = [];
+    try {
+      const w1 = makeSigner('w1');
+      const w2 = makeSigner('w2');
+      const writers = [w1.spec, w2.spec];
+      const ownerA = normalizeSuiAddress('0x0011');
+      const ownerB = normalizeSuiAddress('0x0022');
+      const a1 = blobIdFromInt(5001n);
+      const b1 = blobIdFromInt(5002n);
+
+      const rows: VectorCandidateRow[] = [
+        { id: 'ga1', owner: ownerA, namespace: 'default', blob_id: a1, end_epoch: 52, blob_size_bytes: 4 },
+        { id: 'gb1', owner: ownerB, namespace: 'default', blob_id: b1, end_epoch: 52, blob_size_bytes: 4 },
+      ];
+      const blobBytes = new Map([
+        [a1, new Uint8Array([1, 2, 3, 4])],
+        [b1, new Uint8Array([5, 6, 7, 8])],
+      ]);
+      const leases = [
+        { owner: ownerA, blobId: a1, objectId: normalizeSuiAddress('0x501'), storageEndEpoch: 52 },
+        { owner: ownerB, blobId: b1, objectId: normalizeSuiAddress('0x502'), storageEndEpoch: 52 },
+      ];
+
+      // Case 1: Mid-scan abort between DB batch and listOwnerLeases on ownerB after ownerA migrates.
+      const c1 = await openCaseStore('case1');
+      stores.push(c1.store);
+      const runId1 = 'acct-midscan-abort-1';
+      const runDir1 = path.join(c1.caseDir, 'runs', runId1);
+      await mkdir(path.join(runDir1, 'ciphertext'), { recursive: true });
+      c1.store.createOrResumeRun({
+        runId: runId1,
+        network: 'mainnet',
+        runMode: 'account',
+        renewalEpochs: 15,
+        maxEndEpoch: 60,
+        targetCount: 2,
+        writersFingerprint: writersFingerprint(writers),
+        writers,
+      });
+
+      const ac1 = new AbortController();
+      const events1: string[] = [];
+      const h1 = makePipelineTestHarness({
+        rows,
+        blobBytes,
+        leases,
+        writers: [w1, w2],
+        onFetchCandidateBatch: (owners) => {
+          if (owners?.some((o) => normalizeSuiAddress(o) === ownerB)) {
+            ac1.abort(new Error('SIGINT mid-scan'));
+          }
+        },
+      });
+      const res1 = await runAccountPipeline(
+        {
+          db: h1.db,
+          chain: h1.chain,
+          store: c1.store,
+          metadataPool: makeStubMetadataPool(5),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h1.chain),
+          runId: runId1,
+          runDir: runDir1,
+          renewalEpochs: 15,
+          workers: 1,
+          chainConcurrency: 1,
+          execute: true,
+          retryOptions: { fetchImpl: h1.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1, signal: ac1.signal },
+          signal: ac1.signal,
+          onMetric: (ev, data) => {
+            if (ev === 'account_started' || ev === 'account_completed') {
+              events1.push(`${ev}:${String(data.owner)}`);
+            }
+          },
+        },
+        {
+          trustedUploaders: new Set(writers.map((w) => w.fundingAddress)),
+          limit: 2,
+          maxEndEpoch: 60,
+          optOutOwners: new Set(),
+          writers,
+        },
+      );
+      assert.equal(res1.migrated, 1, 'Migrated count from ownerA must be preserved');
+      assert.equal(c1.store.getRunAccount(runId1, ownerA)?.status, 'complete');
+      assert.equal(c1.store.getRunAccount(runId1, ownerB), null, 'Mid-scan abort must NOT persist phantom run_accounts row for ownerB');
+      assert.equal(events1.some((e) => e.includes(ownerB)), false, 'ownerB must not emit account_started/completed on mid-scan abort');
+      assert.equal(c1.store.getRun(runId1)?.pipelineCompleted, false);
+
+      // Case 2: AbortError thrown inside listOwnerLeases on ownerB must be caught gracefully without crashing.
+      const c2 = await openCaseStore('case2');
+      stores.push(c2.store);
+      const runId2 = 'acct-midscan-rpc-abort-2';
+      const runDir2 = path.join(c2.caseDir, 'runs', runId2);
+      await mkdir(path.join(runDir2, 'ciphertext'), { recursive: true });
+      c2.store.createOrResumeRun({
+        runId: runId2,
+        network: 'mainnet',
+        runMode: 'account',
+        renewalEpochs: 15,
+        maxEndEpoch: 60,
+        targetCount: 2,
+        writersFingerprint: writersFingerprint(writers),
+        writers,
+      });
+      const ac2 = new AbortController();
+      const h2 = makePipelineTestHarness({
+        rows,
+        blobBytes,
+        leases,
+        writers: [w1, w2],
+        onListOwnerLeases: async (owner) => {
+          if (normalizeSuiAddress(owner) === ownerB) {
+            ac2.abort(new Error('SIGINT during RPC'));
+            throw new DOMException('Aborted', 'AbortError');
+          }
+        },
+      });
+      const res2 = await runAccountPipeline(
+        {
+          db: h2.db,
+          chain: h2.chain,
+          store: c2.store,
+          metadataPool: makeStubMetadataPool(5),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h2.chain),
+          runId: runId2,
+          runDir: runDir2,
+          renewalEpochs: 15,
+          workers: 1,
+          chainConcurrency: 1,
+          execute: true,
+          retryOptions: { fetchImpl: h2.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1, signal: ac2.signal },
+          signal: ac2.signal,
+        },
+        {
+          trustedUploaders: new Set(writers.map((w) => w.fundingAddress)),
+          limit: 2,
+          maxEndEpoch: 60,
+          optOutOwners: new Set(),
+          writers,
+        },
+      );
+      assert.equal(res2.migrated, 1, 'AbortError during ownerB RPC must not discard ownerA migrated count');
+      assert.equal(c2.store.getRunAccount(runId2, ownerB), null);
+      assert.equal(c2.store.getRun(runId2)?.pipelineCompleted, false);
+
+      // Case 3: failed_after_payment in ownerA (non-systemic verify_db failure) MUST halt before starting ownerB!
+      const c3 = await openCaseStore('case3');
+      stores.push(c3.store);
+      const runId3 = 'acct-failed-after-pay-3';
+      const runDir3 = path.join(c3.caseDir, 'runs', runId3);
+      await mkdir(path.join(runDir3, 'ciphertext'), { recursive: true });
+      c3.store.createOrResumeRun({
+        runId: runId3,
+        network: 'mainnet',
+        runMode: 'account',
+        renewalEpochs: 15,
+        maxEndEpoch: 60,
+        targetCount: 2,
+        writersFingerprint: writersFingerprint(writers),
+        writers,
+      });
+      const h3 = makePipelineTestHarness({
+        rows,
+        blobBytes,
+        leases,
+        writers: [w1, w2],
+        tamperCertifyBlobId: a1,
+      });
+      const res3 = await runAccountPipeline(
+        {
+          db: h3.db,
+          chain: h3.chain,
+          store: c3.store,
+          metadataPool: makeStubMetadataPool(5),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h3.chain),
+          runId: runId3,
+          runDir: runDir3,
+          renewalEpochs: 15,
+          workers: 1,
+          chainConcurrency: 1,
+          execute: true,
+          retryOptions: { fetchImpl: h3.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1 },
+        },
+        {
+          trustedUploaders: new Set(writers.map((w) => w.fundingAddress)),
+          limit: 2,
+          maxEndEpoch: 60,
+          optOutOwners: new Set(),
+          writers,
+        },
+      );
+      assert.equal(res3.failedAfterPayment, 1);
+      assert.equal(c3.store.getRunAccount(runId3, ownerA)?.status, 'running');
+      assert.equal(c3.store.getRunAccount(runId3, ownerB), null, 'Must halt before starting ownerB after failed_after_payment in ownerA');
+      assert.equal(c3.store.getRun(runId3)?.pipelineCompleted, false);
+      const failedVerify = await verifyRun({ db: h3.db, chain: h3.chain, store: c3.store, runId: runId3, runDir: runDir3 });
+      assert.equal(failedVerify.passed, false);
+
+      // Case 4: Systemic error during blob #2 staging leaves pendingSeeded === 0 yet MUST fail verifyRun.
+      const c4 = await openCaseStore('case4');
+      stores.push(c4.store);
+      const runId4 = 'blob-stage-err-4';
+      const runDir4 = path.join(c4.caseDir, 'runs', runId4);
+      await mkdir(path.join(runDir4, 'ciphertext'), { recursive: true });
+      c4.store.createOrResumeRun({
+        runId: runId4,
+        network: 'mainnet',
+        runMode: 'blob',
+        renewalEpochs: 15,
+        maxEndEpoch: 60,
+        targetCount: 2,
+        writersFingerprint: writersFingerprint(writers),
+        writers,
+      });
+      const h4 = makePipelineTestHarness({
+        rows,
+        blobBytes,
+        leases,
+        writers: [w1, w2],
+        onFetchBlob: (blobId) => {
+          if (blobId === b1) throw new Error('Simulated 500 aggregator outage during stageCandidateForBlob');
+        },
+      });
+      const res4 = await runBlobPipeline(
+        {
+          db: h4.db,
+          chain: h4.chain,
+          store: c4.store,
+          metadataPool: makeStubMetadataPool(5),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h4.chain),
+          runId: runId4,
+          runDir: runDir4,
+          renewalEpochs: 15,
+          workers: 1,
+          chainConcurrency: 1,
+          execute: true,
+          retryOptions: { fetchImpl: h4.fetchImpl, sleep: async () => {}, maxAttempts: 1, baseDelayMs: 1 },
+        },
+        {
+          trustedUploaders: new Set(writers.map((w) => w.fundingAddress)),
+          limit: 2,
+          maxEndEpoch: 60,
+          optOutOwners: new Set(),
+          writers,
+        },
+      );
+      assert.equal(res4.migrated, 1);
+      assert.ok(res4.stoppedBySystemicError, 'Stage error must trigger systemic stop');
+      const v4 = await verifyRun({ db: h4.db, chain: h4.chain, store: c4.store, runId: runId4, runDir: runDir4 });
+      assert.equal(v4.counts.pendingSeeded, 0);
+      assert.equal(v4.pipelineCompleted, false);
+      assert.equal(v4.passed, false, 'Blob pipeline stopped during staging must fail verifyRun even when pendingSeeded === 0');
+
+      // Case 5: iterateCandidateOwners streams pages lazily and stops without draining remaining DB pages.
+      let ownerPagesFetched = 0;
+      const h5 = makePipelineTestHarness({
+        rows,
+        blobBytes,
+        leases,
+        writers: [w1, w2],
+        onFetchCandidateOwnersPage: () => {
+          ownerPagesFetched += 1;
+        },
+      });
+      const collected: string[] = [];
+      for await (const entry of iterateCandidateOwners({ db: h5.db, maxEndEpoch: 60, pageSize: 1 })) {
+        collected.push(entry.owner);
+        if (collected.length >= 1) break;
+      }
+      assert.deepEqual(collected, [ownerA]);
+      assert.equal(ownerPagesFetched, 1, 'Lazy owner generator must stop after first page once limit is satisfied');
+    } finally {
+      for (const s of stores) s.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+

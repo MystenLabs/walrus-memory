@@ -38,6 +38,20 @@ export function makeStubDb(
       }
       return out;
     },
+    async fetchCandidateOwners({ afterOwner, limit, maxEndEpoch, owners }) {
+      const ownerSet = owners && owners.length > 0 ? new Set(owners.map((o) => normalizeSuiAddress(o))) : null;
+      const matchingOwners = [
+        ...new Set(
+          rows
+            .filter((r) => !ownerSet || ownerSet.has(normalizeSuiAddress(r.owner)))
+            .filter((r) => maxEndEpoch === null || r.end_epoch === null || r.end_epoch <= maxEndEpoch)
+            .map((r) => r.owner),
+        ),
+      ].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      return matchingOwners
+        .filter((o) => afterOwner === null || o > afterOwner)
+        .slice(0, limit);
+    },
     async fetchCandidateBatch({ afterId, limit, maxEndEpoch, owners }) {
       const ownerSet = owners && owners.length > 0 ? new Set(owners.map((o) => normalizeSuiAddress(o))) : null;
       return rows

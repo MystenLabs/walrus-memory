@@ -54,6 +54,7 @@ export interface VerificationReport {
   network: string;
   verifiedAt: string;
   passed: boolean;
+  pipelineCompleted: boolean | null;
   counts: {
     totalSeeded: number;
     migrated: number;
@@ -61,6 +62,7 @@ export interface VerificationReport {
     failedAfterPayment: number;
     pendingSeeded: number;
     pendingPrepared: number;
+    incompleteAccounts: number;
   };
   dbAudit: {
     checkedVectorEntries: number;
@@ -233,6 +235,259 @@ function validateRenewedBlobMetadata(
   assert.deepEqual(liveMeta ?? {}, expectedMetadata, 'On-chain Blob metadata does not match original');
 }
 
+export interface RunSummarySnapshot {
+  runId: string;
+  network: string;
+  runMode: 'blob' | 'account';
+  status: 'running' | 'complete' | 'failed';
+  lastError: string | null;
+  targetCount: number;
+  counts: {
+    totalSeeded: number;
+    migrated: number;
+    skipped: number;
+    failedAfterPayment: number;
+    pendingSeeded: number;
+    pendingPrepared: number;
+    incompleteAccounts: number;
+  };
+  ownersTouched: number;
+  accounts?: {
+    total: number;
+    completed: number;
+    running: number;
+  };
+  costAudit: VerificationReport['costAudit'];
+  performance: RunPerformanceSummary;
+  skipsByReason: Record<string, number>;
+  audit?: {
+    passed: boolean;
+    dbChecked: number;
+    dbFailures: number;
+    chainChecked: number;
+    chainFailures: number;
+    deletedTolerated: number;
+  };
+}
+
+export function summarizeWriterCosts(params: {
+  writers: Array<{ fundingAddress: string }>;
+  onChainJournal: Array<{
+    phase: string;
+    state: string;
+    payload: Record<string, unknown>;
+  }>;
+  balancesBefore?: Record<string, { suiMist: string; walFrost: string }>;
+  balancesAfter?: Record<string, { suiMist: string; walFrost: string }>;
+}): VerificationReport['costAudit'] {
+  const perWriter = new Map<
+    string,
+    {
+      registerTxCount: number;
+      certifyTxCount: number;
+      failedTxCount: number;
+      suiGasMist: bigint;
+      suiTipMist: bigint;
+      walFrost: bigint;
+    }
+  >();
+  for (const w of params.writers) {
+    perWriter.set(normalizeSuiAddress(w.fundingAddress), {
+      registerTxCount: 0,
+      certifyTxCount: 0,
+      failedTxCount: 0,
+      suiGasMist: 0n,
+      suiTipMist: 0n,
+      walFrost: 0n,
+    });
+  }
+
+  let totalSuiGasMist = 0n;
+  let totalSuiTipMist = 0n;
+  let totalWalFrost = 0n;
+
+  for (const j of params.onChainJournal) {
+    const rawSender = j.payload.sender;
+    const sender =
+      typeof rawSender === 'string' && rawSender.length > 0
+        ? normalizeSuiAddress(rawSender)
+        : 'unknown';
+    let bucket = perWriter.get(sender);
+    if (!bucket) {
+      bucket = {
+        registerTxCount: 0,
+        certifyTxCount: 0,
+        failedTxCount: 0,
+        suiGasMist: 0n,
+        suiTipMist: 0n,
+        walFrost: 0n,
+      };
+      perWriter.set(sender, bucket);
+    }
+    const gas = BigInt(String(j.payload.netGasMist ?? '0'));
+    bucket.suiGasMist += gas;
+    totalSuiGasMist += gas;
+
+    if (j.state === 'failed_on_chain') {
+      bucket.failedTxCount += 1;
+      continue;
+    }
+
+    const tip = BigInt(String(j.payload.suiTipMist ?? '0'));
+    const wal = BigInt(String(j.payload.walFrost ?? '0'));
+    if (j.phase === 'renew.register') bucket.registerTxCount += 1;
+    if (j.phase === 'renew.certify_transfer') bucket.certifyTxCount += 1;
+    bucket.suiTipMist += tip;
+    bucket.walFrost += wal;
+    totalSuiTipMist += tip;
+    totalWalFrost += wal;
+  }
+
+  const totalSuiMist = totalSuiGasMist + totalSuiTipMist;
+  const writers: WriterCostSummary[] = [...perWriter.entries()].map(([addr, stats]) => ({
+    writerAddress: addr,
+    registerTxCount: stats.registerTxCount,
+    certifyTxCount: stats.certifyTxCount,
+    failedTxCount: stats.failedTxCount,
+    suiGasMist: stats.suiGasMist.toString(),
+    suiTipMist: stats.suiTipMist.toString(),
+    totalSuiMist: (stats.suiGasMist + stats.suiTipMist).toString(),
+    walFrost: stats.walFrost.toString(),
+    balanceBefore: params.balancesBefore?.[addr],
+    balanceAfter: params.balancesAfter?.[addr],
+  }));
+
+  return {
+    totalSuiGasMist: totalSuiGasMist.toString(),
+    totalSuiTipMist: totalSuiTipMist.toString(),
+    totalSuiMist: totalSuiMist.toString(),
+    totalSui: (Number(totalSuiMist) / 1e9).toFixed(6),
+    totalWalFrost: totalWalFrost.toString(),
+    totalWal: (Number(totalWalFrost) / 1e9).toFixed(6),
+    writers,
+  };
+}
+
+export function buildRunSummarySnapshot(params: {
+  store: RenewalStore;
+  runId: string;
+  balancesBefore?: Record<string, { suiMist: string; walFrost: string }>;
+  balancesAfter?: Record<string, { suiMist: string; walFrost: string }>;
+  report?: VerificationReport;
+}): RunSummarySnapshot | null {
+  const run = params.store.getRun(params.runId);
+  if (!run) return null;
+  const memories = params.store.listMemories(params.runId);
+  const skips = params.store.listSkips(params.runId);
+  const onChainJournal = params.store.listOnChainJournal(params.runId);
+  const pendingPrepared = params.store.listPendingPrepared(params.runId);
+  const accountsList = params.store.listRunAccounts(params.runId);
+
+  const migrated = memories.filter((m) => m.stage === 'migrated');
+  const skipped = memories.filter((m) => m.stage === 'skipped');
+  const failedAfterPayment = memories.filter((m) => m.stage === 'failed_after_payment');
+  const pendingSeeded = memories.filter((m) => m.stage === 'seeded');
+
+  const skipsByReason: Record<string, number> = {};
+  for (const s of skips) {
+    skipsByReason[s.reason] = (skipsByReason[s.reason] ?? 0) + 1;
+  }
+
+  const fallbackOwners = new Set(memories.map((m) => normalizeOwnerKey(m.owner)));
+  const isAccountMode = run.runMode === 'account';
+  const totalAccounts = isAccountMode
+    ? accountsList.length > 0
+      ? accountsList.length
+      : fallbackOwners.size
+    : 0;
+  const completedAccounts = isAccountMode
+    ? accountsList.filter((a) => a.status === 'complete').length
+    : 0;
+  const runningAccounts = isAccountMode ? Math.max(0, totalAccounts - completedAccounts) : 0;
+  const ownersTouched = isAccountMode ? totalAccounts : fallbackOwners.size;
+
+  return {
+    runId: run.runId,
+    network: run.network,
+    runMode: run.runMode,
+    status: run.status,
+    lastError: run.lastError,
+    targetCount: run.targetCount,
+    counts: params.report?.counts ?? {
+      totalSeeded: memories.length,
+      migrated: migrated.length,
+      skipped: skipped.length,
+      failedAfterPayment: failedAfterPayment.length,
+      pendingSeeded: pendingSeeded.length,
+      pendingPrepared: pendingPrepared.length,
+      incompleteAccounts: runningAccounts,
+    },
+    ownersTouched,
+    ...(isAccountMode
+      ? {
+          accounts: {
+            total: totalAccounts,
+            completed: completedAccounts,
+            running: runningAccounts,
+          },
+        }
+      : {}),
+    costAudit:
+      params.report?.costAudit ??
+      summarizeWriterCosts({
+        writers: run.writers,
+        onChainJournal,
+        balancesBefore: params.balancesBefore,
+        balancesAfter: params.balancesAfter,
+      }),
+    performance:
+      params.report?.performance ??
+      summarizePerformance(
+        params.store.listPhaseTimings(params.runId),
+        migrated.length,
+        migrated.length > 0 ? migrated : memories,
+      ),
+    skipsByReason,
+    ...(params.report
+      ? {
+          audit: {
+            passed: params.report.passed,
+            dbChecked: params.report.dbAudit.checkedVectorEntries,
+            dbFailures: params.report.dbAudit.failures.length,
+            chainChecked: params.report.chainAudit.checkedBlobs,
+            chainFailures: params.report.chainAudit.failures.length,
+            deletedTolerated: params.report.chainAudit.deletedBlobsTolerated,
+          },
+        }
+      : {}),
+  };
+}
+
+export interface VerifyProgressUpdate {
+  step: 'db_audit' | 'chain_audit';
+  phase:
+    | 'fetch_rows'
+    | 'fetch_tombstones'
+    | 'validate_rows'
+    | 'fetch_epoch'
+    | 'batch_objects'
+    | 'batch_metadata'
+    | 'batch_done'
+    | 'item_done';
+  checked: number;
+  total: number;
+  failures: number;
+  deletedTolerated: number;
+  batchIndex?: number;
+  totalBatches?: number;
+  batchSize?: number;
+  activeBatches?: string[];
+  latestOwner?: string;
+  latestBlobId?: string;
+  latestObjectId?: string;
+  missingIds?: number;
+}
+
 /**
  * Live-capable verification across Postgres, Sui on-chain Blob objects + metadata,
  * and multi-writer SUI (gas + upload-relay tips + failed txs) / WAL cost accounting.
@@ -248,6 +503,8 @@ export async function verifyRun(params: {
   balancesAfter?: Record<string, { suiMist: string; walFrost: string }>;
   recordTiming?: boolean;
   signal?: AbortSignal;
+  onStep?: (step: 'db_audit' | 'chain_audit' | 'write_report', status: 'started' | 'completed', detail?: Record<string, unknown>) => void;
+  onProgress?: (update: VerifyProgressUpdate) => void;
 }): Promise<VerificationReport> {
   const verifyStartedAt = new Date().toISOString();
   const verifyStartMs = Date.now();
@@ -275,19 +532,41 @@ export async function verifyRun(params: {
   const pendingSeeded = memories.filter((m) => m.stage === 'seeded');
 
   // 1. Live Postgres verification.
+  params.onStep?.('db_audit', 'started', { memories: migrated.length });
   const allMigratedVectorIds = migrated.flatMap((m) => m.vectorEntryIds);
+  params.onProgress?.({
+    step: 'db_audit',
+    phase: 'fetch_rows',
+    checked: 0,
+    total: allMigratedVectorIds.length,
+    failures: 0,
+    deletedTolerated: 0,
+  });
   const dbRows = await params.db.fetchEntriesByIds(allMigratedVectorIds);
   const dbById = new Map(dbRows.map((r) => [r.id, r]));
 
   const missingVectorIds = allMigratedVectorIds.filter((id) => !dbById.has(id));
+  if (missingVectorIds.length > 0) {
+    params.onProgress?.({
+      step: 'db_audit',
+      phase: 'fetch_tombstones',
+      checked: 0,
+      total: allMigratedVectorIds.length,
+      failures: 0,
+      deletedTolerated: 0,
+      missingIds: missingVectorIds.length,
+    });
+  }
   const tombstoneIds =
     missingVectorIds.length > 0 ? await params.db.fetchTombstoneIds(missingVectorIds) : new Set<string>();
 
   const dbFailures: VerificationReport['dbAudit']['failures'] = [];
   let concurrentDeletesTolerated = 0;
+  let checkedVectorCount = 0;
   const fullyDeletedMemories = new Set<string>();
 
-  for (const m of migrated) {
+  for (let mIdx = 0; mIdx < migrated.length; mIdx++) {
+    const m = migrated[mIdx];
     if (m.newEndEpoch === null || m.newEndEpoch <= m.sourceEndEpoch) {
       dbFailures.push({
         vectorEntryId: m.vectorEntryIds[0] ?? '',
@@ -314,6 +593,7 @@ export async function verifyRun(params: {
 
     let confirmedDeletedForMemory = 0;
     for (const vid of m.vectorEntryIds) {
+      checkedVectorCount += 1;
       const row = dbById.get(vid);
       if (!row) {
         if (knownDeleted.has(vid) || tombstoneIds.has(vid)) {
@@ -366,9 +646,27 @@ export async function verifyRun(params: {
     if (m.vectorEntryIds.length > 0 && confirmedDeletedForMemory === m.vectorEntryIds.length) {
       fullyDeletedMemories.add(`${m.owner}\0${m.blobId}`);
     }
+
+    if ((mIdx + 1) % 200 === 0 || mIdx === migrated.length - 1) {
+      params.onProgress?.({
+        step: 'db_audit',
+        phase: 'validate_rows',
+        checked: checkedVectorCount,
+        total: allMigratedVectorIds.length,
+        failures: dbFailures.length,
+        deletedTolerated: concurrentDeletesTolerated,
+        latestOwner: m.owner,
+        latestBlobId: m.blobId,
+      });
+    }
   }
+  params.onStep?.('db_audit', 'completed', {
+    checked: allMigratedVectorIds.length,
+    failures: dbFailures.length,
+  });
 
   // 2. Live on-chain verification (Blob fields + metadata attributes, bounded concurrency).
+  params.onStep?.('chain_audit', 'started', { blobs: migrated.length });
   const chainFailures: VerificationReport['chainAudit']['failures'] = [];
   let checkedBlobs = 0;
   let deletedBlobsTolerated = 0;
@@ -392,6 +690,14 @@ export async function verifyRun(params: {
   };
 
   if (migrated.length > 0 && !params.signal?.aborted) {
+    params.onProgress?.({
+      step: 'chain_audit',
+      phase: 'fetch_epoch',
+      checked: 0,
+      total: migrated.length,
+      failures: 0,
+      deletedTolerated: 0,
+    });
     const schedule = await params.chain.getEpochSchedule();
     const walrusPackageId = params.chain.network.walrusPackageId;
 
@@ -417,19 +723,39 @@ export async function verifyRun(params: {
       }
       let chunkIdx = 0;
       const batchWorkers = Math.max(1, Math.min(auditConcurrency, chunks.length));
+      const activeBatches = new Map<number, string>();
 
       await Promise.all(
         Array.from({ length: batchWorkers }, async () => {
           while (!params.signal?.aborted) {
             const myIdx = chunkIdx++;
             if (myIdx >= chunks.length) break;
+            const batchNum = myIdx + 1;
             const batch = chunks[myIdx];
             const objIds = batch.map((m) => m.newObjectId!);
+
+            activeBatches.set(
+              batchNum,
+              `batch ${batchNum}/${chunks.length} (${batch.length} objs) · fetching Sui Blob objects`,
+            );
+            params.onProgress?.({
+              step: 'chain_audit',
+              phase: 'batch_objects',
+              checked: checkedBlobs,
+              total: migrated.length,
+              failures: chainFailures.length,
+              deletedTolerated: deletedBlobsTolerated,
+              batchIndex: batchNum,
+              totalBatches: chunks.length,
+              batchSize: batch.length,
+              activeBatches: [...activeBatches.values()],
+            });
 
             let objectsById: Map<string, any | Error>;
             try {
               objectsById = await params.chain.getObjectsBatch!(objIds, { signal: params.signal });
             } catch (error) {
+              activeBatches.delete(batchNum);
               if (params.signal?.aborted) break;
               for (const m of batch) {
                 checkedBlobs += 1;
@@ -440,6 +766,18 @@ export async function verifyRun(params: {
                   error: cleanError(error),
                 });
               }
+              params.onProgress?.({
+                step: 'chain_audit',
+                phase: 'batch_done',
+                checked: checkedBlobs,
+                total: migrated.length,
+                failures: chainFailures.length,
+                deletedTolerated: deletedBlobsTolerated,
+                batchIndex: batchNum,
+                totalBatches: chunks.length,
+                batchSize: batch.length,
+                activeBatches: [...activeBatches.values()],
+              });
               continue;
             }
 
@@ -459,7 +797,43 @@ export async function verifyRun(params: {
               }
             }
 
-            if (validForMetadata.length === 0 || params.signal?.aborted) continue;
+            if (validForMetadata.length === 0 || params.signal?.aborted) {
+              activeBatches.delete(batchNum);
+              const last = batch.at(-1);
+              params.onProgress?.({
+                step: 'chain_audit',
+                phase: 'batch_done',
+                checked: checkedBlobs,
+                total: migrated.length,
+                failures: chainFailures.length,
+                deletedTolerated: deletedBlobsTolerated,
+                batchIndex: batchNum,
+                totalBatches: chunks.length,
+                batchSize: batch.length,
+                activeBatches: [...activeBatches.values()],
+                latestOwner: last?.owner,
+                latestBlobId: last?.blobId,
+                latestObjectId: last?.newObjectId ?? undefined,
+              });
+              continue;
+            }
+
+            activeBatches.set(
+              batchNum,
+              `batch ${batchNum}/${chunks.length} (${validForMetadata.length} objs) · fetching dynamic-field metadata`,
+            );
+            params.onProgress?.({
+              step: 'chain_audit',
+              phase: 'batch_metadata',
+              checked: checkedBlobs,
+              total: migrated.length,
+              failures: chainFailures.length,
+              deletedTolerated: deletedBlobsTolerated,
+              batchIndex: batchNum,
+              totalBatches: chunks.length,
+              batchSize: validForMetadata.length,
+              activeBatches: [...activeBatches.values()],
+            });
 
             let metaById: Map<string, Record<string, string> | Error>;
             try {
@@ -468,6 +842,7 @@ export async function verifyRun(params: {
                 { signal: params.signal },
               );
             } catch (error) {
+              activeBatches.delete(batchNum);
               if (params.signal?.aborted) break;
               for (const m of validForMetadata) {
                 chainFailures.push({
@@ -477,6 +852,18 @@ export async function verifyRun(params: {
                   error: cleanError(error),
                 });
               }
+              params.onProgress?.({
+                step: 'chain_audit',
+                phase: 'batch_done',
+                checked: checkedBlobs,
+                total: migrated.length,
+                failures: chainFailures.length,
+                deletedTolerated: deletedBlobsTolerated,
+                batchIndex: batchNum,
+                totalBatches: chunks.length,
+                batchSize: batch.length,
+                activeBatches: [...activeBatches.values()],
+              });
               continue;
             }
 
@@ -493,6 +880,23 @@ export async function verifyRun(params: {
                 });
               }
             }
+            activeBatches.delete(batchNum);
+            const last = validForMetadata.at(-1) ?? batch.at(-1);
+            params.onProgress?.({
+              step: 'chain_audit',
+              phase: 'batch_done',
+              checked: checkedBlobs,
+              total: migrated.length,
+              failures: chainFailures.length,
+              deletedTolerated: deletedBlobsTolerated,
+              batchIndex: batchNum,
+              totalBatches: chunks.length,
+              batchSize: batch.length,
+              activeBatches: [...activeBatches.values()],
+              latestOwner: last?.owner,
+              latestBlobId: last?.blobId,
+              latestObjectId: last?.newObjectId ?? undefined,
+            });
           }
         }),
       );
@@ -523,89 +927,36 @@ export async function verifyRun(params: {
             } catch (error) {
               handleBlobError(m, error);
             }
+            if (checkedBlobs % 5 === 0 || checkedBlobs === migrated.length) {
+              params.onProgress?.({
+                step: 'chain_audit',
+                phase: 'item_done',
+                checked: checkedBlobs,
+                total: migrated.length,
+                failures: chainFailures.length,
+                deletedTolerated: deletedBlobsTolerated,
+                latestOwner: m.owner,
+                latestBlobId: m.blobId,
+                latestObjectId: m.newObjectId,
+              });
+            }
           }
         }),
       );
     }
   }
+  params.onStep?.('chain_audit', 'completed', {
+    checked: checkedBlobs,
+    failures: chainFailures.length,
+  });
 
   // 3. Multi-writer cost accounting across ALL configured writers (gas + SUI tips + failed tx gas + WAL).
-  const perWriter = new Map<
-    string,
-    {
-      registerTxCount: number;
-      certifyTxCount: number;
-      failedTxCount: number;
-      suiGasMist: bigint;
-      suiTipMist: bigint;
-      walFrost: bigint;
-    }
-  >();
-  for (const w of run.writers) {
-    perWriter.set(normalizeSuiAddress(w.fundingAddress), {
-      registerTxCount: 0,
-      certifyTxCount: 0,
-      failedTxCount: 0,
-      suiGasMist: 0n,
-      suiTipMist: 0n,
-      walFrost: 0n,
-    });
-  }
-
-  let totalSuiGasMist = 0n;
-  let totalSuiTipMist = 0n;
-  let totalWalFrost = 0n;
-
-  for (const j of onChainJournal) {
-    const rawSender = j.payload.sender;
-    const sender =
-      typeof rawSender === 'string' && rawSender.length > 0
-        ? normalizeSuiAddress(rawSender)
-        : 'unknown';
-    let bucket = perWriter.get(sender);
-    if (!bucket) {
-      bucket = {
-        registerTxCount: 0,
-        certifyTxCount: 0,
-        failedTxCount: 0,
-        suiGasMist: 0n,
-        suiTipMist: 0n,
-        walFrost: 0n,
-      };
-      perWriter.set(sender, bucket);
-    }
-    const gas = BigInt(String(j.payload.netGasMist ?? '0'));
-    bucket.suiGasMist += gas;
-    totalSuiGasMist += gas;
-
-    if (j.state === 'failed_on_chain') {
-      bucket.failedTxCount += 1;
-      continue;
-    }
-
-    const tip = BigInt(String(j.payload.suiTipMist ?? '0'));
-    const wal = BigInt(String(j.payload.walFrost ?? '0'));
-    if (j.phase === 'renew.register') bucket.registerTxCount += 1;
-    if (j.phase === 'renew.certify_transfer') bucket.certifyTxCount += 1;
-    bucket.suiTipMist += tip;
-    bucket.walFrost += wal;
-    totalSuiTipMist += tip;
-    totalWalFrost += wal;
-  }
-
-  const totalSuiMist = totalSuiGasMist + totalSuiTipMist;
-  const writersSummary: WriterCostSummary[] = [...perWriter.entries()].map(([addr, stats]) => ({
-    writerAddress: addr,
-    registerTxCount: stats.registerTxCount,
-    certifyTxCount: stats.certifyTxCount,
-    failedTxCount: stats.failedTxCount,
-    suiGasMist: stats.suiGasMist.toString(),
-    suiTipMist: stats.suiTipMist.toString(),
-    totalSuiMist: (stats.suiGasMist + stats.suiTipMist).toString(),
-    walFrost: stats.walFrost.toString(),
-    balanceBefore: params.balancesBefore?.[addr],
-    balanceAfter: params.balancesAfter?.[addr],
-  }));
+  const costAudit = summarizeWriterCosts({
+    writers: run.writers,
+    onChainJournal,
+    balancesBefore: params.balancesBefore,
+    balancesAfter: params.balancesAfter,
+  });
 
   const skipsByReason: Record<string, number> = {};
   for (const s of skips) {
@@ -616,7 +967,13 @@ export async function verifyRun(params: {
     throw new SystemicRunError('Verification aborted by signal before writing report');
   }
 
+  const runAccounts = run.runMode === 'account' ? params.store.listRunAccounts(params.runId) : [];
+  const incompleteAccounts = runAccounts.filter((a) => a.status !== 'complete').length;
+  const pipelineIncomplete = run.pipelineCompleted === false;
+
   const passed =
+    !pipelineIncomplete &&
+    incompleteAccounts === 0 &&
     pendingSeeded.length === 0 &&
     failedAfterPayment.length === 0 &&
     pendingPrepared.length === 0 &&
@@ -646,6 +1003,7 @@ export async function verifyRun(params: {
     network: run.network,
     verifiedAt: new Date().toISOString(),
     passed,
+    pipelineCompleted: run.pipelineCompleted,
     counts: {
       totalSeeded: memories.length,
       migrated: migrated.length,
@@ -653,6 +1011,7 @@ export async function verifyRun(params: {
       failedAfterPayment: failedAfterPayment.length,
       pendingSeeded: pendingSeeded.length,
       pendingPrepared: pendingPrepared.length,
+      incompleteAccounts,
     },
     dbAudit: {
       checkedVectorEntries: allMigratedVectorIds.length,
@@ -664,15 +1023,7 @@ export async function verifyRun(params: {
       deletedBlobsTolerated,
       failures: chainFailures,
     },
-    costAudit: {
-      totalSuiGasMist: totalSuiGasMist.toString(),
-      totalSuiTipMist: totalSuiTipMist.toString(),
-      totalSuiMist: totalSuiMist.toString(),
-      totalSui: (Number(totalSuiMist) / 1e9).toFixed(6),
-      totalWalFrost: totalWalFrost.toString(),
-      totalWal: (Number(totalWalFrost) / 1e9).toFixed(6),
-      writers: writersSummary,
-    },
+    costAudit,
     performance,
     skipsByReason,
     records: memories.map((m) => ({
@@ -694,6 +1045,7 @@ export async function verifyRun(params: {
     })),
   };
 
+  params.onStep?.('write_report', 'started');
   await mkdir(params.runDir, { recursive: true, mode: 0o700 });
   await writeFile(path.join(params.runDir, 'report.json'), jsonStable(report) + '\n', { mode: 0o600 });
   await writeFile(
@@ -701,6 +1053,7 @@ export async function verifyRun(params: {
     jsonStable({ runId: params.runId, total: skips.length, skipsByReason, skips }) + '\n',
     { mode: 0o600 },
   );
+  params.onStep?.('write_report', 'completed', { runDir: params.runDir });
 
   return report;
 }

@@ -118,7 +118,7 @@ Owner leases are resolved directly via single-pass Sui gRPC (`SUI_GRPC_URL`) + a
 Verify cohort size, skips, live WAL pricing, and writer set without touching Postgres or creating SQLite:
 
 ```sh
-npm --prefix tools/renewal run renewal -- plan \
+npm --prefix tools/renewal start -- plan \
   --network mainnet \
   --count 10000 \
   --renewal-epochs 15 \
@@ -136,12 +136,13 @@ Confirm before proceeding:
 
 ### Step 2: Execute the batch (`~2–4h` per 10k batch)
 
-Launch in a persistent `tmux` / `screen` session with `set -o pipefail` so any runner error propagates out of the `tee` pipeline:
+Launch in a persistent `tmux` / `screen` session with `set -o pipefail` so any runner error propagates out of the `tee` pipeline (piping through `tee` emits JSONL automatically, while interactive TTY runs render spinners, separators, and summary tables; pass `--mode account` instead of `--mode blob` to finish all eligible blobs of each owner account before moving to the next, with `--count` capping accounts rather than blobs):
 
 ```sh
 set -o pipefail
-npm --prefix tools/renewal run renewal -- run \
+npm --prefix tools/renewal start -- run \
   --network mainnet \
+  --mode blob \
   --count 10000 \
   --renewal-epochs 15 \
   --max-end-epoch <EARLIEST_EXPIRING_EPOCH> \
@@ -156,21 +157,21 @@ npm --prefix tools/renewal run renewal -- run \
   --execute 2>&1 | tee -a "$MEMWAL_RENEWAL_STATE_DIR/run-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
 ```
 
-Pass `--new-run` only when starting the **next** batch after the previous batch reaches `status: "complete"`. Once `<EARLIEST_EXPIRING_EPOCH>` is exhausted (`plan` returns `eligibleUniqueBlobs: 0`, or a batch with `eligibleUniqueBlobs < --count` completes with `migrated: 0` and all remaining eligible blobs match previously audited `unavailable` skips), increment `--max-end-epoch` and repeat.
+Pass `--new-run` only when starting the **next** batch after the previous batch reaches `status: "complete"`. Once `<EARLIEST_EXPIRING_EPOCH>` is exhausted (`plan` returns `eligibleUniqueBlobs: 0`, or a batch with `eligibleUniqueBlobs < --count` completes with `migrated: 0` and all remaining eligible blobs match previously audited `unavailable` skips), increment `--max-end-epoch` and repeat. On an interactive TTY, `run` prints a full summary table even when stopped midway (`SIGINT`/`SIGTERM`, lock loss, or systemic stop).
 
 ### Step 3: Monitor while running
 
 From a second terminal, inspect read-only SQLite progress at any time without interfering with locks:
 
 ```sh
-npm --prefix tools/renewal run renewal -- status \
+npm --prefix tools/renewal start -- status \
   --network mainnet \
   --state-dir "$MEMWAL_RENEWAL_STATE_DIR"
 ```
 
 Watch the `run-*.jsonl` log stream (and `status` counts) for:
-- `prepare_progress` every 500 memories in `run-*.jsonl` (`unavailableNow` should stay near 0).
-- `migrate_progress` every 100 memories / 30s in `run-*.jsonl` (`failedAfterPayment` should remain 0; `memoriesPerMinute` should stay steady).
+- `cohort_scanned` in `--mode blob` (shows `resumedPending`, `newlyEligible`, and `totalWork` queued) or `account_started` / `account_completed` in `--mode account`.
+- `migrate_progress` every 100 memories (or every 25 when `< 1,000` queued) / 30s in `run-*.jsonl` (`failedAfterPayment` should remain 0; `memoriesPerMinute` should stay steady).
 - Writer SUI/WAL balances if running multi-batch campaigns without full upfront funding.
 
 ## Graceful stop, crash recovery, and resume
@@ -179,7 +180,7 @@ Watch the `run-*.jsonl` log stream (and `status` counts) for:
 
 Press `Ctrl-C` once (`SIGINT`). The runner stops dequeuing new work, waits for in-flight transactions to finish journaling, releases the Postgres advisory lock and local `run.lock`, and exits cleanly with `run_stopped`.
 
-Resume by re-running the **exact same `run` command** (same `--count`, `--renewal-epochs`, `--max-end-epoch`, `--writers-file`, and `--state-dir`; do **not** pass `--new-run`).
+Resume by re-running the **exact same `run` command** (same `--mode`, `--count`, `--renewal-epochs`, `--max-end-epoch`, `--writers-file`, and `--state-dir`; do **not** pass `--new-run`).
 
 ### Unplanned hard crash (`SIGKILL`, host reboot, network drop)
 
@@ -193,7 +194,7 @@ If the process dies abruptly, `run.lock` remains on disk and up to `chainConcurr
    Never delete `run.lock` while `<PID_FROM_LOCK>` is still alive.
 2. **Inspect read-only SQLite status** to confirm `pendingPrepared` count and last progress:
    ```sh
-   npm --prefix tools/renewal run renewal -- status \
+   npm --prefix tools/renewal start -- status \
      --network mainnet \
      --state-dir "$MEMWAL_RENEWAL_STATE_DIR"
    ```
@@ -215,7 +216,7 @@ If a run stops with `failedAfterPayment > 0` or a systemic RPC/DB error, resolve
 `run` automatically executes `verify` upon completing migration, writing sanitized `report.json` (including per-writer `balanceBefore` and `balanceAfter`) and `skips.json` under `$MEMWAL_RENEWAL_STATE_DIR/runs/<run-id>/`. You can also re-run read-only verification independently (`~20s` per 10,000 memories); archive the `run`-generated `report.json` first if you need to keep `balanceBefore`/`balanceAfter`, because standalone `verify` overwrites `report.json` without those before/after snapshots:
 
 ```sh
-npm --prefix tools/renewal run renewal -- verify \
+npm --prefix tools/renewal start -- verify \
   --network mainnet \
   --run-id <RUN_ID> \
   --state-dir "$MEMWAL_RENEWAL_STATE_DIR" \
@@ -224,8 +225,8 @@ npm --prefix tools/renewal run renewal -- verify \
 ```
 
 Confirm all acceptance checks in `report.json`:
-- `passed: true`
-- `counts.pendingSeeded === 0`, `counts.pendingPrepared === 0`, `counts.failedAfterPayment === 0`
+- `passed: true` and `pipelineCompleted: true`
+- `counts.pendingSeeded === 0`, `counts.pendingPrepared === 0`, `counts.failedAfterPayment === 0`, and `counts.incompleteAccounts === 0`
 - `dbAudit.failures.length === 0` and `chainAudit.failures.length === 0`
 - Review `skipsByReason` and `skips.json` to classify any skipped memories (`expired`, `unavailable`, `missing_object`, `opted_out`, `already_renewed`).
 - Archive sanitized `report.json` and `skips.json` (contains only digests, object IDs, blob IDs, and aggregate cost/timing metrics — no keys or plaintext).

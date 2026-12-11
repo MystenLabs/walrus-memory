@@ -10,7 +10,6 @@ import {
   buildLivePlan,
   loadOptOutOwners,
   loadTargetOwners,
-  prepareLiveCohort,
 } from './cohort.js';
 import { PostgresAdvisoryLock, PostgresRenewalDb } from './db.js';
 import { MetadataWorkerPool } from './metadata.js';
@@ -22,7 +21,7 @@ import {
   resolveNetworkConfig,
   type NetworkConfig,
 } from './network.js';
-import { migrateCohort, reconcilePending } from './renew.js';
+import { reconcilePending, runAccountPipeline, runBlobPipeline } from './renew.js';
 import { cleanError } from './retry.js';
 import {
   LocalRunLock,
@@ -30,8 +29,9 @@ import {
   jsonStable,
   resolveStateDir,
   validateRunId,
+  type RunMode,
 } from './store.js';
-import { verifyRun } from './verify.js';
+import { buildRunSummarySnapshot, verifyRun } from './verify.js';
 import {
   AddressBalanceLedger,
   CliSigner,
@@ -46,6 +46,7 @@ const exec = promisify(execFile);
 export interface CliOptions {
   command: 'plan' | 'run' | 'verify' | 'status';
   network: 'mainnet' | 'testnet';
+  mode: RunMode;
   count: number;
   renewalEpochs: number;
   maxEndEpoch: number | null;
@@ -114,6 +115,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
     allowPositionals: true,
     options: {
       network: { type: 'string', default: 'testnet' },
+      mode: { type: 'string', default: 'blob' },
       count: { type: 'string' },
       'renewal-epochs': { type: 'string' },
       'max-end-epoch': { type: 'string' },
@@ -168,6 +170,11 @@ export function parseCliArgs(argv: string[]): CliOptions {
     throw new Error(`--network must be mainnet or testnet, got ${JSON.stringify(network)}`);
   }
 
+  const mode = values.mode;
+  if (mode !== 'blob' && mode !== 'account') {
+    throw new Error(`--mode must be blob or account, got ${JSON.stringify(mode)}`);
+  }
+
   const runId = values['run-id'] !== undefined ? validateRunId(values['run-id']) : undefined;
   if (values['new-run'] && runId) {
     throw new Error('--new-run cannot be combined with --run-id');
@@ -199,6 +206,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
   return {
     command,
     network,
+    mode,
     count: parsePositiveInt(values.count, 100, '--count', 500_000),
     renewalEpochs: parsePositiveInt(
       values['renewal-epochs'],
@@ -258,7 +266,8 @@ Optional env overrides:
 
 Key options:
   --network <testnet|mainnet>     Target network (default: testnet)
-  --count <N>                     Max unique blobs to renew in this run (default: 100)
+  --mode <blob|account>           Execution unit: unique blobs or whole owner accounts (default: blob)
+  --count <N>                     Max unique blobs (blob mode) or accounts (account mode) to renew (default: 100)
   --renewal-epochs <N>            Target Walrus storage epochs (default: 15 mainnet, 5 testnet; max 53)
   --max-end-epoch <N>             Only renew blobs expiring on or before Walrus epoch N
   --writers-file <path>           JSON array of { fundingAlias, fundingPublicKey, fundingAddress? }
@@ -398,27 +407,30 @@ async function main(): Promise<void> {
         console.log(jsonStable({ status: 'no_matching_run', network: opts.network, stateDir: opts.stateDir }));
         return;
       }
-      const memories = store.listMemories(run.runId);
-      const skips = store.listSkips(run.runId);
-      const pendingPrepared = store.listPendingPrepared(run.runId);
+      const snapshot = buildRunSummarySnapshot({ store, runId: run.runId });
+      if (!snapshot) return;
+      const skipsTotal = Object.values(snapshot.skipsByReason).reduce((a, b) => a + b, 0);
       console.log(
         jsonStable({
           runId: run.runId,
           network: run.network,
+          runMode: run.runMode,
           status: run.status,
           renewalEpochs: run.renewalEpochs,
           maxEndEpoch: run.maxEndEpoch,
           targetCount: run.targetCount,
           writerCount: run.writers.length,
           counts: {
-            total: memories.length,
-            seeded: memories.filter((m) => m.stage === 'seeded').length,
-            migrated: memories.filter((m) => m.stage === 'migrated').length,
-            skipped: memories.filter((m) => m.stage === 'skipped').length,
-            failedAfterPayment: memories.filter((m) => m.stage === 'failed_after_payment').length,
+            total: snapshot.counts.totalSeeded,
+            seeded: snapshot.counts.pendingSeeded,
+            migrated: snapshot.counts.migrated,
+            skipped: snapshot.counts.skipped,
+            failedAfterPayment: snapshot.counts.failedAfterPayment,
           },
-          pendingPrepared: pendingPrepared.length,
-          skipsTotal: skips.length,
+          ownersTouched: snapshot.ownersTouched,
+          ...(snapshot.accounts ? { accounts: snapshot.accounts } : {}),
+          pendingPrepared: snapshot.counts.pendingPrepared,
+          skipsTotal,
           lastError: run.lastError,
         }),
       );
@@ -480,6 +492,7 @@ async function main(): Promise<void> {
           chain,
           store,
           trustedUploaders,
+          mode: opts.mode,
           limit: opts.count,
           renewalEpochs: opts.renewalEpochs,
           maxEndEpoch: opts.maxEndEpoch,
@@ -587,12 +600,14 @@ async function main(): Promise<void> {
       const { resumed } = store.createOrResumeRun({
         runId: activeRunId,
         network: networkConfig.network,
+        runMode: opts.mode,
         renewalEpochs: opts.renewalEpochs,
         maxEndEpoch: opts.maxEndEpoch,
         targetCount: opts.count,
         targetOwners,
         writersFingerprint: fp,
         writers,
+        pipelined: true,
       });
       runCreated = true;
 
@@ -606,16 +621,42 @@ async function main(): Promise<void> {
         endedAt: new Date().toISOString(),
         durationMs: Date.now() - preflightStartMs,
         itemsProcessed: writers.length,
-        detail: { resumed },
+        detail: { resumed, mode: opts.mode },
       });
       logEvent('preflight_complete', {
         runId: activeRunId,
         resumed,
+        runMode: opts.mode,
         network: networkConfig.network,
         databaseVersion: dbVersion,
         writers: writers.map((w) => w.fundingAddress),
         balancesBefore,
       });
+      if (resumed) {
+        const priorMemories = store.listMemories(activeRunId);
+        const priorMigrated = priorMemories.filter((m) => m.stage === 'migrated').length;
+        const priorSkipped = priorMemories.filter((m) => m.stage === 'skipped').length;
+        const priorPendingCheckpoints = priorMemories.filter(
+          (m) => m.stage === 'seeded' || m.stage === 'failed_after_payment',
+        ).length;
+        const priorAccounts = opts.mode === 'account' ? store.listRunAccounts(activeRunId) : [];
+        const completedAccounts = priorAccounts.filter((a) => a.status === 'complete').length;
+        const inProgressAccounts = priorAccounts.filter((a) => a.status !== 'complete').length;
+        logEvent('run_resumed', {
+          runId: activeRunId,
+          runMode: opts.mode,
+          alreadyMigrated: priorMigrated,
+          alreadySkipped: priorSkipped,
+          pendingCheckpoints: priorPendingCheckpoints,
+          ...(opts.mode === 'account'
+            ? {
+                completedAccounts,
+                inProgressAccounts,
+                totalAccountsStarted: priorAccounts.length,
+              }
+            : {}),
+        });
+      }
 
       const signers = new Map(
         writers.map((w) => [w.fundingAddress, new CliSigner(w.fundingAlias, w.fundingPublicKey)]),
@@ -657,97 +698,96 @@ async function main(): Promise<void> {
       const stoppedEarly = () =>
         Boolean(advisoryLockLossReason || advisoryLock?.isLost || abortController.signal.aborted);
 
-      const prepareStartedAt = new Date().toISOString();
-      const prepareStartMs = Date.now();
-      let prepareItems = 0;
-      try {
-        const prepRes = await prepareLiveCohort({
-          db,
-          chain,
-          store,
-          runId: activeRunId,
-          runDir,
-          trustedUploaders,
-          limit: opts.count,
-          renewalEpochs: opts.renewalEpochs,
-          maxEndEpoch: opts.maxEndEpoch,
-          targetOwners,
-          optOutOwners,
-          writers,
-          prepareConcurrency: opts.workers,
-          retryOptions: { signal: abortController.signal },
-          signal: abortController.signal,
-          onMetric: logEvent,
-        });
-        prepareItems = prepRes.newlySeeded;
-      } finally {
-        store.recordPhaseTiming({
-          runId: activeRunId,
-          phase: 'prepare',
-          startedAt: prepareStartedAt,
-          endedAt: new Date().toISOString(),
-          durationMs: Date.now() - prepareStartMs,
-          itemsProcessed: prepareItems,
-          detail: { resumed },
-        });
-      }
-
-      if (stoppedEarly()) {
+      const handleStoppedEarly = (fallbackReason: string, systemicReason?: string | null): void => {
         const reason =
           advisoryLockLossReason ??
           (advisoryLock?.isLost ? 'Postgres session advisory lock lost' : null) ??
-          'Interrupted by signal during prepare; re-run to resume cleanly';
-        store.markRunStatus(activeRunId, 'failed', reason);
+          systemicReason ??
+          fallbackReason;
+        store!.markRunStatus(activeRunId!, 'failed', reason);
         logEvent('run_stopped', { runId: activeRunId, reason });
         process.exitCode = 1;
+      };
+
+      if (stoppedEarly()) {
+        handleStoppedEarly('Interrupted by signal during reconcile; re-run to resume cleanly');
         return;
       }
 
-      const migrateStartedAt = new Date().toISOString();
-      const migrateStartMs = Date.now();
-      let batchSummary!: Awaited<ReturnType<typeof migrateCohort>>;
+      const pipelineStartedAt = new Date().toISOString();
+      const pipelineStartMs = Date.now();
+      let pipelineRes:
+        | Awaited<ReturnType<typeof runBlobPipeline>>
+        | Awaited<ReturnType<typeof runAccountPipeline>>
+        | undefined;
       try {
-        batchSummary = await migrateCohort(engineDeps);
+        if (opts.mode === 'account') {
+          pipelineRes = await runAccountPipeline(engineDeps, {
+            trustedUploaders,
+            limit: opts.count,
+            maxEndEpoch: opts.maxEndEpoch,
+            targetOwners,
+            optOutOwners,
+            writers,
+          });
+        } else {
+          pipelineRes = await runBlobPipeline(engineDeps, {
+            trustedUploaders,
+            limit: opts.count,
+            maxEndEpoch: opts.maxEndEpoch,
+            targetOwners,
+            optOutOwners,
+            writers,
+          });
+        }
       } finally {
-        const migratedThisSegment = batchSummary
-          ? Math.max(0, batchSummary.migrated - batchSummary.alreadyMigrated)
+        const totalDurationMs = Date.now() - pipelineStartMs;
+        const scanDurationMs = pipelineRes?.scanDurationMs ?? 0;
+        const scanEndedMs = pipelineStartMs + scanDurationMs;
+        store.recordPhaseTiming({
+          runId: activeRunId,
+          phase: 'prepare',
+          startedAt: pipelineStartedAt,
+          endedAt: new Date(scanEndedMs).toISOString(),
+          durationMs: scanDurationMs,
+          itemsProcessed:
+            pipelineRes && 'newlyStaged' in pipelineRes
+              ? pipelineRes.newlyStaged
+              : (pipelineRes?.scannedRows ?? 0),
+          detail: { resumed, mode: opts.mode },
+        });
+        const migratedThisSegment = pipelineRes
+          ? Math.max(0, pipelineRes.migrated - pipelineRes.alreadyMigrated)
           : 0;
         store.recordPhaseTiming({
           runId: activeRunId,
           phase: 'migrate',
-          startedAt: migrateStartedAt,
+          startedAt: new Date(scanEndedMs).toISOString(),
           endedAt: new Date().toISOString(),
-          durationMs: Date.now() - migrateStartMs,
+          durationMs: Math.max(0, totalDurationMs - scanDurationMs),
           itemsProcessed: migratedThisSegment,
           detail: {
             resumed,
+            mode: opts.mode,
             workers: opts.workers,
             chainConcurrency: opts.chainConcurrency,
-            stoppedBySystemicError: batchSummary?.stoppedBySystemicError ?? null,
+            stoppedBySystemicError: pipelineRes?.stoppedBySystemicError ?? null,
           },
         });
       }
 
       if (stoppedEarly()) {
-        const reason =
-          advisoryLockLossReason ??
-          (advisoryLock?.isLost ? 'Postgres session advisory lock lost' : null) ??
-          batchSummary.stoppedBySystemicError ??
-          'Interrupted by signal; re-run to resume cleanly';
-        store.markRunStatus(activeRunId, 'failed', reason);
-        logEvent('run_stopped', { runId: activeRunId, reason });
-        process.exitCode = 1;
+        handleStoppedEarly(
+          'Interrupted by signal; re-run to resume cleanly',
+          pipelineRes.stoppedBySystemicError,
+        );
       } else {
         const balancesAfter = await chain.getWriterBalances(writers.map((w) => w.fundingAddress));
         if (stoppedEarly()) {
-          const reason =
-            advisoryLockLossReason ??
-            (advisoryLock?.isLost ? 'Postgres session advisory lock lost' : null) ??
-            batchSummary.stoppedBySystemicError ??
-            'Interrupted by signal; re-run to resume cleanly';
-          store.markRunStatus(activeRunId, 'failed', reason);
-          logEvent('run_stopped', { runId: activeRunId, reason });
-          process.exitCode = 1;
+          handleStoppedEarly(
+            'Interrupted by signal; re-run to resume cleanly',
+            pipelineRes.stoppedBySystemicError,
+          );
         } else {
           const report = await verifyRun({
             db,
@@ -761,16 +801,17 @@ async function main(): Promise<void> {
             recordTiming: true,
             signal: abortController.signal,
           });
+          const reportPath = path.join(runDir, 'report.json');
 
-          if (batchSummary.stoppedBySystemicError || !report.passed) {
+          if (pipelineRes.stoppedBySystemicError || !report.passed) {
             const reason =
-              batchSummary.stoppedBySystemicError ??
-              `Verification incomplete (pending=${report.counts.pendingSeeded}, pendingPrepared=${report.counts.pendingPrepared}, failedAfterPayment=${report.counts.failedAfterPayment}, dbFailures=${report.dbAudit.failures.length}, chainFailures=${report.chainAudit.failures.length})`;
+              pipelineRes.stoppedBySystemicError ??
+              `Verification incomplete (pipelineCompleted=${String(report.pipelineCompleted)}, incompleteAccounts=${report.counts.incompleteAccounts}, pending=${report.counts.pendingSeeded}, pendingPrepared=${report.counts.pendingPrepared}, failedAfterPayment=${report.counts.failedAfterPayment}, dbFailures=${report.dbAudit.failures.length}, chainFailures=${report.chainAudit.failures.length})`;
             store.markRunStatus(activeRunId, 'failed', reason);
             logEvent('run_stopped', {
               runId: activeRunId,
               reason,
-              reportPath: path.join(runDir, 'report.json'),
+              reportPath,
             });
             process.exitCode = 1;
           } else {
@@ -784,7 +825,7 @@ async function main(): Promise<void> {
               migratedMemoriesPerMinute: report.performance.migratedMemoriesPerMinute,
               endToEndMemoriesPerMinute: report.performance.endToEndMemoriesPerMinute,
               phaseDurationsMs: report.performance.phaseDurationsMs,
-              reportPath: path.join(runDir, 'report.json'),
+              reportPath,
             });
           }
         }
