@@ -885,8 +885,13 @@ export async function promptInteractiveE2eCleanup(
         }
       }
 
+      const actionableTags = new Set(
+        selectActionableCleanupSessions(sessions, updated.removeLocalState).map((s) => s.runTag),
+      );
       const initialSelected = updated.all
-        ? optionList.map((o) => o.value)
+        ? optionList
+            .filter((o) => actionableTags.has(o.value) || updated.runTags.includes(o.value))
+            .map((o) => o.value)
         : updated.runTags.filter((t) => optionList.some((o) => o.value === t));
 
       const picked = await runPrompt(() =>
@@ -1104,8 +1109,20 @@ export async function resolveSafeLocalStateDirForRemoval(
   if (path.dirname(targetPath) !== resolvedBase || path.basename(targetPath) !== validTag) {
     throw new Error(`Refusing to remove E2E state path outside base directory: ${targetPath}`);
   }
-  if (!existsSync(resolvedBase)) {
-    return null;
+  let baseStat;
+  try {
+    baseStat = await lstat(resolvedBase);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return null;
+    }
+    throw err;
+  }
+  if (baseStat.isSymbolicLink()) {
+    throw new Error(`Refusing to remove E2E state inside symlinked base directory: ${resolvedBase}`);
+  }
+  if (!baseStat.isDirectory()) {
+    throw new Error(`Refusing to remove E2E state inside non-directory base path: ${resolvedBase}`);
   }
   const realBase = await realpath(resolvedBase);
   let targetStat;
@@ -1277,8 +1294,14 @@ export async function runE2eCleanupMode(
       const actionableSessions = selectActionableCleanupSessions(discoveredSessions, cfg.removeLocalState);
       targetTags = actionableSessions.map((s) => s.runTag);
       const totalRows = actionableSessions.reduce((acc, s) => acc + s.dbRowCount, 0);
-      const skippedLogOnly = discoveredSessions.length - actionableSessions.length;
-      const skipNote = skippedLogOnly > 0 ? `, ${skippedLogOnly} log-only skipped` : '';
+      const actionableSet = new Set(actionableSessions);
+      const skippedSessions = discoveredSessions.filter((s) => !actionableSet.has(s));
+      const skippedLocalOnly = skippedSessions.filter((s) => s.hasLocalState).length;
+      const skippedLogOnly = skippedSessions.length - skippedLocalOnly;
+      const skipParts: string[] = [];
+      if (skippedLocalOnly > 0) skipParts.push(`${skippedLocalOnly} local-only`);
+      if (skippedLogOnly > 0) skipParts.push(`${skippedLogOnly} log-only`);
+      const skipNote = skipParts.length > 0 ? `, ${skipParts.join(' & ')} skipped` : '';
       activeUi.completePhase(
         '🔍',
         activePhaseLabel,

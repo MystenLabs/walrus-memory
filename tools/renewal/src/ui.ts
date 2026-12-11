@@ -125,6 +125,15 @@ function isHighEntropyLiteralSecret(token: string, excludedLower: ReadonlySet<st
   return true;
 }
 
+export function maskDatabaseUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    return u.hostname || '[invalid url]';
+  } catch {
+    return '[invalid url]';
+  }
+}
+
 /**
  * Extract high-entropy raw and URL-decoded password tokens from a Postgres connection URL
  * (supporting both userinfo passwords and `?password=` query params) while excluding short
@@ -1050,6 +1059,7 @@ export class RenewalUi {
       const reason = error instanceof Error ? error.message : String(error);
       const msg = this.scrub(`Log file disabled (${targetPath}): ${reason}`);
       if (this.format === 'pretty') {
+        this.clearSpinnerLine();
         this.stream.write(`\n⚠️ Warning: ${msg}\n`);
       } else {
         process.stderr.write(`⚠️ Warning: ${msg}\n`);
@@ -1057,6 +1067,10 @@ export class RenewalUi {
     } catch {
       // Ignore broken output stream while warning about log-file write failure.
     }
+  }
+
+  get activeLogPath(): string | null {
+    return this.logPath && !this.logDisabled ? this.logPath : null;
   }
 
   setLogPath(logPath: string, runHeader?: string): void {
@@ -1272,6 +1286,8 @@ export class RenewalUi {
     this.detachStderr = null;
     try {
       detach?.();
+    } catch {
+      // Ignore broken output stream while flushing stderr on teardown.
     } finally {
       this.activeStep = null;
       this.scanFormatter = null;
@@ -1281,7 +1297,11 @@ export class RenewalUi {
         clearInterval(this.spinnerTimer);
         this.spinnerTimer = null;
       }
-      this.clearSpinnerLine();
+      try {
+        this.clearSpinnerLine();
+      } catch {
+        // Ignore broken output stream (e.g. EPIPE) while clearing spinner line.
+      }
     }
   }
 
@@ -1423,6 +1443,7 @@ export class RenewalUi {
     const namespace = typeof data.namespace === 'string' && data.namespace ? data.namespace : undefined;
     const bytes = typeof data.bytes === 'number' && data.bytes > 0 ? data.bytes : undefined;
     const detail = typeof data.detail === 'string' && data.detail ? data.detail : undefined;
+    const errorText = typeof data.error === 'string' && data.error ? data.error : undefined;
     const reusedCheckpoint = Boolean(data.reusedCheckpoint);
     const status = data.status as 'started' | 'progress' | 'completed' | 'skipped' | 'failed';
     const objPart = data.objectId ? ` objectId=${String(data.objectId)}` : '';
@@ -1430,6 +1451,7 @@ export class RenewalUi {
     const bytesPart = bytes !== undefined ? ` bytes=${bytes}` : '';
     const durPart = typeof data.durationMs === 'number' ? ` durationMs=${data.durationMs}` : '';
     const detailPart = detail ? ` detail=${detail}` : '';
+    const errorPart = errorText ? ` error=${errorText}` : '';
     if (reusedCheckpoint) {
       if (status === 'completed') {
         this.appendLogLines(
@@ -1438,7 +1460,7 @@ export class RenewalUi {
       }
     } else {
       this.appendLogLines(
-        `BLOB_UPLOAD_${status.toUpperCase()}: owner=${owner} blobId=${blobId} ns=${namespace ?? ''}${bytesPart}${objPart}${relayPart}${durPart}${detailPart}`,
+        `BLOB_UPLOAD_${status.toUpperCase()}: owner=${owner} blobId=${blobId} ns=${namespace ?? ''}${bytesPart}${objPart}${relayPart}${durPart}${detailPart}${errorPart}`,
       );
     }
   }
@@ -1459,6 +1481,9 @@ export class RenewalUi {
       this.logBlobStepUpload(data);
     } else {
       this.appendLogLines(`EVENT ${event}: ${this.serializeScrubbedJson(data)}`);
+    }
+    if (event === 'cohort_scanned' || event === 'account_started') {
+      this.scanFormatter = null;
     }
     if (this.format === 'json') {
       if (event === 'blob_step' || event === 'scan_progress') return;
@@ -1898,12 +1923,78 @@ export class RenewalUi {
     clack.outro(this.paint('green', '✅ Read-only plan complete'), { output: this.clackOutput });
   }
 
+  renderLogArtifactNote(title = 'Log Artifact'): void {
+    const activeLogPath = this.activeLogPath;
+    if (this.format !== 'pretty' || !activeLogPath) return;
+    try {
+      this.ensureIntro();
+      this.withPausedSpinner(() => {
+        const currentLogPath = this.activeLogPath;
+        if (!currentLogPath) return;
+        clack.note(`Full log saved to: ${this.scrub(currentLogPath)}`, this.scrub(title), {
+          output: this.clackOutput,
+        });
+      });
+    } catch {
+      // Ignore broken output stream when emitting best-effort log note.
+    }
+  }
+
+  renderCancelled(options: {
+    title: string;
+    reason: string;
+    summaryLines?: string[];
+    retryLabel?: string;
+    retryCommand?: string;
+  }): void {
+    const lines = (options.summaryLines ?? []).filter((l) => l.trim().length > 0);
+    // Persist the cancellation line to disk BEFORE closing/writing to stdout so EPIPE cannot lose it.
+    this.appendLogLines(
+      `CANCELLED [${options.title}]: ${options.reason}${lines.length > 0 ? ` · ${lines.join(' · ')}` : ''}`,
+    );
+    try {
+      this.close();
+    } catch {
+      // Ignore broken output stream while clearing spinner/stderr teardown.
+    }
+    try {
+      if (this.format === 'json') {
+        const activeLogPath = this.activeLogPath;
+        this.writeJsonLine({
+          at: new Date().toISOString(),
+          event: 'cancelled',
+          title: options.title,
+          reason: options.reason,
+          ...(activeLogPath ? { logPath: activeLogPath } : {}),
+        });
+        return;
+      }
+      this.ensureIntro();
+      const noteLines = lines.map((l) => this.scrub(l));
+      const activeLogPath = this.activeLogPath;
+      if (activeLogPath) {
+        noteLines.push(`Full log saved to: ${this.scrub(activeLogPath)}`);
+      }
+      if (noteLines.length > 0) {
+        clack.note(noteLines.join('\n'), 'Cancelled Summary', { output: this.clackOutput });
+      }
+      clack.cancel(`⚠️ ${this.scrub(options.title)}`, { output: this.clackOutput });
+      if (options.retryCommand) {
+        this.writeCopyableCommands([
+          { label: options.retryLabel ?? 'Retry command:', command: options.retryCommand },
+        ]);
+      }
+    } catch {
+      // Preserve caller control flow on broken stdout (e.g. EPIPE).
+    }
+  }
+
   renderRunSummary(
     snapshot: RunSummarySnapshot,
     options: { reportPath?: string; stoppedMidway?: boolean; resumeCommand?: string } = {},
   ): void {
-    this.close();
     this.appendLogLines(`RUN_SUMMARY: ${this.serializeScrubbedJson(snapshot)}`);
+    this.close();
     if (this.format === 'json') {
       this.writeJsonLine({ at: new Date().toISOString(), event: 'run_summary', ...snapshot });
       return;
@@ -2172,6 +2263,10 @@ export class E2eTerminalUi {
     }
   }
 
+  private get activeLogPath(): string | null {
+    return this.logPath && !this.logDisabled ? this.logPath : null;
+  }
+
   private handleLogWriteError(targetPath: string, error: unknown): void {
     this.logDisabled = true;
     this.logPath = null;
@@ -2180,6 +2275,7 @@ export class E2eTerminalUi {
     try {
       const reason = error instanceof Error ? error.message : String(error);
       const msg = this.scrub(`Log file disabled (${targetPath}): ${reason}`);
+      this.clearSpinnerLine();
       this.stream.write(`\n⚠️ Warning: ${msg}\n`);
     } catch {
       // Ignore broken output stream while warning about log-file write failure.
@@ -2326,8 +2422,14 @@ export class E2eTerminalUi {
     this.detachStderr = null;
     try {
       detach?.();
+    } catch {
+      // Ignore broken output stream while flushing stderr on teardown.
     } finally {
-      this.stopSpinner();
+      try {
+        this.stopSpinner();
+      } catch {
+        // Ignore broken output stream (e.g. EPIPE) while clearing spinner line.
+      }
     }
   }
 
@@ -2354,14 +2456,15 @@ export class E2eTerminalUi {
       });
       return;
     }
-    const meta = this.scrub(
-      [
-        `Relayer:   ${params.serverUrl}`,
-        `Owner(s):  ${params.owners.map((o) => shortIdentifier(o, 10, 6)).join(', ')}`,
-        `State:     ${params.stateDir}`,
-        `Log file:  ${params.logPath}`,
-      ].join('\n'),
-    );
+    const metaLines = [
+      `Relayer:   ${params.serverUrl}`,
+      `Owner(s):  ${params.owners.map((o) => shortIdentifier(o, 10, 6)).join(', ')}`,
+      `State:     ${params.stateDir}`,
+    ];
+    if (this.activeLogPath) {
+      metaLines.push(`Log file:  ${this.activeLogPath}`);
+    }
+    const meta = this.scrub(metaLines.join('\n'));
     clack.note(meta, 'Run Configuration', { output: this.clackOutput });
   }
 
@@ -2509,8 +2612,10 @@ export class E2eTerminalUi {
       ['Owner(s)', summary.owners.map((o) => shortIdentifier(o, 10, 6)).join(', ')],
       ['Total Duration', formatDurationMs(summary.durationMs)],
       ['Warnings / Errors', `${this.warnings.length} warning(s) · ${this.errors.length} error(s)`],
-      ['Saved Log', summary.logPath],
     ];
+    if (this.activeLogPath) {
+      overviewRows.push(['Saved Log', this.activeLogPath]);
+    }
     if (summary.errorMessage) {
       overviewRows.push(['Failure Reason', this.scrub(summary.errorMessage).replace(/\s+/g, ' ').slice(0, 120)]);
     }
@@ -2568,7 +2673,6 @@ export class E2eTerminalUi {
       );
     }
 
-    const footerNotes = [`Full log saved to: ${this.scrub(summary.logPath)}`];
     const footerCommands: CopyableCommand[] = [];
     if (summary.outcome !== 'PASSED' && summary.retryCommand) {
       footerCommands.push({ label: 'Retry / resume command:', command: summary.retryCommand });
@@ -2576,17 +2680,22 @@ export class E2eTerminalUi {
     if (summary.outcome !== 'PASSED' && summary.cleanupCommand) {
       footerCommands.push({ label: 'Cleanup test namespaces:', command: summary.cleanupCommand });
     }
-    clack.note(footerNotes.join('\n'), 'Log Artifact', {
-      output: this.clackOutput,
-    });
+    const footerLogPath = this.activeLogPath;
+    if (footerLogPath) {
+      clack.note(`Full log saved to: ${this.scrub(footerLogPath)}`, 'Log Artifact', {
+        output: this.clackOutput,
+      });
+    }
 
     if (summary.outcome === 'PASSED') {
       clack.outro(this.paint('green', `✅ All checks passed in ${formatDurationMs(summary.durationMs)}`), {
         output: this.clackOutput,
       });
     } else {
+      const cancelLogPath = this.activeLogPath;
+      const inspectSuffix = cancelLogPath ? ` — inspect ${this.scrub(cancelLogPath)}` : '';
       clack.cancel(
-        `❌ ${summaryLabel} ${summary.outcome.toLowerCase()} after ${formatDurationMs(summary.durationMs)} — inspect ${this.scrub(summary.logPath)}`,
+        `❌ ${summaryLabel} ${summary.outcome.toLowerCase()} after ${formatDurationMs(summary.durationMs)}${inspectSuffix}`,
         { output: this.clackOutput },
       );
     }

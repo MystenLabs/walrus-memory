@@ -24,6 +24,7 @@ import {
   attachStderrInterceptor,
   E2eTerminalUi,
   formatDurationMs,
+  maskDatabaseUrl,
   renderTable,
   shortIdentifier,
   wrapDisplayText,
@@ -99,14 +100,7 @@ function formatSourceLabel(rawSource: string | undefined, anchorRoot: string | n
   return rawSource;
 }
 
-export function maskDatabaseUrl(rawUrl: string): string {
-  try {
-    const u = new URL(rawUrl);
-    return u.hostname || '[invalid url]';
-  } catch {
-    return '[invalid url]';
-  }
-}
+export { maskDatabaseUrl };
 
 export function renderE2eReviewTable(cfg: ParsedE2eConfig): string {
   const reviewRows: string[][] = [

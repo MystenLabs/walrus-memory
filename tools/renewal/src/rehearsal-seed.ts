@@ -256,6 +256,8 @@ export function generateDeterministicCiphertext(seedTag: string, seq: number, si
 
 export interface SeedCliOptions {
   help: boolean;
+  interactive: boolean;
+  ci: boolean;
   count: number;
   ownerCount: number;
   seedTag: string;
@@ -302,6 +304,8 @@ export function parseSeedArgs(argv: string[]): SeedCliOptions {
 
   return {
     help: false,
+    interactive: Boolean(values.interactive),
+    ci: Boolean(values.ci),
     count: parsePositiveInt(values.count as string | undefined, 10_000, '--count', 100_000),
     ownerCount: parsePositiveInt(values['owner-count'] as string | undefined, 100, '--owner-count', 5_000),
     seedTag,
@@ -619,16 +623,18 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
     allowRehearsalDb: opts.allowRehearsalDb,
     envFiles: opts.envFiles,
     noEnvFiles: opts.noEnvFiles,
+    suiGrpcUrl: opts.suiGrpcUrl,
+    relayUrl: opts.relayUrl,
   });
-
-  const networkConfig = resolveNetworkConfig('testnet', {
-    suiGrpcUrl: opts.suiGrpcUrl ?? (process.env.SUI_GRPC_URL?.trim() || undefined),
-    relayUrl: opts.relayUrl ?? (process.env.WALRUS_RELAY_URL?.trim() || undefined),
-  });
-  globalThis.fetch = createTestnetGuardedFetch(globalThis.fetch);
 
   let stepFailed = false;
   try {
+    const networkConfig = resolveNetworkConfig('testnet', {
+      suiGrpcUrl: opts.suiGrpcUrl ?? (process.env.SUI_GRPC_URL?.trim() || undefined),
+      relayUrl: opts.relayUrl ?? (process.env.WALRUS_RELAY_URL?.trim() || undefined),
+    });
+    globalThis.fetch = createTestnetGuardedFetch(globalThis.fetch);
+
     ui.section(`Rehearsal Seed (${opts.seedTag})`);
     const preflightStep = 'Verify Sui testnet env & rehearsal DB safety';
     ui.startStep(preflightStep, 'checking sui client active-env...');
@@ -664,10 +670,15 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
       chainSem.cancelWaiters(new SeedAbortedError());
     };
     const onSignal = (sig: NodeJS.Signals) => {
-      if (!abortController.signal.aborted) {
-        ui.emitEvent('shutdown_signal_received', { signal: sig });
-      }
+      const firstSignal = !abortController.signal.aborted;
       triggerAbort(new Error(`Interrupted by ${sig}`));
+      if (firstSignal) {
+        try {
+          ui.emitEvent('shutdown_signal_received', { signal: sig });
+        } catch {
+          // Ignore output-stream write errors during signal handling.
+        }
+      }
     };
     process.on('SIGINT', onSignal);
     process.on('SIGTERM', onSignal);

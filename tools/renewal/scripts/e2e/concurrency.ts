@@ -33,7 +33,10 @@ export async function runConcurrencyPhase(
   guard: TestnetGuardResult,
   forbiddenTokens: string[],
 ): Promise<Record<string, unknown>> {
-  await assertNoStaleE2eSessions(ctx.db, ctx.owner, ctx.runTag);
+  await assertNoStaleE2eSessions(ctx.db, ctx.owner, ctx.runTag, {
+    explicitOwners: ctx.explicitOwners,
+    explicitEnvFiles: ctx.explicitEnvFiles,
+  });
   const ns = e2eNamespaces(ctx.runTag);
   const normOwner = normalizeSuiAddress(ctx.owner);
   const runStateDir = sharedRenewalStateDir(ctx.stateDir);
