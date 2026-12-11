@@ -125,6 +125,7 @@ export { reduceBlobLeases };
 export interface OwnerLeaseResponse {
   leasesByBlobId: Map<string, OwnerLease>;
   currentEpoch: number | null;
+  expiredMaxEndEpochByBlobId?: Map<string, number>;
 }
 
 export interface RelayerConfig {
@@ -137,6 +138,14 @@ export interface StoragePriceQuote {
   storageCost: bigint;
   writeCost: bigint;
   totalCost: bigint;
+}
+
+export interface OwnerLeaseProgress {
+  owner: string;
+  stage: 'objects_page' | 'provenance';
+  pages: number;
+  objectsSeen: number;
+  provenanceChecked: number;
 }
 
 export interface ChainClient extends BalanceReader {
@@ -174,8 +183,10 @@ export interface ChainClient extends BalanceReader {
   listOwnerLeases(params: {
     owner: string;
     blobIds?: readonly string[];
+    minStorageEndEpoch?: number;
     trustedUploaders?: ReadonlySet<string>;
     signal?: AbortSignal;
+    onProgress?: (progress: OwnerLeaseProgress) => void;
   }): Promise<OwnerLeaseResponse>;
 }
 
@@ -1091,8 +1102,10 @@ export class LiveChainClient implements ChainClient {
   async listOwnerLeases(params: {
     owner: string;
     blobIds?: readonly string[];
+    minStorageEndEpoch?: number;
     trustedUploaders?: ReadonlySet<string>;
     signal?: AbortSignal;
+    onProgress?: (progress: OwnerLeaseProgress) => void;
   }): Promise<OwnerLeaseResponse> {
     const normOwner = normalizeSuiAddress(params.owner);
     const trusted = params.trustedUploaders
@@ -1104,11 +1117,14 @@ export class LiveChainClient implements ChainClient {
 
     const txCache = new Map<string, Promise<any>>();
     const provenanceCache = new BlobProvenanceCache();
+    let pages = 0;
+    let objectsSeen = 0;
+    let provenanceChecked = 0;
 
     return queryTrustedOwnerBlobLeases({
       suiClient: {
-        listOwnedObjects: (input) =>
-          withBackoffRetry(
+        listOwnedObjects: async (input) => {
+          const res = await withBackoffRetry(
             `sui.listOwnedObjects(${normOwner})`,
             () =>
               this.rpcReadSem.run(() =>
@@ -1128,13 +1144,26 @@ export class LiveChainClient implements ChainClient {
                 ),
               ),
             { signal: params.signal },
-          ),
+          );
+          pages += 1;
+          objectsSeen += Array.isArray((res as { objects?: unknown[] })?.objects)
+            ? (res as { objects: unknown[] }).objects.length
+            : 0;
+          params.onProgress?.({
+            owner: normOwner,
+            stage: 'objects_page',
+            pages,
+            objectsSeen,
+            provenanceChecked,
+          });
+          return res;
+        },
       },
       historyClientForSignal: (workerSignal) =>
         createGraphqlBlobHistoryClient(
           this.createGraphqlClient(workerSignal) as any,
-          (label, fn) =>
-            withBackoffRetry(label, () => this.rpcReadSem.run(fn), {
+          async (label, fn) => {
+            const out = await withBackoffRetry(label, () => this.rpcReadSem.run(fn), {
               maxAttempts: 4,
               baseDelayMs: 500,
               maxDelayMs: 10_000,
@@ -1142,7 +1171,17 @@ export class LiveChainClient implements ChainClient {
               shouldRetry: (error) =>
                 isDefaultRetryableError(error) ||
                 (error instanceof Error && error.message === 'Missing response data'),
-            }),
+            });
+            provenanceChecked += 1;
+            params.onProgress?.({
+              owner: normOwner,
+              stage: 'provenance',
+              pages,
+              objectsSeen,
+              provenanceChecked,
+            });
+            return out;
+          },
           { signal: workerSignal, txCache },
         ),
       provenanceCache,
@@ -1153,6 +1192,8 @@ export class LiveChainClient implements ChainClient {
       trustedUploaders: trusted,
       requireCertifiedDeletable: true,
       ignoreMalformed: true,
+      minStorageEndEpoch: params.minStorageEndEpoch,
+      pageSize: 1_000,
       concurrency: 8,
       wrapError: (_blob, error) => error,
       signal: params.signal,

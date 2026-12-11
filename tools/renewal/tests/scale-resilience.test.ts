@@ -10,7 +10,7 @@ import { SUI_ADDRESS_LENGTH, normalizeSuiAddress } from '@mysten/sui/utils';
 import { blobIdFromInt, blobIdToInt } from '@mysten/walrus';
 import { LiveChainClient } from '../src/chain.js';
 import { parseCliArgs, resolveNetworkOverridesFromEnv } from '../src/cli.js';
-import { prepareLiveCohort, scanEligibleCohort } from '../src/cohort.js';
+import { prepareLiveCohort, scanEligibleAccounts, scanEligibleCohort } from '../src/cohort.js';
 import type { VectorCandidateRow } from '../src/db.js';
 import { MetadataWorkerPool } from '../src/metadata.js';
 import { SUI_COIN_TYPE, resolveNetworkConfig } from '../src/network.js';
@@ -214,11 +214,13 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
     assert.equal(await client.getGraphqlChainIdentifier(), net.chainId);
 
     let pages = 0;
+    let seenListLimit = 0;
     let sysStateCalls = 0;
     let grpcGetTxCalls = 0;
     (client.sui as any).core = {
-      listOwnedObjects: async ({ cursor }: { cursor: string | null }) => {
+      listOwnedObjects: async ({ cursor, limit }: { cursor: string | null; limit: number }) => {
         pages += 1;
+        seenListLimit = limit;
         if (!cursor) {
           return {
             hasNextPage: true,
@@ -388,6 +390,7 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
       /operator cancelled/,
     );
     assert.equal(sysStateCalls, sysCallsBeforeAbort, 'must not call getSystemState() after abort');
+    assert.equal(seenListLimit, 1_000, 'LiveChainClient.listOwnerLeases must request 1000-object gRPC pages');
   });
 
   it('caches per-owner leases across DB pages so heavy owners are scanned only once', async () => {
@@ -438,6 +441,467 @@ describe('scale fixes: cached chain state, provenance lease scan, batched verify
     assert.equal(seenTrusted, trusted, 'trustedUploaders must forward into listOwnerLeases');
     assert.equal(listCallsByOwner.get(whale), 1, 'whale owner must be scanned at most once across DB pages');
     assert.equal(listCallsByOwner.get(small), 1);
+  });
+
+  it('filters listOwnerLeases by owner Postgres candidate blobIds across single-page, multi-page, and delta writes', async () => {
+    const ownerSingle = normalizeSuiAddress('0x2001');
+    const ownerMulti = normalizeSuiAddress('0x2002');
+
+    // 1. Single-page / final-page scan (batch.length < pageSize): passes exact batch blobIds with zero extra DB queries.
+    const singleCalls: Array<{ owner: string; blobIds?: readonly string[] }> = [];
+    let extraDbBlobQueries = 0;
+    const singleDb = {
+      ...makeStubDb([
+        { id: '01', owner: ownerSingle, namespace: 'ns', blob_id: 'only-blob', end_epoch: 52, blob_size_bytes: 500 },
+      ]),
+      async fetchOwnerCandidateBlobIds() {
+        extraDbBlobQueries += 1;
+        return ['only-blob'];
+      },
+    };
+    const singleChain = makeStubChain({
+      currentEpoch: 50,
+      overrides: {
+        async listOwnerLeases({ owner, blobIds }) {
+          singleCalls.push({ owner, blobIds });
+          const map = new Map();
+          if (!blobIds || blobIds.includes('only-blob')) {
+            map.set('only-blob', { blobId: 'only-blob', objectId: '0xonly', storageEndEpoch: 52 });
+          }
+          return { leasesByBlobId: map, currentEpoch: 50 };
+        },
+      },
+    });
+    const singleScan = await scanEligibleCohort({
+      db: singleDb,
+      chain: singleChain,
+      limit: 10,
+      renewalEpochs: 5,
+      maxEndEpoch: 60,
+      optOutOwners: new Set(),
+      pageSize: 50,
+    });
+    assert.equal(singleScan.eligible.length, 1);
+    assert.equal(extraDbBlobQueries, 0, 'Final/single DB page must not issue an extra fetchOwnerCandidateBlobIds query');
+    assert.deepEqual(singleCalls, [{ owner: ownerSingle, blobIds: ['only-blob'] }]);
+
+    // 2. Multi-page scan with fetchOwnerCandidateBlobIds: fetches owner blobIds once on page 1,
+    // reuses cache on page 2, and performs a targeted delta lookup if a newly inserted blob_id appears later.
+    const multiRows: VectorCandidateRow[] = [
+      { id: '01', owner: ownerMulti, namespace: 'ns', blob_id: 'm1', end_epoch: 52, blob_size_bytes: 500 },
+      { id: '02', owner: ownerMulti, namespace: 'ns', blob_id: 'm2', end_epoch: 52, blob_size_bytes: 500 },
+      { id: '03', owner: ownerMulti, namespace: 'ns', blob_id: 'm3-late', end_epoch: 52, blob_size_bytes: 500 },
+    ];
+    let ownerBlobIdFetches = 0;
+    const multiCalls: Array<{ owner: string; blobIds?: readonly string[] }> = [];
+    const multiDb = {
+      ...makeStubDb(multiRows),
+      async fetchOwnerCandidateBlobIds() {
+        ownerBlobIdFetches += 1;
+        // Simulate m3-late being inserted concurrently after page 1's snapshot.
+        return ['m1', 'm2'];
+      },
+    };
+    const multiChain = makeStubChain({
+      currentEpoch: 50,
+      overrides: {
+        async listOwnerLeases({ owner, blobIds }) {
+          multiCalls.push({ owner, blobIds });
+          const filter = blobIds ? new Set(blobIds) : null;
+          const map = new Map();
+          for (const bid of ['m1', 'm2', 'm3-late']) {
+            if (!filter || filter.has(bid)) {
+              map.set(bid, { blobId: bid, objectId: `0x${bid}`, storageEndEpoch: 52 });
+            }
+          }
+          return { leasesByBlobId: map, currentEpoch: 50 };
+        },
+      },
+    });
+    const multiScan = await scanEligibleCohort({
+      db: multiDb,
+      chain: multiChain,
+      limit: 10,
+      renewalEpochs: 5,
+      maxEndEpoch: 60,
+      optOutOwners: new Set(),
+      pageSize: 2,
+    });
+    assert.equal(multiScan.eligible.length, 3);
+    assert.equal(ownerBlobIdFetches, 1, 'Multi-page scan should fetch owner candidate blobIds once');
+    assert.equal(multiCalls.length, 2, 'Initial owner scan + targeted delta scan for concurrently inserted blob');
+    assert.deepEqual([...(multiCalls[0].blobIds ?? [])].sort(), ['m1', 'm2']);
+    assert.deepEqual(multiCalls[1].blobIds, ['m3-late']);
+  });
+
+  it('verifies provenance on expired-only Blobs, skips provenance on superseded expired Blobs, and parallelizes scanEligibleAccounts safely', async () => {
+    const net = resolveNetworkConfig('testnet');
+    const owner = normalizeSuiAddress('0x3001');
+    const trustedSender = normalizeSuiAddress('0x8888');
+    const untrustedSender = normalizeSuiAddress('0x9999');
+    const expiredBlob = blobIdFromInt(5001n);
+    const activeBlob = blobIdFromInt(5002n);
+    const spoofedBlob = blobIdFromInt(5003n);
+    const expiredObj = normalizeSuiAddress('0xe001');
+    const activeObj = normalizeSuiAddress('0xe002');
+    const supersededExpiredObj = normalizeSuiAddress('0xe003');
+    const untrustedExpiredObj = normalizeSuiAddress('0xe004');
+
+    const senderByObj = new Map<string, string>([
+      [expiredObj, trustedSender],
+      [activeObj, trustedSender],
+      [supersededExpiredObj, trustedSender],
+      [untrustedExpiredObj, untrustedSender],
+    ]);
+
+    const queriedProvenanceObjIds: string[] = [];
+    const mockFetch = (async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      const objectId = body?.variables?.objectId;
+      if (objectId) {
+        queriedProvenanceObjIds.push(normalizeSuiAddress(objectId));
+        return new Response(
+          JSON.stringify({
+            data: {
+              object: {
+                previousTransaction: { digest: `tx-${objectId}`, effects: { timestamp: '2026-04-01T00:00:00Z' } },
+                objectVersionsBefore: { nodes: [] },
+              },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      const digest = String(body?.variables?.digest ?? '');
+      const createdId = normalizeSuiAddress(digest.replace(/^tx-/, ''));
+      return new Response(
+        JSON.stringify({
+          data: {
+            transaction: makeGraphqlTransactionPayload({
+              digest,
+              sender: senderByObj.get(createdId) ?? untrustedSender,
+              createdObjectId: createdId,
+              owner,
+            }),
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const client = new LiveChainClient(net, mockFetch);
+    (client.sui as any).core = {
+      listOwnedObjects: async () => ({
+        hasNextPage: false,
+        cursor: null,
+        objects: [
+          {
+            objectId: expiredObj,
+            owner: { AddressOwner: owner },
+            json: {
+              blob_id: blobIdToInt(expiredBlob).toString(),
+              deletable: true,
+              certified_epoch: 40,
+              storage: { end_epoch: 50 },
+            },
+          },
+          {
+            objectId: supersededExpiredObj,
+            owner: { AddressOwner: owner },
+            json: {
+              blob_id: blobIdToInt(activeBlob).toString(),
+              deletable: true,
+              certified_epoch: 38,
+              storage: { end_epoch: 48 },
+            },
+          },
+          {
+            objectId: activeObj,
+            owner: { AddressOwner: owner },
+            json: {
+              blob_id: blobIdToInt(activeBlob).toString(),
+              deletable: true,
+              certified_epoch: 45,
+              storage: { end_epoch: 55 },
+            },
+          },
+          {
+            objectId: untrustedExpiredObj,
+            owner: { AddressOwner: owner },
+            json: {
+              blob_id: blobIdToInt(spoofedBlob).toString(),
+              deletable: true,
+              certified_epoch: 40,
+              storage: { end_epoch: 50 },
+            },
+          },
+        ],
+      }),
+    };
+    (client as any).getWalrusClient = () => ({
+      systemState: async () => ({ committee: { epoch: 50, n_shards: 1000 } }),
+    });
+
+    const leaseRes = await client.listOwnerLeases({
+      owner,
+      blobIds: [expiredBlob, activeBlob, spoofedBlob],
+      minStorageEndEpoch: 51,
+      trustedUploaders: new Set([trustedSender]),
+    });
+    assert.ok(
+      !queriedProvenanceObjIds.includes(supersededExpiredObj),
+      'GraphQL provenance must skip expired Blobs whose blobId already has a verified active lease',
+    );
+    assert.ok(queriedProvenanceObjIds.includes(activeObj));
+    assert.ok(queriedProvenanceObjIds.includes(expiredObj));
+    assert.ok(queriedProvenanceObjIds.includes(untrustedExpiredObj));
+    assert.equal(leaseRes.leasesByBlobId.size, 1);
+    assert.equal(leaseRes.leasesByBlobId.get(activeBlob)?.objectId, activeObj);
+    assert.equal(leaseRes.expiredMaxEndEpochByBlobId?.get(expiredBlob), 50);
+    assert.equal(
+      leaseRes.expiredMaxEndEpochByBlobId?.has(spoofedBlob) ?? false,
+      false,
+      'Untrusted expired Blob must be rejected by trustedUploaders provenance',
+    );
+
+    // scanEligibleCohort classifies trusted expired Blob as `expired` and untrusted expired spoof as `missing_object`.
+    const scanWithExpired = await scanEligibleCohort({
+      db: makeStubDb([
+        { id: '01', owner, namespace: 'ns', blob_id: expiredBlob, end_epoch: 50, blob_size_bytes: 500 },
+        { id: '02', owner, namespace: 'ns', blob_id: activeBlob, end_epoch: 55, blob_size_bytes: 500 },
+        { id: '03', owner, namespace: 'ns', blob_id: spoofedBlob, end_epoch: 50, blob_size_bytes: 500 },
+      ]),
+      chain: client,
+      trustedUploaders: new Set([trustedSender]),
+      limit: 10,
+      renewalEpochs: 5,
+      maxEndEpoch: null,
+      optOutOwners: new Set(),
+    });
+    assert.equal(scanWithExpired.eligible.length, 1);
+    assert.equal(scanWithExpired.eligible[0].blobId, activeBlob);
+    const skipByBlob = new Map(scanWithExpired.skips.map((s) => [s.blobId, s.reason]));
+    assert.equal(skipByBlob.get(expiredBlob), 'expired');
+    assert.equal(skipByBlob.get(spoofedBlob), 'missing_object');
+
+    // Parallel scanEligibleAccounts runs multiple owners concurrently while returning deterministic ascending order.
+    const owners = [1, 2, 3, 4, 5, 6].map((n) => normalizeSuiAddress(`0x400${n}`));
+    const acctRows: VectorCandidateRow[] = owners.map((o, i) => ({
+      id: `row-${i}`,
+      owner: o,
+      namespace: 'ns',
+      blob_id: `blob-${i}`,
+      end_epoch: 52,
+      blob_size_bytes: 500,
+    }));
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const scannedOwnerSet = new Set<string>();
+    const parallelChain = makeStubChain({
+      currentEpoch: 50,
+      overrides: {
+        async listOwnerLeases({ owner: o, blobIds }) {
+          scannedOwnerSet.add(o);
+          inFlight += 1;
+          if (inFlight > maxInFlight) maxInFlight = inFlight;
+          // Reverse delay so later owners finish before earlier ones, proving deterministic ordering.
+          const idx = owners.indexOf(o);
+          await new Promise((r) => setTimeout(r, (6 - idx) * 15));
+          inFlight -= 1;
+          const map = new Map();
+          // Make owners[0] and owners[2] expired/ineligible; owners[1], owners[3], owners[4], owners[5] eligible.
+          const bid = blobIds?.[0] ?? `blob-${idx}`;
+          if (idx !== 0 && idx !== 2) {
+            map.set(bid, { blobId: bid, objectId: `0xobj${idx}`, storageEndEpoch: 52 });
+          }
+          return { leasesByBlobId: map, currentEpoch: 50 };
+        },
+      },
+    });
+    const acctScan = await scanEligibleAccounts({
+      db: makeStubDb(acctRows),
+      chain: parallelChain,
+      accountLimit: 3,
+      renewalEpochs: 5,
+      maxEndEpoch: null,
+      optOutOwners: new Set(),
+    });
+    assert.ok(maxInFlight >= 2, `Expected concurrent account scans (maxInFlight=${maxInFlight})`);
+    assert.deepEqual(
+      acctScan.accountCohorts.map((c) => c.owner),
+      [owners[1], owners[3], owners[4]],
+      'Parallel account scan must return first accountLimit eligible owners in deterministic ascending order',
+    );
+    assert.equal(
+      scannedOwnerSet.has(owners[5]),
+      false,
+      'Must not speculatively scan owners beyond accountLimit once enough potentially eligible tasks exist',
+    );
+
+    // Speculative prefetch beyond accountLimit must not run or abort healthy accounts (both limit=2 and limit=1).
+    const threeOwners = [1, 2, 3].map((n) => normalizeSuiAddress(`0x410${n}`));
+    const threeRows: VectorCandidateRow[] = threeOwners.map((o, i) => ({
+      id: `three-${i}`,
+      owner: o,
+      namespace: 'ns',
+      blob_id: `three-blob-${i}`,
+      end_epoch: 52,
+      blob_size_bytes: 500,
+    }));
+    const touchedLimit2: string[] = [];
+    const limit2Chain = makeStubChain({
+      currentEpoch: 50,
+      overrides: {
+        async listOwnerLeases({ owner: o, blobIds }) {
+          touchedLimit2.push(o);
+          const idx = threeOwners.indexOf(o);
+          if (idx === 2) throw new Error('unexpected scan of owner C beyond accountLimit=2');
+          // Owner A is slower than Owner B so Owner B finishes while Owner A is still in flight.
+          await new Promise((r) => setTimeout(r, idx === 0 ? 40 : 5));
+          const bid = blobIds?.[0] ?? `three-blob-${idx}`;
+          return {
+            leasesByBlobId: new Map([[bid, { blobId: bid, objectId: `0x3obj${idx}`, storageEndEpoch: 52 }]]),
+            currentEpoch: 50,
+          };
+        },
+      },
+    });
+    const limit2Res = await scanEligibleAccounts({
+      db: makeStubDb(threeRows),
+      chain: limit2Chain,
+      accountLimit: 2,
+      renewalEpochs: 5,
+      maxEndEpoch: null,
+      optOutOwners: new Set(),
+    });
+    assert.deepEqual(limit2Res.accountCohorts.map((c) => c.owner), [threeOwners[0], threeOwners[1]]);
+    assert.deepEqual(touchedLimit2, [threeOwners[0], threeOwners[1]]);
+
+    const touchedLimit1: string[] = [];
+    const limit1Chain = makeStubChain({
+      currentEpoch: 50,
+      overrides: {
+        async listOwnerLeases({ owner: o, blobIds }) {
+          touchedLimit1.push(o);
+          const idx = threeOwners.indexOf(o);
+          if (idx > 0) throw new Error('unexpected scan of owner B beyond accountLimit=1');
+          const bid = blobIds?.[0] ?? 'three-blob-0';
+          return {
+            leasesByBlobId: new Map([[bid, { blobId: bid, objectId: '0x1obj0', storageEndEpoch: 52 }]]),
+            currentEpoch: 50,
+          };
+        },
+      },
+    });
+    const limit1Res = await scanEligibleAccounts({
+      db: makeStubDb(threeRows),
+      chain: limit1Chain,
+      accountLimit: 1,
+      renewalEpochs: 5,
+      maxEndEpoch: null,
+      optOutOwners: new Set(),
+    });
+    assert.deepEqual(limit1Res.accountCohorts.map((c) => c.owner), [threeOwners[0]]);
+    assert.deepEqual(touchedLimit1, [threeOwners[0]]);
+
+    // Deferred per-task error surfacing: fast failure on B never aborts slow healthy A and preserves B's root-cause error.
+    let ownerACompleted = false;
+    const deferredErrChain = makeStubChain({
+      currentEpoch: 50,
+      overrides: {
+        async listOwnerLeases({ owner: o, blobIds, signal }) {
+          const idx = threeOwners.indexOf(o);
+          if (idx === 1) {
+            await new Promise((r) => setTimeout(r, 5));
+            throw new Error('root-cause RPC failure on owner B');
+          }
+          await new Promise((r) => setTimeout(r, 40));
+          assert.equal(signal?.aborted ?? false, false, 'Owner A must not be aborted by sibling owner B failure');
+          ownerACompleted = true;
+          const bid = blobIds?.[0] ?? `three-blob-${idx}`;
+          return {
+            leasesByBlobId: new Map([[bid, { blobId: bid, objectId: `0xobj${idx}`, storageEndEpoch: 52 }]]),
+            currentEpoch: 50,
+          };
+        },
+      },
+    });
+    await assert.rejects(
+      scanEligibleAccounts({
+        db: makeStubDb(threeRows),
+        chain: deferredErrChain,
+        accountLimit: 2,
+        renewalEpochs: 5,
+        maxEndEpoch: null,
+        optOutOwners: new Set(),
+      }),
+      /root-cause RPC failure on owner B/,
+    );
+    assert.equal(ownerACompleted, true);
+
+    // Pre-aborted signal (and abort during getSystemState) must issue ZERO Postgres/chain lease calls.
+    let preAbortDbCalls = 0;
+    let preAbortLeaseCalls = 0;
+    const preAbortedAc = new AbortController();
+    preAbortedAc.abort(new Error('already aborted'));
+    const guardedDb = makeStubDb(threeRows, new Set(), {
+      async fetchCandidateOwners() {
+        preAbortDbCalls += 1;
+        return threeOwners;
+      },
+      async fetchCandidateBatch() {
+        preAbortDbCalls += 1;
+        return threeRows;
+      },
+    });
+    const guardedChain = makeStubChain({
+      currentEpoch: 50,
+      overrides: {
+        async listOwnerLeases() {
+          preAbortLeaseCalls += 1;
+          return { leasesByBlobId: new Map(), currentEpoch: 50 };
+        },
+      },
+    });
+    const preAbortRes = await scanEligibleAccounts({
+      db: guardedDb,
+      chain: guardedChain,
+      accountLimit: 2,
+      renewalEpochs: 5,
+      maxEndEpoch: null,
+      optOutOwners: new Set(),
+      signal: preAbortedAc.signal,
+    });
+    assert.equal(preAbortRes.accountCohorts.length, 0);
+    assert.equal(preAbortDbCalls, 0);
+    assert.equal(preAbortLeaseCalls, 0);
+
+    const midSysAc = new AbortController();
+    const midSysChain = makeStubChain({
+      currentEpoch: 50,
+      overrides: {
+        async getSystemState() {
+          midSysAc.abort(new Error('aborted during getSystemState'));
+          return { epoch: 50, numShards: 1000 };
+        },
+        async listOwnerLeases() {
+          preAbortLeaseCalls += 1;
+          return { leasesByBlobId: new Map(), currentEpoch: 50 };
+        },
+      },
+    });
+    const midSysRes = await scanEligibleAccounts({
+      db: guardedDb,
+      chain: midSysChain,
+      accountLimit: 2,
+      renewalEpochs: 5,
+      maxEndEpoch: null,
+      optOutOwners: new Set(),
+      signal: midSysAc.signal,
+    });
+    assert.equal(midSysRes.accountCohorts.length, 0);
+    assert.equal(preAbortDbCalls, 0);
+    assert.equal(preAbortLeaseCalls, 0);
   });
 
   it('prepareLiveCohort runs concurrently, aborts siblings fast on worker failure, and returns cleanly on SIGINT abort', async () => {

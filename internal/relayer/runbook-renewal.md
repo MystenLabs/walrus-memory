@@ -136,12 +136,13 @@ Confirm before proceeding:
 
 ### Step 2: Execute the batch (`~2–4h` per 10k batch)
 
-Launch in a persistent `tmux` / `screen` session with `set -o pipefail` so any runner error propagates out of the `tee` pipeline:
+Launch in a persistent `tmux` / `screen` session with `set -o pipefail` so any runner error propagates out of the `tee` pipeline (pass `--mode account` instead of `--mode blob` to finish all eligible blobs of each owner account before moving to the next, with `--count` capping accounts rather than blobs):
 
 ```sh
 set -o pipefail
 npm --prefix tools/renewal run renewal -- run \
   --network mainnet \
+  --mode blob \
   --count 10000 \
   --renewal-epochs 15 \
   --max-end-epoch <EARLIEST_EXPIRING_EPOCH> \
@@ -169,8 +170,8 @@ npm --prefix tools/renewal run renewal -- status \
 ```
 
 Watch the `run-*.jsonl` log stream (and `status` counts) for:
-- `prepare_progress` every 500 memories in `run-*.jsonl` (`unavailableNow` should stay near 0).
-- `migrate_progress` every 100 memories / 30s in `run-*.jsonl` (`failedAfterPayment` should remain 0; `memoriesPerMinute` should stay steady).
+- `cohort_scanned` in `--mode blob` (shows `resumedPending`, `newlyEligible`, and `totalWork` queued) or `account_started` / `account_completed` in `--mode account`.
+- `migrate_progress` every 100 memories (or every 25 when `< 1,000` queued) / 30s in `run-*.jsonl` (`failedAfterPayment` should remain 0; `memoriesPerMinute` should stay steady).
 - Writer SUI/WAL balances if running multi-batch campaigns without full upfront funding.
 
 ## Graceful stop, crash recovery, and resume
@@ -179,7 +180,7 @@ Watch the `run-*.jsonl` log stream (and `status` counts) for:
 
 Press `Ctrl-C` once (`SIGINT`). The runner stops dequeuing new work, waits for in-flight transactions to finish journaling, releases the Postgres advisory lock and local `run.lock`, and exits cleanly with `run_stopped`.
 
-Resume by re-running the **exact same `run` command** (same `--count`, `--renewal-epochs`, `--max-end-epoch`, `--writers-file`, and `--state-dir`; do **not** pass `--new-run`).
+Resume by re-running the **exact same `run` command** (same `--mode`, `--count`, `--renewal-epochs`, `--max-end-epoch`, `--writers-file`, and `--state-dir`; do **not** pass `--new-run`).
 
 ### Unplanned hard crash (`SIGKILL`, host reboot, network drop)
 
@@ -224,8 +225,8 @@ npm --prefix tools/renewal run renewal -- verify \
 ```
 
 Confirm all acceptance checks in `report.json`:
-- `passed: true`
-- `counts.pendingSeeded === 0`, `counts.pendingPrepared === 0`, `counts.failedAfterPayment === 0`
+- `passed: true` and `pipelineCompleted: true`
+- `counts.pendingSeeded === 0`, `counts.pendingPrepared === 0`, `counts.failedAfterPayment === 0`, and `counts.incompleteAccounts === 0`
 - `dbAudit.failures.length === 0` and `chainAudit.failures.length === 0`
 - Review `skipsByReason` and `skips.json` to classify any skipped memories (`expired`, `unavailable`, `missing_object`, `opted_out`, `already_renewed`).
 - Archive sanitized `report.json` and `skips.json` (contains only digests, object IDs, blob IDs, and aggregate cost/timing metrics — no keys or plaintext).
