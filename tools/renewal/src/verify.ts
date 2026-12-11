@@ -240,6 +240,7 @@ export interface RunSummarySnapshot {
   network: string;
   runMode: 'blob' | 'account';
   status: 'running' | 'complete' | 'failed';
+  pipelineCompleted?: boolean | null;
   lastError: string | null;
   targetCount: number;
   counts: {
@@ -411,6 +412,7 @@ export function buildRunSummarySnapshot(params: {
     network: run.network,
     runMode: run.runMode,
     status: run.status,
+    pipelineCompleted: params.report?.pipelineCompleted ?? run.pipelineCompleted,
     lastError: run.lastError,
     targetCount: run.targetCount,
     counts: params.report?.counts ?? {

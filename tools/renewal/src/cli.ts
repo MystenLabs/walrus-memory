@@ -31,6 +31,16 @@ import {
   validateRunId,
   type RunMode,
 } from './store.js';
+import {
+  RenewalUi,
+  createReconcileProgressFormatter,
+  createScanProgressFormatter,
+  createVerifyProgressFormatter,
+  extractDatabaseSecretTokens,
+  hasIncompleteRunWork,
+  jsonStableScrubbed,
+  scrubCredentials,
+} from './ui.js';
 import { buildRunSummarySnapshot, verifyRun } from './verify.js';
 import {
   AddressBalanceLedger,
@@ -366,8 +376,16 @@ export function resolveNetworkOverridesFromEnv(
   };
 }
 
-function logEvent(event: string, data: Record<string, unknown> = {}): void {
-  console.log(jsonStable({ at: new Date().toISOString(), event, ...data }));
+const VERIFY_STEP_LABELS = {
+  db_audit: 'Audit vector_entries DB consistency',
+  chain_audit: 'Audit renewed blobs on-chain',
+  write_report: 'Write sanitized verification report',
+} as const;
+
+function formatVerifyStepDetail(detail?: Record<string, unknown>): string | undefined {
+  if (!detail) return undefined;
+  const parts = Object.entries(detail).map(([k, v]) => `${k}=${String(v)}`);
+  return parts.length > 0 ? parts.join(', ') : undefined;
 }
 
 async function verifyRelayerAndGraphqlProvenance(
@@ -375,8 +393,11 @@ async function verifyRelayerAndGraphqlProvenance(
   networkConfig: NetworkConfig,
   writers: WriterSpec[],
   skipProvenanceCheck: boolean,
+  emit: (event: string, data?: Record<string, unknown>) => void,
+  onDetail?: (detail: string, detailLines?: string[]) => void,
 ): Promise<Set<string> | undefined> {
   if (skipProvenanceCheck) return undefined;
+  onDetail?.(`checking ${networkConfig.relayerUrl}/config...`);
   const relayerConfig = await chain.checkRelayerConfig(
     networkConfig.relayerUrl,
     writers.map((w) => w.fundingAddress),
@@ -384,475 +405,660 @@ async function verifyRelayerAndGraphqlProvenance(
   const trustedUploaders = new Set(
     relayerConfig.trustedBlobUploaderAddresses.map((addr) => normalizeSuiAddress(addr.trim())),
   );
-  logEvent('relayer_provenance_verified', {
+  emit('relayer_provenance_verified', {
     relayerUrl: networkConfig.relayerUrl,
     network: relayerConfig.network,
     trustedUploaderCount: trustedUploaders.size,
     writerCount: writers.length,
   });
+  onDetail?.('verifying archival GraphQL chain identity...', [
+    `relayer ok (${trustedUploaders.size} trusted uploader(s)) · checking ${networkConfig.suiGraphqlUrl}`,
+  ]);
   const graphqlChainId = await chain.getGraphqlChainIdentifier();
   const gqlCheck = assertChainIdentity(graphqlChainId, networkConfig);
-  logEvent('graphql_network_verified', { network: networkConfig.network, ...gqlCheck });
+  emit('graphql_network_verified', { network: networkConfig.network, ...gqlCheck });
   return trustedUploaders;
 }
 
 async function main(): Promise<void> {
   const opts = parseCliArgs(process.argv.slice(2));
-
-  if (opts.command === 'status') {
-    const store = new RenewalStore(opts.stateDir, { readOnly: true });
-    try {
-      const run = opts.runId ? store.getRun(opts.runId) : store.getLatestRun(opts.network);
-      if (!run) {
-        console.log(jsonStable({ status: 'no_matching_run', network: opts.network, stateDir: opts.stateDir }));
-        return;
-      }
-      const snapshot = buildRunSummarySnapshot({ store, runId: run.runId });
-      if (!snapshot) return;
-      const skipsTotal = Object.values(snapshot.skipsByReason).reduce((a, b) => a + b, 0);
-      console.log(
-        jsonStable({
-          runId: run.runId,
-          network: run.network,
-          runMode: run.runMode,
-          status: run.status,
-          renewalEpochs: run.renewalEpochs,
-          maxEndEpoch: run.maxEndEpoch,
-          targetCount: run.targetCount,
-          writerCount: run.writers.length,
-          counts: {
-            total: snapshot.counts.totalSeeded,
-            seeded: snapshot.counts.pendingSeeded,
-            migrated: snapshot.counts.migrated,
-            skipped: snapshot.counts.skipped,
-            failedAfterPayment: snapshot.counts.failedAfterPayment,
-          },
-          ownersTouched: snapshot.ownersTouched,
-          ...(snapshot.accounts ? { accounts: snapshot.accounts } : {}),
-          pendingPrepared: snapshot.counts.pendingPrepared,
-          skipsTotal,
-          lastError: run.lastError,
-        }),
-      );
-      return;
-    } finally {
-      store.close();
-    }
-  }
-
-  if (opts.command === 'run' && !opts.execute) {
-    throw new Error('Mutating `run` requires --execute (use `plan` for read-only estimation)');
-  }
-  if (opts.network === 'mainnet' && opts.skipProvenanceCheck) {
-    throw new Error('--skip-provenance-check is not allowed on mainnet');
-  }
-
-  const databaseUrl = process.env.DATABASE_URL?.trim();
-  if (!databaseUrl) throw new Error('DATABASE_URL environment variable is required');
-
-  const networkConfig = resolveNetworkConfig(opts.network, resolveNetworkOverridesFromEnv(opts));
-
-  installFetchGuard(networkConfig.network);
-
-  const requireDirectLock = opts.command === 'run' && opts.useAdvisoryLock;
-  assertDatabaseHostAllowed(databaseUrl, opts.allowProduction, requireDirectLock);
-
-  const db = new PostgresRenewalDb(databaseUrl, Math.min(16, Math.max(4, opts.workers)));
-  const rpcReadConcurrency = Math.max(8, Math.min(16, opts.chainConcurrency));
-  const chain = new LiveChainClient(
-    networkConfig,
-    globalThis.fetch,
-    undefined,
-    undefined,
-    undefined,
-    rpcReadConcurrency,
-  );
+  const extraSecrets = extractDatabaseSecretTokens(process.env.DATABASE_URL);
+  const scrub = (text: string) => scrubCredentials(text, extraSecrets);
+  const ui = new RenewalUi({ format: 'auto', scrub });
+  const emit = (event: string, data: Record<string, unknown> = {}) => ui.emitEvent(event, data);
 
   try {
-    const actualChainId = await chain.getChainIdentifier();
-    const chainCheck = assertChainIdentity(actualChainId, networkConfig);
-    logEvent('network_verified', { network: networkConfig.network, ...chainCheck });
-
-    if (opts.command === 'plan') {
+    if (opts.command === 'status') {
       const store = new RenewalStore(opts.stateDir, { readOnly: true });
       try {
-        const writers = await resolveWritersFromCli(opts);
-        const [targetOwners, optOutOwners] = await Promise.all([
-          loadTargetOwners(opts.owners, opts.ownersFile),
-          loadOptOutOwners(opts.optOutFile),
-        ]);
-        const trustedUploaders = await verifyRelayerAndGraphqlProvenance(
-          chain,
-          networkConfig,
-          writers,
-          opts.skipProvenanceCheck,
+        const run = opts.runId ? store.getRun(opts.runId) : store.getLatestRun(opts.network);
+        if (!run) {
+          if (ui.format === 'pretty') {
+            console.log(`No matching run found for ${opts.network} in ${opts.stateDir}.`);
+          } else {
+            console.log(jsonStable({ status: 'no_matching_run', network: opts.network, stateDir: opts.stateDir }));
+          }
+          return;
+        }
+        const snapshot = buildRunSummarySnapshot({ store, runId: run.runId });
+        if (!snapshot) return;
+        if (ui.format === 'pretty') {
+          ui.renderRunSummary(snapshot, {
+            stoppedMidway: run.status === 'failed' && hasIncompleteRunWork(snapshot),
+          });
+          return;
+        }
+        const skipsTotal = Object.values(snapshot.skipsByReason).reduce((a, b) => a + b, 0);
+        console.log(
+          jsonStableScrubbed(
+            {
+              runId: run.runId,
+              network: run.network,
+              runMode: run.runMode,
+              status: run.status,
+              renewalEpochs: run.renewalEpochs,
+              maxEndEpoch: run.maxEndEpoch,
+              targetCount: run.targetCount,
+              writerCount: run.writers.length,
+              counts: {
+                total: snapshot.counts.totalSeeded,
+                seeded: snapshot.counts.pendingSeeded,
+                migrated: snapshot.counts.migrated,
+                skipped: snapshot.counts.skipped,
+                failedAfterPayment: snapshot.counts.failedAfterPayment,
+              },
+              ownersTouched: snapshot.ownersTouched,
+              ...(snapshot.accounts ? { accounts: snapshot.accounts } : {}),
+              pendingPrepared: snapshot.counts.pendingPrepared,
+              skipsTotal,
+              lastError: run.lastError,
+            },
+            scrub,
+          ),
         );
-        const plan = await buildLivePlan({
-          db,
-          chain,
-          store,
-          trustedUploaders,
-          mode: opts.mode,
-          limit: opts.count,
-          renewalEpochs: opts.renewalEpochs,
-          maxEndEpoch: opts.maxEndEpoch,
-          targetOwners,
-          optOutOwners,
-          writers,
-          workers: opts.workers,
-          chainConcurrency: opts.chainConcurrency,
-        });
-        console.log(jsonStable(plan));
         return;
       } finally {
         store.close();
       }
     }
 
-    if (opts.command === 'verify') {
-      if (!opts.runId) throw new Error('verify requires --run-id <id>');
-      const store = new RenewalStore(opts.stateDir, { readOnly: true });
-      try {
-        const runDir = path.join(opts.stateDir, 'runs', opts.runId);
-        const report = await verifyRun({
-          db,
-          chain,
-          store,
-          runId: opts.runId,
-          runDir,
-          chainAuditConcurrency: opts.verifyConcurrency,
-        });
-        const { records: _records, ...summary } = report;
-        console.log(jsonStable({ ...summary, reportPath: path.join(runDir, 'report.json') }));
-        if (!report.passed) process.exitCode = 1;
-        return;
-      } finally {
-        store.close();
-      }
+    if (opts.command === 'run' && !opts.execute) {
+      throw new Error('Mutating `run` requires --execute (use `plan` for read-only estimation)');
+    }
+    if (opts.command === 'verify' && !opts.runId) {
+      throw new Error('verify requires --run-id <id>');
+    }
+    if (opts.network === 'mainnet' && opts.skipProvenanceCheck) {
+      throw new Error('--skip-provenance-check is not allowed on mainnet');
     }
 
-    const writers = await resolveWritersFromCli(opts);
-    const [targetOwners, optOutOwners] = await Promise.all([
-      loadTargetOwners(opts.owners, opts.ownersFile),
-      loadOptOutOwners(opts.optOutFile),
-    ]);
-    const activeEnv = (await exec('sui', ['client', 'active-env'])).stdout.trim();
-    if (activeEnv !== networkConfig.network) {
-      throw new Error(
-        `Sui CLI active-env is ${JSON.stringify(activeEnv)}, expected ${JSON.stringify(networkConfig.network)}`,
-      );
-    }
-    const trustedUploaders = await verifyRelayerAndGraphqlProvenance(
-      chain,
+    const databaseUrl = process.env.DATABASE_URL?.trim();
+    if (!databaseUrl) throw new Error('DATABASE_URL environment variable is required');
+
+    const networkConfig = resolveNetworkConfig(opts.network, resolveNetworkOverridesFromEnv(opts));
+
+    installFetchGuard(networkConfig.network);
+
+    const requireDirectLock = opts.command === 'run' && opts.useAdvisoryLock;
+    assertDatabaseHostAllowed(databaseUrl, opts.allowProduction, requireDirectLock);
+
+    const db = new PostgresRenewalDb(databaseUrl, Math.min(16, Math.max(4, opts.workers)));
+    const rpcReadConcurrency = Math.max(8, Math.min(16, opts.chainConcurrency));
+    const chain = new LiveChainClient(
       networkConfig,
-      writers,
-      opts.skipProvenanceCheck,
+      globalThis.fetch,
+      undefined,
+      undefined,
+      undefined,
+      rpcReadConcurrency,
     );
 
-    // Construct worker pool before acquiring local run.lock so invalid config never leaks a lock.
-    const metadataPool = new MetadataWorkerPool(opts.metadataThreads);
-    const localLock = new LocalRunLock(opts.stateDir);
-    let localLockAcquired = false;
-    let store: RenewalStore | null = null;
-    const abortController = new AbortController();
-    let advisoryLockLossReason: string | null = null;
-    const advisoryLock = opts.useAdvisoryLock
-      ? new PostgresAdvisoryLock(databaseUrl, (reason) => {
-          advisoryLockLossReason = reason;
-          logEvent('advisory_lock_lost', { reason });
-          abortController.abort(new Error(reason));
-        })
-      : null;
-
-    let signalReceived = false;
-    const onSignal = (sig: NodeJS.Signals) => {
-      if (!signalReceived) {
-        signalReceived = true;
-        logEvent('shutdown_signal_received', {
-          signal: sig,
-          note: 'Draining in-flight work and releasing locks cleanly',
-        });
-        abortController.abort(new Error(`Interrupted by ${sig}`));
-      } else {
-        logEvent('shutdown_signal_ignored', { signal: sig, note: 'Cleanup already in progress' });
-      }
-    };
-    process.on('SIGINT', onSignal);
-    process.on('SIGTERM', onSignal);
-
-    let activeRunId: string | undefined = opts.runId;
-    let runCreated = false;
-    const preflightStartedAt = new Date().toISOString();
-    const preflightStartMs = Date.now();
+    let stepFailed = false;
     try {
-      localLock.acquire();
-      localLockAcquired = true;
-      if (advisoryLock) await advisoryLock.acquire();
-      store = new RenewalStore(opts.stateDir, { readOnly: false });
+      ui.section('Preflight');
+      const netStep = 'Verify Sui RPC chain identity';
+      ui.startStep(netStep);
+      const actualChainId = await chain.getChainIdentifier();
+      const chainCheck = assertChainIdentity(actualChainId, networkConfig);
+      emit('network_verified', { network: networkConfig.network, ...chainCheck });
+      ui.completeStep(netStep, `${networkConfig.network} (${chainCheck.chainIdentifier})`);
 
-      if (!activeRunId && !opts.newRun) {
-        const incomplete = store.getLatestIncompleteRun(networkConfig.network);
-        if (incomplete) activeRunId = incomplete.runId;
-      }
-      activeRunId ??= `renew-${networkConfig.network}-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
+      if (opts.command === 'plan') {
+        const store = new RenewalStore(opts.stateDir, { readOnly: true });
+        try {
+          const writersStep = 'Resolve writers & target filters';
+          ui.startStep(writersStep);
+          const writers = await resolveWritersFromCli(opts);
+          const [targetOwners, optOutOwners] = await Promise.all([
+            loadTargetOwners(opts.owners, opts.ownersFile),
+            loadOptOutOwners(opts.optOutFile),
+          ]);
+          ui.completeStep(writersStep, `${writers.length} writers`);
 
-      const fp = writersFingerprint(writers);
-      const { resumed } = store.createOrResumeRun({
-        runId: activeRunId,
-        network: networkConfig.network,
-        runMode: opts.mode,
-        renewalEpochs: opts.renewalEpochs,
-        maxEndEpoch: opts.maxEndEpoch,
-        targetCount: opts.count,
-        targetOwners,
-        writersFingerprint: fp,
-        writers,
-        pipelined: true,
-      });
-      runCreated = true;
-
-      const runDir = path.join(opts.stateDir, 'runs', activeRunId);
-      const dbVersion = await db.serverVersion();
-      const balancesBefore = await chain.getWriterBalances(writers.map((w) => w.fundingAddress));
-      store.recordPhaseTiming({
-        runId: activeRunId,
-        phase: 'preflight',
-        startedAt: preflightStartedAt,
-        endedAt: new Date().toISOString(),
-        durationMs: Date.now() - preflightStartMs,
-        itemsProcessed: writers.length,
-        detail: { resumed, mode: opts.mode },
-      });
-      logEvent('preflight_complete', {
-        runId: activeRunId,
-        resumed,
-        runMode: opts.mode,
-        network: networkConfig.network,
-        databaseVersion: dbVersion,
-        writers: writers.map((w) => w.fundingAddress),
-        balancesBefore,
-      });
-      if (resumed) {
-        const priorMemories = store.listMemories(activeRunId);
-        const priorMigrated = priorMemories.filter((m) => m.stage === 'migrated').length;
-        const priorSkipped = priorMemories.filter((m) => m.stage === 'skipped').length;
-        const priorPendingCheckpoints = priorMemories.filter(
-          (m) => m.stage === 'seeded' || m.stage === 'failed_after_payment',
-        ).length;
-        const priorAccounts = opts.mode === 'account' ? store.listRunAccounts(activeRunId) : [];
-        const completedAccounts = priorAccounts.filter((a) => a.status === 'complete').length;
-        const inProgressAccounts = priorAccounts.filter((a) => a.status !== 'complete').length;
-        logEvent('run_resumed', {
-          runId: activeRunId,
-          runMode: opts.mode,
-          alreadyMigrated: priorMigrated,
-          alreadySkipped: priorSkipped,
-          pendingCheckpoints: priorPendingCheckpoints,
-          ...(opts.mode === 'account'
-            ? {
-                completedAccounts,
-                inProgressAccounts,
-                totalAccountsStarted: priorAccounts.length,
-              }
-            : {}),
-        });
-      }
-
-      const signers = new Map(
-        writers.map((w) => [w.fundingAddress, new CliSigner(w.fundingAlias, w.fundingPublicKey)]),
-      );
-      const ledger = new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), chain);
-      const engineDeps = {
-        db,
-        chain,
-        store,
-        metadataPool,
-        signers,
-        ledger,
-        runId: activeRunId,
-        runDir,
-        renewalEpochs: opts.renewalEpochs,
-        workers: opts.workers,
-        chainConcurrency: opts.chainConcurrency,
-        maxPerMinute: opts.maxPerMinute,
-        execute: opts.execute,
-        retryOptions: { signal: abortController.signal },
-        signal: abortController.signal,
-        isAdvisoryLockLost: () => Boolean(advisoryLockLossReason || advisoryLock?.isLost),
-        onMetric: logEvent,
-      };
-
-      const reconcileStartedAt = new Date().toISOString();
-      const reconcileStartMs = Date.now();
-      const reconcileSummary = await reconcilePending(engineDeps);
-      store.recordPhaseTiming({
-        runId: activeRunId,
-        phase: 'reconcile',
-        startedAt: reconcileStartedAt,
-        endedAt: new Date().toISOString(),
-        durationMs: Date.now() - reconcileStartMs,
-        itemsProcessed: reconcileSummary.checked,
-        detail: { ...reconcileSummary },
-      });
-
-      const stoppedEarly = () =>
-        Boolean(advisoryLockLossReason || advisoryLock?.isLost || abortController.signal.aborted);
-
-      const handleStoppedEarly = (fallbackReason: string, systemicReason?: string | null): void => {
-        const reason =
-          advisoryLockLossReason ??
-          (advisoryLock?.isLost ? 'Postgres session advisory lock lost' : null) ??
-          systemicReason ??
-          fallbackReason;
-        store!.markRunStatus(activeRunId!, 'failed', reason);
-        logEvent('run_stopped', { runId: activeRunId, reason });
-        process.exitCode = 1;
-      };
-
-      if (stoppedEarly()) {
-        handleStoppedEarly('Interrupted by signal during reconcile; re-run to resume cleanly');
-        return;
-      }
-
-      const pipelineStartedAt = new Date().toISOString();
-      const pipelineStartMs = Date.now();
-      let pipelineRes:
-        | Awaited<ReturnType<typeof runBlobPipeline>>
-        | Awaited<ReturnType<typeof runAccountPipeline>>
-        | undefined;
-      try {
-        if (opts.mode === 'account') {
-          pipelineRes = await runAccountPipeline(engineDeps, {
-            trustedUploaders,
-            limit: opts.count,
-            maxEndEpoch: opts.maxEndEpoch,
-            targetOwners,
-            optOutOwners,
+          const provStep = 'Verify relayer & GraphQL provenance';
+          ui.startStep(provStep);
+          const trustedUploaders = await verifyRelayerAndGraphqlProvenance(
+            chain,
+            networkConfig,
             writers,
-          });
-        } else {
-          pipelineRes = await runBlobPipeline(engineDeps, {
+            opts.skipProvenanceCheck,
+            emit,
+            (detail, detailLines) => ui.updateStep(detail, detailLines),
+          );
+          ui.completeStep(
+            provStep,
+            trustedUploaders ? `${trustedUploaders.size} trusted uploader(s)` : 'skipped (testnet)',
+          );
+          ui.stepSeparator();
+
+          ui.section(`Plan (${opts.mode} mode)`);
+          const scanStep = 'Scan eligible cohort & estimate cost';
+          const formatScan = createScanProgressFormatter(opts.mode, opts.count);
+          ui.startStep(scanStep, 'fetching Postgres candidates & chain epoch...');
+          const plan = await buildLivePlan({
+            db,
+            chain,
+            store,
             trustedUploaders,
-            limit: opts.count,
-            maxEndEpoch: opts.maxEndEpoch,
-            targetOwners,
-            optOutOwners,
-            writers,
-          });
-        }
-      } finally {
-        const totalDurationMs = Date.now() - pipelineStartMs;
-        const scanDurationMs = pipelineRes?.scanDurationMs ?? 0;
-        const scanEndedMs = pipelineStartMs + scanDurationMs;
-        store.recordPhaseTiming({
-          runId: activeRunId,
-          phase: 'prepare',
-          startedAt: pipelineStartedAt,
-          endedAt: new Date(scanEndedMs).toISOString(),
-          durationMs: scanDurationMs,
-          itemsProcessed:
-            pipelineRes && 'newlyStaged' in pipelineRes
-              ? pipelineRes.newlyStaged
-              : (pipelineRes?.scannedRows ?? 0),
-          detail: { resumed, mode: opts.mode },
-        });
-        const migratedThisSegment = pipelineRes
-          ? Math.max(0, pipelineRes.migrated - pipelineRes.alreadyMigrated)
-          : 0;
-        store.recordPhaseTiming({
-          runId: activeRunId,
-          phase: 'migrate',
-          startedAt: new Date(scanEndedMs).toISOString(),
-          endedAt: new Date().toISOString(),
-          durationMs: Math.max(0, totalDurationMs - scanDurationMs),
-          itemsProcessed: migratedThisSegment,
-          detail: {
-            resumed,
             mode: opts.mode,
+            limit: opts.count,
+            renewalEpochs: opts.renewalEpochs,
+            maxEndEpoch: opts.maxEndEpoch,
+            targetOwners,
+            optOutOwners,
+            writers,
             workers: opts.workers,
             chainConcurrency: opts.chainConcurrency,
-            stoppedBySystemicError: pipelineRes?.stoppedBySystemicError ?? null,
-          },
-        });
+            onProgress: (update) => {
+              const formatted = formatScan(update);
+              ui.updateStep(formatted.detail, formatted.detailLines);
+            },
+          });
+          ui.completeStep(scanStep, `${plan.eligibleUniqueBlobs} eligible blobs`);
+          ui.renderPlanSummary(plan);
+          return;
+        } finally {
+          store.close();
+        }
       }
 
-      if (stoppedEarly()) {
-        handleStoppedEarly(
-          'Interrupted by signal; re-run to resume cleanly',
-          pipelineRes.stoppedBySystemicError,
+      if (opts.command === 'verify') {
+        const verifyRunId = opts.runId!;
+        const store = new RenewalStore(opts.stateDir, { readOnly: true });
+        try {
+          ui.section(`Verify Run (${verifyRunId})`);
+          const runDir = path.join(opts.stateDir, 'runs', verifyRunId);
+          const reportPath = path.join(runDir, 'report.json');
+          const formatVerify = createVerifyProgressFormatter();
+          const report = await verifyRun({
+            db,
+            chain,
+            store,
+            runId: verifyRunId,
+            runDir,
+            chainAuditConcurrency: opts.verifyConcurrency,
+            onStep: (step, status, detail) => {
+              const label = VERIFY_STEP_LABELS[step];
+              if (status === 'started') ui.startStep(label);
+              else ui.completeStep(label, formatVerifyStepDetail(detail));
+            },
+            onProgress: (update) => {
+              const f = formatVerify(update);
+              ui.updateStep(f.detail, f.detailLines);
+            },
+          });
+          if (ui.format === 'pretty') {
+            const snapshot = buildRunSummarySnapshot({ store, runId: verifyRunId, report });
+            if (snapshot) {
+              ui.renderRunSummary(snapshot, {
+                reportPath,
+                stoppedMidway: hasIncompleteRunWork(report),
+              });
+            }
+          } else {
+            const { records: _records, ...summary } = report;
+            console.log(jsonStableScrubbed({ ...summary, reportPath }, scrub));
+          }
+          if (!report.passed) process.exitCode = 1;
+          return;
+        } finally {
+          store.close();
+        }
+      }
+
+      const writersStep = 'Resolve writers & target filters';
+      ui.startStep(writersStep);
+      const writers = await resolveWritersFromCli(opts);
+      const [targetOwners, optOutOwners] = await Promise.all([
+        loadTargetOwners(opts.owners, opts.ownersFile),
+        loadOptOutOwners(opts.optOutFile),
+      ]);
+      ui.completeStep(writersStep, `${writers.length} writers`);
+
+      const envStep = 'Verify Sui CLI env & relayer provenance';
+      ui.startStep(envStep, 'checking sui client active-env...');
+      const activeEnv = (await exec('sui', ['client', 'active-env'])).stdout.trim();
+      if (activeEnv !== networkConfig.network) {
+        throw new Error(
+          `Sui CLI active-env is ${JSON.stringify(activeEnv)}, expected ${JSON.stringify(networkConfig.network)}`,
         );
-      } else {
-        const balancesAfter = await chain.getWriterBalances(writers.map((w) => w.fundingAddress));
+      }
+      const trustedUploaders = await verifyRelayerAndGraphqlProvenance(
+        chain,
+        networkConfig,
+        writers,
+        opts.skipProvenanceCheck,
+        emit,
+        (detail, detailLines) => ui.updateStep(detail, detailLines),
+      );
+      ui.completeStep(
+        envStep,
+        `active-env=${activeEnv}${trustedUploaders ? ` · ${trustedUploaders.size} trusted uploader(s)` : ''}`,
+      );
+
+      // Construct worker pool before acquiring local run.lock so invalid config never leaks a lock.
+      const metadataPool = new MetadataWorkerPool(opts.metadataThreads);
+      const localLock = new LocalRunLock(opts.stateDir);
+      let localLockAcquired = false;
+      let store: RenewalStore | null = null;
+      const abortController = new AbortController();
+      let advisoryLockLossReason: string | null = null;
+      const advisoryLock = opts.useAdvisoryLock
+        ? new PostgresAdvisoryLock(databaseUrl, (reason) => {
+            advisoryLockLossReason = reason;
+            emit('advisory_lock_lost', { reason });
+            abortController.abort(new Error(reason));
+          })
+        : null;
+
+      let signalReceived = false;
+      const onSignal = (sig: NodeJS.Signals) => {
+        if (!signalReceived) {
+          signalReceived = true;
+          emit('shutdown_signal_received', {
+            signal: sig,
+            note: 'Draining in-flight work and releasing locks cleanly',
+          });
+          abortController.abort(new Error(`Interrupted by ${sig}`));
+        } else {
+          emit('shutdown_signal_ignored', { signal: sig, note: 'Cleanup already in progress' });
+        }
+      };
+      process.on('SIGINT', onSignal);
+      process.on('SIGTERM', onSignal);
+
+      let activeRunId: string | undefined = opts.runId;
+      let runCreated = false;
+      let balancesBefore: Record<string, { suiMist: string; walFrost: string }> | undefined;
+      let balancesAfter: Record<string, { suiMist: string; walFrost: string }> | undefined;
+      let reportPath: string | undefined;
+      let summaryRendered = false;
+      const preflightStartedAt = new Date().toISOString();
+      const preflightStartMs = Date.now();
+      const lockStep = 'Acquire locks & open run state';
+      ui.startStep(lockStep, 'acquiring local run.lock...');
+      try {
+        localLock.acquire();
+        localLockAcquired = true;
+        if (advisoryLock) await advisoryLock.acquire();
+        store = new RenewalStore(opts.stateDir, { readOnly: false });
+
+        if (!activeRunId && !opts.newRun) {
+          const incomplete = store.getLatestIncompleteRun(networkConfig.network);
+          if (incomplete) activeRunId = incomplete.runId;
+        }
+        activeRunId ??= `renew-${networkConfig.network}-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
+
+        const fp = writersFingerprint(writers);
+        const { resumed } = store.createOrResumeRun({
+          runId: activeRunId,
+          network: networkConfig.network,
+          runMode: opts.mode,
+          renewalEpochs: opts.renewalEpochs,
+          maxEndEpoch: opts.maxEndEpoch,
+          targetCount: opts.count,
+          targetOwners,
+          writersFingerprint: fp,
+          writers,
+          pipelined: true,
+        });
+        runCreated = true;
+
+        const runDir = path.join(opts.stateDir, 'runs', activeRunId);
+        const dbVersion = await db.serverVersion();
+        balancesBefore = await chain.getWriterBalances(writers.map((w) => w.fundingAddress));
+        store.recordPhaseTiming({
+          runId: activeRunId,
+          phase: 'preflight',
+          startedAt: preflightStartedAt,
+          endedAt: new Date().toISOString(),
+          durationMs: Date.now() - preflightStartMs,
+          itemsProcessed: writers.length,
+          detail: { resumed, mode: opts.mode },
+        });
+        emit('preflight_complete', {
+          runId: activeRunId,
+          resumed,
+          runMode: opts.mode,
+          network: networkConfig.network,
+          databaseVersion: dbVersion,
+          writers: writers.map((w) => w.fundingAddress),
+          balancesBefore,
+        });
+        ui.completeStep(lockStep, `run=${activeRunId} (${resumed ? 'resumed' : 'new'})`);
+        if (resumed) {
+          const priorMemories = store.listMemories(activeRunId);
+          const priorMigrated = priorMemories.filter((m) => m.stage === 'migrated').length;
+          const priorSkipped = priorMemories.filter((m) => m.stage === 'skipped').length;
+          const priorPendingCheckpoints = priorMemories.filter(
+            (m) => m.stage === 'seeded' || m.stage === 'failed_after_payment',
+          ).length;
+          const priorAccounts = opts.mode === 'account' ? store.listRunAccounts(activeRunId) : [];
+          const completedAccounts = priorAccounts.filter((a) => a.status === 'complete').length;
+          const inProgressAccounts = priorAccounts.filter((a) => a.status !== 'complete').length;
+          emit('run_resumed', {
+            runId: activeRunId,
+            runMode: opts.mode,
+            alreadyMigrated: priorMigrated,
+            alreadySkipped: priorSkipped,
+            pendingCheckpoints: priorPendingCheckpoints,
+            ...(opts.mode === 'account'
+              ? {
+                  completedAccounts,
+                  inProgressAccounts,
+                  totalAccountsStarted: priorAccounts.length,
+                }
+              : {}),
+          });
+        }
+        ui.stepSeparator();
+
+        const signers = new Map(
+          writers.map((w) => [w.fundingAddress, new CliSigner(w.fundingAlias, w.fundingPublicKey)]),
+        );
+        const ledger = new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), chain);
+        const engineDeps = {
+          db,
+          chain,
+          store,
+          metadataPool,
+          signers,
+          ledger,
+          runId: activeRunId,
+          runDir,
+          renewalEpochs: opts.renewalEpochs,
+          workers: opts.workers,
+          chainConcurrency: opts.chainConcurrency,
+          maxPerMinute: opts.maxPerMinute,
+          execute: opts.execute,
+          retryOptions: { signal: abortController.signal },
+          signal: abortController.signal,
+          isAdvisoryLockLost: () => Boolean(advisoryLockLossReason || advisoryLock?.isLost),
+          onMetric: emit,
+        };
+
+        ui.section('Reconcile Pending Transactions');
+        const reconcileStep = 'Reconcile pending prepared TXs';
+        ui.startStep(reconcileStep, 'scanning journal for prepared TXs...');
+        const reconcileStartedAt = new Date().toISOString();
+        const reconcileStartMs = Date.now();
+        const formatReconcile = createReconcileProgressFormatter();
+        const reconcileSummary = await reconcilePending(engineDeps, {
+          onProgress: (update) => {
+            const f = formatReconcile(update);
+            ui.updateStep(f.detail, f.detailLines);
+          },
+        });
+        store.recordPhaseTiming({
+          runId: activeRunId,
+          phase: 'reconcile',
+          startedAt: reconcileStartedAt,
+          endedAt: new Date().toISOString(),
+          durationMs: Date.now() - reconcileStartMs,
+          itemsProcessed: reconcileSummary.checked,
+          detail: { ...reconcileSummary },
+        });
+        const reconcileParts = [`${reconcileSummary.checked} checked`];
+        if (reconcileSummary.checked > 0) {
+          reconcileParts.push(
+            `finalized=${reconcileSummary.finalized}`,
+            `replayed=${reconcileSummary.replayed}`,
+            `expired=${reconcileSummary.expiredUnsubmitted}`,
+            `failed=${reconcileSummary.failedOnChain}`,
+          );
+        }
+        ui.completeStep(reconcileStep, reconcileParts.join(' · '));
+        ui.stepSeparator();
+
+        const stoppedEarly = () =>
+          Boolean(advisoryLockLossReason || advisoryLock?.isLost || abortController.signal.aborted);
+
+        const renderSummaryNow = (
+          stoppedMidway: boolean,
+          report?: Awaited<ReturnType<typeof verifyRun>>,
+        ) => {
+          if (summaryRendered || !store || !activeRunId) return;
+          const snapshot = buildRunSummarySnapshot({
+            store,
+            runId: activeRunId,
+            balancesBefore,
+            balancesAfter,
+            report,
+          });
+          if (snapshot) {
+            ui.renderRunSummary(snapshot, { reportPath, stoppedMidway });
+            summaryRendered = true;
+          }
+        };
+
+        const handleStoppedEarly = (fallbackReason: string, systemicReason?: string | null): void => {
+          const reason =
+            advisoryLockLossReason ??
+            (advisoryLock?.isLost ? 'Postgres session advisory lock lost' : null) ??
+            systemicReason ??
+            fallbackReason;
+          store!.markRunStatus(activeRunId!, 'failed', reason);
+          emit('run_stopped', { runId: activeRunId, reason });
+          renderSummaryNow(true);
+          process.exitCode = 1;
+        };
+
+        if (stoppedEarly()) {
+          handleStoppedEarly('Interrupted by signal during reconcile; re-run to resume cleanly');
+          return;
+        }
+
+        ui.section(opts.mode === 'account' ? 'Renew Accounts' : 'Renew Blobs');
+        const pipelineStartedAt = new Date().toISOString();
+        const pipelineStartMs = Date.now();
+        let pipelineRes:
+          | Awaited<ReturnType<typeof runBlobPipeline>>
+          | Awaited<ReturnType<typeof runAccountPipeline>>
+          | undefined;
+        try {
+          if (opts.mode === 'account') {
+            pipelineRes = await runAccountPipeline(engineDeps, {
+              trustedUploaders,
+              limit: opts.count,
+              maxEndEpoch: opts.maxEndEpoch,
+              targetOwners,
+              optOutOwners,
+              writers,
+            });
+          } else {
+            pipelineRes = await runBlobPipeline(engineDeps, {
+              trustedUploaders,
+              limit: opts.count,
+              maxEndEpoch: opts.maxEndEpoch,
+              targetOwners,
+              optOutOwners,
+              writers,
+            });
+          }
+        } finally {
+          const totalDurationMs = Date.now() - pipelineStartMs;
+          const scanDurationMs = pipelineRes?.scanDurationMs ?? 0;
+          const scanEndedMs = pipelineStartMs + scanDurationMs;
+          store.recordPhaseTiming({
+            runId: activeRunId,
+            phase: 'prepare',
+            startedAt: pipelineStartedAt,
+            endedAt: new Date(scanEndedMs).toISOString(),
+            durationMs: scanDurationMs,
+            itemsProcessed:
+              pipelineRes && 'newlyStaged' in pipelineRes
+                ? pipelineRes.newlyStaged
+                : (pipelineRes?.scannedRows ?? 0),
+            detail: { resumed, mode: opts.mode },
+          });
+          const migratedThisSegment = pipelineRes
+            ? Math.max(0, pipelineRes.migrated - pipelineRes.alreadyMigrated)
+            : 0;
+          store.recordPhaseTiming({
+            runId: activeRunId,
+            phase: 'migrate',
+            startedAt: new Date(scanEndedMs).toISOString(),
+            endedAt: new Date().toISOString(),
+            durationMs: Math.max(0, totalDurationMs - scanDurationMs),
+            itemsProcessed: migratedThisSegment,
+            detail: {
+              resumed,
+              mode: opts.mode,
+              workers: opts.workers,
+              chainConcurrency: opts.chainConcurrency,
+              stoppedBySystemicError: pipelineRes?.stoppedBySystemicError ?? null,
+            },
+          });
+        }
+        ui.stepSeparator();
+
         if (stoppedEarly()) {
           handleStoppedEarly(
             'Interrupted by signal; re-run to resume cleanly',
             pipelineRes.stoppedBySystemicError,
           );
         } else {
-          const report = await verifyRun({
-            db,
-            chain,
-            store,
-            runId: activeRunId,
-            runDir,
-            chainAuditConcurrency: opts.verifyConcurrency,
-            balancesBefore,
-            balancesAfter,
-            recordTiming: true,
-            signal: abortController.signal,
-          });
-          const reportPath = path.join(runDir, 'report.json');
-
-          if (pipelineRes.stoppedBySystemicError || !report.passed) {
-            const reason =
-              pipelineRes.stoppedBySystemicError ??
-              `Verification incomplete (pipelineCompleted=${String(report.pipelineCompleted)}, incompleteAccounts=${report.counts.incompleteAccounts}, pending=${report.counts.pendingSeeded}, pendingPrepared=${report.counts.pendingPrepared}, failedAfterPayment=${report.counts.failedAfterPayment}, dbFailures=${report.dbAudit.failures.length}, chainFailures=${report.chainAudit.failures.length})`;
-            store.markRunStatus(activeRunId, 'failed', reason);
-            logEvent('run_stopped', {
-              runId: activeRunId,
-              reason,
-              reportPath,
-            });
-            process.exitCode = 1;
+          const balStep = 'Snapshot post-run writer balances';
+          ui.startStep(balStep, `fetching balances for ${writers.length} writer(s)...`);
+          balancesAfter = await chain.getWriterBalances(writers.map((w) => w.fundingAddress));
+          ui.completeStep(balStep, `${writers.length} writers`);
+          if (stoppedEarly()) {
+            handleStoppedEarly(
+              'Interrupted by signal; re-run to resume cleanly',
+              pipelineRes.stoppedBySystemicError,
+            );
           } else {
-            store.markRunStatus(activeRunId, 'complete', null);
-            logEvent('run_complete', {
+            ui.section('Verify Run');
+            const formatVerify = createVerifyProgressFormatter();
+            const report = await verifyRun({
+              db,
+              chain,
+              store,
               runId: activeRunId,
-              migrated: report.counts.migrated,
-              skipped: report.counts.skipped,
-              totalSui: report.costAudit.totalSui,
-              totalWal: report.costAudit.totalWal,
-              migratedMemoriesPerMinute: report.performance.migratedMemoriesPerMinute,
-              endToEndMemoriesPerMinute: report.performance.endToEndMemoriesPerMinute,
-              phaseDurationsMs: report.performance.phaseDurationsMs,
-              reportPath,
+              runDir,
+              chainAuditConcurrency: opts.verifyConcurrency,
+              balancesBefore,
+              balancesAfter,
+              recordTiming: true,
+              signal: abortController.signal,
+              onStep: (step, status, detail) => {
+                const label = VERIFY_STEP_LABELS[step];
+                if (status === 'started') ui.startStep(label);
+                else ui.completeStep(label, formatVerifyStepDetail(detail));
+              },
+              onProgress: (update) => {
+                const f = formatVerify(update);
+                ui.updateStep(f.detail, f.detailLines);
+              },
             });
+            reportPath = path.join(runDir, 'report.json');
+
+            if (pipelineRes.stoppedBySystemicError || !report.passed) {
+              const reason =
+                pipelineRes.stoppedBySystemicError ??
+                `Verification incomplete (pipelineCompleted=${String(report.pipelineCompleted)}, incompleteAccounts=${report.counts.incompleteAccounts}, pending=${report.counts.pendingSeeded}, pendingPrepared=${report.counts.pendingPrepared}, failedAfterPayment=${report.counts.failedAfterPayment}, dbFailures=${report.dbAudit.failures.length}, chainFailures=${report.chainAudit.failures.length})`;
+              store.markRunStatus(activeRunId, 'failed', reason);
+              emit('run_stopped', {
+                runId: activeRunId,
+                reason,
+                reportPath,
+              });
+              renderSummaryNow(hasIncompleteRunWork(report, pipelineRes.stoppedBySystemicError), report);
+              process.exitCode = 1;
+            } else {
+              store.markRunStatus(activeRunId, 'complete', null);
+              emit('run_complete', {
+                runId: activeRunId,
+                migrated: report.counts.migrated,
+                skipped: report.counts.skipped,
+                totalSui: report.costAudit.totalSui,
+                totalWal: report.costAudit.totalWal,
+                migratedMemoriesPerMinute: report.performance.migratedMemoriesPerMinute,
+                endToEndMemoriesPerMinute: report.performance.endToEndMemoriesPerMinute,
+                phaseDurationsMs: report.performance.phaseDurationsMs,
+                reportPath,
+              });
+              renderSummaryNow(false, report);
+            }
           }
         }
+      } catch (error) {
+        stepFailed = true;
+        try {
+          ui.failStep('Run aborted', cleanError(error));
+        } catch {
+          // Preserve original exception and ensure run status cleanup still runs.
+        }
+        if (store && runCreated && activeRunId) {
+          const reason =
+            advisoryLockLossReason ??
+            (advisoryLock?.isLost ? 'Postgres session advisory lock lost' : null) ??
+            cleanError(error);
+          try {
+            store.markRunStatus(activeRunId, 'failed', reason);
+          } catch {
+            // Preserve original exception.
+          }
+          if (!summaryRendered) {
+            try {
+              const snapshot = buildRunSummarySnapshot({
+                store,
+                runId: activeRunId,
+                balancesBefore,
+                balancesAfter,
+              });
+              if (snapshot) {
+                ui.renderRunSummary(snapshot, { reportPath, stoppedMidway: true });
+                summaryRendered = true;
+              }
+            } catch {
+              // Preserve original exception.
+            }
+          }
+        }
+        throw error;
+      } finally {
+        process.off('SIGINT', onSignal);
+        process.off('SIGTERM', onSignal);
+        await metadataPool.close();
+        if (advisoryLock) await advisoryLock.release();
+        store?.close();
+        if (localLockAcquired) localLock.release();
       }
     } catch (error) {
-      if (store && runCreated && activeRunId) {
-        const reason =
-          advisoryLockLossReason ??
-          (advisoryLock?.isLost ? 'Postgres session advisory lock lost' : null) ??
-          cleanError(error);
+      if (!stepFailed) {
         try {
-          store.markRunStatus(activeRunId, 'failed', reason);
+          ui.failStep(ui.activeStepLabel ?? `${opts.command} failed`, cleanError(error));
         } catch {
-          // Preserve original exception.
+          // Preserve original exception on broken stdout (e.g., EPIPE).
         }
       }
       throw error;
     } finally {
-      process.off('SIGINT', onSignal);
-      process.off('SIGTERM', onSignal);
-      await metadataPool.close();
-      if (advisoryLock) await advisoryLock.release();
-      store?.close();
-      if (localLockAcquired) localLock.release();
+      await db.close();
     }
   } finally {
-    await db.close();
+    ui.close();
   }
 }
 
@@ -860,8 +1066,16 @@ const isMain =
   process.argv[1] &&
   path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isMain) {
+  const fatalScrub = (text: string) =>
+    scrubCredentials(text, extractDatabaseSecretTokens(process.env.DATABASE_URL));
   main().catch((error) => {
-    console.error(jsonStable({ at: new Date().toISOString(), event: 'fatal', error: cleanError(error) }));
+    console.error(
+      jsonStable({
+        at: new Date().toISOString(),
+        event: 'fatal',
+        error: fatalScrub(cleanError(error)),
+      }),
+    );
     process.exit(1);
   });
 }
