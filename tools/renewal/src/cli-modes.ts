@@ -872,6 +872,8 @@ export function buildRehearsalSeedResumeCommand(params: {
   allowRehearsalDb?: boolean;
   envFiles?: string[];
   noEnvFiles?: boolean;
+  suiGrpcUrl?: string;
+  relayUrl?: string;
 }): string {
   const parts = [
     'npm --prefix tools/renewal start -- rehearsal-seed --ci',
@@ -903,6 +905,12 @@ export function buildRehearsalSeedResumeCommand(params: {
   }
   if (params.noEnvFiles) {
     parts.push('--no-env-files');
+  }
+  if (params.suiGrpcUrl) {
+    parts.push('--sui-grpc-url', shellQuote(params.suiGrpcUrl));
+  }
+  if (params.relayUrl) {
+    parts.push('--relay-url', shellQuote(params.relayUrl));
   }
   return parts.join(' ');
 }

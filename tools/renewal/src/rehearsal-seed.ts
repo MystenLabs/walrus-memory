@@ -623,6 +623,8 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
     allowRehearsalDb: opts.allowRehearsalDb,
     envFiles: opts.envFiles,
     noEnvFiles: opts.noEnvFiles,
+    suiGrpcUrl: opts.suiGrpcUrl,
+    relayUrl: opts.relayUrl,
   });
 
   let stepFailed = false;

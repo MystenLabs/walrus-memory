@@ -545,24 +545,14 @@ export async function promptInteractivePlanOrRun(
             });
             runId = undefined;
             newRun = false;
-            resetToUnresumedCohort();
+            if (resumingSavedRun) resetToUnresumedCohort();
           } else if (check.saved) {
             hydrateSavedRun(check.saved);
             return true;
-          } else if (fromStateDirChange && resumingSavedRun) {
-            runId = undefined;
-            newRun = false;
-            resetToUnresumedCohort();
           } else {
             resumingSavedRun = false;
             return true;
           }
-        }
-
-        if (fromStateDirChange && resumingSavedRun) {
-          runId = undefined;
-          newRun = false;
-          resetToUnresumedCohort();
         }
 
         if (newRun && !fromStateDirChange) {
@@ -589,7 +579,11 @@ export async function promptInteractivePlanOrRun(
                 hint: `mode=${incomplete.runMode}, count=${incomplete.targetCount}, epochs=${incomplete.renewalEpochs}`,
               },
               { value: 'new', label: 'Start a fresh run (--new-run)', hint: 'Create a new run ID' },
-              { value: 'custom', label: 'Specify another --run-id', hint: 'Resume a specific run ID' },
+              {
+                value: 'custom',
+                label: 'Specify another --run-id',
+                hint: 'Resume an existing run ID or enter a new named run ID',
+              },
             ],
           }),
         );
@@ -601,14 +595,14 @@ export async function promptInteractivePlanOrRun(
         if (resumeChoice === 'new') {
           runId = undefined;
           newRun = true;
-          resetToUnresumedCohort();
+          if (resumingSavedRun) resetToUnresumedCohort();
           return true;
         }
 
         const customId = await session.runPrompt(() =>
           clack.text({
             ...session.common,
-            message: 'Run ID to resume:',
+            message: 'Run ID (existing incomplete run to resume, or a new named ID):',
             validate: (v) => {
               let validId: string;
               try {
@@ -751,7 +745,9 @@ export async function promptInteractivePlanOrRun(
     const promptOwners = async (fromEditMenu = false): Promise<boolean> => {
       const ownersPromptMsg =
         ownersFile && !fromEditMenu
-          ? `Target owner address(es, comma-separated, blank = keep --owners-file ${ownersFile}):`
+          ? owners.length > 0
+            ? `Target owner address(es, comma-separated; leave unchanged to keep --owners-file ${ownersFile}, or edit/clear to replace):`
+            : `Target owner address(es, comma-separated, blank = keep --owners-file ${ownersFile}):`
           : 'Target owner address(es, comma-separated, blank = all owners):';
       const ownersInput = await session.runPrompt(() =>
         clack.text({
@@ -1190,10 +1186,19 @@ export async function promptInteractiveVerify(
         } else if (runId) {
           const roStore = new RenewalStore(stateDir, { readOnly: true });
           try {
-            const latest = roStore.getLatestRun(network);
-            if (latest && !roStore.getRun(runId)) {
+            const saved = roStore.getRun(runId);
+            if (!saved) {
+              const latest = roStore.getLatestRun(network);
+              const latestHint = latest
+                ? ` (latest ${network} run there: ${latest.runId})`
+                : ` (no ${network} runs recorded there yet)`;
+              clack.log.warn(`⚠️ Run ${runId} was not found in ${stateDir}${latestHint}.`, {
+                ...session.common,
+                spacing: 1,
+              });
+            } else if (saved.network !== network) {
               clack.log.warn(
-                `⚠️ Run ${runId} was not found in ${stateDir} (latest ${network} run there: ${latest.runId}).`,
+                `⚠️ Run ${runId} in ${stateDir} belongs to ${saved.network}, not ${network}.`,
                 { ...session.common, spacing: 1 },
               );
             }

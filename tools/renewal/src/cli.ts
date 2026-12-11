@@ -1117,8 +1117,16 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
             systemicReason ??
             fallbackReason;
           store!.markRunStatus(activeRunId!, 'failed', reason);
-          emit('run_stopped', { runId: activeRunId, reason });
-          renderSummaryNow(true);
+          try {
+            emit('run_stopped', { runId: activeRunId, reason });
+          } catch {
+            // Preserve failed run status and exit code on broken stdout (e.g. EPIPE).
+          }
+          try {
+            renderSummaryNow(true);
+          } catch {
+            // Preserve failed run status and exit code on broken stdout (e.g. EPIPE).
+          }
           process.exitCode = 1;
         };
 
@@ -1189,14 +1197,13 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
             },
           });
         }
-        ui.stepSeparator();
-
         if (stoppedEarly()) {
           handleStoppedEarly(
             'Interrupted by signal; re-run to resume cleanly',
             pipelineRes.stoppedBySystemicError,
           );
         } else {
+          ui.stepSeparator();
           const balStep = 'Snapshot post-run writer balances';
           ui.startStep(balStep, `fetching balances for ${writers.length} writer(s)...`);
           balancesAfter = await chain.getWriterBalances(writers.map((w) => w.fundingAddress));

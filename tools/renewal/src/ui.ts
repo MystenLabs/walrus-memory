@@ -1286,6 +1286,8 @@ export class RenewalUi {
     this.detachStderr = null;
     try {
       detach?.();
+    } catch {
+      // Ignore broken output stream while flushing stderr on teardown.
     } finally {
       this.activeStep = null;
       this.scanFormatter = null;
@@ -1295,7 +1297,11 @@ export class RenewalUi {
         clearInterval(this.spinnerTimer);
         this.spinnerTimer = null;
       }
-      this.clearSpinnerLine();
+      try {
+        this.clearSpinnerLine();
+      } catch {
+        // Ignore broken output stream (e.g. EPIPE) while clearing spinner line.
+      }
     }
   }
 
@@ -1987,8 +1993,8 @@ export class RenewalUi {
     snapshot: RunSummarySnapshot,
     options: { reportPath?: string; stoppedMidway?: boolean; resumeCommand?: string } = {},
   ): void {
-    this.close();
     this.appendLogLines(`RUN_SUMMARY: ${this.serializeScrubbedJson(snapshot)}`);
+    this.close();
     if (this.format === 'json') {
       this.writeJsonLine({ at: new Date().toISOString(), event: 'run_summary', ...snapshot });
       return;
@@ -2416,8 +2422,14 @@ export class E2eTerminalUi {
     this.detachStderr = null;
     try {
       detach?.();
+    } catch {
+      // Ignore broken output stream while flushing stderr on teardown.
     } finally {
-      this.stopSpinner();
+      try {
+        this.stopSpinner();
+      } catch {
+        // Ignore broken output stream (e.g. EPIPE) while clearing spinner line.
+      }
     }
   }
 

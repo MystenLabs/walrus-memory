@@ -4951,11 +4951,11 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       assert.equal(pooledOut.includes(pooledPw), false, 'Invalid DB warning must never leak password');
 
       // 3. `run --run-id <existing> -i` hydrates & locks saved cohort fields, clears --owners-file, rejects wrong-network / completed runs upfront,
-      // and editing State Dir re-queries RenewalStore without leaking stale saved-run state.
-      const stateDirWithRun = path.join(tmpDir, 'state-with-run');
-      const stateDirEmpty = path.join(tmpDir, 'state-empty');
-      await mkdir(stateDirWithRun, { recursive: true });
+      // and editing State Dir re-queries RenewalStore without leaking stale saved-run state or wiping custom cohort inputs.
+      const stateDirEmpty = path.join(tmpDir, 'state-dir');
+      const stateDirWithRun = `${stateDirEmpty}-with-run`;
       await mkdir(stateDirEmpty, { recursive: true });
+      await mkdir(stateDirWithRun, { recursive: true });
       const w1 = makeWriter('w1');
       const w2 = makeWriter('w2');
       const setupStore = new RenewalStore(stateDirWithRun, { readOnly: false });
@@ -5085,8 +5085,55 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       assert.equal(switchedDirRes.opts.mode, 'blob', 'Switching to empty State Dir must reset stale saved run mode');
       assert.equal(switchedDirRes.opts.count, 100);
 
-      // 4. Live (non-dry-run) `promptInteractiveRehearsalSeed` confirms --allow-rehearsal-db, shows it in Review,
-      // and re-confirms when editing to a new remote DB host.
+      // 3d. Starting in an empty State Dir, customizing cohort fields, then editing State Dir to one with an older
+      // incomplete run and choosing "Start a fresh run (--new-run)" must preserve all custom cohort fields.
+      const customOwner = normalizeSuiAddress('0x9999');
+      const freshCohortInitial = parseCliArgs([
+        'run',
+        '--state-dir', stateDirEmpty,
+        '--writers-file', writersFile,
+        '--execute',
+      ]);
+      const { result: freshCohortRes } = await runDrivenPrompt(
+        ({ input, output }) =>
+          promptInteractivePlanOrRun('run', freshCohortInitial, {
+            input,
+            output,
+            interceptStderr: false,
+            skipIntro: true,
+            env: { DATABASE_URL: 'postgresql://dev:pw@127.0.0.1:5432/memwal' },
+            startDirs: [ws],
+          }),
+        async (waiter, input) => {
+          await waiter.sendAfter(/Target network:/, ['\r'], input);
+          // Customize strategy=account (Down + Enter), count=1007, renewalEpochs=52, maxEndEpoch=55, owner=0x9999
+          await waiter.sendAfter(/Execution strategy \(--mode\):/, ['\x1b[B', '\r'], input);
+          await waiter.sendAfter(/Target --count/, ['7', '\r'], input);
+          await waiter.sendAfter(/Renewal epochs \(--renewal-epochs/, ['2', '\r'], input);
+          await waiter.sendAfter(/Max end epoch cap/, ['55', '\r'], input);
+          await waiter.sendAfter(/Target owner address/, [customOwner, '\r'], input);
+          await waiter.sendAfter(/Concurrent workers/, ['\r'], input);
+          await waiter.sendAfter(/Chain concurrency/, ['\r'], input);
+          // Review -> No -> Edit State Dir -> append "-with-run" -> pick "Start a fresh run (--new-run)" (Down + Enter)
+          await waiter.sendAfter(/Proceed with `renewal run`\?/, ['\x1b[C', '\r'], input);
+          await waiter.sendAfter(/Which parameter would you like to edit\?/, ['\x1b[B', '\x1b[B', '\r'], input);
+          await waiter.sendAfter(/Local SQLite state directory/, ['-with-run', '\r'], input);
+          await waiter.sendAfter(/Incomplete testnet run found \(inc-run-1\):/, ['\x1b[B', '\r'], input);
+          // Proceed on Review table
+          await waiter.sendAfter(/Proceed with `renewal run`\?/, ['\r'], input);
+        },
+      );
+      assert.ok(freshCohortRes);
+      assert.equal(freshCohortRes.opts.stateDir, path.resolve(stateDirWithRun));
+      assert.equal(freshCohortRes.opts.newRun, true);
+      assert.equal(freshCohortRes.opts.runId, undefined);
+      assert.equal(freshCohortRes.opts.mode, 'account', 'Custom strategy must survive State Dir -> Start a fresh run');
+      assert.equal(freshCohortRes.opts.count, 1007, 'Custom count must survive State Dir -> Start a fresh run');
+      assert.equal(freshCohortRes.opts.renewalEpochs, 52, 'Custom renewalEpochs must survive State Dir -> Start a fresh run');
+      assert.equal(freshCohortRes.opts.maxEndEpoch, 55, 'Custom maxEndEpoch must survive State Dir -> Start a fresh run');
+      assert.deepEqual(freshCohortRes.opts.owners, [customOwner], 'Custom owners must survive State Dir -> Start a fresh run');
+
+      // 4. Live (non-dry-run) `promptInteractiveRehearsalSeed` confirms --allow-rehearsal-db and shows it in Review.
       const liveSeedPw = 'LiveSeedSecret66';
       const liveSeedInitial = parseSeedArgs(['--writers-file', writersFile]);
       const { result: liveSeedRes, chunks: liveSeedChunks } = await runDrivenPrompt(
@@ -5186,22 +5233,39 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       assert.ok(runResumeFullCmd.includes('--no-env-files'));
       assert.ok(runResumeFullCmd.includes('--relayer-url https://relayer.run.example'));
 
-      // 7. renderCancelled persists CANCELLED line to disk BEFORE close()/stdout even when stdout throws EPIPE,
-      // and renderLogArtifactNote survives EPIPE without throwing.
+      const seedOverrideCmd = buildRehearsalSeedResumeCommand({
+        seedTag: 'rehearsal-2',
+        count: 100,
+        ownerCount: 10,
+        seedEpochs: 2,
+        stateDir: '/tmp/seed',
+        suiGrpcUrl: 'https://grpc.testnet.example',
+        relayUrl: 'https://relay.testnet.example',
+      });
+      assert.ok(seedOverrideCmd.includes('--sui-grpc-url https://grpc.testnet.example'));
+      assert.ok(seedOverrideCmd.includes('--relay-url https://relay.testnet.example'));
+
+      // 7. RenewalUi / E2eTerminalUi survive EPIPE in close() (even with animated spinners), renderLogArtifactNote,
+      // renderCancelled, and persist CANCELLED / RUN_SUMMARY lines to disk BEFORE close()/stdout.
       const epipeLog = path.join(tmpDir, 'epipe-cancel.log');
+      let failStdout = false;
+      const epipeStream = {
+        isTTY: true,
+        columns: 80,
+        write: () => {
+          if (failStdout) throw new Error('EPIPE');
+          return true;
+        },
+      };
       const epipeUi = new RenewalUi({
         format: 'pretty',
         logPath: epipeLog,
-        stream: {
-          isTTY: true,
-          columns: 80,
-          write: () => {
-            throw new Error('EPIPE');
-          },
-        },
-        animate: false,
+        stream: epipeStream,
+        animate: true,
         color: false,
       });
+      epipeUi.startStep('Active animated step');
+      failStdout = true;
       assert.doesNotThrow(() => epipeUi.renderLogArtifactNote('Log Artifact'));
       assert.doesNotThrow(() =>
         epipeUi.renderCancelled({
@@ -5211,8 +5275,79 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
           retryCommand: 'npm --prefix tools/renewal start -- plan --ci',
         }),
       );
+      assert.doesNotThrow(() => epipeUi.close());
       const epipeDiskLog = await readFile(epipeLog, 'utf8');
       assert.match(epipeDiskLog, /CANCELLED \[Plan cancelled by user\]: Interrupted by SIGINT · rows=10/);
+
+      // renderRunSummary persists RUN_SUMMARY to disk before close()/stdout even if stdout throws EPIPE.
+      const epipeSummaryLog = path.join(tmpDir, 'epipe-summary.log');
+      let failSummaryStdout = false;
+      const epipeSummaryUi = new RenewalUi({
+        format: 'json',
+        logPath: epipeSummaryLog,
+        stream: {
+          isTTY: false,
+          write: () => {
+            if (failSummaryStdout) throw new Error('EPIPE');
+            return true;
+          },
+        },
+      });
+      failSummaryStdout = true;
+      try {
+        epipeSummaryUi.renderRunSummary({
+          runId: 'epipe-sum-1',
+          network: 'testnet',
+          runMode: 'blob',
+          status: 'failed',
+          lastError: 'Interrupted by signal',
+          targetCount: 1,
+          ownersTouched: 0,
+          counts: { totalSeeded: 1, pendingSeeded: 1, migrated: 0, skipped: 0, failedAfterPayment: 0, pendingPrepared: 0, incompleteAccounts: 0 },
+          costAudit: {
+            totalSuiGasMist: '0',
+            totalSuiTipMist: '0',
+            totalSuiMist: '0',
+            totalSui: '0.000000',
+            totalWalFrost: '0',
+            totalWal: '0.000000',
+            writers: [],
+          },
+          performance: {
+            phaseDurationsMs: { preflight: 0, reconcile: 0, prepare: 0, migrate: 0, verify: 0, totalActive: 0 },
+            segments: [],
+            migratedMemoriesPerMinute: 0,
+            endToEndMemoriesPerMinute: 0,
+            sizeMix: { count: 0, totalBytes: 0, avgBytes: 0, minBytes: 0, p50Bytes: 0, p95Bytes: 0, p99Bytes: 0, maxBytes: 0 },
+          },
+          skipsByReason: {},
+        });
+      } catch {
+        // writeJsonLine may throw EPIPE on stdout, which is fine — RUN_SUMMARY must already be persisted to disk.
+      }
+      const summaryDiskLog = await readFile(epipeSummaryLog, 'utf8');
+      assert.match(summaryDiskLog, /RUN_SUMMARY:.*"runId":"epipe-sum-1"/);
+
+      // E2eTerminalUi.close() with an active animated spinner also survives EPIPE.
+      const e2eEpipeLog = path.join(tmpDir, 'e2e-epipe.log');
+      let failE2eStdout = false;
+      const e2eEpipeUi = new E2eTerminalUi({
+        logPath: e2eEpipeLog,
+        scrub: (t) => t,
+        stream: {
+          isTTY: true,
+          columns: 80,
+          write: () => {
+            if (failE2eStdout) throw new Error('EPIPE');
+            return true;
+          },
+        },
+        animate: true,
+        color: false,
+      });
+      e2eEpipeUi.startPhase('🧪', 'Animated phase');
+      failE2eStdout = true;
+      assert.doesNotThrow(() => e2eEpipeUi.close());
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }
