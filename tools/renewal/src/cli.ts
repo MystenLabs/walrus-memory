@@ -12,6 +12,7 @@ import {
   loadTargetOwners,
 } from './cohort.js';
 import { PostgresAdvisoryLock, PostgresRenewalDb } from './db.js';
+import { resolveCliEnvDefaults } from './env.js';
 import { MetadataWorkerPool } from './metadata.js';
 import {
   MAX_WALRUS_EPOCHS,
@@ -73,6 +74,9 @@ export interface CliOptions {
   useAdvisoryLock: boolean;
   skipProvenanceCheck: boolean;
   stateDir: string;
+  stateDirOverride?: string;
+  envFiles: string[];
+  noEnvFiles: boolean;
   writersFile?: string;
   fundingAliases: string[];
   fundingPublicKeys: string[];
@@ -142,6 +146,8 @@ export function parseCliArgs(argv: string[]): CliOptions {
       'no-advisory-lock': { type: 'boolean', default: false },
       'skip-provenance-check': { type: 'boolean', default: false },
       'state-dir': { type: 'string' },
+      'env-file': { type: 'string', multiple: true },
+      'no-env-files': { type: 'boolean', default: false },
       'writers-file': { type: 'string' },
       'funding-alias': { type: 'string', multiple: true },
       'funding-public-key': { type: 'string', multiple: true },
@@ -238,6 +244,9 @@ export function parseCliArgs(argv: string[]): CliOptions {
     useAdvisoryLock: !values['no-advisory-lock'],
     skipProvenanceCheck: Boolean(values['skip-provenance-check']),
     stateDir: resolveStateDir(values['state-dir']),
+    stateDirOverride: values['state-dir']?.trim() || undefined,
+    envFiles: values['env-file'] ?? [],
+    noEnvFiles: Boolean(values['no-env-files']),
     writersFile: values['writers-file']?.trim() || undefined,
     fundingAliases: values['funding-alias'] ?? [],
     fundingPublicKeys: values['funding-public-key'] ?? [],
@@ -268,7 +277,7 @@ Required env:
 
 Optional env overrides:
   MEMWAL_SERVER_URL         Override MemWal relayer URL for /config provenance checks (same as --relayer-url)
-  MEMWAL_RENEWAL_STATE_DIR  Local SQLite & scratch directory (default: .memwal-renewal)
+  MEMWAL_RENEWAL_STATE_DIR  Local SQLite & scratch directory (default: .local/renewal/state)
   SUI_GRPC_URL              Override Sui gRPC fullnode URL (same as --sui-grpc-url)
   SUI_GRAPHQL_URL           Override Sui archival GraphQL URL (same as --sui-graphql-url)
   WALRUS_AGGREGATOR_URL     Override Walrus aggregator URL (same as --walrus-aggregator-url)
@@ -297,11 +306,16 @@ Key options:
   --execute                       Required to submit transactions or mutate vector_entries
   --allow-production              Required for any non-localhost DATABASE_URL host
   --no-advisory-lock              Disable Postgres session advisory lock (default: enabled)
-  --state-dir <dir>               Local SQLite & scratch directory (default: .memwal-renewal)
+  --state-dir <dir>               Local SQLite & scratch directory (default: .local/renewal/state)
+  --env-file <path>               Repeatable env file to load before reading env vars (fails if missing)
+  --no-env-files                  Disable implicit testnet .env and .local/renewal/writers.testnet.json auto-loading
 `);
 }
 
-async function resolveWritersFromCli(opts: CliOptions): Promise<WriterSpec[]> {
+async function resolveWritersFromCli(
+  opts: CliOptions,
+  defaultTestnetWritersFile?: string,
+): Promise<WriterSpec[]> {
   const requireMultiple = !opts.allowSingleWriter;
   if (opts.writersFile) {
     return loadWritersFromFile(opts.writersFile, { requireMultiple });
@@ -315,6 +329,9 @@ async function resolveWritersFromCli(opts: CliOptions): Promise<WriterSpec[]> {
       fundingPublicKey: opts.fundingPublicKeys[idx],
     }));
     return validateWriters(raw, { requireMultiple });
+  }
+  if (opts.network === 'testnet' && defaultTestnetWritersFile) {
+    return loadWritersFromFile(defaultTestnetWritersFile, { requireMultiple });
   }
   throw new Error(
     'Provide writers via --writers-file <path> or repeated --funding-alias/--funding-public-key pairs',
@@ -422,12 +439,27 @@ async function verifyRelayerAndGraphqlProvenance(
 
 async function main(): Promise<void> {
   const opts = parseCliArgs(process.argv.slice(2));
-  const extraSecrets = extractDatabaseSecretTokens(process.env.DATABASE_URL);
+  const extraSecrets: string[] = [];
+  const registerDbSecrets = (url?: string) => {
+    if (!url) return;
+    for (const token of extractDatabaseSecretTokens(url)) {
+      if (!extraSecrets.includes(token)) extraSecrets.push(token);
+    }
+  };
+  registerDbSecrets(process.env.DATABASE_URL);
   const scrub = (text: string) => scrubCredentials(text, extraSecrets);
   const ui = new RenewalUi({ format: 'auto', scrub });
   const emit = (event: string, data: Record<string, unknown> = {}) => ui.emitEvent(event, data);
 
   try {
+    const envDefaults = resolveCliEnvDefaults({
+      explicitEnvFiles: opts.envFiles,
+      noEnvFiles: opts.noEnvFiles,
+      network: opts.network,
+    });
+    registerDbSecrets(process.env.DATABASE_URL);
+    opts.stateDir = resolveStateDir(opts.stateDirOverride);
+
     if (opts.command === 'status') {
       const store = new RenewalStore(opts.stateDir, { readOnly: true });
       try {
@@ -436,7 +468,12 @@ async function main(): Promise<void> {
           if (ui.format === 'pretty') {
             console.log(`No matching run found for ${opts.network} in ${opts.stateDir}.`);
           } else {
-            console.log(jsonStable({ status: 'no_matching_run', network: opts.network, stateDir: opts.stateDir }));
+            console.log(
+              jsonStableScrubbed(
+                { status: 'no_matching_run', network: opts.network, stateDir: opts.stateDir },
+                scrub,
+              ),
+            );
           }
           return;
         }
@@ -528,7 +565,7 @@ async function main(): Promise<void> {
         try {
           const writersStep = 'Resolve writers & target filters';
           ui.startStep(writersStep);
-          const writers = await resolveWritersFromCli(opts);
+          const writers = await resolveWritersFromCli(opts, envDefaults.defaultTestnetWritersFile);
           const [targetOwners, optOutOwners] = await Promise.all([
             loadTargetOwners(opts.owners, opts.ownersFile),
             loadOptOutOwners(opts.optOutFile),
@@ -628,7 +665,7 @@ async function main(): Promise<void> {
 
       const writersStep = 'Resolve writers & target filters';
       ui.startStep(writersStep);
-      const writers = await resolveWritersFromCli(opts);
+      const writers = await resolveWritersFromCli(opts, envDefaults.defaultTestnetWritersFile);
       const [targetOwners, optOutOwners] = await Promise.all([
         loadTargetOwners(opts.owners, opts.ownersFile),
         loadOptOutOwners(opts.optOutFile),

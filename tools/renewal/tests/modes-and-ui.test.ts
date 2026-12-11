@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
-import { stripVTControlCharacters } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { promisify, stripVTControlCharacters } from 'node:util';
 import { Transaction, coinWithBalance } from '@mysten/sui/transactions';
 import { normalizeStructTag, normalizeSuiAddress } from '@mysten/sui/utils';
 import { blobIdFromInt, blobIdToInt } from '@mysten/walrus';
@@ -12,10 +14,19 @@ import type { ChainClient } from '../src/chain.js';
 import { parseCliArgs } from '../src/cli.js';
 import { buildLivePlan, iterateCandidateOwners } from '../src/cohort.js';
 import { PostgresRenewalDb, normalizeOwnerKey, type RenewalDb, type VectorCandidateRow, type VectorVerificationRow } from '../src/db.js';
+import {
+  applyEnvFiles,
+  findWorkspaceAnchors,
+  parseEnvFileContent,
+  resolveCliEnvDefaults,
+  resolveDefaultStateDir,
+  resolveLocalRenewalDir,
+} from '../src/env.js';
 import { SUI_COIN_TYPE, resolveNetworkConfig } from '../src/network.js';
 import { runAccountPipeline, runBlobPipeline } from '../src/renew.js';
 import { fetchBlobWithRetry } from '../src/retry.js';
-import { RenewalStore } from '../src/store.js';
+import { RenewalStore, resolveStateDir } from '../src/store.js';
+import { extractDatabasePasswordTokens, scrubSecrets } from '../scripts/e2e/runner.js';
 import {
   RenewalUi,
   attachStderrInterceptor,
@@ -2307,6 +2318,326 @@ describe('RenewalUi progress indicators, separators, and summary tables', () => 
     assert.equal(formatFrostOrMist('500'), '0.000001');
     assert.equal(formatFrostOrMist('-1500000000'), '-1.500000');
     assert.equal(formatFrostOrMist('9007199254740993123456'), '9007199254740.993123');
+  });
+});
+
+describe('safe .env defaults, workspace boundaries, --no-env-files, and .local/renewal/state', () => {
+  it('parses .env files, bounds workspace discovery at repoRoot, isolates mainnet, and enforces --env-file/--no-env-files', async () => {
+    const parsed = parseEnvFileContent(`
+      # comment line
+      DATABASE_URL="postgres://u:p@localhost:5432/db"
+      export MEMWAL_ACCOUNT_ID='0x1234'
+      EMPTY_VAL=
+      MEMWAL_PRIVATE_KEY=suiprivkey1abc
+    `);
+    assert.deepEqual(parsed, {
+      DATABASE_URL: 'postgres://u:p@localhost:5432/db',
+      MEMWAL_ACCOUNT_ID: '0x1234',
+      EMPTY_VAL: '',
+      MEMWAL_PRIVATE_KEY: 'suiprivkey1abc',
+    });
+
+    const parsedFlags = parseCliArgs([
+      'plan',
+      '--network',
+      'testnet',
+      '--env-file',
+      '/tmp/a.env',
+      '--env-file',
+      '/tmp/b.env',
+      '--no-env-files',
+    ]);
+    assert.deepEqual(parsedFlags.envFiles, ['/tmp/a.env', '/tmp/b.env']);
+    assert.equal(parsedFlags.noEnvFiles, true);
+
+    // Default stateDir points under .local/renewal/state when MEMWAL_RENEWAL_STATE_DIR is unset.
+    const prevStateEnv = process.env.MEMWAL_RENEWAL_STATE_DIR;
+    delete process.env.MEMWAL_RENEWAL_STATE_DIR;
+    try {
+      assert.equal(resolveStateDir(), path.resolve(resolveDefaultStateDir()));
+      assert.ok(resolveStateDir().endsWith(path.join('.local', 'renewal', 'state')));
+    } finally {
+      if (prevStateEnv !== undefined) process.env.MEMWAL_RENEWAL_STATE_DIR = prevStateEnv;
+    }
+
+    // Hardened E2E runner secret redaction covers query password=, unencoded @, Bearer tokens,
+    // and filters short/common dev passwords so URLs like relayer.dev.memwal.ai are never corrupted.
+    const pwUrl = 'postgresql://u:s@cr3t@db.example.com/app?sslmode=require&password=QuerySecret99';
+    const tokens = extractDatabasePasswordTokens(pwUrl);
+    assert.ok(tokens.includes('QuerySecret99'));
+    const scrubbed = scrubSecrets(
+      `url=${pwUrl} bearer=Bearer abcdefghijklmnopqrstuvwx1234`,
+      tokens,
+    );
+    assert.equal(scrubbed.includes('s@cr3t'), false);
+    assert.equal(scrubbed.includes('QuerySecret99'), false);
+    assert.equal(scrubbed.includes('abcdefghijklmnopqrstuvwx1234'), false);
+
+    const commonDevTokens = extractDatabasePasswordTokens(
+      'postgresql://user:memwal@localhost:5432/memwal?password=test',
+    );
+    assert.equal(commonDevTokens.includes('memwal'), false);
+    assert.equal(commonDevTokens.includes('test'), false);
+    assert.equal(
+      scrubSecrets('relayer=https://relayer.dev.memwal.ai net=testnet', commonDevTokens),
+      'relayer=https://relayer.dev.memwal.ai net=testnet',
+    );
+
+    const root = await mkdtemp(path.join(os.tmpdir(), 'renewal-env-defaults-'));
+    try {
+      const worktreeSub = path.join(root, '.worktrees', 'feat', 'tools', 'renewal');
+      const localRenewal = path.join(root, '.local', 'renewal');
+      const legacyLocalE2e = path.join(root, '.local', 'e2e-renewal');
+      await mkdir(worktreeSub, { recursive: true });
+      await mkdir(legacyLocalE2e, { recursive: true });
+
+      const dotEnvPath = path.join(root, '.env');
+      const extraEnvPath = path.join(root, 'override.env');
+      const legacyWritersPath = path.join(legacyLocalE2e, 'writers.testnet.json');
+      await writeFile(
+        dotEnvPath,
+        'DATABASE_URL=postgres://dev:pass@ep-dev.aws.neon.tech/memwal\nMEMWAL_SERVER_URL=https://relayer.dev.memwal.ai\nMEMWAL_PRIVATE_KEY=suiprivkey1shouldnotload\nMEMWAL_OWNER_BEARER_TOKEN=tok-secret\nMEMWAL_DELEGATE_KEY=del-secret\n',
+      );
+      await writeFile(extraEnvPath, 'MEMWAL_SERVER_URL=https://explicit-file.dev.memwal.ai\n');
+      await writeFile(legacyWritersPath, '[]');
+
+      assert.equal(resolveLocalRenewalDir([worktreeSub]), localRenewal);
+      assert.equal(resolveDefaultStateDir([worktreeSub]), path.join(localRenewal, 'state'));
+
+      // Discovery must stop strictly at repoRoot and ignore ancestor .env outside the repo.
+      const outerHost = await mkdtemp(path.join(os.tmpdir(), 'renewal-outer-env-'));
+      try {
+        const innerRepo = path.join(outerHost, 'repo');
+        const innerPkg = path.join(innerRepo, 'tools', 'renewal');
+        await mkdir(innerPkg, { recursive: true });
+        await writeFile(path.join(outerHost, '.env'), 'DATABASE_URL=postgres://leaked:ancestor@bad/db\n');
+        await writeFile(path.join(innerRepo, 'pnpm-workspace.yaml'), 'packages:\n  - tools/*\n');
+        const anchors = findWorkspaceAnchors([innerPkg]);
+        assert.equal(anchors.repoRoot, innerRepo);
+        assert.deepEqual(anchors.dotEnvPaths, [], 'Discovery must stop strictly at repoRoot and ignore ancestor .env');
+      } finally {
+        await rm(outerHost, { recursive: true, force: true });
+      }
+
+      // Testnet auto-loads .env (excluding E2E client secrets), honors shell env & explicit --env-file precedence,
+      // and discovers legacy .local/e2e-renewal/writers.testnet.json (preferring .local/renewal/ when present).
+      const cliEnv: NodeJS.ProcessEnv = { MEMWAL_ACCOUNT_ID: '0xfrom-shell' };
+      const cliTestnet = resolveCliEnvDefaults({
+        env: cliEnv,
+        startDirs: [worktreeSub],
+        explicitEnvFiles: [extraEnvPath],
+        network: 'testnet',
+      });
+      assert.equal(cliEnv.DATABASE_URL, 'postgres://dev:pass@ep-dev.aws.neon.tech/memwal');
+      assert.equal(cliEnv.MEMWAL_SERVER_URL, 'https://explicit-file.dev.memwal.ai');
+      assert.equal(cliEnv.MEMWAL_ACCOUNT_ID, '0xfrom-shell');
+      assert.equal(cliEnv.MEMWAL_PRIVATE_KEY, undefined, 'Implicit CLI .env loading must never load E2E client secrets');
+      assert.equal(cliEnv.MEMWAL_OWNER_BEARER_TOKEN, undefined);
+      assert.equal(cliEnv.MEMWAL_DELEGATE_KEY, undefined);
+      assert.equal(cliTestnet.defaultTestnetWritersFile, legacyWritersPath);
+
+      await mkdir(localRenewal, { recursive: true });
+      const primaryWritersPath = path.join(localRenewal, 'writers.testnet.json');
+      await writeFile(primaryWritersPath, '[]');
+      const preferredRes = resolveCliEnvDefaults({ env: {}, startDirs: [worktreeSub], network: 'testnet' });
+      assert.equal(preferredRes.defaultTestnetWritersFile, primaryWritersPath);
+
+      // --no-env-files skips implicit testnet .env and writers.testnet.json discovery.
+      const cliNoEnv: NodeJS.ProcessEnv = {};
+      const cliDisabled = resolveCliEnvDefaults({
+        env: cliNoEnv,
+        startDirs: [worktreeSub],
+        network: 'testnet',
+        noEnvFiles: true,
+      });
+      assert.equal(cliNoEnv.DATABASE_URL, undefined);
+      assert.equal(cliDisabled.defaultTestnetWritersFile, undefined);
+
+      // Mainnet must never auto-load implicit workspace .env or testnet writers.
+      const cliMainnetEnv: NodeJS.ProcessEnv = {};
+      const cliMainnet = resolveCliEnvDefaults({
+        env: cliMainnetEnv,
+        startDirs: [worktreeSub],
+        network: 'mainnet',
+      });
+      assert.equal(cliMainnetEnv.DATABASE_URL, undefined);
+      assert.deepEqual(cliMainnet.loadedEnvFiles, []);
+      assert.equal(cliMainnet.defaultTestnetWritersFile, undefined);
+
+      // Missing explicit --env-file must fail closed on any network.
+      const missingExplicit = path.join(root, 'does-not-exist.env');
+      assert.throws(
+        () =>
+          resolveCliEnvDefaults({
+            env: {},
+            startDirs: [worktreeSub],
+            network: 'mainnet',
+            explicitEnvFiles: [missingExplicit],
+          }),
+        /Explicit --env-file does not exist/,
+      );
+
+      // Direct applyEnvFiles skips optional missing files cleanly.
+      const applied = applyEnvFiles({ env: {}, filePaths: [path.join(root, 'missing.env'), dotEnvPath] });
+      assert.deepEqual(applied.loadedFiles, [dotEnvPath]);
+      assert.equal(applied.keySources.DATABASE_URL, dotEnvPath);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('prevents linked git worktree .git files from climbing into unrelated outer .git ancestors', async () => {
+    const outer = await mkdtemp(path.join(os.tmpdir(), 'renewal-linked-wt-'));
+    try {
+      const outerGitDir = path.join(outer, '.git');
+      const outerLocalRenewal = path.join(outer, '.local', 'renewal');
+      const realRepo = path.join(outer, 'real-repo');
+      const realRepoWtMeta = path.join(realRepo, '.git', 'worktrees', 'sibling-wt');
+      const siblingWt = path.join(outer, 'sibling-wt');
+      const siblingWtPkg = path.join(siblingWt, 'tools', 'renewal');
+
+      const ownedNestedWtMeta = path.join(realRepo, '.git', 'worktrees', 'nested-wt');
+      const ownedNestedWt = path.join(realRepo, 'nested-wt');
+      const ownedNestedWtPkg = path.join(ownedNestedWt, 'tools', 'renewal');
+
+      await mkdir(outerGitDir, { recursive: true });
+      await mkdir(outerLocalRenewal, { recursive: true });
+      await mkdir(realRepoWtMeta, { recursive: true });
+      await mkdir(siblingWtPkg, { recursive: true });
+      await mkdir(ownedNestedWtMeta, { recursive: true });
+      await mkdir(ownedNestedWtPkg, { recursive: true });
+
+      await writeFile(path.join(outer, '.env'), 'DATABASE_URL=postgres://leaked:outer@bad/db\n');
+      await writeFile(path.join(realRepo, '.env'), 'DATABASE_URL=postgres://owned:inner@good/db\n');
+      await writeFile(path.join(siblingWt, '.git'), 'gitdir: ../real-repo/.git/worktrees/sibling-wt\n');
+      await writeFile(path.join(ownedNestedWt, '.git'), 'gitdir: ../.git/worktrees/nested-wt\n');
+
+      // Sibling worktree points to real-repo, NOT outer — must stop at siblingWt and never load outer/.env.
+      const siblingAnchors = findWorkspaceAnchors([siblingWtPkg]);
+      assert.equal(siblingAnchors.repoRoot, siblingWt);
+      assert.deepEqual(siblingAnchors.dotEnvPaths, []);
+      assert.equal(siblingAnchors.localRenewalDir, null);
+
+      // Nested worktree whose gitdir points into real-repo/.git/worktrees/ climbs once to realRepo and stops there.
+      const ownedAnchors = findWorkspaceAnchors([ownedNestedWtPkg]);
+      assert.equal(ownedAnchors.repoRoot, realRepo);
+      assert.deepEqual(ownedAnchors.dotEnvPaths, [path.join(realRepo, '.env')]);
+      assert.equal(ownedAnchors.localRenewalDir, null);
+    } finally {
+      await rm(outer, { recursive: true, force: true });
+    }
+  });
+
+  it('applies MEMWAL_RENEWAL_STATE_DIR and DATABASE_URL scrubbing from --env-file and testnet .env in CLI status', async () => {
+    const execFileAsync = promisify(execFile);
+    const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const cliEntry = path.join(packageRoot, 'src', 'cli.ts');
+    const tsxLoader = path.join(packageRoot, 'node_modules', 'tsx', 'dist', 'esm', 'index.mjs');
+
+    const root = await mkdtemp(path.join(os.tmpdir(), 'renewal-cli-status-env-'));
+    try {
+      const repoDir = path.join(root, 'repo');
+      const mainnetStateDir = path.join(root, 'mainnet-state');
+      const testnetStateDir = path.join(root, 'testnet-state');
+      const cliOverrideDir = path.join(root, 'cli-override-state');
+      await mkdir(path.join(repoDir, '.local', 'renewal'), { recursive: true });
+      await mkdir(cliOverrideDir, { recursive: true });
+      await writeFile(path.join(repoDir, 'pnpm-workspace.yaml'), 'packages:\n  - tools/*\n');
+
+      const writers = [makeWriter('w1'), makeWriter('w2')];
+      const seedRun = (dir: string, runId: string, network: 'mainnet' | 'testnet', lastError: string) => {
+        const store = new RenewalStore(dir, { readOnly: false });
+        try {
+          store.createOrResumeRun({
+            runId,
+            network,
+            runMode: 'blob',
+            renewalEpochs: 5,
+            maxEndEpoch: 100,
+            targetCount: 10,
+            writersFingerprint: writersFingerprint(writers),
+            writers,
+          });
+          store.markRunStatus(runId, 'failed', lastError);
+        } finally {
+          store.close();
+        }
+      };
+
+      const mainnetSecret = 'SuperSecretEnvFilePw99';
+      seedRun(
+        mainnetStateDir,
+        'mainnet-env-run-1',
+        'mainnet',
+        `postgres auth failed with token ${mainnetSecret}`,
+      );
+      seedRun(testnetStateDir, 'testnet-dotenv-run-1', 'testnet', 'transient error');
+
+      const mainnetEnvFile = path.join(root, 'mainnet.env');
+      await writeFile(
+        mainnetEnvFile,
+        `MEMWAL_RENEWAL_STATE_DIR=${mainnetStateDir}\nDATABASE_URL=postgresql://admin:${mainnetSecret}@db.example.com/memwal\n`,
+      );
+      await writeFile(
+        path.join(repoDir, '.env'),
+        `MEMWAL_RENEWAL_STATE_DIR=${testnetStateDir}\n`,
+      );
+
+      const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+      delete cleanEnv.MEMWAL_RENEWAL_STATE_DIR;
+      delete cleanEnv.DATABASE_URL;
+
+      const runCli = (args: string[], cwd = repoDir) =>
+        execFileAsync(
+          process.execPath,
+          ['--no-deprecation', '--import', tsxLoader, '--', cliEntry, ...args],
+          {
+            cwd,
+            env: cleanEnv,
+          },
+        );
+
+      // 1. status --network mainnet --env-file loads MEMWAL_RENEWAL_STATE_DIR and scrubs DATABASE_URL password in lastError.
+      const mainnetRes = await runCli(['status', '--network', 'mainnet', '--env-file', mainnetEnvFile]);
+      const mainnetJson = JSON.parse(mainnetRes.stdout.trim());
+      assert.equal(mainnetJson.runId, 'mainnet-env-run-1');
+      assert.equal(mainnetJson.lastError.includes(mainnetSecret), false);
+      assert.ok(mainnetJson.lastError.includes('[REDACTED]'));
+
+      // 2. Explicit --state-dir still overrides MEMWAL_RENEWAL_STATE_DIR from --env-file.
+      const overrideRes = await runCli([
+        'status',
+        '--network',
+        'mainnet',
+        '--env-file',
+        mainnetEnvFile,
+        '--state-dir',
+        cliOverrideDir,
+      ]);
+      const overrideJson = JSON.parse(overrideRes.stdout.trim());
+      assert.equal(overrideJson.status, 'no_matching_run');
+      assert.equal(overrideJson.stateDir, path.resolve(cliOverrideDir));
+
+      // 3. status --env-file <missing> fails closed instead of silently succeeding.
+      await assert.rejects(
+        () => runCli(['status', '--network', 'mainnet', '--env-file', path.join(root, 'missing.env')]),
+        (err: any) => {
+          assert.match(String(err?.stderr ?? err?.message ?? ''), /Explicit --env-file does not exist/);
+          return true;
+        },
+      );
+
+      // 4. Testnet status auto-loads MEMWAL_RENEWAL_STATE_DIR from workspace .env, and --no-env-files disables it.
+      const testnetRes = await runCli(['status', '--network', 'testnet']);
+      const testnetJson = JSON.parse(testnetRes.stdout.trim());
+      assert.equal(testnetJson.runId, 'testnet-dotenv-run-1');
+
+      const testnetNoEnvRes = await runCli(['status', '--network', 'testnet', '--no-env-files']);
+      const testnetNoEnvJson = JSON.parse(testnetNoEnvRes.stdout.trim());
+      assert.equal(testnetNoEnvJson.status, 'no_matching_run');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
 
