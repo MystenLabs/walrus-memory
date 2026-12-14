@@ -35,9 +35,11 @@ export interface RetryOptions {
   baseDelayMs?: number;
   maxDelayMs?: number;
   timeoutMs?: number;
+  retryNotFound?: boolean;
   signal?: AbortSignal;
   sleep?: (ms: number) => Promise<void>;
   fetchImpl?: typeof fetch;
+  onRetry?: (info: { attempt: number; maxAttempts: number; delayMs: number; error: string }) => void;
 }
 
 const RETRYABLE_GRPC_CODES = new Set<string | number>([
@@ -153,10 +155,19 @@ function matchesDefaultRetryable(error: unknown, depth = 0): boolean {
   const err = error as {
     code?: unknown;
     status?: unknown;
+    statusCode?: unknown;
     name?: unknown;
     message?: unknown;
     cause?: unknown;
+    executionError?: unknown;
   };
+  if (err.executionError !== undefined && err.executionError !== null) {
+    return false;
+  }
+  const msg = cleanError(error);
+  if (/\b(?:MoveAbort|move_abort)\b/i.test(msg)) {
+    return false;
+  }
   if (err.name === 'TimeoutError' || err.name === 'AbortError') return true;
   if (
     (typeof err.code === 'string' || typeof err.code === 'number') &&
@@ -164,10 +175,21 @@ function matchesDefaultRetryable(error: unknown, depth = 0): boolean {
   ) {
     return true;
   }
-  if (typeof err.status === 'number' && isRetryableHttpStatus(err.status)) {
+  const hasRetryableStatus =
+    (typeof err.status === 'number' && isRetryableHttpStatus(err.status)) ||
+    (typeof err.statusCode === 'number' && isRetryableHttpStatus(err.statusCode));
+  if (hasRetryableStatus) {
     return true;
   }
-  const msg = cleanError(error);
+  const hasExplicitNonRetryableStatus =
+    (typeof err.status === 'number' && !isRetryableHttpStatus(err.status)) ||
+    (typeof err.statusCode === 'number' && !isRetryableHttpStatus(err.statusCode));
+  if (hasExplicitNonRetryableStatus) {
+    if (err.cause && err.cause !== error) {
+      return matchesDefaultRetryable(err.cause, depth + 1);
+    }
+    return false;
+  }
   if (
     /\b(UNAVAILABLE|DEADLINE_EXCEEDED|RESOURCE_EXHAUSTED|INTERNAL|ABORTED|DATA_LOSS|CANCELLED)\b/.test(
       msg,
@@ -176,7 +198,7 @@ function matchesDefaultRetryable(error: unknown, depth = 0): boolean {
     return true;
   }
   if (
-    /\b(408|425|429|5\d\d)\b|Too Many Requests|Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|timeout|ECONNRESET|ETIMEDOUT|ENOTFOUND|EPIPE|UND_ERR|CongestedObjects|fetch failed|network error/i.test(
+    /\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?:Code)?)[=:\s]+(408|425|429|5\d\d)\b|Too Many Requests|Request Timeout|Too Early|Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|timeout|timed out|ECONNRESET|ETIMEDOUT|ENOTFOUND|EPIPE|UND_ERR|CongestedObjects|fetch failed|network error|connection error|connection reset|socket hang up/i.test(
       msg,
     )
   ) {
@@ -294,9 +316,10 @@ export type BlobFetchResult =
 
 /**
  * Download ciphertext bytes from the Walrus aggregator.
- * Retries 408/425/429/5xx and network/timeout errors with backoff.
- * Returns `not_found` ONLY for verified 404/410 responses; throws
- * TransientExhaustedError if transient failures persist.
+ * Retries 408/425/429/5xx and network/timeout errors with backoff, and retries
+ * 404 responses with backoff when `retryNotFound` is true (410 is never retried).
+ * Returns `not_found` for verified 404/410 responses once any 404 retries are
+ * exhausted; throws TransientExhaustedError if transient failures persist.
  */
 export async function fetchBlobWithRetry(
   url: string,
@@ -332,6 +355,22 @@ export async function fetchBlobWithRetry(
         const bytes = new Uint8Array(await response.arrayBuffer());
         return { status: 'ok', bytes, httpStatus: 200, attempts: attempt };
       }
+      if (response.status === 404 && options.retryNotFound === true && attempt < maxAttempts) {
+        const delay = retryDelayMs(
+          attempt,
+          baseDelayMs,
+          maxDelayMs,
+          response.headers.get('retry-after'),
+        );
+        options.onRetry?.({
+          attempt,
+          maxAttempts,
+          delayMs: delay,
+          error: 'HTTP 404',
+        });
+        await sleep(delay);
+        continue;
+      }
       if (response.status === 404 || response.status === 410) {
         return { status: 'not_found', httpStatus: response.status, attempts: attempt };
       }
@@ -343,13 +382,19 @@ export async function fetchBlobWithRetry(
         );
       }
       if (attempt < maxAttempts) {
-        const delay = retryDelayMs(
+        const delayMs = retryDelayMs(
           attempt,
           baseDelayMs,
           maxDelayMs,
           response.headers.get('retry-after'),
         );
-        await sleep(delay);
+        options.onRetry?.({
+          attempt,
+          maxAttempts,
+          delayMs,
+          error: `HTTP ${response.status}`,
+        });
+        await sleep(delayMs);
         continue;
       }
       throw new TransientExhaustedError(
@@ -361,7 +406,14 @@ export async function fetchBlobWithRetry(
       if (error instanceof TransientExhaustedError) throw error;
       lastError = error;
       if (attempt < maxAttempts) {
-        await sleep(retryDelayMs(attempt, baseDelayMs, maxDelayMs));
+        const delayMs = retryDelayMs(attempt, baseDelayMs, maxDelayMs);
+        options.onRetry?.({
+          attempt,
+          maxAttempts,
+          delayMs,
+          error: cleanError(error),
+        });
+        await sleep(delayMs);
         continue;
       }
       const detail = cleanError(error);
@@ -390,6 +442,7 @@ export async function withBackoffRetry<T>(
     signal?: AbortSignal;
     shouldRetry?: (error: unknown) => boolean;
     sleep?: (ms: number) => Promise<void>;
+    onRetry?: (info: { attempt: number; maxAttempts: number; delayMs: number; error: string }) => void;
   } = {},
 ): Promise<T> {
   const maxAttempts = options.maxAttempts ?? 4;
@@ -425,7 +478,14 @@ export async function withBackoffRetry<T>(
           { cause: error },
         );
       }
-      await sleep(retryDelayMs(attempt, baseDelayMs, maxDelayMs));
+      const delayMs = retryDelayMs(attempt, baseDelayMs, maxDelayMs);
+      options.onRetry?.({
+        attempt,
+        maxAttempts,
+        delayMs,
+        error: cleanError(error),
+      });
+      await sleep(delayMs);
     }
   }
   throw new TransientExhaustedError(`${label} failed after ${maxAttempts} attempts`, undefined, {

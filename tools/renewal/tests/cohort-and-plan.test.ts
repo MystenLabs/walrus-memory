@@ -10,6 +10,7 @@ import { parseCliArgs } from '../src/cli.js';
 import { buildLivePlan, loadOptOutOwners, loadTargetOwners, prepareLiveCohort } from '../src/cohort.js';
 import type { VectorCandidateRow } from '../src/db.js';
 import { ownerBlobKey } from '../src/db.js';
+import { formatDatabaseIdentity } from '../src/network.js';
 import { TransientExhaustedError, fetchBlobWithRetry } from '../src/retry.js';
 import { RenewalStore } from '../src/store.js';
 import { writersFingerprint } from '../src/writers.js';
@@ -145,6 +146,7 @@ describe('opt-out loader, read-only SQLite, and aggregator retry behavior', () =
         const resumed = rwStore.createOrResumeRun({
           runId: 'legacy-run',
           network: 'testnet',
+          dbIdentity: 'postgresql://127.0.0.1:5432/alpha',
           renewalEpochs: 5,
           maxEndEpoch: 55,
           targetCount: 10,
@@ -154,12 +156,45 @@ describe('opt-out loader, read-only SQLite, and aggregator retry behavior', () =
         });
         assert.equal(resumed.resumed, true);
         assert.deepEqual(resumed.run.targetOwners, []);
+        assert.equal(resumed.run.dbIdentity, 'postgresql://127.0.0.1:5432/alpha');
+
+        // Once bound to alpha, resuming against beta or an unspecified DB must fail closed.
+        assert.throws(
+          () =>
+            rwStore.createOrResumeRun({
+              runId: 'legacy-run',
+              network: 'testnet',
+              dbIdentity: 'postgresql://127.0.0.1:5432/beta',
+              renewalEpochs: 5,
+              maxEndEpoch: 55,
+              targetCount: 10,
+              targetOwners: [],
+              writersFingerprint: fp,
+              writers,
+            }),
+          /bound to database postgresql:\/\/127\.0\.0\.1:5432\/alpha, cannot resume against postgresql:\/\/127\.0\.0\.1:5432\/beta/,
+        );
+        assert.throws(
+          () =>
+            rwStore.createOrResumeRun({
+              runId: 'legacy-run',
+              network: 'testnet',
+              renewalEpochs: 5,
+              maxEndEpoch: 55,
+              targetCount: 10,
+              targetOwners: [],
+              writersFingerprint: fp,
+              writers,
+            }),
+          /bound to database postgresql:\/\/127\.0\.0\.1:5432\/alpha/,
+        );
 
         assert.throws(
           () =>
             rwStore.createOrResumeRun({
               runId: 'legacy-run',
               network: 'testnet',
+              dbIdentity: 'postgresql://127.0.0.1:5432/alpha',
               renewalEpochs: 5,
               maxEndEpoch: 55,
               targetCount: 10,
@@ -226,6 +261,86 @@ describe('opt-out loader, read-only SQLite, and aggregator retry behavior', () =
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it('derives canonical non-secret database identities without leaking credentials', () => {
+    const emptyEnv: NodeJS.ProcessEnv = {};
+    assert.equal(
+      formatDatabaseIdentity(
+        'postgres://alice:TopSecret123@DB.Example.COM./alpha?sslmode=require&password=leak',
+        emptyEnv,
+      ),
+      'postgresql://db.example.com:5432/alpha',
+    );
+    assert.equal(
+      formatDatabaseIdentity('postgresql://bob:OtherSecret@db.example.com:5432/alpha', emptyEnv),
+      'postgresql://db.example.com:5432/alpha',
+    );
+    assert.equal(
+      formatDatabaseIdentity('postgresql://bob:OtherSecret@db.example.com:6432/beta', emptyEnv),
+      'postgresql://db.example.com:6432/beta',
+    );
+    // Percent-encoded Unix socket host & PGHOST/PGPORT/PGDATABASE env fallbacks (matching postgres.js).
+    assert.equal(
+      formatDatabaseIdentity('postgresql://u:p@%2Fvar%2Frun%2Fpostgresql/gamma', emptyEnv),
+      'postgresql://socket(/var/run/postgresql):5432/gamma',
+    );
+    assert.equal(
+      formatDatabaseIdentity('postgresql://alice:TopSecret123@db.example.com/', {
+        PGDATABASE: 'alpha',
+        PGPORT: '6432',
+      }),
+      'postgresql://db.example.com:6432/alpha',
+    );
+    assert.equal(
+      formatDatabaseIdentity('postgresql://bob:OtherSecret@db.example.com/', {
+        PGDATABASE: 'beta',
+        PGPORT: '6432',
+      }),
+      'postgresql://db.example.com:6432/beta',
+    );
+    assert.equal(
+      formatDatabaseIdentity('postgresql:///gamma', {
+        PGHOST: '/var/run/postgresql',
+        PGPORT: '05433',
+      }),
+      'postgresql://socket(/var/run/postgresql):5433/gamma',
+    );
+    assert.equal(
+      formatDatabaseIdentity('postgresql://alice:TopSecret123@db.example.com/alpha', {
+        PGPORT: '05432',
+      }),
+      formatDatabaseIdentity('postgresql://bob:OtherSecret@db.example.com:05432/alpha', emptyEnv),
+    );
+    // Fail closed when no explicit DB name is provided in URL or PGDATABASE.
+    assert.throws(
+      () => formatDatabaseIdentity('postgresql://alice:TopSecret123@db.example.com:5432/', emptyEnv),
+      (err: any) =>
+        /explicit database name/.test(String(err?.message)) &&
+        !String(err?.message).includes('TopSecret123') &&
+        !String(err?.message).includes('alice'),
+    );
+    // Reject malformed URLs where an unencoded `/` in the password spills into pathname, without leaking the secret.
+    assert.throws(
+      () => formatDatabaseIdentity('postgres://localhost:1234/SecretPass99@db.example.com:5432/alpha', emptyEnv),
+      (err: any) =>
+        /single-segment database name/.test(String(err?.message)) &&
+        !String(err?.message).includes('SecretPass99'),
+    );
+    // Reject control characters in percent-encoded DB name or socket host without echoing raw input.
+    assert.throws(
+      () => formatDatabaseIdentity('postgresql://u:p@db.example.com:5432/alpha%0Asecret', emptyEnv),
+      (err: any) =>
+        /single-segment database name/.test(String(err?.message)) &&
+        !String(err?.message).includes('alpha') &&
+        !String(err?.message).includes('secret'),
+    );
+    assert.throws(
+      () => formatDatabaseIdentity('not-a-url-with-SuperSecretPassword', emptyEnv),
+      (err: any) =>
+        /DATABASE_URL must be a valid/.test(String(err?.message)) &&
+        !String(err?.message).includes('SuperSecretPassword'),
+    );
   });
 
   it('does not create SQLite files when opened read-only and cleanly reads existing WAL SQLite DBs', async () => {
@@ -364,6 +479,114 @@ describe('opt-out loader, read-only SQLite, and aggregator retry behavior', () =
         }),
       TransientExhaustedError,
     );
+  });
+
+  it('retries transient 404s only when retryNotFound is true, exhausts persistent 404s, and never retries 410', async () => {
+    // 1. retryNotFound: true retries transient 404s with backoff and succeeds on 200.
+    let transientCalls = 0;
+    const retryEvents: Array<{ attempt: number; maxAttempts: number; delayMs: number; error: string }> = [];
+    const sleepDelays: number[] = [];
+    const recovered = await fetchBlobWithRetry('https://example.invalid/v1/blobs/by-object-id/0x1', {
+      maxAttempts: 4,
+      baseDelayMs: 10,
+      maxDelayMs: 5_000,
+      retryNotFound: true,
+      sleep: async (ms) => {
+        sleepDelays.push(ms);
+      },
+      onRetry: (info) => retryEvents.push(info),
+      fetchImpl: async () => {
+        transientCalls += 1;
+        if (transientCalls === 1) {
+          return new Response('not indexed yet', { status: 404, headers: { 'retry-after': '1' } });
+        }
+        if (transientCalls === 2) {
+          return new Response('still catching up', { status: 404 });
+        }
+        return new Response(new Uint8Array([9, 8, 7]), { status: 200 });
+      },
+    });
+    assert.equal(recovered.status, 'ok');
+    assert.equal(recovered.httpStatus, 200);
+    assert.equal(recovered.attempts, 3);
+    assert.deepEqual([...recovered.bytes], [9, 8, 7]);
+    assert.equal(retryEvents.length, 2);
+    assert.deepEqual(
+      retryEvents.map((e) => ({ attempt: e.attempt, maxAttempts: e.maxAttempts, error: e.error })),
+      [
+        { attempt: 1, maxAttempts: 4, error: 'HTTP 404' },
+        { attempt: 2, maxAttempts: 4, error: 'HTTP 404' },
+      ],
+    );
+    assert.equal(retryEvents[0].delayMs, 1000, 'Retry-After header must be honored on 404 retry');
+    assert.deepEqual(
+      sleepDelays,
+      retryEvents.map((e) => e.delayMs),
+    );
+
+    // 2. retryNotFound: true exhausts maxAttempts on persistent 404 and returns not_found (never throws).
+    let persistentCalls = 0;
+    const persistentRetries: number[] = [];
+    const persistent = await fetchBlobWithRetry('https://example.invalid/v1/blobs/by-object-id/0x2', {
+      maxAttempts: 3,
+      baseDelayMs: 1,
+      retryNotFound: true,
+      sleep: async () => {},
+      onRetry: (info) => persistentRetries.push(info.attempt),
+      fetchImpl: async () => {
+        persistentCalls += 1;
+        return new Response('missing', { status: 404 });
+      },
+    });
+    assert.deepEqual(persistent, { status: 'not_found', httpStatus: 404, attempts: 3 });
+    assert.equal(persistentCalls, 3);
+    assert.deepEqual(persistentRetries, [1, 2]);
+
+    // 3. HTTP 410 is never retried even when retryNotFound: true.
+    let goneCalls = 0;
+    let goneRetries = 0;
+    const gone = await fetchBlobWithRetry('https://example.invalid/v1/blobs/by-object-id/0x3', {
+      maxAttempts: 4,
+      baseDelayMs: 1,
+      retryNotFound: true,
+      sleep: async () => {
+        goneRetries += 1;
+      },
+      onRetry: () => {
+        goneRetries += 1;
+      },
+      fetchImpl: async () => {
+        goneCalls += 1;
+        return new Response('gone', { status: 410 });
+      },
+    });
+    assert.deepEqual(gone, { status: 'not_found', httpStatus: 410, attempts: 1 });
+    assert.equal(goneCalls, 1);
+    assert.equal(goneRetries, 0);
+
+    // 4. Default (omitted) and explicit retryNotFound: false immediately return not_found on 404 in 1 attempt.
+    for (const retryNotFound of [undefined, false] as const) {
+      let calls = 0;
+      let retries = 0;
+      const res = await fetchBlobWithRetry('https://example.invalid/v1/blobs/missing', {
+        maxAttempts: 4,
+        baseDelayMs: 1,
+        ...(retryNotFound === undefined ? {} : { retryNotFound }),
+        sleep: async () => {
+          retries += 1;
+        },
+        onRetry: () => {
+          retries += 1;
+        },
+        fetchImpl: async () => {
+          calls += 1;
+          return new Response('not found', { status: 404 });
+        },
+      });
+      assert.deepEqual(res, { status: 'not_found', httpStatus: 404, attempts: 1 });
+      assert.equal(calls, 1);
+      assert.equal(retries, 0);
+    }
   });
 });
 

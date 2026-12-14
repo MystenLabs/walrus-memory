@@ -1733,3 +1733,91 @@ test("filterTrustedBlobCandidates invokes creationProvenance with 1 argument so 
     assert.equal(filtered[0].objectId, objectId);
     assert.equal(filtered[0].createdAt, "2026-10-01T00:00:00.000Z");
 });
+
+test("queryTrustedOwnerBlobLeases enforces trustedUploaders on expired-only Blobs while skipping superseded expired Blobs", async () => {
+    const owner = `0x${"2".repeat(64)}`;
+    const trusted = `0x${"3".repeat(64)}`;
+    const untrusted = `0x${"9".repeat(64)}`;
+    const walrusPackageId = `0x${"a".repeat(64)}`;
+    const activeObj = `0x${"1".repeat(64)}`;
+    const supersededExpiredObj = `0x${"4".repeat(64)}`;
+    const trustedExpiredObj = `0x${"5".repeat(64)}`;
+    const untrustedExpiredObj = `0x${"6".repeat(64)}`;
+    const senderByObj = new Map<string, string>([
+        [activeObj, trusted],
+        [supersededExpiredObj, trusted],
+        [trustedExpiredObj, trusted],
+        [untrustedExpiredObj, untrusted],
+    ]);
+    const provenanceChecked: string[] = [];
+
+    const result = await queryTrustedOwnerBlobLeases({
+        suiClient: {
+            async listOwnedObjects() {
+                return {
+                    objects: [
+                        {
+                            objectId: activeObj,
+                            owner: { AddressOwner: owner },
+                            json: { blob_id: "10", storage: { end_epoch: "450" } },
+                        },
+                        {
+                            objectId: supersededExpiredObj,
+                            owner: { AddressOwner: owner },
+                            json: { blob_id: "10", storage: { end_epoch: "390" } },
+                        },
+                        {
+                            objectId: trustedExpiredObj,
+                            owner: { AddressOwner: owner },
+                            json: { blob_id: "11", storage: { end_epoch: "400" } },
+                        },
+                        {
+                            objectId: untrustedExpiredObj,
+                            owner: { AddressOwner: owner },
+                            json: { blob_id: "12", storage: { end_epoch: "400" } },
+                        },
+                    ],
+                    hasNextPage: false,
+                    cursor: null,
+                };
+            },
+        },
+        historyClient: {
+            async getCreationTransaction(objectId) {
+                provenanceChecked.push(objectId);
+                return { digest: `tx-${objectId}`, createdAt: "2026-10-01T00:00:00.000Z" };
+            },
+            async getTransaction(digest) {
+                const objectId = digest.replace(/^tx-/, "");
+                return {
+                    $kind: "Transaction",
+                    Transaction: {
+                        status: { success: true },
+                        transaction: { sender: senderByObj.get(objectId) ?? untrusted },
+                        effects: {
+                            changedObjects: [{ objectId, idOperation: "Created" }],
+                        },
+                    },
+                };
+            },
+        },
+        provenanceCache: new BlobProvenanceCache(),
+        getCurrentEpoch: async () => 400,
+        walrusPackageId,
+        owner,
+        trustedUploaders: new Set([trusted]),
+        minStorageEndEpoch: 401,
+    });
+
+    assert.equal(result.leasesByBlobId.get(chainBlobIdFromRaw("10")!)?.objectId, activeObj);
+    assert.equal(result.expiredMaxEndEpochByBlobId?.get(chainBlobIdFromRaw("11")!), 400);
+    assert.equal(result.expiredMaxEndEpochByBlobId?.has(chainBlobIdFromRaw("12")!) ?? false, false);
+    assert.equal(
+        provenanceChecked.includes(supersededExpiredObj),
+        false,
+        "expired Blob superseded by a verified active lease must skip provenance lookup",
+    );
+    assert.ok(provenanceChecked.includes(activeObj));
+    assert.ok(provenanceChecked.includes(trustedExpiredObj));
+    assert.ok(provenanceChecked.includes(untrustedExpiredObj));
+});

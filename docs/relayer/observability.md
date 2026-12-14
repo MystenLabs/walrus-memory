@@ -98,6 +98,9 @@ Core relayer metrics:
 | `memwal_sidecar_failures_total` | `operation`, `reason` | Sidecar transport and HTTP failures |
 | `memwal_db_query_duration_seconds` | `operation`, `status` | PostgreSQL and pgvector query latency |
 | `memwal_db_pool_connections` | `state` | PostgreSQL pool `open` and `idle` gauges |
+| `memwal_wallet_job_failures_total` | `operation`, `classification`, `retryable` | Failed wallet job attempts by `operation` (`upload`, `set_metadata`, `finalize`); `retryable="false"` means the job was aborted |
+| `memwal_wallet_balance` | `role`, `address`, `coin` | Uploader and sponsor spendable balance in whole SUI or WAL, refreshed every `BALANCE_MONITOR_INTERVAL_SECS` |
+| `memwal_balance_monitor_last_success_timestamp_seconds` | none | Last time the balance monitor read the uploader balances; alert when it is older than a few intervals |
 
 Example Prometheus scrape config:
 
@@ -136,6 +139,8 @@ Create panels for:
 | DB saturation | PostgreSQL pool open connections near configured max, or idle connections stay at 0 |
 | Wallet lock canary | Sidecar `walletLockErrorsTotal` is greater than 0 |
 | Permanent wallet failures | Sidecar `walletPermanentFailuresTotal` increases |
+| Gas pool exhausted | `memwal_wallet_job_failures_total{classification="gas_pool_exhausted"}` increases |
+| Wallet balance low | `memwal_wallet_balance` for an uploader drops below its floor, or `memwal_balance_monitor_last_success_timestamp_seconds` is stale |
 | Upload queue saturation | Built in: the relayer polls sidecar `/metrics/uploads` and alerts Slack when `queuedWalrusUploads` stays above `SIDECAR_QUEUE_SATURATION_THRESHOLD` (default 20) for `SIDECAR_QUEUE_SATURATION_CONSECUTIVE` checks (default 4) polled every `SIDECAR_QUEUE_SATURATION_INTERVAL_SECS` (default 30) |
 
 ## APM Integration

@@ -9,11 +9,13 @@ import postgres from 'postgres';
 import { LiveChainClient, type RelayerConfig } from '../../src/chain.js';
 import { RENEWAL_ADVISORY_LOCK_KEY } from '../../src/db.js';
 import {
+  NETWORK_DEFAULTS,
   assertChainIdentity,
   assertDatabaseHostAllowed,
   resolveNetworkConfig,
 } from '../../src/network.js';
 import { RenewalStore } from '../../src/store.js';
+import { extractDatabaseSecretTokens } from '../../src/ui.js';
 import { loadWritersFromFile, type WriterSpec } from '../../src/writers.js';
 import type { E2eMemWalClient } from './client.js';
 
@@ -32,8 +34,9 @@ const STRIPPED_CHILD_ENV_KEYS = [
 
 const SECRET_REGEXES = [
   /suiprivkey1[a-z0-9]+/gi,
-  /Bearer\s+[A-Za-z0-9._-]{20,}/g,
-  /postgres(?:ql)?:\/\/[^/\s:@]+:[^/\s@]+@/gi,
+  /Bearer\s+[A-Za-z0-9._~+/=-]{20,}/gi,
+  /postgres(?:ql)?:\/\/[^/\s:@?#"'`]*:[^\s/?#"'`]+@/gi,
+  /[?&]password=[^&\s#"'`]+/gi,
 ];
 
 /** Build child env without E2E client secrets (`MEMWAL_PRIVATE_KEY`, `MEMWAL_OWNER_BEARER_TOKEN`). */
@@ -51,26 +54,11 @@ export function buildSanitizedChildEnv(
   return env;
 }
 
-/** Extract password tokens (raw + URL-decoded + full URL) from a Postgres connection URL. */
+/** Extract full URL plus high-entropy password tokens (raw + URL-decoded) from a Postgres connection URL. */
 export function extractDatabasePasswordTokens(databaseUrl: string): string[] {
-  const tokens = new Set<string>();
   const trimmed = databaseUrl.trim();
   if (!trimmed) return [];
-  tokens.add(trimmed);
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.password) {
-      tokens.add(parsed.password);
-      try {
-        const decoded = decodeURIComponent(parsed.password);
-        if (decoded) tokens.add(decoded);
-      } catch {
-        // Keep raw password token if malformed percent-encoding.
-      }
-    }
-  } catch {
-    // Keep full trimmed string only.
-  }
+  const tokens = new Set<string>([trimmed, ...extractDatabaseSecretTokens(trimmed)]);
   return [...tokens];
 }
 
@@ -152,6 +140,71 @@ export function assertSafeTestnetDatabaseUrl(databaseUrl: string): void {
   }
 }
 
+export type E2eSqlQueryable = (
+  strings: TemplateStringsArray,
+  ...values: unknown[]
+) => Promise<Array<Record<string, unknown>>>;
+
+/**
+ * Fail-closed target-DB guard for `e2e` and `e2e-cleanup`:
+ * requires `watermarks` to exist with >= 1 non-NULL `chain_id` matching testnet
+ * (`NETWORK_DEFAULTS.testnet.shortChainId`) and rejects mainnet or unknown chain IDs
+ * so managed Postgres URLs without `prod`/`mainnet` tokens cannot pass.
+ */
+export async function assertTestnetDatabaseChainId(sql: E2eSqlQueryable): Promise<string> {
+  const [hasWatermarks] = await sql`
+    SELECT to_regclass('watermarks') IS NOT NULL AS exists
+  `;
+  if (!hasWatermarks?.exists) {
+    throw new Error(
+      'REFUSING to run live E2E harness against a database without a watermarks table (cannot verify testnet watermarks.chain_id)',
+    );
+  }
+  const rows = await sql`
+    SELECT DISTINCT encode(chain_id, 'hex') AS hex_chain_id
+    FROM watermarks
+  `;
+  if (rows.length === 0) {
+    throw new Error(
+      'REFUSING to run live E2E harness against a database with an empty watermarks table (cannot verify testnet watermarks.chain_id)',
+    );
+  }
+  for (const row of rows) {
+    if (row.hex_chain_id === null || row.hex_chain_id === undefined || String(row.hex_chain_id) === '') {
+      throw new Error(
+        'REFUSING to run live E2E harness against a database with NULL watermarks.chain_id (cannot verify testnet chain_id)',
+      );
+    }
+    const hex = String(row.hex_chain_id).toLowerCase();
+    if (hex.startsWith(NETWORK_DEFAULTS.mainnet.shortChainId)) {
+      throw new Error(
+        `REFUSING to run live E2E harness against a MAINNET database (watermarks.chain_id starts with ${NETWORK_DEFAULTS.mainnet.shortChainId})`,
+      );
+    }
+    if (!hex.startsWith(NETWORK_DEFAULTS.testnet.shortChainId)) {
+      throw new Error(
+        `REFUSING to run live E2E harness against a non-testnet database (watermarks.chain_id ${JSON.stringify(hex)} does not match testnet ${NETWORK_DEFAULTS.testnet.shortChainId})`,
+      );
+    }
+  }
+  return NETWORK_DEFAULTS.testnet.shortChainId;
+}
+
+async function verifyTestnetDatabaseChainId(
+  databaseUrl: string,
+  db?: Pick<E2eDb, 'assertTestnetChainId'>,
+): Promise<string> {
+  if (db) {
+    return db.assertTestnetChainId();
+  }
+  const tempDb = new E2eDb(databaseUrl);
+  try {
+    return await tempDb.assertTestnetChainId();
+  } finally {
+    await tempDb.close();
+  }
+}
+
 export function assertSafeRelayerConfig(config: Pick<RelayerConfig, 'network'>): void {
   const network = String(config.network ?? '').trim().toLowerCase();
   if (network !== 'testnet') {
@@ -162,10 +215,17 @@ export function assertSafeRelayerConfig(config: Pick<RelayerConfig, 'network'>):
 }
 
 export function validateStopAfterBounds(phase: string, bulkCount: number, stopAfter: number): void {
-  if ((phase === 'all' || phase === 'stop-resume') && stopAfter >= bulkCount) {
-    throw new Error(
-      `--stop-after (${stopAfter}) must be strictly less than --bulk-count (${bulkCount})`,
-    );
+  if (phase === 'all' || phase === 'stop-resume') {
+    if (bulkCount < 2) {
+      throw new Error(
+        `--bulk-count (${bulkCount}) must be at least 2 for --phase ${phase} so stop/resume has an interrupt threshold strictly less than --bulk-count`,
+      );
+    }
+    if (stopAfter >= bulkCount) {
+      throw new Error(
+        `stopAfter (${stopAfter}) must be strictly less than --bulk-count (${bulkCount})`,
+      );
+    }
   }
 }
 
@@ -186,6 +246,7 @@ export interface TestnetGuardResult {
 export async function assertSafeTestnetTarget(params: {
   serverUrl: string;
   databaseUrl: string;
+  db?: Pick<E2eDb, 'assertTestnetChainId'>;
   writersFile: string;
   owner: string;
   statsNamespace: string;
@@ -194,6 +255,7 @@ export async function assertSafeTestnetTarget(params: {
 }): Promise<TestnetGuardResult> {
   const serverBaseUrl = assertSafeTestnetServerUrl(params.serverUrl);
   assertSafeTestnetDatabaseUrl(params.databaseUrl);
+  await verifyTestnetDatabaseChainId(params.databaseUrl, params.db);
 
   const writers = await loadWritersFromFile(params.writersFile, { requireMultiple: true });
   const networkConfig = resolveNetworkConfig('testnet', {
@@ -235,6 +297,49 @@ export async function assertSafeTestnetTarget(params: {
   };
 }
 
+export interface TestnetCleanupGuardResult {
+  serverBaseUrl: string;
+  relayerConfig: RelayerConfig;
+}
+
+/**
+ * Lightweight upfront testnet safety verification for `e2e-cleanup` (no writers file required,
+ * since cleanup only calls `/api/forget` and reads Postgres `vector_entries`).
+ */
+export async function assertSafeTestnetCleanupTarget(params: {
+  serverUrl: string;
+  databaseUrl: string;
+  db?: Pick<E2eDb, 'assertTestnetChainId'>;
+  owner: string;
+  statsNamespace: string;
+  client: E2eMemWalClient;
+  signal?: AbortSignal;
+}): Promise<TestnetCleanupGuardResult> {
+  const serverBaseUrl = assertSafeTestnetServerUrl(params.serverUrl);
+  assertSafeTestnetDatabaseUrl(params.databaseUrl);
+  await verifyTestnetDatabaseChainId(params.databaseUrl, params.db);
+
+  const networkConfig = resolveNetworkConfig('testnet', {
+    relayerUrl: serverBaseUrl,
+    suiGrpcUrl: process.env.SUI_GRPC_URL?.trim() || undefined,
+    suiGraphqlUrl: process.env.SUI_GRAPHQL_URL?.trim() || undefined,
+    relayUrl: process.env.WALRUS_RELAY_URL?.trim() || undefined,
+    walrusAggregatorUrl: process.env.WALRUS_AGGREGATOR_URL?.trim() || undefined,
+  });
+  const chain = new LiveChainClient(networkConfig);
+  const relayerConfig = await chain.checkRelayerConfig(serverBaseUrl, []);
+  assertSafeRelayerConfig(relayerConfig);
+
+  const stats = await params.client.stats(params.statsNamespace);
+  assert.equal(
+    normalizeSuiAddress(stats.owner),
+    normalizeSuiAddress(params.owner),
+    'Delegate key resolved owner does not match --owner',
+  );
+
+  return { serverBaseUrl, relayerConfig };
+}
+
 export interface CliRunResult {
   exitCode: number | null;
   signal: NodeJS.Signals | null;
@@ -267,8 +372,18 @@ export async function spawnRenewalCli(opts: SpawnRenewalOptions): Promise<CliRun
   }
 
   return new Promise((resolve, reject) => {
+    const cliArgs = opts.args.includes('--no-env-files')
+      ? opts.args
+      : [...opts.args, '--no-env-files'];
     const cmd = opts.commandOverride?.command ?? process.execPath;
-    const cmdArgs = opts.commandOverride?.args ?? ['--import', TSX_LOADER, CLI_ENTRY, ...opts.args];
+    const cmdArgs = opts.commandOverride?.args ?? [
+      '--no-deprecation',
+      '--import',
+      TSX_LOADER,
+      '--',
+      CLI_ENTRY,
+      ...cliArgs,
+    ];
     const child = spawn(cmd, cmdArgs, {
       cwd: opts.commandOverride?.cwd ?? PACKAGE_ROOT,
       env: buildSanitizedChildEnv(opts.env),
@@ -384,12 +499,43 @@ export interface VectorChecksumRow {
   embeddingMd5: string;
 }
 
+export interface E2eDbNamespaceRow {
+  namespace: string;
+  rowCount: number;
+  lastUpdatedAt: string | null;
+}
+
 /** Single shared Postgres connection pool for an entire live E2E run. */
 export class E2eDb {
   private readonly sql: ReturnType<typeof postgres>;
 
   constructor(databaseUrl: string) {
     this.sql = postgres(databaseUrl, { max: 2, idle_timeout: 10 });
+  }
+
+  async assertTestnetChainId(): Promise<string> {
+    return assertTestnetDatabaseChainId(this.sql as unknown as E2eSqlQueryable);
+  }
+
+  async listE2eNamespaces(owner: string): Promise<E2eDbNamespaceRow[]> {
+    const normOwner = normalizeSuiAddress(owner);
+    const rows = await this.sql`
+      SELECT v.namespace,
+             COUNT(*)::int AS row_count,
+             MAX(v.updated_at) AS last_updated_at
+      FROM vector_entries v
+      LEFT JOIN memory_tombstones t ON t.memory_id = v.id
+      WHERE t.memory_id IS NULL
+        AND v.owner = ${normOwner}
+        AND v.namespace LIKE 'renew-e2e-%'
+      GROUP BY v.namespace
+      ORDER BY MAX(v.updated_at) DESC NULLS LAST, v.namespace ASC
+    `;
+    return rows.map((r) => ({
+      namespace: String(r.namespace),
+      rowCount: Number(r.row_count ?? 0),
+      lastUpdatedAt: r.last_updated_at ? new Date(r.last_updated_at).toISOString() : null,
+    }));
   }
 
   async isRenewalAdvisoryLockHeld(): Promise<boolean> {
