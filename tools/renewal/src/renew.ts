@@ -2218,20 +2218,123 @@ function createMigrateProgressReporter(params: {
   };
 }
 
+const PAID_FLOW_STATES = new Set(['registered', 'uploaded', 'certified']);
+const PAID_TX_PHASES = ['renew.register', 'renew.certify_transfer', 'renew.upload_tip'] as const;
+
+/**
+ * True when a previously staged memory already has paid or potentially submitted
+ * on-chain renewal work (registration, upload tip, certification, or post-payment failure).
+ * Resuming must reconcile/complete such rows instead of skipping them to avoid
+ * stranding already-paid WAL or writer-owned Blob objects.
+ */
+function hasPaidOrSubmittedRenewalWork(
+  store: RenewalStore,
+  runId: string,
+  row: MemoryRecord,
+): boolean {
+  if (
+    row.stage !== 'seeded' ||
+    row.registerDigest !== null ||
+    row.certifyDigest !== null ||
+    row.newObjectId !== null
+  ) {
+    return true;
+  }
+  const flowEntries = store.getJournalEntries(runId, row.owner, row.blobId, 'renew.flow');
+  if (flowEntries.some((entry) => PAID_FLOW_STATES.has(entry.state))) {
+    return true;
+  }
+  if (store.getJournalEntries(runId, row.owner, row.blobId, 'db_commit', 'db_committed').length > 0) {
+    return true;
+  }
+  for (const phase of PAID_TX_PHASES) {
+    if (store.getJournalEntries(runId, row.owner, row.blobId, phase, 'finalized').length > 0) {
+      return true;
+    }
+    if (store.listPendingPrepared(runId, { owner: row.owner, blobId: row.blobId, phase }).length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Re-apply the current `--opt-out-file` set against pending resumed rows before
+ * executing any payment. Unpaid `seeded` rows for opted-out owners are marked
+ * `skipped` (`opted_out`) with zero new payments; rows with existing paid or
+ * submitted checkpoints stay queued so reconciliation can complete cleanly.
+ */
+function skipUnpaidOptedOutMemories(params: {
+  store: RenewalStore;
+  runId: string;
+  pending: MemoryRecord[];
+  optOutOwners?: ReadonlySet<string>;
+  onMetric?: (event: string, data: Record<string, unknown>) => void;
+}): { retained: MemoryRecord[]; skippedCount: number } {
+  if (!params.optOutOwners || params.optOutOwners.size === 0 || params.pending.length === 0) {
+    return { retained: params.pending, skippedCount: 0 };
+  }
+  const normalizedOptOut = new Set<string>();
+  for (const owner of params.optOutOwners) {
+    normalizedOptOut.add(normalizeOwnerKey(owner));
+  }
+  const retained: MemoryRecord[] = [];
+  let skippedCount = 0;
+  for (const row of params.pending) {
+    const normOwner = normalizeOwnerKey(row.owner);
+    if (
+      normalizedOptOut.has(normOwner) &&
+      !hasPaidOrSubmittedRenewalWork(params.store, params.runId, row)
+    ) {
+      const msg = 'Owner added to --opt-out-file before registration on resume';
+      params.store.markMemorySkipped(
+        params.runId,
+        row.owner,
+        row.blobId,
+        'opted_out',
+        msg,
+        row.vectorEntryIds,
+        { resumedBeforePayment: true },
+      );
+      params.onMetric?.('memory_skipped', {
+        owner: row.owner,
+        blobId: row.blobId,
+        reason: 'opted_out',
+        error: msg,
+      });
+      skippedCount += 1;
+      continue;
+    }
+    retained.push(row);
+  }
+  return { retained, skippedCount };
+}
+
 /**
  * Execute the full renewal loop for all seeded / failed_after_payment memories in a run.
  * - Explicit `PerMemorySkipError` before any registration attempt skips cleanly and continues.
  * - Ambiguous/post-payment failures NEVER mark `skipped` and preserve checkpoints for resume.
  * - Unexpected pre-payment errors (RPC/chain/DB) halt cleanly without permanently skipping healthy memories.
  */
-export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatchSummary> {
+export async function migrateCohort(
+  deps: RenewEngineDeps,
+  options?: { optOutOwners?: ReadonlySet<string> },
+): Promise<MigrateBatchSummary> {
   assert.ok(deps.execute, 'migrateCohort requires --execute');
   const memories = deps.store.listMemories(deps.runId);
-  const workQueue = memories.filter(
+  const rawWorkQueue = memories.filter(
     (m) => m.stage === 'seeded' || m.stage === 'failed_after_payment',
   );
   const alreadyMigrated = memories.filter((m) => m.stage === 'migrated').length;
   const initiallySkipped = memories.filter((m) => m.stage === 'skipped').length;
+  const { retained: workQueue, skippedCount: optedOutSkipped } = skipUnpaidOptedOutMemories({
+    store: deps.store,
+    runId: deps.runId,
+    pending: rawWorkQueue,
+    optOutOwners: options?.optOutOwners,
+    onMetric: deps.onMetric,
+  });
+  const effectiveInitiallySkipped = initiallySkipped + optedOutSkipped;
 
   const execCtx = createRenewalExecutionContext(deps);
 
@@ -2247,7 +2350,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
         onMetric: deps.onMetric,
         workQueueLength: workQueue.length,
         alreadyMigrated,
-        initiallySkipped,
+        initiallySkipped: effectiveInitiallySkipped,
         total: memories.length,
       }),
     });
@@ -2259,7 +2362,7 @@ export async function migrateCohort(deps: RenewEngineDeps): Promise<MigrateBatch
     total: memories.length,
     migrated: alreadyMigrated + counts.migrated,
     alreadyMigrated,
-    skipped: initiallySkipped + counts.skipped,
+    skipped: effectiveInitiallySkipped + counts.skipped,
     failedAfterPayment: counts.failedAfterPayment,
     stoppedBySystemicError: execCtx.systemicError() ? cleanError(execCtx.systemicError()) : null,
   };
@@ -2363,22 +2466,32 @@ export async function runBlobPipeline(
       };
     }
 
+    const { retained: pendingExistingToRun, skippedCount: optedOutPendingSkipped } =
+      skipUnpaidOptedOutMemories({
+        store: deps.store,
+        runId: deps.runId,
+        pending: pendingExisting,
+        optOutOwners: params.optOutOwners,
+        onMetric: deps.onMetric,
+      });
+    const effectiveInitiallySkipped = initiallySkipped + optedOutPendingSkipped;
+
     const workQueue: Array<
       | { kind: 'memory'; row: MemoryRecord }
       | { kind: 'candidate'; candidate: EligibleBlobCandidate }
     > = [
-      ...pendingExisting.map((row) => ({ kind: 'memory' as const, row })),
+      ...pendingExistingToRun.map((row) => ({ kind: 'memory' as const, row })),
       ...newlyEligible.map((candidate) => ({ kind: 'candidate' as const, candidate })),
     ];
 
     deps.onMetric?.('cohort_scanned', {
       runId: deps.runId,
       mode: 'blob',
-      resumedPending: pendingExisting.length,
+      resumedPending: pendingExistingToRun.length,
       newlyEligible: newlyEligible.length,
       totalWork: workQueue.length,
       alreadyMigrated,
-      alreadySkipped: initiallySkipped,
+      alreadySkipped: effectiveInitiallySkipped,
       scannedRows,
       durationMs: scanDurationMs,
     });
@@ -2389,7 +2502,7 @@ export async function runBlobPipeline(
         total: existingTotal,
         migrated: alreadyMigrated,
         alreadyMigrated,
-        skipped: initiallySkipped,
+        skipped: effectiveInitiallySkipped,
         failedAfterPayment: 0,
         stoppedBySystemicError: null,
         scannedRows,
@@ -2398,7 +2511,7 @@ export async function runBlobPipeline(
       };
     }
 
-    const priorProcessed = alreadyMigrated + initiallySkipped;
+    const priorProcessed = alreadyMigrated + effectiveInitiallySkipped;
     const totalBlobs = priorProcessed + workQueue.length;
 
     const counts = await runWorkQueue({
@@ -2423,7 +2536,7 @@ export async function runBlobPipeline(
         onMetric: deps.onMetric,
         workQueueLength: workQueue.length,
         alreadyMigrated,
-        initiallySkipped,
+        initiallySkipped: effectiveInitiallySkipped,
         total: totalBlobs,
       }),
     });
@@ -2442,7 +2555,7 @@ export async function runBlobPipeline(
       total: finalMemories.length,
       migrated: alreadyMigrated + counts.migrated,
       alreadyMigrated,
-      skipped: initiallySkipped + counts.skipped,
+      skipped: effectiveInitiallySkipped + counts.skipped,
       failedAfterPayment: counts.failedAfterPayment,
       stoppedBySystemicError: execCtx.systemicError() ? cleanError(execCtx.systemicError()) : null,
       scannedRows,
@@ -2570,11 +2683,22 @@ export async function runAccountPipeline(
     scannedRows += ownerScan.scannedRows;
     recordScanSkips(deps.store, deps.runId, ownerScan.skips);
 
+    const { retained: pendingMemoriesToRun, skippedCount: optedOutPendingSkipped } =
+      skipUnpaidOptedOutMemories({
+        store: deps.store,
+        runId: deps.runId,
+        pending: pendingMemories,
+        optOutOwners: params.optOutOwners,
+        onMetric: deps.onMetric,
+      });
+    skippedNow += optedOutPendingSkipped;
+    const effectiveAlreadySkippedForOwner = alreadySkippedForOwner + optedOutPendingSkipped;
+
     const workQueue: Array<
       | { kind: 'memory'; row: MemoryRecord }
       | { kind: 'candidate'; candidate: EligibleBlobCandidate }
     > = [
-      ...pendingMemories.map((row) => ({ kind: 'memory' as const, row })),
+      ...pendingMemoriesToRun.map((row) => ({ kind: 'memory' as const, row })),
       ...ownerScan.eligible.map((candidate) => ({ kind: 'candidate' as const, candidate })),
     ];
 
@@ -2582,7 +2706,7 @@ export async function runAccountPipeline(
       return { started: false, completed: true };
     }
 
-    const priorProcessedForOwner = alreadyMigratedForOwner + alreadySkippedForOwner;
+    const priorProcessedForOwner = alreadyMigratedForOwner + effectiveAlreadySkippedForOwner;
     const totalBlobsForOwner = priorProcessedForOwner + workQueue.length;
 
     deps.store.createOrResumeAccount({
@@ -2601,8 +2725,8 @@ export async function runAccountPipeline(
       eligibleBlobs: totalBlobsForOwner,
       remainingBlobs: workQueue.length,
       alreadyMigrated: alreadyMigratedForOwner,
-      alreadySkipped: alreadySkippedForOwner,
-      resumedPending: pendingMemories.length,
+      alreadySkipped: effectiveAlreadySkippedForOwner,
+      resumedPending: pendingMemoriesToRun.length,
       newlyEligible: ownerScan.eligible.length,
     });
 
@@ -2633,7 +2757,7 @@ export async function runAccountPipeline(
         onMetric: deps.onMetric,
         workQueueLength: workQueue.length,
         alreadyMigrated: alreadyMigratedForOwner,
-        initiallySkipped: alreadySkippedForOwner,
+        initiallySkipped: effectiveAlreadySkippedForOwner,
         total: totalBlobsForOwner,
         owner: normOwner,
       }),
@@ -2660,12 +2784,12 @@ export async function runAccountPipeline(
       accountTotal: accountTargetTotal,
       completed: finishedCleanly,
       migrated: accountCounts.migrated,
-      skipped: accountCounts.skipped,
+      skipped: optedOutPendingSkipped + accountCounts.skipped,
       failedAfterPayment: accountCounts.failedAfterPayment,
       alreadyMigrated: alreadyMigratedForOwner,
       alreadySkipped: alreadySkippedForOwner,
       totalMigrated: alreadyMigratedForOwner + accountCounts.migrated,
-      totalSkipped: alreadySkippedForOwner + accountCounts.skipped,
+      totalSkipped: effectiveAlreadySkippedForOwner + accountCounts.skipped,
       totalBlobs: totalBlobsForOwner,
       durationMs: Date.now() - accountStartMs,
     });

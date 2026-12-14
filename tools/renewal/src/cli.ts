@@ -41,6 +41,7 @@ import {
   MAX_WALRUS_EPOCHS,
   assertChainIdentity,
   assertDatabaseHostAllowed,
+  formatDatabaseIdentity,
   isForbiddenFetchUrl,
   resolveNetworkConfig,
   type NetworkConfig,
@@ -446,6 +447,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
               runId: run.runId,
               network: run.network,
               runMode: run.runMode,
+              ...(run.dbIdentity ? { dbIdentity: run.dbIdentity } : {}),
               status: run.status,
               renewalEpochs: run.renewalEpochs,
               maxEndEpoch: run.maxEndEpoch,
@@ -493,6 +495,27 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
 
     const requireDirectLock = opts.command === 'run' && opts.useAdvisoryLock;
     assertDatabaseHostAllowed(databaseUrl, opts.allowProduction, requireDirectLock);
+    const dbIdentity = formatDatabaseIdentity(databaseUrl);
+
+    // Fail closed before connecting to Postgres or Sui RPC when resuming/verifying a saved run
+    // whose stored database identity does not match the current DATABASE_URL.
+    if (opts.command === 'verify' || (opts.command === 'run' && !opts.newRun)) {
+      const precheckStore = new RenewalStore(opts.stateDir, { readOnly: true });
+      try {
+        const candidateRun = opts.runId
+          ? precheckStore.getRun(opts.runId)
+          : opts.command === 'run'
+            ? precheckStore.getLatestIncompleteRun(networkConfig.network)
+            : null;
+        if (candidateRun?.dbIdentity && candidateRun.dbIdentity !== dbIdentity) {
+          throw new Error(
+            `Saved run ${candidateRun.runId} is bound to database ${candidateRun.dbIdentity}, cannot ${opts.command} against ${dbIdentity}; set DATABASE_URL to the original database before retrying`,
+          );
+        }
+      } finally {
+        precheckStore.close();
+      }
+    }
 
     const db = new PostgresRenewalDb(databaseUrl, Math.min(16, Math.max(4, opts.workers)));
     const rpcReadConcurrency = Math.max(8, Math.min(16, opts.chainConcurrency));
@@ -904,6 +927,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           runId: activeRunId,
           network: networkConfig.network,
           runMode: opts.mode,
+          dbIdentity,
           renewalEpochs: opts.renewalEpochs,
           maxEndEpoch: opts.maxEndEpoch,
           targetCount: opts.count,
@@ -1021,12 +1045,19 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           statusParts.push('--no-env-files');
         }
         const statusCommand = statusParts.join(' ');
+        const interruptHints: string[] = [];
+        if (ui.activeLogPath) interruptHints.push(`Full log: ${ui.activeLogPath}`);
+        if (opts.databaseUrlOverride?.trim()) {
+          interruptHints.push(
+            `Target DB: ${dbIdentity} (ensure DATABASE_URL points to this database before running the resume command)`,
+          );
+        }
         ui.renderInterruptBanner({
           message:
             'Press Ctrl-C once at any time to pause cleanly (drains in-flight TXs & releases locks with zero double-spend).',
           resumeLabel: 'Resume / retry command:',
           resumeCommand,
-          ...(ui.activeLogPath ? { extraHints: [`Full log: ${ui.activeLogPath}`] } : {}),
+          ...(interruptHints.length > 0 ? { extraHints: interruptHints } : {}),
           extraCommands: [{ label: 'Monitor progress from another terminal:', command: statusCommand }],
         });
         ui.stepSeparator();

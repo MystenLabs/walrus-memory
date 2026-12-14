@@ -1367,6 +1367,11 @@ async fn finish_early_upload_error(
     if transitioned {
         maybe_refund_wallet_job_rate_limit(state, &err, rate_limit_charge).await;
     }
+    if let Some(jid) = remember_job_id {
+        if err.aborts_retries() || attempt_info.current >= attempt_info.max {
+            clear_durable_gas_failures(jid);
+        }
+    }
     if let Some(delay) = upload_retry_backoff(&err, attempt_info) {
         tokio::time::sleep(delay).await;
     }
@@ -3447,6 +3452,9 @@ async fn execute_upload_and_transfer_locked(
     );
 
     if let Some(ref jid) = remember_job_id {
+        if attempt_info.current <= 1 && congestion_requeues == 0 {
+            clear_durable_gas_failures(jid);
+        }
         return match execute_durable_upload(
             state,
             wallet_index,
@@ -3465,7 +3473,10 @@ async fn execute_upload_and_transfer_locked(
         )
         .await
         {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                clear_durable_gas_failures(jid);
+                Ok(())
+            }
             Err(err) => {
                 // The upload attempt is over. Free the wallet before any
                 // backoff so the next blob on this key can register.
@@ -3477,12 +3488,17 @@ async fn execute_upload_and_transfer_locked(
                 // retryable and leave the polling row running.
                 //
                 // classify_sidecar_error leaves a gas-budget failure Transient so
-                // the next attempt rotates wallets; once every candidate wallet
-                // has failed it, abort as GasPoolExhausted, as the legacy arm does.
-                let mut err = escalate_if_gas_pool_exhausted(
+                // retries can move to other wallets; escalate to GasPoolExhausted
+                // only once distinct wallets failing with gas errors reach the
+                // pool threshold, so mixed errors or repeated selection of one
+                // wallet do not abort retries prematurely.
+                let mut err = escalate_durable_gas_pool_exhaustion(
                     err,
+                    jid,
+                    wallet_index,
                     attempt_info.current,
                     attempt_info.max,
+                    congestion_requeues,
                     state.key_pool.len(),
                 );
                 let mut msg = err.message().to_string();
@@ -4089,6 +4105,108 @@ fn escalate_if_gas_pool_exhausted(
         }
     }
     classified
+}
+
+const MAX_TRACKED_GAS_FAILURE_JOBS: usize = 4_096;
+
+/// Tracks distinct wallet indices that hit gas-budget errors per durable upload
+/// job so mixed transient failures or repeated selection of one wallet never
+/// abort remaining retries as pool-wide `GasPoolExhausted`.
+#[derive(Debug, Default)]
+struct GasPoolFailureTracker {
+    next_seq: u64,
+    by_job: std::collections::HashMap<String, (u64, std::collections::BTreeSet<usize>)>,
+}
+
+impl GasPoolFailureTracker {
+    fn record_and_count(&mut self, job_id: &str, wallet_index: usize) -> usize {
+        if let Some((_, wallets)) = self.by_job.get_mut(job_id) {
+            wallets.insert(wallet_index);
+            return wallets.len();
+        }
+        if self.by_job.len() >= MAX_TRACKED_GAS_FAILURE_JOBS {
+            if let Some(oldest_key) = self
+                .by_job
+                .iter()
+                .min_by_key(|(_, (seq, _))| *seq)
+                .map(|(k, _)| k.clone())
+            {
+                self.by_job.remove(&oldest_key);
+            }
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let mut wallets = std::collections::BTreeSet::new();
+        wallets.insert(wallet_index);
+        self.by_job
+            .insert(job_id.to_string(), (self.next_seq, wallets));
+        1
+    }
+
+    fn clear(&mut self, job_id: &str) {
+        self.by_job.remove(job_id);
+    }
+}
+
+static DURABLE_GAS_FAILURES: std::sync::LazyLock<std::sync::Mutex<GasPoolFailureTracker>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(GasPoolFailureTracker::default()));
+
+fn clear_durable_gas_failures(job_id: &str) {
+    let mut tracker = DURABLE_GAS_FAILURES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    tracker.clear(job_id);
+}
+
+fn escalate_durable_if_gas_pool_exhausted(
+    classified: WalletJobError,
+    job_id: &str,
+    wallet_index: usize,
+    attempt: usize,
+    max_attempts: usize,
+    congestion_requeues: u32,
+    candidate_wallets: usize,
+    tracker: &mut GasPoolFailureTracker,
+) -> WalletJobError {
+    if attempt <= 1 && congestion_requeues == 0 {
+        tracker.clear(job_id);
+    }
+    if let WalletJobError::Transient(ref msg) = classified {
+        if WalletJobError::is_gas_pool_budget_error(msg) {
+            let distinct_wallets = tracker.record_and_count(job_id, wallet_index);
+            if distinct_wallets >= gas_pool_exhaustion_threshold(candidate_wallets, max_attempts) {
+                tracker.clear(job_id);
+                return WalletJobError::GasPoolExhausted(msg.clone());
+            }
+        }
+    }
+    if classified.aborts_retries() || attempt >= max_attempts {
+        tracker.clear(job_id);
+    }
+    classified
+}
+
+fn escalate_durable_gas_pool_exhaustion(
+    classified: WalletJobError,
+    job_id: &str,
+    wallet_index: usize,
+    attempt: usize,
+    max_attempts: usize,
+    congestion_requeues: u32,
+    candidate_wallets: usize,
+) -> WalletJobError {
+    let mut tracker = DURABLE_GAS_FAILURES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    escalate_durable_if_gas_pool_exhausted(
+        classified,
+        job_id,
+        wallet_index,
+        attempt,
+        max_attempts,
+        congestion_requeues,
+        candidate_wallets,
+        &mut tracker,
+    )
 }
 
 /// Fire the distinct gas-pool maintenance alert when a wallet job fails with
@@ -5439,19 +5557,20 @@ mod tests {
     use super::{
         backoff_duration, build_resume_transfer_job, classify_wallet_remember_handoff_failure,
         congestion_backoff_secs, congestion_resume_wallet, congestion_wait_message,
-        consume_preparation_claim, durable_step_field, escalate_if_gas_pool_exhausted,
-        gas_pool_exhaustion_threshold, is_walrus_package_version_mismatch, load_upload_journal,
-        lock_outcome, mark_remember_job_failed, metadata_congestion_retry_job,
-        parse_locked_object_info, parse_wal_balance_alert_info, persist_upload_journal,
-        persist_uploaded_state, pin_journal_wallet, record_uploaded_metadata_error,
-        recovery_seal_persistence, resume_needs_upload_slot, steer_uncommitted_upload_wallet,
-        touch_uploaded_remember_job, update_remember_job_after_wallet_error,
-        upload_journal_signer_committed, upload_lock_retry_delay, upload_lock_retry_wallet,
-        upload_resume_disposition, upload_retry_backoff, wallet_index_for_upload_attempt,
-        wallet_job_failure, wallet_job_metric_operation, wallet_job_request,
-        wallet_job_uses_followup_queue, DurableUploadBudget, JobUploadLock, LockDeferReason,
-        LockOutcome, UploadResume, WalletJob, WalletJobAttemptInfo, WalletJobError,
-        WalletOperation, CONGESTION_WAIT_ERROR_PREFIX, MAX_ATTEMPTS, MAX_CONGESTION_REQUEUES,
+        consume_preparation_claim, durable_step_field, escalate_durable_if_gas_pool_exhausted,
+        escalate_if_gas_pool_exhausted, gas_pool_exhaustion_threshold,
+        is_walrus_package_version_mismatch, load_upload_journal, lock_outcome,
+        mark_remember_job_failed, metadata_congestion_retry_job, parse_locked_object_info,
+        parse_wal_balance_alert_info, persist_upload_journal, persist_uploaded_state,
+        pin_journal_wallet, record_uploaded_metadata_error, recovery_seal_persistence,
+        resume_needs_upload_slot, steer_uncommitted_upload_wallet, touch_uploaded_remember_job,
+        update_remember_job_after_wallet_error, upload_journal_signer_committed,
+        upload_lock_retry_delay, upload_lock_retry_wallet, upload_resume_disposition,
+        upload_retry_backoff, wallet_index_for_upload_attempt, wallet_job_failure,
+        wallet_job_metric_operation, wallet_job_request, wallet_job_uses_followup_queue,
+        DurableUploadBudget, GasPoolFailureTracker, JobUploadLock, LockDeferReason, LockOutcome,
+        UploadResume, WalletJob, WalletJobAttemptInfo, WalletJobError, WalletOperation,
+        CONGESTION_WAIT_ERROR_PREFIX, MAX_ATTEMPTS, MAX_CONGESTION_REQUEUES,
         WALLET_LOCK_POOL_ACQUIRE_TIMEOUT,
     };
     use crate::storage::walrus::{
@@ -6503,16 +6622,42 @@ the checkpoint it replied about",
     #[test]
     fn durable_gas_pool_exhaustion_is_counted_as_an_abort() {
         // The durable upload arm sees the sidecar's error wrapped in its own
-        // prefix. Escalated at the pool threshold, it must reach the metric as
-        // gas_pool_exhausted/retryable=false and abort the Apalis job.
+        // prefix. Escalated once distinct wallets hit the pool threshold, it
+        // must reach the metric as gas_pool_exhausted/retryable=false and
+        // abort the Apalis job.
         let durable = format!(
             "durable Walrus upload failed (500 Internal Server Error): {}",
             BALANCE_SPLIT_ERR
         );
+        let mut tracker = GasPoolFailureTracker::default();
+        for (attempt, wallet) in [(1, 0), (2, 1)] {
+            let classified = WalletJobError::classify_sidecar_error(&durable);
+            assert!(matches!(classified, WalletJobError::Transient(_)));
+            let res = escalate_durable_if_gas_pool_exhausted(
+                classified,
+                "job-durable-abort",
+                wallet,
+                attempt,
+                5,
+                0,
+                3,
+                &mut tracker,
+            );
+            assert!(matches!(res, WalletJobError::Transient(_)) && !res.aborts_retries());
+        }
         let classified = WalletJobError::classify_sidecar_error(&durable);
-        assert!(matches!(classified, WalletJobError::Transient(_)));
-        let escalated = escalate_if_gas_pool_exhausted(classified, 3, 5, 3);
+        let escalated = escalate_durable_if_gas_pool_exhausted(
+            classified,
+            "job-durable-abort",
+            2,
+            3,
+            5,
+            0,
+            3,
+            &mut tracker,
+        );
         assert!(matches!(escalated, WalletJobError::GasPoolExhausted(_)));
+        assert!(!tracker.by_job.contains_key("job-durable-abort"));
 
         let before =
             crate::observability::wallet_job_failure_count("upload", "gas_pool_exhausted", "false");
@@ -6522,6 +6667,209 @@ the checkpoint it replied about",
             before + 1
         );
         assert!(matches!(error, apalis::prelude::Error::Abort(_)));
+    }
+
+    #[test]
+    fn durable_gas_pool_preserves_retries_on_mixed_errors_in_small_pool() {
+        // In a 2-wallet pool with max_attempts = 5, a non-gas transient failure
+        // (e.g. sponsor 500) on attempt 1 followed by a gas error on wallet 1 on
+        // attempt 2 must NOT abort with 3 attempts remaining. Only a second
+        // distinct wallet failing with gas proves pool exhaustion.
+        let sponsor_err =
+            "durable Walrus upload failed (500 Internal Server Error): sponsor failed";
+        let gas_err = format!(
+            "durable Walrus upload failed (500 Internal Server Error): {}",
+            BALANCE_SPLIT_ERR
+        );
+        let mut tracker = GasPoolFailureTracker::default();
+
+        let a1 = escalate_durable_if_gas_pool_exhausted(
+            WalletJobError::classify_sidecar_error(sponsor_err),
+            "job-mixed",
+            0,
+            1,
+            5,
+            0,
+            2,
+            &mut tracker,
+        );
+        assert!(matches!(a1, WalletJobError::Transient(_)) && !a1.aborts_retries());
+
+        let a2 = escalate_durable_if_gas_pool_exhausted(
+            WalletJobError::classify_sidecar_error(&gas_err),
+            "job-mixed",
+            1,
+            2,
+            5,
+            0,
+            2,
+            &mut tracker,
+        );
+        assert!(
+            matches!(a2, WalletJobError::Transient(_)) && !a2.aborts_retries(),
+            "single distinct gas-failed wallet must preserve remaining retries, got {:?}",
+            a2
+        );
+
+        let a3 = escalate_durable_if_gas_pool_exhausted(
+            WalletJobError::classify_sidecar_error(&gas_err),
+            "job-mixed",
+            0,
+            3,
+            5,
+            0,
+            2,
+            &mut tracker,
+        );
+        assert!(
+            matches!(a3, WalletJobError::GasPoolExhausted(_)) && a3.aborts_retries(),
+            "both distinct wallets failing with gas must escalate, got {:?}",
+            a3
+        );
+        assert!(!tracker.by_job.contains_key("job-mixed"));
+    }
+
+    #[test]
+    fn durable_gas_pool_preserves_retries_when_one_wallet_repeats() {
+        let gas_err = format!(
+            "durable Walrus upload failed (500 Internal Server Error): {}",
+            BALANCE_SPLIT_ERR
+        );
+        let mut tracker = GasPoolFailureTracker::default();
+
+        // Repeated selection of wallet 0 in a 2-wallet pool never proves pool-wide
+        // exhaustion and must preserve retries all the way to max_attempts.
+        for attempt in 1..=5 {
+            let res = escalate_durable_if_gas_pool_exhausted(
+                WalletJobError::classify_sidecar_error(&gas_err),
+                "job-repeat-single",
+                0,
+                attempt,
+                5,
+                0,
+                2,
+                &mut tracker,
+            );
+            assert!(
+                matches!(res, WalletJobError::Transient(_)) && !res.aborts_retries(),
+                "attempt {} on repeated wallet 0 must not abort as GasPoolExhausted, got {:?}",
+                attempt,
+                res
+            );
+        }
+        assert!(
+            !tracker.by_job.contains_key("job-repeat-single"),
+            "tracker must clear job state once max_attempts is reached"
+        );
+
+        // In a 3-wallet pool, repeating wallet 0 twice still requires wallets 1 and 2
+        // to fail with gas before escalating.
+        for (attempt, wallet) in [(1, 0), (2, 0), (3, 1)] {
+            let res = escalate_durable_if_gas_pool_exhausted(
+                WalletJobError::classify_sidecar_error(&gas_err),
+                "job-repeat-then-exhaust",
+                wallet,
+                attempt,
+                5,
+                0,
+                3,
+                &mut tracker,
+            );
+            assert!(matches!(res, WalletJobError::Transient(_)) && !res.aborts_retries());
+        }
+        let final_res = escalate_durable_if_gas_pool_exhausted(
+            WalletJobError::classify_sidecar_error(&gas_err),
+            "job-repeat-then-exhaust",
+            2,
+            4,
+            5,
+            0,
+            3,
+            &mut tracker,
+        );
+        assert!(matches!(final_res, WalletJobError::GasPoolExhausted(_)));
+        assert!(!tracker.by_job.contains_key("job-repeat-then-exhaust"));
+    }
+
+    #[test]
+    fn durable_gas_pool_single_wallet_escalates_immediately() {
+        let gas_err = format!(
+            "durable Walrus upload failed (500 Internal Server Error): {}",
+            BALANCE_SPLIT_ERR
+        );
+        let mut tracker = GasPoolFailureTracker::default();
+        let res = escalate_durable_if_gas_pool_exhausted(
+            WalletJobError::classify_sidecar_error(&gas_err),
+            "job-single-pool",
+            0,
+            1,
+            5,
+            0,
+            1,
+            &mut tracker,
+        );
+        assert!(matches!(res, WalletJobError::GasPoolExhausted(_)) && res.aborts_retries());
+        assert!(!tracker.by_job.contains_key("job-single-pool"));
+    }
+
+    #[test]
+    fn durable_gas_pool_resets_stale_tracker_on_fresh_attempt_one() {
+        let gas_err = format!(
+            "durable Walrus upload failed (500 Internal Server Error): {}",
+            BALANCE_SPLIT_ERR
+        );
+        let mut tracker = GasPoolFailureTracker::default();
+
+        // Prior job cycle recorded wallet 0 and exited via an earlier path without clearing.
+        let prior = escalate_durable_if_gas_pool_exhausted(
+            WalletJobError::classify_sidecar_error(&gas_err),
+            "job-reused-id",
+            0,
+            1,
+            5,
+            0,
+            2,
+            &mut tracker,
+        );
+        assert!(matches!(prior, WalletJobError::Transient(_)) && !prior.aborts_retries());
+        assert!(tracker.by_job.contains_key("job-reused-id"));
+
+        // A fresh retry job reusing the same remember_job_id (attempt 1, congestion_requeues 0)
+        // must clear stale wallet 0 before recording wallet 1, so it does not abort on attempt 1.
+        let fresh = escalate_durable_if_gas_pool_exhausted(
+            WalletJobError::classify_sidecar_error(&gas_err),
+            "job-reused-id",
+            1,
+            1,
+            5,
+            0,
+            2,
+            &mut tracker,
+        );
+        assert!(
+            matches!(fresh, WalletJobError::Transient(_)) && !fresh.aborts_retries(),
+            "fresh attempt 1 on reused job_id must not inherit stale wallet failures, got {:?}",
+            fresh
+        );
+
+        // By contrast, a congestion requeue (congestion_requeues > 0) continues the same
+        // upload cycle, so a gas failure on the remaining distinct wallet escalates.
+        let requeued = escalate_durable_if_gas_pool_exhausted(
+            WalletJobError::classify_sidecar_error(&gas_err),
+            "job-reused-id",
+            0,
+            1,
+            5,
+            1,
+            2,
+            &mut tracker,
+        );
+        assert!(
+            matches!(requeued, WalletJobError::GasPoolExhausted(_)) && requeued.aborts_retries(),
+            "congestion requeue must retain prior distinct wallet gas failures, got {:?}",
+            requeued
+        );
+        assert!(!tracker.by_job.contains_key("job-reused-id"));
     }
 
     #[test]

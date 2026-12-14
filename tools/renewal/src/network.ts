@@ -221,6 +221,31 @@ export function parseDatabaseUrl(databaseUrl: string): URL {
   return parsed;
 }
 
+/**
+ * Derive a canonical, non-secret database identity (`postgresql://<host>:<port>/<db>`)
+ * from `DATABASE_URL` so resumed runs verify they target the same database without
+ * storing or printing credentials, usernames, or query parameters.
+ */
+export function formatDatabaseIdentity(databaseUrl: string): string {
+  const parsed = parseDatabaseUrl(databaseUrl.trim());
+  const rawHost = parsed.hostname.trim().toLowerCase().replace(/\.+$/, '');
+  const socketHost = !rawHost ? parsed.searchParams.get('host')?.trim() : undefined;
+  const hostPart = rawHost
+    ? rawHost
+    : socketHost
+      ? `socket(${socketHost})`
+      : 'localhost';
+  const port = parsed.port.trim() || '5432';
+  const rawPath = parsed.pathname.replace(/^\/+/, '').replace(/\/+$/, '');
+  let dbName = rawPath;
+  try {
+    dbName = decodeURIComponent(rawPath);
+  } catch {
+    // Keep raw pathname when percent-decoding fails.
+  }
+  return `postgresql://${hostPart}:${port}/${dbName || '(default)'}`;
+}
+
 export function isLocalDatabaseHost(hostname: string): boolean {
   const host = hostname.trim().toLowerCase();
   return host === '' || LOOPBACK_HOSTS.has(host);

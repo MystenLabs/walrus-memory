@@ -10,6 +10,7 @@ import { parseCliArgs } from '../src/cli.js';
 import { buildLivePlan, loadOptOutOwners, loadTargetOwners, prepareLiveCohort } from '../src/cohort.js';
 import type { VectorCandidateRow } from '../src/db.js';
 import { ownerBlobKey } from '../src/db.js';
+import { formatDatabaseIdentity } from '../src/network.js';
 import { TransientExhaustedError, fetchBlobWithRetry } from '../src/retry.js';
 import { RenewalStore } from '../src/store.js';
 import { writersFingerprint } from '../src/writers.js';
@@ -145,6 +146,7 @@ describe('opt-out loader, read-only SQLite, and aggregator retry behavior', () =
         const resumed = rwStore.createOrResumeRun({
           runId: 'legacy-run',
           network: 'testnet',
+          dbIdentity: 'postgresql://127.0.0.1:5432/alpha',
           renewalEpochs: 5,
           maxEndEpoch: 55,
           targetCount: 10,
@@ -154,12 +156,45 @@ describe('opt-out loader, read-only SQLite, and aggregator retry behavior', () =
         });
         assert.equal(resumed.resumed, true);
         assert.deepEqual(resumed.run.targetOwners, []);
+        assert.equal(resumed.run.dbIdentity, 'postgresql://127.0.0.1:5432/alpha');
+
+        // Once bound to alpha, resuming against beta or an unspecified DB must fail closed.
+        assert.throws(
+          () =>
+            rwStore.createOrResumeRun({
+              runId: 'legacy-run',
+              network: 'testnet',
+              dbIdentity: 'postgresql://127.0.0.1:5432/beta',
+              renewalEpochs: 5,
+              maxEndEpoch: 55,
+              targetCount: 10,
+              targetOwners: [],
+              writersFingerprint: fp,
+              writers,
+            }),
+          /bound to database postgresql:\/\/127\.0\.0\.1:5432\/alpha, cannot resume against postgresql:\/\/127\.0\.0\.1:5432\/beta/,
+        );
+        assert.throws(
+          () =>
+            rwStore.createOrResumeRun({
+              runId: 'legacy-run',
+              network: 'testnet',
+              renewalEpochs: 5,
+              maxEndEpoch: 55,
+              targetCount: 10,
+              targetOwners: [],
+              writersFingerprint: fp,
+              writers,
+            }),
+          /bound to database postgresql:\/\/127\.0\.0\.1:5432\/alpha/,
+        );
 
         assert.throws(
           () =>
             rwStore.createOrResumeRun({
               runId: 'legacy-run',
               network: 'testnet',
+              dbIdentity: 'postgresql://127.0.0.1:5432/alpha',
               renewalEpochs: 5,
               maxEndEpoch: 55,
               targetCount: 10,
@@ -226,6 +261,31 @@ describe('opt-out loader, read-only SQLite, and aggregator retry behavior', () =
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it('derives canonical non-secret database identities without leaking credentials', () => {
+    assert.equal(
+      formatDatabaseIdentity('postgres://alice:TopSecret123@DB.Example.COM./alpha?sslmode=require&password=leak'),
+      'postgresql://db.example.com:5432/alpha',
+    );
+    assert.equal(
+      formatDatabaseIdentity('postgresql://bob:OtherSecret@db.example.com:5432/alpha'),
+      'postgresql://db.example.com:5432/alpha',
+    );
+    assert.equal(
+      formatDatabaseIdentity('postgresql://bob:OtherSecret@db.example.com:6432/beta'),
+      'postgresql://db.example.com:6432/beta',
+    );
+    assert.equal(
+      formatDatabaseIdentity('postgresql:///gamma?host=/var/run/postgresql'),
+      'postgresql://socket(/var/run/postgresql):5432/gamma',
+    );
+    assert.throws(
+      () => formatDatabaseIdentity('not-a-url-with-SuperSecretPassword'),
+      (err: any) =>
+        /DATABASE_URL must be a valid/.test(String(err?.message)) &&
+        !String(err?.message).includes('SuperSecretPassword'),
+    );
   });
 
   it('does not create SQLite files when opened read-only and cleanly reads existing WAL SQLite DBs', async () => {
