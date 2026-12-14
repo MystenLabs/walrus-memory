@@ -264,24 +264,79 @@ describe('opt-out loader, read-only SQLite, and aggregator retry behavior', () =
   });
 
   it('derives canonical non-secret database identities without leaking credentials', () => {
+    const emptyEnv: NodeJS.ProcessEnv = {};
     assert.equal(
-      formatDatabaseIdentity('postgres://alice:TopSecret123@DB.Example.COM./alpha?sslmode=require&password=leak'),
+      formatDatabaseIdentity(
+        'postgres://alice:TopSecret123@DB.Example.COM./alpha?sslmode=require&password=leak',
+        emptyEnv,
+      ),
       'postgresql://db.example.com:5432/alpha',
     );
     assert.equal(
-      formatDatabaseIdentity('postgresql://bob:OtherSecret@db.example.com:5432/alpha'),
+      formatDatabaseIdentity('postgresql://bob:OtherSecret@db.example.com:5432/alpha', emptyEnv),
       'postgresql://db.example.com:5432/alpha',
     );
     assert.equal(
-      formatDatabaseIdentity('postgresql://bob:OtherSecret@db.example.com:6432/beta'),
+      formatDatabaseIdentity('postgresql://bob:OtherSecret@db.example.com:6432/beta', emptyEnv),
+      'postgresql://db.example.com:6432/beta',
+    );
+    // Percent-encoded Unix socket host & PGHOST/PGPORT/PGDATABASE env fallbacks (matching postgres.js).
+    assert.equal(
+      formatDatabaseIdentity('postgresql://u:p@%2Fvar%2Frun%2Fpostgresql/gamma', emptyEnv),
+      'postgresql://socket(/var/run/postgresql):5432/gamma',
+    );
+    assert.equal(
+      formatDatabaseIdentity('postgresql://alice:TopSecret123@db.example.com/', {
+        PGDATABASE: 'alpha',
+        PGPORT: '6432',
+      }),
+      'postgresql://db.example.com:6432/alpha',
+    );
+    assert.equal(
+      formatDatabaseIdentity('postgresql://bob:OtherSecret@db.example.com/', {
+        PGDATABASE: 'beta',
+        PGPORT: '6432',
+      }),
       'postgresql://db.example.com:6432/beta',
     );
     assert.equal(
-      formatDatabaseIdentity('postgresql:///gamma?host=/var/run/postgresql'),
-      'postgresql://socket(/var/run/postgresql):5432/gamma',
+      formatDatabaseIdentity('postgresql:///gamma', {
+        PGHOST: '/var/run/postgresql',
+        PGPORT: '05433',
+      }),
+      'postgresql://socket(/var/run/postgresql):5433/gamma',
+    );
+    assert.equal(
+      formatDatabaseIdentity('postgresql://alice:TopSecret123@db.example.com/alpha', {
+        PGPORT: '05432',
+      }),
+      formatDatabaseIdentity('postgresql://bob:OtherSecret@db.example.com:05432/alpha', emptyEnv),
+    );
+    // Fail closed when no explicit DB name is provided in URL or PGDATABASE.
+    assert.throws(
+      () => formatDatabaseIdentity('postgresql://alice:TopSecret123@db.example.com:5432/', emptyEnv),
+      (err: any) =>
+        /explicit database name/.test(String(err?.message)) &&
+        !String(err?.message).includes('TopSecret123') &&
+        !String(err?.message).includes('alice'),
+    );
+    // Reject malformed URLs where an unencoded `/` in the password spills into pathname, without leaking the secret.
+    assert.throws(
+      () => formatDatabaseIdentity('postgres://localhost:1234/SecretPass99@db.example.com:5432/alpha', emptyEnv),
+      (err: any) =>
+        /single-segment database name/.test(String(err?.message)) &&
+        !String(err?.message).includes('SecretPass99'),
+    );
+    // Reject control characters in percent-encoded DB name or socket host without echoing raw input.
+    assert.throws(
+      () => formatDatabaseIdentity('postgresql://u:p@db.example.com:5432/alpha%0Asecret', emptyEnv),
+      (err: any) =>
+        /single-segment database name/.test(String(err?.message)) &&
+        !String(err?.message).includes('alpha') &&
+        !String(err?.message).includes('secret'),
     );
     assert.throws(
-      () => formatDatabaseIdentity('not-a-url-with-SuperSecretPassword'),
+      () => formatDatabaseIdentity('not-a-url-with-SuperSecretPassword', emptyEnv),
       (err: any) =>
         /DATABASE_URL must be a valid/.test(String(err?.message)) &&
         !String(err?.message).includes('SuperSecretPassword'),

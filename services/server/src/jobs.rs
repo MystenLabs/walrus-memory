@@ -1368,7 +1368,9 @@ async fn finish_early_upload_error(
         maybe_refund_wallet_job_rate_limit(state, &err, rate_limit_charge).await;
     }
     if let Some(jid) = remember_job_id {
-        if err.aborts_retries() || attempt_info.current >= attempt_info.max {
+        if (prepare_claim_token.is_none() || transitioned)
+            && (err.aborts_retries() || attempt_info.current >= attempt_info.max)
+        {
             clear_durable_gas_failures(jid);
         }
     }
@@ -3029,6 +3031,13 @@ async fn execute_upload_and_transfer(
             if transitioned {
                 maybe_refund_wallet_job_rate_limit(state, &error, rate_limit_charge.as_ref()).await;
             }
+            if let Some(ref jid) = remember_job_id {
+                if (prepare_claim_token.is_none() || transitioned)
+                    && (error.aborts_retries() || attempt_info.current >= attempt_info.max)
+                {
+                    clear_durable_gas_failures(jid);
+                }
+            }
             if let Some(delay) = upload_retry_backoff(&error, attempt_info) {
                 tokio::time::sleep(delay).await;
             }
@@ -3151,6 +3160,11 @@ async fn execute_upload_and_transfer(
                     maybe_refund_wallet_job_rate_limit(state, &error, rate_limit_charge.as_ref())
                         .await;
                 }
+                if (prepare_claim_token.is_none() || transitioned)
+                    && (error.aborts_retries() || attempt_info.current >= attempt_info.max)
+                {
+                    clear_durable_gas_failures(&jid);
+                }
             }
 
             if let Some(delay) = upload_retry_backoff(&error, attempt_info) {
@@ -3258,8 +3272,12 @@ async fn execute_upload_and_transfer_locked(
     // state and resume from the point after the upload instead of redoing it.
     // (This runs under the per-job advisory lock taken by the caller.)
     if let Some(ref jid) = remember_job_id {
+        if attempt_info.current <= 1 && congestion_requeues == 0 {
+            clear_durable_gas_failures(jid);
+        }
         match upload_resume_disposition(state.db.pool(), jid).await {
             UploadResume::AlreadyDone { blob_id } => {
+                clear_durable_gas_failures(jid);
                 tracing::info!(
                     "[wallet-job:upload] job_id={} already done (blob_id={}) — skipping re-upload",
                     jid,
@@ -3268,6 +3286,7 @@ async fn execute_upload_and_transfer_locked(
                 return Ok(());
             }
             UploadResume::Forgotten => {
+                clear_durable_gas_failures(jid);
                 tracing::info!(
                     "[wallet-job:upload] job_id={} namespace forgotten while in flight — skipping upload",
                     jid,
@@ -3279,6 +3298,7 @@ async fn execute_upload_and_transfer_locked(
                 blob_id,
                 blob_object_id,
             } => {
+                clear_durable_gas_failures(jid);
                 tracing::info!(
                     "[wallet-job:upload] job_id={} already uploaded (blob_id={}) — skipping re-upload, resuming metadata/transfer",
                     jid,
@@ -3317,6 +3337,7 @@ async fn execute_upload_and_transfer_locked(
                 .await;
             }
             UploadResume::ResumeIndex { blob_id } => {
+                clear_durable_gas_failures(jid);
                 // Paid blob exists and (per the full-success route) was already
                 // transferred; only indexing may be missing. Finish it — never
                 // re-upload — with the stored blob_id.
@@ -3407,6 +3428,7 @@ async fn execute_upload_and_transfer_locked(
         .await;
         if let Ok(result) = marked {
             if result.rows_affected() == 0 {
+                clear_durable_gas_failures(jid);
                 tracing::info!(
                     "[wallet-job:upload] job_id={} owner={} ns={} was fenced/completed before upload start — skipping",
                     jid,
@@ -3423,6 +3445,9 @@ async fn execute_upload_and_transfer_locked(
     let encrypted = match base64::engine::general_purpose::STANDARD.decode(&encrypted_b64) {
         Ok(b) => b,
         Err(e) => {
+            if let Some(ref jid) = remember_job_id {
+                clear_durable_gas_failures(jid);
+            }
             let msg = format!("base64 decode failed: {}", e);
             let classified = WalletJobError::Permanent(msg.clone());
             update_remember_job_after_wallet_error(
@@ -3452,9 +3477,6 @@ async fn execute_upload_and_transfer_locked(
     );
 
     if let Some(ref jid) = remember_job_id {
-        if attempt_info.current <= 1 && congestion_requeues == 0 {
-            clear_durable_gas_failures(jid);
-        }
         return match execute_durable_upload(
             state,
             wallet_index,
@@ -3490,8 +3512,24 @@ async fn execute_upload_and_transfer_locked(
                 // classify_sidecar_error leaves a gas-budget failure Transient so
                 // retries can move to other wallets; escalate to GasPoolExhausted
                 // only once distinct wallets failing with gas errors reach the
-                // pool threshold, so mixed errors or repeated selection of one
-                // wallet do not abort retries prematurely.
+                // pool threshold (or 1 when the persisted journal is pinned to
+                // a single wallet), so mixed errors or repeated selection of one
+                // unpinned wallet do not abort retries prematurely.
+                let candidate_wallets = if matches!(
+                    err,
+                    WalletJobError::Transient(ref msg) if WalletJobError::is_gas_pool_budget_error(msg)
+                ) {
+                    let journal = load_upload_journal(state.db.pool(), jid, wallet_index)
+                        .await
+                        .ok();
+                    durable_candidate_wallets(
+                        state.key_pool.len(),
+                        journal.as_ref(),
+                        congestion_requeues,
+                    )
+                } else {
+                    state.key_pool.len()
+                };
                 let mut err = escalate_durable_gas_pool_exhaustion(
                     err,
                     jid,
@@ -3499,7 +3537,7 @@ async fn execute_upload_and_transfer_locked(
                     attempt_info.current,
                     attempt_info.max,
                     congestion_requeues,
-                    state.key_pool.len(),
+                    candidate_wallets,
                 );
                 let mut msg = err.message().to_string();
                 // Park on the congestion budget instead of the 5-attempt one.
@@ -3567,6 +3605,9 @@ async fn execute_upload_and_transfer_locked(
                                 job_id_for_log,
                                 requeue_err,
                             );
+                            if attempt_info.current >= attempt_info.max {
+                                clear_durable_gas_failures(jid);
+                            }
                             msg = format!("{}; congestion requeue failed: {}", msg, requeue_err);
                             err = WalletJobError::UploadSlotCongestion(msg.clone());
                         }
@@ -4157,6 +4198,19 @@ fn clear_durable_gas_failures(job_id: &str) {
     tracker.clear(job_id);
 }
 
+fn durable_candidate_wallets(
+    pool_len: usize,
+    journal: Option<&UploadJournal>,
+    congestion_requeues: u32,
+) -> usize {
+    if journal.is_some_and(|j| pin_journal_wallet(j, congestion_requeues)) {
+        1
+    } else {
+        pool_len
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn escalate_durable_if_gas_pool_exhausted(
     classified: WalletJobError,
     job_id: &str,
@@ -4179,7 +4233,9 @@ fn escalate_durable_if_gas_pool_exhausted(
             }
         }
     }
-    if classified.aborts_retries() || attempt >= max_attempts {
+    let will_requeue_congestion = matches!(classified, WalletJobError::UploadSlotCongestion(_))
+        && congestion_requeues < MAX_CONGESTION_REQUEUES;
+    if classified.aborts_retries() || (attempt >= max_attempts && !will_requeue_congestion) {
         tracker.clear(job_id);
     }
     classified
@@ -5557,7 +5613,8 @@ mod tests {
     use super::{
         backoff_duration, build_resume_transfer_job, classify_wallet_remember_handoff_failure,
         congestion_backoff_secs, congestion_resume_wallet, congestion_wait_message,
-        consume_preparation_claim, durable_step_field, escalate_durable_if_gas_pool_exhausted,
+        consume_preparation_claim, durable_candidate_wallets, durable_step_field,
+        escalate_durable_if_gas_pool_exhausted,
         escalate_if_gas_pool_exhausted, gas_pool_exhaustion_threshold,
         is_walrus_package_version_mismatch, load_upload_journal, lock_outcome,
         mark_remember_job_failed, metadata_congestion_retry_job, parse_locked_object_info,
@@ -6870,6 +6927,156 @@ the checkpoint it replied about",
             requeued
         );
         assert!(!tracker.by_job.contains_key("job-reused-id"));
+    }
+
+    #[test]
+    fn durable_gas_pool_pinned_upload_escalates_in_multi_wallet_pool() {
+        let gas_err = format!(
+            "durable Walrus upload failed (500 Internal Server Error): {}",
+            BALANCE_SPLIT_ERR
+        );
+        let unpinned = UploadJournal {
+            wallet_index: 2,
+            wallet_address: None,
+            execution_identity: None,
+            resume_step: Some(serde_json::json!({ "step": "encoded" })),
+            register_transaction: None,
+        };
+        assert_eq!(durable_candidate_wallets(4, Some(&unpinned), 0), 4);
+        assert_eq!(durable_candidate_wallets(4, None, 0), 4);
+
+        let pinned_by_address = UploadJournal {
+            wallet_address: Some("0xwallet2".into()),
+            ..unpinned.clone()
+        };
+        let pinned_by_committed = UploadJournal {
+            resume_step: Some(serde_json::json!({ "step": "registered" })),
+            ..unpinned.clone()
+        };
+        let pinned_by_congestion = unpinned.clone();
+        assert_eq!(durable_candidate_wallets(4, Some(&pinned_by_address), 0), 1);
+        assert_eq!(
+            durable_candidate_wallets(4, Some(&pinned_by_committed), 0),
+            1
+        );
+        assert_eq!(
+            durable_candidate_wallets(4, Some(&pinned_by_congestion), 1),
+            1
+        );
+
+        let mut tracker = GasPoolFailureTracker::default();
+        let unpinned_res = escalate_durable_if_gas_pool_exhausted(
+            WalletJobError::classify_sidecar_error(&gas_err),
+            "job-pinned-check",
+            2,
+            1,
+            5,
+            0,
+            durable_candidate_wallets(4, Some(&unpinned), 0),
+            &mut tracker,
+        );
+        assert!(matches!(unpinned_res, WalletJobError::Transient(_)));
+
+        let pinned_res = escalate_durable_if_gas_pool_exhausted(
+            WalletJobError::classify_sidecar_error(&gas_err),
+            "job-pinned-check",
+            2,
+            2,
+            5,
+            0,
+            durable_candidate_wallets(4, Some(&pinned_by_address), 0),
+            &mut tracker,
+        );
+        assert!(
+            matches!(pinned_res, WalletJobError::GasPoolExhausted(_))
+                && pinned_res.aborts_retries(),
+            "pinned durable upload in 4-wallet pool must escalate on gas error, got {:?}",
+            pinned_res
+        );
+        assert!(!tracker.by_job.contains_key("job-pinned-check"));
+    }
+
+    #[test]
+    fn durable_gas_pool_preserves_wallets_when_max_attempt_hits_congestion_requeue() {
+        let gas_err = format!(
+            "durable Walrus upload failed (500 Internal Server Error): {}",
+            BALANCE_SPLIT_ERR
+        );
+        let mut tracker = GasPoolFailureTracker::default();
+
+        let a1 = escalate_durable_if_gas_pool_exhausted(
+            WalletJobError::classify_sidecar_error(&gas_err),
+            "job-congestion-max",
+            0,
+            1,
+            5,
+            0,
+            2,
+            &mut tracker,
+        );
+        assert!(matches!(a1, WalletJobError::Transient(_)));
+        assert!(tracker.by_job.contains_key("job-congestion-max"));
+
+        // Attempt 5 hitting UploadSlotCongestion with congestion_requeues < MAX_CONGESTION_REQUEUES
+        // will be requeued as a continuation and must NOT clear wallet 0.
+        let a5_congested = escalate_durable_if_gas_pool_exhausted(
+            WalletJobError::UploadSlotCongestion("wallet slot busy".into()),
+            "job-congestion-max",
+            1,
+            5,
+            5,
+            0,
+            2,
+            &mut tracker,
+        );
+        assert!(matches!(
+            a5_congested,
+            WalletJobError::UploadSlotCongestion(_)
+        ));
+        assert!(
+            tracker.by_job.contains_key("job-congestion-max"),
+            "congestion requeue on attempt == max_attempts must retain prior distinct gas-failed wallets"
+        );
+
+        // Next requeued attempt failing with gas error on wallet 1 reaches distinct_wallets == 2.
+        let requeued = escalate_durable_if_gas_pool_exhausted(
+            WalletJobError::classify_sidecar_error(&gas_err),
+            "job-congestion-max",
+            1,
+            1,
+            5,
+            1,
+            2,
+            &mut tracker,
+        );
+        assert!(matches!(requeued, WalletJobError::GasPoolExhausted(_)));
+        assert!(!tracker.by_job.contains_key("job-congestion-max"));
+
+        // When congestion budget is exhausted (congestion_requeues == MAX_CONGESTION_REQUEUES),
+        // attempt == max_attempts IS terminal and must clear the tracker.
+        let _ = escalate_durable_if_gas_pool_exhausted(
+            WalletJobError::classify_sidecar_error(&gas_err),
+            "job-congestion-exhausted",
+            0,
+            1,
+            5,
+            super::MAX_CONGESTION_REQUEUES,
+            2,
+            &mut tracker,
+        );
+        assert!(tracker.by_job.contains_key("job-congestion-exhausted"));
+        let terminal = escalate_durable_if_gas_pool_exhausted(
+            WalletJobError::UploadSlotCongestion("wallet slot busy".into()),
+            "job-congestion-exhausted",
+            1,
+            5,
+            5,
+            super::MAX_CONGESTION_REQUEUES,
+            2,
+            &mut tracker,
+        );
+        assert!(matches!(terminal, WalletJobError::UploadSlotCongestion(_)));
+        assert!(!tracker.by_job.contains_key("job-congestion-exhausted"));
     }
 
     #[test]

@@ -8,7 +8,7 @@ import type { RenewalDb } from './db.js';
 import { normalizeOwnerKey } from './db.js';
 import { SystemicRunError, cleanError, isConfirmedNotFoundError } from './retry.js';
 import type { MemoryRecord, PhaseTimingRecord, RenewalStore, RunPhaseName } from './store.js';
-import { jsonStable } from './store.js';
+import { jsonStableScrubbed, scrubCredentials } from './ui.js';
 
 export interface SizeMixSummary {
   count: number;
@@ -505,9 +505,11 @@ export async function verifyRun(params: {
   balancesAfter?: Record<string, { suiMist: string; walFrost: string }>;
   recordTiming?: boolean;
   signal?: AbortSignal;
+  scrub?: (text: string) => string;
   onStep?: (step: 'db_audit' | 'chain_audit' | 'write_report', status: 'started' | 'completed', detail?: Record<string, unknown>) => void;
   onProgress?: (update: VerifyProgressUpdate) => void;
 }): Promise<VerificationReport> {
+  const effectiveScrub = params.scrub ?? scrubCredentials;
   const verifyStartedAt = new Date().toISOString();
   const verifyStartMs = Date.now();
   const run = params.store.getRun(params.runId);
@@ -687,7 +689,7 @@ export async function verifyRun(params: {
       owner: m.owner,
       blobId: m.blobId,
       objectId: m.newObjectId ?? '',
-      error: cleanError(error),
+      error: effectiveScrub(cleanError(error)),
     });
   };
 
@@ -765,7 +767,7 @@ export async function verifyRun(params: {
                   owner: m.owner,
                   blobId: m.blobId,
                   objectId: m.newObjectId!,
-                  error: cleanError(error),
+                  error: effectiveScrub(cleanError(error)),
                 });
               }
               params.onProgress?.({
@@ -851,7 +853,7 @@ export async function verifyRun(params: {
                   owner: m.owner,
                   blobId: m.blobId,
                   objectId: m.newObjectId!,
-                  error: cleanError(error),
+                  error: effectiveScrub(cleanError(error)),
                 });
               }
               params.onProgress?.({
@@ -878,7 +880,7 @@ export async function verifyRun(params: {
                   owner: m.owner,
                   blobId: m.blobId,
                   objectId: m.newObjectId!,
-                  error: cleanError(error),
+                  error: effectiveScrub(cleanError(error)),
                 });
               }
             }
@@ -1049,10 +1051,18 @@ export async function verifyRun(params: {
 
   params.onStep?.('write_report', 'started');
   await mkdir(params.runDir, { recursive: true, mode: 0o700 });
-  await writeFile(path.join(params.runDir, 'report.json'), jsonStable(report) + '\n', { mode: 0o600 });
+  await writeFile(
+    path.join(params.runDir, 'report.json'),
+    jsonStableScrubbed(report, effectiveScrub, scrubCredentials) + '\n',
+    { mode: 0o600 },
+  );
   await writeFile(
     path.join(params.runDir, 'skips.json'),
-    jsonStable({ runId: params.runId, total: skips.length, skipsByReason, skips }) + '\n',
+    jsonStableScrubbed(
+      { runId: params.runId, total: skips.length, skipsByReason, skips },
+      effectiveScrub,
+      scrubCredentials,
+    ) + '\n',
     { mode: 0o600 },
   );
   params.onStep?.('write_report', 'completed', { runDir: params.runDir });

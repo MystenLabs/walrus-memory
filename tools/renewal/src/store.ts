@@ -12,6 +12,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
 import { resolveDefaultStateDir } from './env.js';
 import type { NetworkName } from './network.js';
+import { jsonStableScrubbed, scrubCredentials } from './ui.js';
 import type { WriterSpec } from './writers.js';
 
 export type MemoryStage = 'seeded' | 'migrated' | 'skipped' | 'failed_after_payment';
@@ -552,9 +553,10 @@ export class RenewalStore {
   markRunStatus(runId: string, status: RunRecord['status'], lastError: string | null = null): void {
     const db = this.writableDb();
     const completedAt = status === 'complete' ? nowIso() : null;
+    const safeLastError = lastError !== null ? scrubCredentials(lastError) : null;
     db.prepare(
       `UPDATE runs SET status = ?, completed_at = COALESCE(?, completed_at), last_error = ? WHERE run_id = ?`,
-    ).run(status, completedAt, lastError, runId);
+    ).run(status, completedAt, safeLastError, runId);
   }
 
   markPipelineCompleted(runId: string, completed: boolean): void {
@@ -867,13 +869,14 @@ export class RenewalStore {
   ): void {
     const db = this.writableDb();
     const normOwner = normalizeSuiAddress(owner);
+    const safeErrorMessage = scrubCredentials(errorMessage);
     const now = nowIso();
     db.exec('BEGIN IMMEDIATE');
     try {
       db.prepare(
         `UPDATE memories SET stage = 'skipped', skip_reason = ?, last_error = ?, updated_at = ?
          WHERE run_id = ? AND owner = ? AND blob_id = ?`,
-      ).run(reason, errorMessage, now, runId, normOwner, blobId);
+      ).run(reason, safeErrorMessage, now, runId, normOwner, blobId);
       for (const vid of vectorEntryIds) {
         this.recordSkipRaw(db, runId, vid, normOwner, blobId, reason, detail, now);
       }
@@ -894,14 +897,14 @@ export class RenewalStore {
     db.prepare(
       `UPDATE memories SET stage = 'failed_after_payment', last_error = ?, updated_at = ?
        WHERE run_id = ? AND owner = ? AND blob_id = ?`,
-    ).run(errorMessage, nowIso(), runId, normalizeSuiAddress(owner), blobId);
+    ).run(scrubCredentials(errorMessage), nowIso(), runId, normalizeSuiAddress(owner), blobId);
   }
 
   recordMemoryError(runId: string, owner: string, blobId: string, errorMessage: string): void {
     const db = this.writableDb();
     db.prepare(
       `UPDATE memories SET last_error = ?, updated_at = ? WHERE run_id = ? AND owner = ? AND blob_id = ?`,
-    ).run(errorMessage, nowIso(), runId, normalizeSuiAddress(owner), blobId);
+    ).run(scrubCredentials(errorMessage), nowIso(), runId, normalizeSuiAddress(owner), blobId);
   }
 
   private recordSkipRaw(
@@ -917,7 +920,15 @@ export class RenewalStore {
     db.prepare(
       `INSERT OR IGNORE INTO skips (run_id, vector_entry_id, owner, blob_id, reason, detail_json, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    ).run(runId, vectorEntryId, normOwner, blobId, reason, jsonStable(detail), createdAt);
+    ).run(
+      runId,
+      vectorEntryId,
+      normOwner,
+      blobId,
+      reason,
+      jsonStableScrubbed(detail, scrubCredentials, scrubCredentials),
+      createdAt,
+    );
   }
 
   recordSkip(params: {
@@ -1087,7 +1098,7 @@ export class RenewalStore {
         params.endedAt,
         Math.max(0, Math.round(params.durationMs)),
         Math.max(0, Math.round(params.itemsProcessed ?? 0)),
-        jsonStable(params.detail ?? {}),
+        jsonStableScrubbed(params.detail ?? {}, scrubCredentials, scrubCredentials),
       );
     return Number(result.lastInsertRowid);
   }

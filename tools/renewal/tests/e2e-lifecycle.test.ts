@@ -25,13 +25,17 @@ import {
   assertExactlyOnceRenewalJournal,
   assertNoSecretOrPlaintextLeak,
   assertSafeRelayerConfig,
+  assertSafeTestnetCleanupTarget,
   assertSafeTestnetDatabaseUrl,
   assertSafeTestnetServerUrl,
+  assertSafeTestnetTarget,
+  assertTestnetDatabaseChainId,
   buildSanitizedChildEnv,
   extractDatabasePasswordTokens,
   scrubSecrets,
   spawnRenewalCli,
   validateStopAfterBounds,
+  type E2eSqlQueryable,
   type VectorChecksumRow,
 } from '../scripts/e2e/runner.js';
 import { RenewalStore } from '../src/store.js';
@@ -168,6 +172,90 @@ test('upfront testnet safety guards normalize URLs, block production/non-http(s)
   assert.throws(() => validateStopAfterBounds('all', 1, 1), /--bulk-count/);
   assert.throws(() => validateStopAfterBounds('all', 20, 35), /strictly less than --bulk-count/);
   assert.throws(() => validateStopAfterBounds('stop-resume', 20, 20), /strictly less than --bulk-count/);
+});
+
+test('assertTestnetDatabaseChainId fails closed on mainnet/missing/non-testnet watermarks even for neutral managed URLs', async () => {
+  const makeMockSql = (opts: {
+    hasWatermarks: boolean;
+    watermarks?: Array<string | null>;
+  }): E2eSqlQueryable => {
+    return (async (strings: TemplateStringsArray) => {
+      const q = strings.join(' ');
+      if (q.includes("to_regclass('watermarks')")) {
+        return [{ exists: opts.hasWatermarks }];
+      }
+      if (q.includes('FROM watermarks')) {
+        return (opts.watermarks ?? []).map((hex) => ({ hex_chain_id: hex }));
+      }
+      throw new Error(`Unexpected SQL query in mock: ${q}`);
+    }) as E2eSqlQueryable;
+  };
+
+  await assert.rejects(
+    () => assertTestnetDatabaseChainId(makeMockSql({ hasWatermarks: false })),
+    /without a watermarks table/,
+  );
+  await assert.rejects(
+    () => assertTestnetDatabaseChainId(makeMockSql({ hasWatermarks: true, watermarks: [] })),
+    /empty watermarks table/,
+  );
+  await assert.rejects(
+    () => assertTestnetDatabaseChainId(makeMockSql({ hasWatermarks: true, watermarks: [null] })),
+    /NULL watermarks\.chain_id/,
+  );
+  await assert.rejects(
+    () => assertTestnetDatabaseChainId(makeMockSql({ hasWatermarks: true, watermarks: ['35834a8a01'] })),
+    /MAINNET database/,
+  );
+  await assert.rejects(
+    () => assertTestnetDatabaseChainId(makeMockSql({ hasWatermarks: true, watermarks: ['deadbeef01'] })),
+    /non-testnet database/,
+  );
+  assert.equal(
+    await assertTestnetDatabaseChainId(makeMockSql({ hasWatermarks: true, watermarks: ['4c78adac01'] })),
+    '4c78adac',
+  );
+
+  // Managed Postgres URL without `prod`/`mainnet` tokens must still be blocked upfront
+  // by `assertSafeTestnetTarget` and `assertSafeTestnetCleanupTarget` before touching client/relayer.
+  let clientStatsCalled = false;
+  const fakeClient = {
+    stats: async () => {
+      clientStatsCalled = true;
+      return { owner: OWNER_A, count: 0 };
+    },
+  } as any;
+  const mainnetDbGuard = {
+    assertTestnetChainId: () => assertTestnetDatabaseChainId(makeMockSql({ hasWatermarks: true, watermarks: ['35834a8a01'] })),
+  };
+  const neutralManagedUrl = 'postgresql://user:pass@ep-cool-dev-123.us-east-2.aws.neon.tech/neondb';
+
+  await assert.rejects(
+    () =>
+      assertSafeTestnetTarget({
+        serverUrl: 'https://relayer.dev.memwal.ai',
+        databaseUrl: neutralManagedUrl,
+        db: mainnetDbGuard,
+        writersFile: '/nonexistent/writers.json',
+        owner: OWNER_A,
+        statsNamespace: 'renew-e2e-test-live',
+        client: fakeClient,
+      }),
+    /MAINNET database/,
+  );
+  await assert.rejects(
+    () =>
+      assertSafeTestnetCleanupTarget({
+        serverUrl: 'https://relayer.dev.memwal.ai',
+        databaseUrl: neutralManagedUrl,
+        db: mainnetDbGuard,
+        owner: OWNER_A,
+        statsNamespace: 'renew-e2e-test-live',
+        client: fakeClient,
+      }),
+    /MAINNET database/,
+  );
+  assert.equal(clientStatsCalled, false, 'chain_id guard must fail before calling client.stats');
 });
 
 test('MCP helpers verify recall hits, handle async polling, and cancel promptly on AbortSignal', async () => {

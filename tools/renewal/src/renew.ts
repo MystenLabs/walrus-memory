@@ -41,6 +41,7 @@ import {
   type RetryOptions,
 } from './retry.js';
 import type { JournalRecord, MemoryRecord, RenewalStore } from './store.js';
+import { scrubCredentials } from './ui.js';
 import { AddressBalanceLedger, enforceAddressBalanceCoinIntents } from './writers.js';
 
 export const RelayCertificate = bcs.struct('Certificate', {
@@ -97,6 +98,7 @@ export interface RenewEngineDeps {
   retryOptions?: RetryOptions;
   signal?: AbortSignal;
   isAdvisoryLockLost?: () => boolean;
+  scrub?: (text: string) => string;
   onMetric?: (event: string, data: Record<string, unknown>) => void;
 }
 
@@ -464,11 +466,24 @@ export interface ReconcileProgressUpdate {
   failedOnChain: number;
 }
 
+function normalizeOptOutSet(optOutOwners?: ReadonlySet<string>): Set<string> {
+  const normalized = new Set<string>();
+  if (!optOutOwners) return normalized;
+  for (const owner of optOutOwners) {
+    normalized.add(normalizeOwnerKey(owner));
+  }
+  return normalized;
+}
+
 export async function reconcilePending(
   deps: RenewEngineDeps,
-  options: { onProgress?: (update: ReconcileProgressUpdate) => void } = {},
+  options: {
+    onProgress?: (update: ReconcileProgressUpdate) => void;
+    optOutOwners?: ReadonlySet<string>;
+  } = {},
 ): Promise<ReconcileSummary> {
   const pending = deps.store.listPendingPrepared(deps.runId);
+  const normalizedOptOut = normalizeOptOutSet(options.optOutOwners);
   const summary: ReconcileSummary = {
     checked: pending.length,
     finalized: 0,
@@ -577,6 +592,15 @@ export async function reconcilePending(
       });
       emitReconcile('resolved', 'expired_unsubmitted');
       continue;
+    }
+
+    if (
+      normalizedOptOut.has(normalizeOwnerKey(entry.owner)) &&
+      (entry.phase === 'renew.register' || entry.phase === 'renew.upload_tip')
+    ) {
+      throw new SystemicRunError(
+        `Refusing to replay unsubmitted unexpired ${entry.phase} transaction ${digest} for opted-out owner ${entry.owner}; wait for its ValidDuring epoch to expire before resuming or remove the owner from --opt-out-file`,
+      );
     }
 
     if (!deps.execute) {
@@ -700,6 +724,7 @@ interface RenewalExecutionContext {
   shouldStop(): boolean;
   triggerStop(error: unknown): void;
   systemicError(): unknown;
+  systemicErrorMessage(): string | null;
   cleanup(): void;
   runSingleItem(
     unit:
@@ -709,10 +734,16 @@ interface RenewalExecutionContext {
   ): Promise<'migrated' | 'skipped' | 'failed_after_payment' | 'aborted'>;
 }
 
-function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionContext {
+function createRenewalExecutionContext(
+  deps: RenewEngineDeps,
+  optOutOwners?: ReadonlySet<string>,
+): RenewalExecutionContext {
   const chainSem = new Semaphore(deps.chainConcurrency);
   const rateLimiter = deps.maxPerMinute ? new RateLimiter(deps.maxPerMinute) : null;
   const runAbort = new AbortController();
+  const normalizedOptOut = normalizeOptOutSet(optOutOwners);
+  const isOptedOutOwner = (owner: string): boolean => normalizedOptOut.has(normalizeOwnerKey(owner));
+  const scrubText = deps.scrub ?? scrubCredentials;
 
   let stopped = false;
   let systemicError: unknown = null;
@@ -1007,7 +1038,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
             phase,
             state: 'aborted_before_submit',
             digest,
-            payload: { digest, sender, error: cleanError(error) },
+            payload: { digest, sender, error: scrubText(cleanError(error)) },
           });
         }
         throw error;
@@ -1063,7 +1094,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
         ...info,
         status: error instanceof PerMemorySkipError ? 'skipped' : 'failed',
         durationMs: Date.now() - startedMs,
-        error: cleanError(error),
+        error: scrubText(cleanError(error)),
       });
       throw error;
     }
@@ -1086,6 +1117,13 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
     const existingReg = getFinalized(row, 'renew.register');
     const existingCert = getFinalized(row, 'renew.certify_transfer');
     if (!existingReg) assertActive();
+    if (!existingReg && !existingCert && isOptedOutOwner(row.owner)) {
+      throw new PerMemorySkipError(
+        'opted_out',
+        'Owner added to --opt-out-file before registration on resume',
+        { resumedBeforePayment: true },
+      );
+    }
 
     // Load ciphertext from preloaded bytes (already fetched & timed during candidate staging)
     // or from local run scratch / aggregator when resuming a previously seeded memory.
@@ -1598,6 +1636,11 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
             ) {
               throw error;
             }
+            if (isOptedOutOwner(row.owner)) {
+              throw new Error(
+                `Refusing standalone upload-relay tip spend for opted-out owner ${row.owner}/${row.blobId}: ${cleanError(error)}`,
+              );
+            }
             const priorTipAttempts = countStandaloneUploadTipAttempts(row);
             if (priorTipAttempts >= MAX_STANDALONE_UPLOAD_TIPS_PER_MEMORY) {
               throw new Error(
@@ -1959,7 +2002,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
   };
 
   const handleFailure = (row: MemoryRecord, error: unknown): 'skipped' | 'failed_after_payment' | 'aborted' => {
-    const msg = cleanError(error);
+    const msg = scrubText(cleanError(error));
     const paidOrAmbiguous = hasRegisterPaidOrAmbiguous(row);
 
     if (error instanceof RunAbortedError || (shouldStop() && !paidOrAmbiguous)) {
@@ -2036,6 +2079,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
     shouldStop,
     triggerStop,
     systemicError: () => systemicError,
+    systemicErrorMessage: () => (systemicError ? scrubText(cleanError(systemicError)) : null),
     cleanup: () => {
       deps.signal?.removeEventListener('abort', onExternalAbort);
     },
@@ -2104,11 +2148,12 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
         if (error instanceof RunAbortedError || shouldStop()) {
           return 'aborted';
         }
+        const scrubbedErr = scrubText(cleanError(error));
         deps.onMetric?.('blob_step', {
           ...stepInfo,
           step: 'fetch',
           status: 'failed',
-          error: cleanError(error),
+          error: scrubbedErr,
         });
         triggerStop(error);
         deps.onMetric?.('systemic_stop', {
@@ -2116,7 +2161,7 @@ function createRenewalExecutionContext(deps: RenewEngineDeps): RenewalExecutionC
           blobId: candidate.blobId,
           paidOrAmbiguous: false,
           hasOpenPrepared: false,
-          error: cleanError(error),
+          error: scrubbedErr,
         });
         return 'aborted';
       }
@@ -2233,7 +2278,7 @@ function hasPaidOrSubmittedRenewalWork(
   row: MemoryRecord,
 ): boolean {
   if (
-    row.stage !== 'seeded' ||
+    row.stage === 'migrated' ||
     row.registerDigest !== null ||
     row.certifyDigest !== null ||
     row.newObjectId !== null
@@ -2274,10 +2319,7 @@ function skipUnpaidOptedOutMemories(params: {
   if (!params.optOutOwners || params.optOutOwners.size === 0 || params.pending.length === 0) {
     return { retained: params.pending, skippedCount: 0 };
   }
-  const normalizedOptOut = new Set<string>();
-  for (const owner of params.optOutOwners) {
-    normalizedOptOut.add(normalizeOwnerKey(owner));
-  }
+  const normalizedOptOut = normalizeOptOutSet(params.optOutOwners);
   const retained: MemoryRecord[] = [];
   let skippedCount = 0;
   for (const row of params.pending) {
@@ -2336,7 +2378,7 @@ export async function migrateCohort(
   });
   const effectiveInitiallySkipped = initiallySkipped + optedOutSkipped;
 
-  const execCtx = createRenewalExecutionContext(deps);
+  const execCtx = createRenewalExecutionContext(deps, options?.optOutOwners);
 
   let counts: WorkQueueCounts;
   try {
@@ -2364,7 +2406,7 @@ export async function migrateCohort(
     alreadyMigrated,
     skipped: effectiveInitiallySkipped + counts.skipped,
     failedAfterPayment: counts.failedAfterPayment,
-    stoppedBySystemicError: execCtx.systemicError() ? cleanError(execCtx.systemicError()) : null,
+    stoppedBySystemicError: execCtx.systemicErrorMessage(),
   };
 }
 
@@ -2402,7 +2444,7 @@ export async function runBlobPipeline(
   let nextSeq = deps.store.maxRunSeq(deps.runId) + 1;
   const allocateSeq = () => nextSeq++;
 
-  const execCtx = createRenewalExecutionContext(deps);
+  const execCtx = createRenewalExecutionContext(deps, params.optOutOwners);
   const scanStartedAtMs = Date.now();
   let newlyEligible: EligibleBlobCandidate[] = [];
   let scannedRows = 0;
@@ -2459,7 +2501,7 @@ export async function runBlobPipeline(
         alreadyMigrated,
         skipped: initiallySkipped,
         failedAfterPayment: 0,
-        stoppedBySystemicError: execCtx.systemicError() ? cleanError(execCtx.systemicError()) : null,
+        stoppedBySystemicError: execCtx.systemicErrorMessage(),
         scannedRows,
         scanDurationMs,
         newlyStaged: 0,
@@ -2557,7 +2599,7 @@ export async function runBlobPipeline(
       alreadyMigrated,
       skipped: effectiveInitiallySkipped + counts.skipped,
       failedAfterPayment: counts.failedAfterPayment,
-      stoppedBySystemicError: execCtx.systemicError() ? cleanError(execCtx.systemicError()) : null,
+      stoppedBySystemicError: execCtx.systemicErrorMessage(),
       scannedRows,
       scanDurationMs,
       newlyStaged: Math.max(0, finalMemories.length - existingTotal),
@@ -2607,7 +2649,7 @@ export async function runAccountPipeline(
   const completedAccounts = runAccounts.filter((a) => a.status === 'complete');
   const incompleteAccounts = runAccounts.filter((a) => a.status !== 'complete');
 
-  const execCtx = createRenewalExecutionContext(deps);
+  const execCtx = createRenewalExecutionContext(deps, params.optOutOwners);
   let migratedNow = 0;
   let skippedNow = 0;
   let failedAfterPaymentNow = 0;
@@ -2878,7 +2920,7 @@ export async function runAccountPipeline(
     alreadyMigrated,
     skipped: initiallySkipped + skippedNow,
     failedAfterPayment: failedAfterPaymentNow,
-    stoppedBySystemicError: execCtx.systemicError() ? cleanError(execCtx.systemicError()) : null,
+    stoppedBySystemicError: execCtx.systemicErrorMessage(),
     scannedRows,
     scanDurationMs,
     accountsCompleted: accountsCompletedNow,

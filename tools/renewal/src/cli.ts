@@ -771,6 +771,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
               runDir,
               chainAuditConcurrency: opts.verifyConcurrency,
               signal: verifyAbort.signal,
+              scrub,
               onStep: (step, status, detail) => {
                 const label = VERIFY_STEP_LABELS[step];
                 if (status === 'started') ui.startStep(label);
@@ -1083,6 +1084,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           retryOptions: { signal: abortController.signal },
           signal: abortController.signal,
           isAdvisoryLockLost: () => Boolean(advisoryLockLossReason || advisoryLock?.isLost),
+          scrub,
           onMetric: emit,
         };
 
@@ -1093,6 +1095,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
         const reconcileStartMs = Date.now();
         const formatReconcile = createReconcileProgressFormatter();
         const reconcileSummary = await reconcilePending(engineDeps, {
+          optOutOwners,
           onProgress: (update) => {
             const f = formatReconcile(update);
             if (f.logLine) ui.appendLogLines(f.logLine);
@@ -1142,11 +1145,12 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
         };
 
         const handleStoppedEarly = (fallbackReason: string, systemicReason?: string | null): void => {
-          const reason =
+          const reason = scrub(
             advisoryLockLossReason ??
-            (advisoryLock?.isLost ? 'Postgres session advisory lock lost' : null) ??
-            systemicReason ??
-            fallbackReason;
+              (advisoryLock?.isLost ? 'Postgres session advisory lock lost' : null) ??
+              systemicReason ??
+              fallbackReason,
+          );
           store!.markRunStatus(activeRunId!, 'failed', reason);
           try {
             emit('run_stopped', { runId: activeRunId, reason });
@@ -1258,6 +1262,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
               balancesAfter,
               recordTiming: true,
               signal: abortController.signal,
+              scrub,
               onStep: (step, status, detail) => {
                 const label = VERIFY_STEP_LABELS[step];
                 if (status === 'started') ui.startStep(label);
@@ -1272,9 +1277,10 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
             reportPath = path.join(runDir, 'report.json');
 
             if (pipelineRes.stoppedBySystemicError || !report.passed) {
-              const reason =
+              const reason = scrub(
                 pipelineRes.stoppedBySystemicError ??
-                `Verification incomplete (pipelineCompleted=${String(report.pipelineCompleted)}, incompleteAccounts=${report.counts.incompleteAccounts}, pending=${report.counts.pendingSeeded}, pendingPrepared=${report.counts.pendingPrepared}, failedAfterPayment=${report.counts.failedAfterPayment}, dbFailures=${report.dbAudit.failures.length}, chainFailures=${report.chainAudit.failures.length})`;
+                  `Verification incomplete (pipelineCompleted=${String(report.pipelineCompleted)}, incompleteAccounts=${report.counts.incompleteAccounts}, pending=${report.counts.pendingSeeded}, pendingPrepared=${report.counts.pendingPrepared}, failedAfterPayment=${report.counts.failedAfterPayment}, dbFailures=${report.dbAudit.failures.length}, chainFailures=${report.chainAudit.failures.length})`,
+              );
               store.markRunStatus(activeRunId, 'failed', reason);
               emit('run_stopped', {
                 runId: activeRunId,
@@ -1308,10 +1314,11 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           // Preserve original exception and ensure run status cleanup still runs.
         }
         if (store && runCreated && activeRunId) {
-          const reason =
+          const reason = scrub(
             advisoryLockLossReason ??
-            (advisoryLock?.isLost ? 'Postgres session advisory lock lost' : null) ??
-            cleanError(error);
+              (advisoryLock?.isLost ? 'Postgres session advisory lock lost' : null) ??
+              cleanError(error),
+          );
           try {
             store.markRunStatus(activeRunId, 'failed', reason);
           } catch {
