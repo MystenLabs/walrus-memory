@@ -41,6 +41,7 @@ import {
   MAX_WALRUS_EPOCHS,
   assertChainIdentity,
   assertDatabaseHostAllowed,
+  formatDatabaseIdentity,
   isForbiddenFetchUrl,
   resolveNetworkConfig,
   type NetworkConfig,
@@ -446,6 +447,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
               runId: run.runId,
               network: run.network,
               runMode: run.runMode,
+              ...(run.dbIdentity ? { dbIdentity: run.dbIdentity } : {}),
               status: run.status,
               renewalEpochs: run.renewalEpochs,
               maxEndEpoch: run.maxEndEpoch,
@@ -493,6 +495,27 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
 
     const requireDirectLock = opts.command === 'run' && opts.useAdvisoryLock;
     assertDatabaseHostAllowed(databaseUrl, opts.allowProduction, requireDirectLock);
+    const dbIdentity = formatDatabaseIdentity(databaseUrl);
+
+    // Fail closed before connecting to Postgres or Sui RPC when resuming/verifying a saved run
+    // whose stored database identity does not match the current DATABASE_URL.
+    if (opts.command === 'verify' || (opts.command === 'run' && !opts.newRun)) {
+      const precheckStore = new RenewalStore(opts.stateDir, { readOnly: true });
+      try {
+        const candidateRun = opts.runId
+          ? precheckStore.getRun(opts.runId)
+          : opts.command === 'run'
+            ? precheckStore.getLatestIncompleteRun(networkConfig.network)
+            : null;
+        if (candidateRun?.dbIdentity && candidateRun.dbIdentity !== dbIdentity) {
+          throw new Error(
+            `Saved run ${candidateRun.runId} is bound to database ${candidateRun.dbIdentity}, cannot ${opts.command} against ${dbIdentity}; set DATABASE_URL to the original database before retrying`,
+          );
+        }
+      } finally {
+        precheckStore.close();
+      }
+    }
 
     const db = new PostgresRenewalDb(databaseUrl, Math.min(16, Math.max(4, opts.workers)));
     const rpcReadConcurrency = Math.max(8, Math.min(16, opts.chainConcurrency));
@@ -748,6 +771,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
               runDir,
               chainAuditConcurrency: opts.verifyConcurrency,
               signal: verifyAbort.signal,
+              scrub,
               onStep: (step, status, detail) => {
                 const label = VERIFY_STEP_LABELS[step];
                 if (status === 'started') ui.startStep(label);
@@ -904,6 +928,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           runId: activeRunId,
           network: networkConfig.network,
           runMode: opts.mode,
+          dbIdentity,
           renewalEpochs: opts.renewalEpochs,
           maxEndEpoch: opts.maxEndEpoch,
           targetCount: opts.count,
@@ -1021,12 +1046,19 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           statusParts.push('--no-env-files');
         }
         const statusCommand = statusParts.join(' ');
+        const interruptHints: string[] = [];
+        if (ui.activeLogPath) interruptHints.push(`Full log: ${ui.activeLogPath}`);
+        if (opts.databaseUrlOverride?.trim()) {
+          interruptHints.push(
+            `Target DB: ${dbIdentity} (ensure DATABASE_URL points to this database before running the resume command)`,
+          );
+        }
         ui.renderInterruptBanner({
           message:
             'Press Ctrl-C once at any time to pause cleanly (drains in-flight TXs & releases locks with zero double-spend).',
           resumeLabel: 'Resume / retry command:',
           resumeCommand,
-          ...(ui.activeLogPath ? { extraHints: [`Full log: ${ui.activeLogPath}`] } : {}),
+          ...(interruptHints.length > 0 ? { extraHints: interruptHints } : {}),
           extraCommands: [{ label: 'Monitor progress from another terminal:', command: statusCommand }],
         });
         ui.stepSeparator();
@@ -1052,6 +1084,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           retryOptions: { signal: abortController.signal },
           signal: abortController.signal,
           isAdvisoryLockLost: () => Boolean(advisoryLockLossReason || advisoryLock?.isLost),
+          scrub,
           onMetric: emit,
         };
 
@@ -1062,6 +1095,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
         const reconcileStartMs = Date.now();
         const formatReconcile = createReconcileProgressFormatter();
         const reconcileSummary = await reconcilePending(engineDeps, {
+          optOutOwners,
           onProgress: (update) => {
             const f = formatReconcile(update);
             if (f.logLine) ui.appendLogLines(f.logLine);
@@ -1111,11 +1145,12 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
         };
 
         const handleStoppedEarly = (fallbackReason: string, systemicReason?: string | null): void => {
-          const reason =
+          const reason = scrub(
             advisoryLockLossReason ??
-            (advisoryLock?.isLost ? 'Postgres session advisory lock lost' : null) ??
-            systemicReason ??
-            fallbackReason;
+              (advisoryLock?.isLost ? 'Postgres session advisory lock lost' : null) ??
+              systemicReason ??
+              fallbackReason,
+          );
           store!.markRunStatus(activeRunId!, 'failed', reason);
           try {
             emit('run_stopped', { runId: activeRunId, reason });
@@ -1227,6 +1262,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
               balancesAfter,
               recordTiming: true,
               signal: abortController.signal,
+              scrub,
               onStep: (step, status, detail) => {
                 const label = VERIFY_STEP_LABELS[step];
                 if (status === 'started') ui.startStep(label);
@@ -1241,9 +1277,10 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
             reportPath = path.join(runDir, 'report.json');
 
             if (pipelineRes.stoppedBySystemicError || !report.passed) {
-              const reason =
+              const reason = scrub(
                 pipelineRes.stoppedBySystemicError ??
-                `Verification incomplete (pipelineCompleted=${String(report.pipelineCompleted)}, incompleteAccounts=${report.counts.incompleteAccounts}, pending=${report.counts.pendingSeeded}, pendingPrepared=${report.counts.pendingPrepared}, failedAfterPayment=${report.counts.failedAfterPayment}, dbFailures=${report.dbAudit.failures.length}, chainFailures=${report.chainAudit.failures.length})`;
+                  `Verification incomplete (pipelineCompleted=${String(report.pipelineCompleted)}, incompleteAccounts=${report.counts.incompleteAccounts}, pending=${report.counts.pendingSeeded}, pendingPrepared=${report.counts.pendingPrepared}, failedAfterPayment=${report.counts.failedAfterPayment}, dbFailures=${report.dbAudit.failures.length}, chainFailures=${report.chainAudit.failures.length})`,
+              );
               store.markRunStatus(activeRunId, 'failed', reason);
               emit('run_stopped', {
                 runId: activeRunId,
@@ -1277,10 +1314,11 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           // Preserve original exception and ensure run status cleanup still runs.
         }
         if (store && runCreated && activeRunId) {
-          const reason =
+          const reason = scrub(
             advisoryLockLossReason ??
-            (advisoryLock?.isLost ? 'Postgres session advisory lock lost' : null) ??
-            cleanError(error);
+              (advisoryLock?.isLost ? 'Postgres session advisory lock lost' : null) ??
+              cleanError(error),
+          );
           try {
             store.markRunStatus(activeRunId, 'failed', reason);
           } catch {

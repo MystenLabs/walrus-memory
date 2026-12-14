@@ -1288,6 +1288,7 @@ export async function runE2eMode(
     const guard = await assertSafeTestnetTarget({
       serverUrl,
       databaseUrl,
+      db,
       writersFile,
       owner,
       statsNamespace: e2eNamespaces(runTag).live,

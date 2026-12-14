@@ -185,11 +185,18 @@ Who pays gas depends on `DURABLE_ENOKI_REGISTER_ENABLED`:
    (`[wallet-job:upload] job_id=<id> ... key=<index>`) and the relayer's Slack
    alert name it.
 
-**Recovery, flag off.** Top up every uploader wallet below the floor. The
-alert carries no address; the *Wallets* row (`memwal_wallet_balance`, which
-has an `address` label) and the Notion *On-call* section list them. The SUI
-must arrive as an **address balance**: run the `distribute-funds` workflow
-(`scripts/distribute-funds.ts`, which pays with `0x2::balance::send_funds`).
+**Recovery, flag off.** Top up every uploader wallet below the floor from the
+treasury wallet named in the Notion *On-call* section. The alert carries no
+address; the *Wallets* row (`memwal_wallet_balance`, which has an `address`
+label) and the Notion *On-call* section list them. Send SUI as an **address
+balance** (`0x2::coin::send_funds`), not as a plain coin transfer (and do not
+use `distribute-funds`, which targets the 40 migration writer pods rather than
+`deployment/relayer` uploaders and rejects `0` for MIST/FROST):
+
+```bash
+sui client send-funds --to <UPLOADER_ADDRESS> --amount <MIST>
+```
+
 A plain coin transfer creates a coin object the uploader cannot spend, so the
 balance gauge stays low and writes keep failing.
 
@@ -243,13 +250,24 @@ the relayer's own Slack alert. Those two are in base units (FROST and MIST,
 3. If it fell suddenly, check *Wallet job failures* for retries that spend
    twice.
 
-**Recovery.** Run the `distribute-funds` workflow from the treasury wallet
-named in the Notion *On-call* section. It credits each uploader's **address
-balance** (`0x2::balance::send_funds`), which is the only balance durable
-uploads spend and the gauge reads. Do not send WAL or SUI as a plain coin
-transfer: the wallet cannot spend coin objects for uploads, so it stays below
-the floor. Top up to about one month of burn; the burn per wallet is on the
-dashboard.
+**Recovery.** Top up the uploader in the alert's `address` label from the
+treasury wallet named in the Notion *On-call* section. Send SUI or WAL as an
+**address balance** (`0x2::coin::send_funds`), which is the only balance
+durable uploads spend and the gauge reads (do not use `distribute-funds`,
+which targets the 40 migration writer pods rather than `deployment/relayer`
+uploaders and rejects `0` for MIST/FROST):
+
+```bash
+# SUI (1 SUI = 10^9 MIST):
+sui client send-funds --to <UPLOADER_ADDRESS> --amount <MIST>
+
+# WAL (1 WAL = 10^9 FROST):
+sui client send-funds --to <UPLOADER_ADDRESS> --amount <FROST> --coin-type <WAL_COIN_TYPE>
+```
+
+Do not send WAL or SUI as a plain coin transfer: the wallet cannot spend coin
+objects for uploads, so it stays below the floor. Top up to about one month of
+burn; the burn per wallet is on the dashboard.
 
 **Silence.** Only after the transfer is on chain, until the next balance read
 (at most 15 minutes).

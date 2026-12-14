@@ -548,6 +548,7 @@ async function defaultDiscoverSessions(draft: DraftE2eCleanupConfig): Promise<E2
   assertSafeTestnetDatabaseUrl(draft.databaseUrl);
   const db = new E2eDb(draft.databaseUrl);
   try {
+    await db.assertTestnetChainId();
     return await discoverE2eSessions({
       db,
       owner: draft.owners[0],
@@ -1269,6 +1270,7 @@ export async function runE2eCleanupMode(
     const guard = await assertSafeTestnetCleanupTarget({
       serverUrl: cfg.serverUrl,
       databaseUrl: cfg.databaseUrl,
+      db,
       owner: cfg.owner,
       statsNamespace: e2eNamespaces(probeTag).live,
       client,

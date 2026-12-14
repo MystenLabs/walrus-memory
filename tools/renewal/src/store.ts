@@ -12,6 +12,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
 import { resolveDefaultStateDir } from './env.js';
 import type { NetworkName } from './network.js';
+import { jsonStableScrubbed, scrubCredentials } from './ui.js';
 import type { WriterSpec } from './writers.js';
 
 export type MemoryStage = 'seeded' | 'migrated' | 'skipped' | 'failed_after_payment';
@@ -35,6 +36,7 @@ export interface RunRecord {
   runId: string;
   network: NetworkName;
   runMode: RunMode;
+  dbIdentity: string | null;
   renewalEpochs: number;
   maxEndEpoch: number | null;
   targetCount: number;
@@ -128,6 +130,7 @@ CREATE TABLE IF NOT EXISTS runs (
   run_id TEXT PRIMARY KEY,
   network TEXT NOT NULL,
   run_mode TEXT NOT NULL DEFAULT 'blob',
+  db_identity TEXT NULL,
   renewal_epochs INTEGER NOT NULL,
   max_end_epoch INTEGER NULL,
   target_count INTEGER NOT NULL,
@@ -359,6 +362,9 @@ export class RenewalStore {
     if (!runCols.some((c) => c.name === 'pipeline_completed')) {
       this.db.exec(`ALTER TABLE runs ADD COLUMN pipeline_completed INTEGER NULL;`);
     }
+    if (!runCols.some((c) => c.name === 'db_identity')) {
+      this.db.exec(`ALTER TABLE runs ADD COLUMN db_identity TEXT NULL;`);
+    }
   }
 
   private writableDb(): DatabaseSync {
@@ -384,6 +390,7 @@ export class RenewalStore {
     runId: string;
     network: NetworkName;
     runMode?: RunMode;
+    dbIdentity?: string | null;
     renewalEpochs: number;
     maxEndEpoch: number | null;
     targetCount: number;
@@ -395,6 +402,7 @@ export class RenewalStore {
     const db = this.writableDb();
     validateRunId(params.runId);
     const runMode: RunMode = params.runMode ?? 'blob';
+    const dbIdentity = params.dbIdentity?.trim() || null;
     const canonicalOwners = [...new Set((params.targetOwners ?? []).map((o) => normalizeSuiAddress(o)))].sort();
     const existing = this.getRun(params.runId);
     if (existing) {
@@ -411,6 +419,11 @@ export class RenewalStore {
       if (existing.runMode !== runMode) {
         throw new Error(
           `Saved run ${params.runId} is bound to mode=${existing.runMode}, cannot resume with --mode ${runMode}`,
+        );
+      }
+      if (existing.dbIdentity && existing.dbIdentity !== dbIdentity) {
+        throw new Error(
+          `Saved run ${params.runId} is bound to database ${existing.dbIdentity}, cannot resume against ${dbIdentity ?? '(unspecified)'}; set DATABASE_URL to the original database before resuming`,
         );
       }
       if (existing.writersFingerprint !== params.writersFingerprint) {
@@ -438,6 +451,13 @@ export class RenewalStore {
           `Saved run ${params.runId} is bound to targetOwners=${jsonStable(existing.targetOwners)}, got ${jsonStable(canonicalOwners)}; repeat the original --owner/--owners-file when resuming`,
         );
       }
+      if (!existing.dbIdentity && dbIdentity) {
+        db.prepare(`UPDATE runs SET db_identity = ? WHERE run_id = ? AND db_identity IS NULL`).run(
+          dbIdentity,
+          params.runId,
+        );
+        existing.dbIdentity = dbIdentity;
+      }
       if (existing.status === 'failed') {
         db.prepare(`UPDATE runs SET status = 'running', last_error = NULL WHERE run_id = ?`).run(
           params.runId,
@@ -455,12 +475,13 @@ export class RenewalStore {
     const createdAt = nowIso();
     const initialPipelineCompleted = params.pipelined ? 0 : null;
     db.prepare(
-      `INSERT INTO runs (run_id, network, run_mode, renewal_epochs, max_end_epoch, target_count, target_owners_json, writers_fingerprint, writers_json, status, pipeline_completed, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)`,
+      `INSERT INTO runs (run_id, network, run_mode, db_identity, renewal_epochs, max_end_epoch, target_count, target_owners_json, writers_fingerprint, writers_json, status, pipeline_completed, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)`,
     ).run(
       params.runId,
       params.network,
       runMode,
+      dbIdentity,
       params.renewalEpochs,
       params.maxEndEpoch,
       params.targetCount,
@@ -484,6 +505,10 @@ export class RenewalStore {
         ? (JSON.parse(row.target_owners_json) as string[])
         : [];
     const runMode = row.run_mode === 'account' ? 'account' : 'blob';
+    const dbIdentity =
+      typeof row.db_identity === 'string' && row.db_identity.length > 0
+        ? String(row.db_identity)
+        : null;
     const pipelineCompleted =
       row.pipeline_completed === undefined || row.pipeline_completed === null
         ? null
@@ -492,6 +517,7 @@ export class RenewalStore {
       runId: String(row.run_id),
       network: row.network as NetworkName,
       runMode,
+      dbIdentity,
       renewalEpochs: Number(row.renewal_epochs),
       maxEndEpoch: row.max_end_epoch === null ? null : Number(row.max_end_epoch),
       targetCount: Number(row.target_count),
@@ -527,9 +553,10 @@ export class RenewalStore {
   markRunStatus(runId: string, status: RunRecord['status'], lastError: string | null = null): void {
     const db = this.writableDb();
     const completedAt = status === 'complete' ? nowIso() : null;
+    const safeLastError = lastError !== null ? scrubCredentials(lastError) : null;
     db.prepare(
       `UPDATE runs SET status = ?, completed_at = COALESCE(?, completed_at), last_error = ? WHERE run_id = ?`,
-    ).run(status, completedAt, lastError, runId);
+    ).run(status, completedAt, safeLastError, runId);
   }
 
   markPipelineCompleted(runId: string, completed: boolean): void {
@@ -842,13 +869,14 @@ export class RenewalStore {
   ): void {
     const db = this.writableDb();
     const normOwner = normalizeSuiAddress(owner);
+    const safeErrorMessage = scrubCredentials(errorMessage);
     const now = nowIso();
     db.exec('BEGIN IMMEDIATE');
     try {
       db.prepare(
         `UPDATE memories SET stage = 'skipped', skip_reason = ?, last_error = ?, updated_at = ?
          WHERE run_id = ? AND owner = ? AND blob_id = ?`,
-      ).run(reason, errorMessage, now, runId, normOwner, blobId);
+      ).run(reason, safeErrorMessage, now, runId, normOwner, blobId);
       for (const vid of vectorEntryIds) {
         this.recordSkipRaw(db, runId, vid, normOwner, blobId, reason, detail, now);
       }
@@ -869,14 +897,14 @@ export class RenewalStore {
     db.prepare(
       `UPDATE memories SET stage = 'failed_after_payment', last_error = ?, updated_at = ?
        WHERE run_id = ? AND owner = ? AND blob_id = ?`,
-    ).run(errorMessage, nowIso(), runId, normalizeSuiAddress(owner), blobId);
+    ).run(scrubCredentials(errorMessage), nowIso(), runId, normalizeSuiAddress(owner), blobId);
   }
 
   recordMemoryError(runId: string, owner: string, blobId: string, errorMessage: string): void {
     const db = this.writableDb();
     db.prepare(
       `UPDATE memories SET last_error = ?, updated_at = ? WHERE run_id = ? AND owner = ? AND blob_id = ?`,
-    ).run(errorMessage, nowIso(), runId, normalizeSuiAddress(owner), blobId);
+    ).run(scrubCredentials(errorMessage), nowIso(), runId, normalizeSuiAddress(owner), blobId);
   }
 
   private recordSkipRaw(
@@ -892,7 +920,15 @@ export class RenewalStore {
     db.prepare(
       `INSERT OR IGNORE INTO skips (run_id, vector_entry_id, owner, blob_id, reason, detail_json, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    ).run(runId, vectorEntryId, normOwner, blobId, reason, jsonStable(detail), createdAt);
+    ).run(
+      runId,
+      vectorEntryId,
+      normOwner,
+      blobId,
+      reason,
+      jsonStableScrubbed(detail, scrubCredentials, scrubCredentials),
+      createdAt,
+    );
   }
 
   recordSkip(params: {
@@ -1062,7 +1098,7 @@ export class RenewalStore {
         params.endedAt,
         Math.max(0, Math.round(params.durationMs)),
         Math.max(0, Math.round(params.itemsProcessed ?? 0)),
-        jsonStable(params.detail ?? {}),
+        jsonStableScrubbed(params.detail ?? {}, scrubCredentials, scrubCredentials),
       );
     return Number(result.lastInsertRowid);
   }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
@@ -27,6 +27,7 @@ import {
 } from '../src/renew.js';
 import { SystemicRunError, TransientExhaustedError, isDefaultRetryableError } from '../src/retry.js';
 import { RenewalStore } from '../src/store.js';
+import { scrubCredentials } from '../src/ui.js';
 import { verifyRun } from '../src/verify.js';
 import { AddressBalanceLedger, writersFingerprint } from '../src/writers.js';
 import {
@@ -3847,6 +3848,560 @@ describe('Walrus error classification, certificate epoch parsing, and resilience
           assert.equal(certCalls, 1);
         }
       }
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reconcilePending refuses replaying unexpired register/upload_tip txs for opted-out owners while allowing expired cleanup and paid certify replay', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-reconcile-optout-'));
+    const store = new RenewalStore(dir);
+    try {
+      const w1 = makeSigner('w1');
+      const w2 = makeSigner('w2');
+      const optedOutOwner = normalizeSuiAddress('0x0901');
+
+      const buildPrepared = async (expirationEpoch: number) => {
+        const tx = new Transaction();
+        tx.setSender(w1.spec.fundingAddress);
+        tx.setGasOwner(w1.spec.fundingAddress);
+        tx.setGasPayment([]);
+        tx.setGasBudget(10_000_000);
+        tx.setGasPrice(1_000);
+        tx.setExpiration({ Epoch: expirationEpoch });
+        const bytes = await tx.build();
+        const digest = await Transaction.from(bytes).getDigest();
+        return { bytesB64: Buffer.from(bytes).toString('base64'), digest };
+      };
+
+      const makeChain = (onExecute: (digest: string) => void) => {
+        const executed = new Map<string, any>();
+        return makeStubChain({
+          network: 'mainnet',
+          currentEpoch: 50,
+          overrides: {
+            async getTransactionOrNull(digest) {
+              return executed.get(digest) ?? null;
+            },
+            async executeTransaction(txBytes) {
+              const digest = await Transaction.from(txBytes).getDigest();
+              onExecute(digest);
+              const wrapped = makeSuccessTxResult(digest);
+              executed.set(digest, wrapped);
+              return wrapped;
+            },
+            async waitForTransaction(digest) {
+              return executed.get(digest);
+            },
+          },
+        });
+      };
+
+      const makeDeps = (runId: string, chain: ChainClient) => ({
+        db: makeStubDb(),
+        chain,
+        store,
+        metadataPool: makeStubMetadataPool(),
+        signers: new Map([
+          [w1.spec.fundingAddress, w1.signer],
+          [w2.spec.fundingAddress, w2.signer],
+        ]),
+        ledger: new AddressBalanceLedger(
+          new Set([w1.spec.fundingAddress, w2.spec.fundingAddress]),
+          chain,
+        ),
+        runId,
+        runDir: path.join(dir, 'runs', runId),
+        renewalEpochs: 15,
+        workers: 1,
+        chainConcurrency: 1,
+        execute: true,
+      });
+
+      // Case 1 & 2: Unexpired NOT_FOUND renew.register and renew.upload_tip for an opted-out owner must NOT replay.
+      for (const phase of ['renew.register', 'renew.upload_tip'] as const) {
+        const runId = `rec-optout-${phase.replace('.', '-')}`;
+        store.createOrResumeRun({
+          runId,
+          network: 'mainnet',
+          renewalEpochs: 15,
+          maxEndEpoch: null,
+          targetCount: 1,
+          writersFingerprint: writersFingerprint([w1.spec, w2.spec]),
+          writers: [w1.spec, w2.spec],
+        });
+        const prep = await buildPrepared(55);
+        store.appendJournal({
+          runId,
+          owner: optedOutOwner,
+          blobId: `blob-${phase}`,
+          phase,
+          state: 'prepared',
+          digest: prep.digest,
+          payload: { digest: prep.digest, sender: w1.spec.fundingAddress, bytes: prep.bytesB64 },
+        });
+        let replayCount = 0;
+        const deps = makeDeps(runId, makeChain(() => { replayCount += 1; }));
+        await assert.rejects(
+          () => reconcilePending(deps, { optOutOwners: new Set([optedOutOwner]) }),
+          (err: unknown) =>
+            err instanceof SystemicRunError &&
+            err.message.includes(`Refusing to replay unsubmitted unexpired ${phase}`),
+        );
+        assert.equal(replayCount, 0, `must not replay ${phase} for opted-out owner`);
+        assert.equal(store.listPendingPrepared(runId).length, 1, 'pending entry remains untouched until expiry');
+      }
+
+      // Case 3: Expired NOT_FOUND renew.register on a failed_after_payment row for an opted-out owner
+      // resolves as expired_unsubmitted, and subsequent migrateCohort skips cleanly as opted_out
+      // with zero fetch/RPC/register calls even if the source object is missing or numShards changed.
+      const expiredRunId = 'rec-optout-expired';
+      store.createOrResumeRun({
+        runId: expiredRunId,
+        network: 'mainnet',
+        renewalEpochs: 15,
+        maxEndEpoch: null,
+        targetCount: 1,
+        writersFingerprint: writersFingerprint([w1.spec, w2.spec]),
+        writers: [w1.spec, w2.spec],
+      });
+      store.seedMemory({
+        runId: expiredRunId,
+        seq: 0,
+        owner: optedOutOwner,
+        blobId: 'blob-expired-optout',
+        vectorEntryIds: ['v-expired-optout'],
+        namespace: 'default',
+        sourceObjectId: normalizeSuiAddress('0x909'),
+        sourceEndEpoch: 52,
+        ciphertextSha256: 'abc',
+        ciphertextBytes: 16,
+        sourceMetadata: {},
+        writerAddress: w1.spec.fundingAddress,
+      });
+      store.markMemoryFailedAfterPayment(
+        expiredRunId,
+        optedOutOwner,
+        'blob-expired-optout',
+        'interrupted during prepared register',
+      );
+      const expiredPrep = await buildPrepared(10);
+      store.appendJournal({
+        runId: expiredRunId,
+        owner: optedOutOwner,
+        blobId: 'blob-expired-optout',
+        phase: 'renew.register',
+        state: 'prepared',
+        digest: expiredPrep.digest,
+        payload: { digest: expiredPrep.digest, sender: w1.spec.fundingAddress, bytes: expiredPrep.bytesB64 },
+      });
+      let expiredReplayCount = 0;
+      let expiredChainReadCalls = 0;
+      const expiredChain = makeStubChain({
+        network: 'mainnet',
+        currentEpoch: 50,
+        overrides: {
+          async getTransactionOrNull() {
+            return null;
+          },
+          async getSystemState() {
+            expiredChainReadCalls += 1;
+            return { epoch: 50, numShards: 2000 };
+          },
+          async getObject() {
+            expiredChainReadCalls += 1;
+            throw new Error('must not inspect source object for opted-out unpaid row');
+          },
+          async executeTransaction() {
+            expiredReplayCount += 1;
+            throw new Error('must not execute tx for expired opted-out row');
+          },
+        },
+      });
+      const expiredDeps = makeDeps(expiredRunId, expiredChain);
+      const expiredRes = await reconcilePending(expiredDeps, { optOutOwners: new Set([optedOutOwner]) });
+      assert.equal(expiredReplayCount, 0);
+      assert.equal(expiredRes.expiredUnsubmitted, 1);
+      assert.equal(store.listPendingPrepared(expiredRunId).length, 0);
+
+      const expiredMig = await migrateCohort(expiredDeps, { optOutOwners: new Set([optedOutOwner]) });
+      assert.equal(expiredMig.migrated, 0);
+      assert.equal(expiredMig.skipped, 1);
+      assert.equal(expiredMig.failedAfterPayment, 0);
+      assert.equal(expiredMig.stoppedBySystemicError, null);
+      assert.equal(expiredChainReadCalls, 0, 'unpaid opted-out failed_after_payment row must skip before fetch/RPC');
+      assert.equal(expiredReplayCount, 0);
+      const expiredMem = store.listMemories(expiredRunId)[0];
+      assert.equal(expiredMem.stage, 'skipped');
+      assert.equal(expiredMem.skipReason, 'opted_out');
+
+      // Case 4: Unexpired NOT_FOUND renew.certify_transfer for already-paid blob still replays so paid work isn't stranded.
+      const certRunId = 'rec-optout-certify';
+      store.createOrResumeRun({
+        runId: certRunId,
+        network: 'mainnet',
+        renewalEpochs: 15,
+        maxEndEpoch: null,
+        targetCount: 1,
+        writersFingerprint: writersFingerprint([w1.spec, w2.spec]),
+        writers: [w1.spec, w2.spec],
+      });
+      const certPrep = await buildPrepared(55);
+      store.appendJournal({
+        runId: certRunId,
+        owner: optedOutOwner,
+        blobId: 'blob-cert-optout',
+        phase: 'renew.certify_transfer',
+        state: 'prepared',
+        digest: certPrep.digest,
+        payload: { digest: certPrep.digest, sender: w1.spec.fundingAddress, bytes: certPrep.bytesB64 },
+      });
+      let certReplayCount = 0;
+      const certRes = await reconcilePending(
+        makeDeps(certRunId, makeChain(() => { certReplayCount += 1; })),
+        { optOutOwners: new Set([optedOutOwner]) },
+      );
+      assert.equal(certReplayCount, 1);
+      assert.equal(certRes.replayed, 1);
+      assert.equal(store.listPendingPrepared(certRunId).length, 0);
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses standalone upload-relay tip spend on resume for opted-out owners without stranding state', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-optout-no-standalone-tip-'));
+    const store = new RenewalStore(dir);
+    try {
+      const sc = await seedSingleMemoryRun(store, dir, {
+        runId: 'optout-no-tip',
+        blobNum: 7801n,
+        srcHex: '0x781',
+        newHex: '0x791',
+        seedRegisteredDigest: 'RegDigest781',
+      });
+
+      const objs = new Map<string, any>([
+        [
+          sc.newObj,
+          makeBlobObject({
+            objectId: sc.newObj,
+            walrusPackageId: sc.net.walrusPackageId,
+            owner: sc.w1.spec.fundingAddress,
+            blobId: sc.blobId,
+            size: sc.bytes.length,
+            endEpoch: 65,
+          }),
+        ],
+      ]);
+
+      let standaloneTipBuilt = 0;
+      let executeCalls = 0;
+      const fakeWalrus: any = {
+        sendUploadRelayTip: () => () => {
+          standaloneTipBuilt += 1;
+          throw new Error('Must not build standalone upload tip for opted-out owner');
+        },
+        writeBlobToUploadRelay: async () => {
+          const err: any = new Error('Upload relay rejected tip: HTTP 400 invalid tip');
+          err.status = 400;
+          throw err;
+        },
+      };
+
+      const chain = makeStubChain({
+        network: 'mainnet',
+        currentEpoch: 50,
+        overrides: {
+          sui: makeOfflineResolveSuiClient(new Map()) as any,
+          getWalrusClient: () => fakeWalrus,
+          async getObject(id) {
+            return objs.get(id);
+          },
+          async fetchBlobMetadata() {
+            return {};
+          },
+          async executeTransaction() {
+            executeCalls += 1;
+            throw new Error('Must not execute any transaction for opted-out standalone tip');
+          },
+        },
+      });
+
+      const res = await migrateCohort(
+        sc.makeDeps(chain, {
+          retryOptions: {
+            maxAttempts: 1,
+            fetchImpl: async () => new Response(new Uint8Array(sc.bytes), { status: 200 }),
+          },
+        }),
+        { optOutOwners: new Set([sc.owner]) },
+      );
+
+      assert.equal(standaloneTipBuilt, 0, 'must not build standalone upload-relay tip PTB for opted-out owner');
+      assert.equal(executeCalls, 0, 'must not submit any on-chain tx for opted-out owner');
+      assert.equal(res.migrated, 0);
+      assert.equal(res.skipped, 0, 'already-paid registered blob must not be silently marked skipped');
+      assert.equal(res.failedAfterPayment, 1);
+      const mem = store.listMemories('optout-no-tip')[0];
+      assert.equal(mem.stage, 'failed_after_payment');
+      assert.match(mem.lastError ?? '', /Refusing standalone upload-relay tip spend for opted-out owner/);
+      assert.equal(
+        store.getJournalEntries('optout-no-tip', sc.owner, sc.blobId, 'renew.upload_tip').length,
+        0,
+      );
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('scrubs credentials and custom secrets from persisted SQLite errors, report.json, and skips.json', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-scrub-persisted-'));
+    const store = new RenewalStore(dir);
+    try {
+      const w1 = makeSigner('w1');
+      const w2 = makeSigner('w2');
+      const owner = normalizeSuiAddress('0x0a11');
+      const runId = 'scrub-audit-1';
+      const runDir = path.join(dir, 'runs', runId);
+      const dbPass = 'UltraSecretDbPass99!';
+      const rawUrl = `postgresql://admin:${dbPass}@db.example.com:5432/memwal?password=${dbPass}`;
+      const rawBearer = 'Bearer tok_live_SuperSecretToken123456';
+      const rawPrivKey = 'suiprivkey1qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+      const customScrub = (text: string) => scrubCredentials(text, [dbPass]);
+
+      store.createOrResumeRun({
+        runId,
+        network: 'mainnet',
+        renewalEpochs: 15,
+        maxEndEpoch: null,
+        targetCount: 2,
+        writersFingerprint: writersFingerprint([w1.spec, w2.spec]),
+        writers: [w1.spec, w2.spec],
+      });
+
+      // 1. SQLite runs.last_error, memories.last_error, phase_timings.detail_json, and skips.detail_json scrub credentials by default.
+      store.markRunStatus(runId, 'failed', `connect failed ${rawUrl} ${rawBearer} ${rawPrivKey}`);
+      const storedRun = store.getRun(runId)!;
+      assert.ok(storedRun.lastError);
+      assert.equal(storedRun.lastError.includes(dbPass), false);
+      assert.equal(storedRun.lastError.includes(rawBearer), false);
+      assert.equal(storedRun.lastError.includes(rawPrivKey), false);
+
+      store.recordPhaseTiming({
+        runId,
+        phase: 'migrate',
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+        durationMs: 10,
+        itemsProcessed: 0,
+        detail: { stoppedBySystemicError: `failed on ${rawUrl} ${rawBearer} ${rawPrivKey}` },
+      });
+      const storedTiming = store.listPhaseTimings(runId)[0];
+      assert.equal(JSON.stringify(storedTiming.detail).includes(dbPass), false);
+      assert.equal(JSON.stringify(storedTiming.detail).includes(rawBearer), false);
+      assert.equal(JSON.stringify(storedTiming.detail).includes(rawPrivKey), false);
+
+      store.seedMemory({
+        runId,
+        seq: 0,
+        owner,
+        blobId: 'blob-scrub-1',
+        vectorEntryIds: ['v-scrub-1'],
+        namespace: 'default',
+        sourceObjectId: normalizeSuiAddress('0x101'),
+        sourceEndEpoch: 52,
+        ciphertextSha256: 'abc',
+        ciphertextBytes: 16,
+        sourceMetadata: {},
+        writerAddress: w1.spec.fundingAddress,
+      });
+      store.recordMemoryError(runId, owner, 'blob-scrub-1', `error ${rawUrl} ${rawBearer}`);
+      const recErr = store.listMemories(runId)[0].lastError ?? '';
+      assert.equal(recErr.includes(dbPass), false);
+      assert.equal(recErr.includes(rawBearer), false);
+
+      store.markMemoryFailedAfterPayment(runId, owner, 'blob-scrub-1', `post-pay ${rawPrivKey}`);
+      const memErr = store.listMemories(runId)[0].lastError ?? '';
+      assert.equal(memErr.includes(rawPrivKey), false);
+
+      store.seedMemory({
+        runId,
+        seq: 1,
+        owner,
+        blobId: 'blob-scrub-skip',
+        vectorEntryIds: ['v-scrub-skip'],
+        namespace: 'default',
+        sourceObjectId: normalizeSuiAddress('0x102'),
+        sourceEndEpoch: 52,
+        ciphertextSha256: 'def',
+        ciphertextBytes: 16,
+        sourceMetadata: {},
+        writerAddress: w1.spec.fundingAddress,
+      });
+      store.markMemorySkipped(
+        runId,
+        owner,
+        'blob-scrub-skip',
+        'source_error',
+        `skip error ${rawUrl} ${rawBearer}`,
+        ['v-scrub-skip'],
+        { detailError: `${rawUrl} ${rawPrivKey}` },
+      );
+      const skippedMem = store.listMemories(runId).find((m) => m.blobId === 'blob-scrub-skip')!;
+      assert.equal((skippedMem.lastError ?? '').includes(dbPass), false);
+      assert.equal((skippedMem.lastError ?? '').includes(rawBearer), false);
+
+      // Verify aborted_before_submit journal payload scrubs signing errors containing credentials/secrets.
+      const abortSc = await seedSingleMemoryRun(store, dir, {
+        runId: 'scrub-abort-journal',
+        blobNum: 7899n,
+        srcHex: '0x798',
+        newHex: '0x799',
+      });
+      const failingSigners = new Map(abortSc.makeDeps(makeStubChain({ network: 'mainnet' })).signers);
+      failingSigners.set(abortSc.w1.spec.fundingAddress, {
+        toSuiAddress: () => abortSc.w1.spec.fundingAddress,
+        signTransaction: async () => {
+          throw new Error(`signer failed with ${rawUrl} raw=${dbPass} ${rawPrivKey}`);
+        },
+      } as any);
+      const abortObjs = new Map<string, any>([
+        [
+          abortSc.srcObj,
+          makeBlobObject({
+            objectId: abortSc.srcObj,
+            walrusPackageId: abortSc.net.walrusPackageId,
+            owner: abortSc.owner,
+            blobId: abortSc.blobId,
+            size: abortSc.bytes.length,
+            endEpoch: 52,
+            certifiedEpoch: 40,
+          }),
+        ],
+      ]);
+      const abortChain = makeStubChain({
+        network: 'mainnet',
+        currentEpoch: 50,
+        overrides: {
+          sui: makeOfflineResolveSuiClient(new Map()) as any,
+          getWalrusClient: () =>
+            ({
+              sendUploadRelayTip: () => () => {},
+              registerBlob: () => (t: Transaction) =>
+                t.moveCall({ target: '0x2::mock_walrus::register', arguments: [t.pure.string('{}')] }),
+            }) as any,
+          async getObject(id) {
+            return abortObjs.get(id);
+          },
+          async fetchBlobMetadata() {
+            return {};
+          },
+        },
+      });
+      const abortRes = await migrateCohort({
+        ...abortSc.makeDeps(abortChain, {
+          signers: failingSigners,
+          retryOptions: {
+            maxAttempts: 1,
+            fetchImpl: async () => new Response(new Uint8Array(abortSc.bytes), { status: 200 }),
+          },
+        }),
+        scrub: customScrub,
+      });
+      assert.ok(abortRes.stoppedBySystemicError);
+      assert.match(abortRes.stoppedBySystemicError, /signer failed/);
+      assert.equal(abortRes.stoppedBySystemicError.includes(dbPass), false);
+      assert.equal(abortRes.stoppedBySystemicError.includes(rawPrivKey), false);
+      const abortedJournal = store.getJournalEntries(
+        'scrub-abort-journal',
+        abortSc.owner,
+        abortSc.blobId,
+        'renew.register',
+        'aborted_before_submit',
+      );
+      assert.equal(abortedJournal.length, 1);
+      const abortedPayloadText = JSON.stringify(abortedJournal[0].payload);
+      assert.equal(abortedPayloadText.includes(dbPass), false);
+      assert.equal(abortedPayloadText.includes(rawPrivKey), false);
+      assert.ok(abortedPayloadText.includes('[REDACTED]'));
+
+      // Mark one migrated memory whose chain audit throws an error containing both a credential URL and raw password.
+      store.markMemoryMigrated({
+        runId,
+        owner,
+        blobId: 'blob-scrub-1',
+        newObjectId: normalizeSuiAddress('0x201'),
+        newEndEpoch: 67,
+        registerDigest: 'RegScrub1',
+        certifyDigest: 'CertScrub1',
+        registerGasMist: '100',
+        certifyGasMist: '100',
+        suiTipMist: '0',
+        walCostFrost: '1000',
+      });
+
+      // Record a skip whose detail contains a raw secret token (without URL syntax) to verify customScrub on skips.json.
+      store.recordSkip({
+        runId,
+        vectorEntryId: 'v-skip-1',
+        owner,
+        blobId: 'blob-skip-1',
+        reason: 'aggregator_error',
+        detail: { message: `failed with token ${dbPass} and ${rawUrl}` },
+      });
+      const storedSkip = store.listSkips(runId)[0];
+      assert.equal(JSON.stringify(storedSkip.detail).includes(rawUrl), false);
+
+      const db = makeStubDb([], new Set(), {
+        async fetchEntriesByIds() {
+          return [
+            {
+              id: 'v-scrub-1',
+              owner,
+              blob_id: 'blob-scrub-1',
+              namespace: 'default',
+              end_epoch: 67,
+              expires_at: new Date().toISOString(),
+              expiry_synced_at: new Date().toISOString(),
+              created_at: new Date().toISOString(),
+            },
+          ];
+        },
+      });
+      const chain = makeStubChain({
+        network: 'mainnet',
+        currentEpoch: 50,
+        overrides: {
+          async getObject() {
+            throw new Error(`RPC failed for ${rawUrl} password=${dbPass} ${rawBearer} ${rawPrivKey}`);
+          },
+        },
+      });
+
+      const report = await verifyRun({
+        db,
+        chain,
+        store,
+        runId,
+        runDir,
+        scrub: customScrub,
+      });
+
+      assert.equal(report.passed, false);
+      assert.equal(report.chainAudit.failures.length, 1);
+      const reportRaw = await readFile(path.join(runDir, 'report.json'), 'utf8');
+      const skipsRaw = await readFile(path.join(runDir, 'skips.json'), 'utf8');
+      for (const secret of [dbPass, rawUrl, rawBearer, rawPrivKey]) {
+        assert.equal(report.chainAudit.failures[0].error.includes(secret), false, `in-memory report leaked ${secret}`);
+        assert.equal(reportRaw.includes(secret), false, `report.json leaked ${secret}`);
+        assert.equal(skipsRaw.includes(secret), false, `skips.json leaked ${secret}`);
+      }
+      assert.ok(reportRaw.includes('[REDACTED]'));
+      assert.ok(skipsRaw.includes('[REDACTED]'));
     } finally {
       store.close();
       await rm(dir, { recursive: true, force: true });

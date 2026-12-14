@@ -75,7 +75,7 @@ import {
   resolveLocalRenewalDir,
   resolveRenewalLogPath,
 } from '../src/env.js';
-import { SUI_COIN_TYPE, resolveNetworkConfig } from '../src/network.js';
+import { SUI_COIN_TYPE, formatDatabaseIdentity, resolveNetworkConfig } from '../src/network.js';
 import { runAccountPipeline, runBlobPipeline } from '../src/renew.js';
 import { fetchBlobWithRetry } from '../src/retry.js';
 import { extractDatabasePasswordTokens, scrubSecrets } from '../scripts/e2e/runner.js';
@@ -286,6 +286,7 @@ function makePipelineTestHarness(params: {
   const net = resolveNetworkConfig('mainnet');
   const dbState = new Map<string, VectorVerificationRow>();
   const onChainObjects = new Map<string, any>();
+  const objectMetadataOwner = new Map<string, string>();
   const objectOwnerByBlobId = new Map<string, string>();
   const executedTxMap = new Map<string, any>();
   const leaseMap = new Map(
@@ -450,7 +451,7 @@ function makePipelineTestHarness(params: {
     },
     async fetchBlobMetadata(objectId) {
       const obj = onChainObjects.get(objectId);
-      const owner = obj?.owner?.AddressOwner ?? normalizeSuiAddress('0x0');
+      const owner = objectMetadataOwner.get(objectId) ?? obj?.owner?.AddressOwner ?? normalizeSuiAddress('0x0');
       return { memwal_owner: owner, memwal_namespace: 'default' };
     },
     async getTransactionOrNull(digest) {
@@ -465,6 +466,7 @@ function makePipelineTestHarness(params: {
       if (meta.kind === 'register') {
         params.onExecuteRegister?.(meta.blobId, expectedOwner);
         createdId = normalizeSuiAddress(`0x${(nextObjCounter++).toString(16)}`);
+        objectMetadataOwner.set(createdId, expectedOwner);
         onChainObjects.set(createdId, {
           objectId: createdId,
           objectType: `${net.walrusPackageId}::blob::Blob`,
@@ -5350,6 +5352,618 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       assert.doesNotThrow(() => e2eEpipeUi.close());
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('resume opt-out enforcement and database identity binding', () => {
+  it('runBlobPipeline skips newly opted-out unpaid seeded rows with zero new payments while finishing already-paid checkpoints', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-blob-optout-resume-'));
+    const store = new RenewalStore(dir);
+    try {
+      const w1 = makeSigner('w1');
+      const w2 = makeSigner('w2');
+      const writers = [w1.spec, w2.spec];
+      const ownerA = normalizeSuiAddress('0xaa01');
+      const ownerB = normalizeSuiAddress('0xbb02');
+      const bPaid = blobIdFromInt(4101n);
+      const bUnpaid = blobIdFromInt(4102n);
+      const bOther = blobIdFromInt(4103n);
+
+      const rows: VectorCandidateRow[] = [
+        { id: 'v1', owner: ownerA, namespace: 'default', blob_id: bPaid, end_epoch: 52, blob_size_bytes: 4 },
+        { id: 'v2', owner: ownerA, namespace: 'default', blob_id: bUnpaid, end_epoch: 52, blob_size_bytes: 5 },
+        { id: 'v3', owner: ownerB, namespace: 'default', blob_id: bOther, end_epoch: 53, blob_size_bytes: 6 },
+      ];
+      const blobBytes = new Map([
+        [bPaid, new Uint8Array([1, 2, 3, 4])],
+        [bUnpaid, new Uint8Array([5, 6, 7, 8, 9])],
+        [bOther, new Uint8Array([10, 11, 12, 13, 14, 15])],
+      ]);
+      const leases = [
+        { owner: ownerA, blobId: bPaid, objectId: normalizeSuiAddress('0x401'), storageEndEpoch: 52 },
+        { owner: ownerA, blobId: bUnpaid, objectId: normalizeSuiAddress('0x402'), storageEndEpoch: 52 },
+        { owner: ownerB, blobId: bOther, objectId: normalizeSuiAddress('0x403'), storageEndEpoch: 53 },
+      ];
+
+      const runId = 'blob-optout-resume-1';
+      const runDir = path.join(dir, 'runs', runId);
+      await mkdir(path.join(runDir, 'ciphertext'), { recursive: true });
+      store.createOrResumeRun({
+        runId,
+        network: 'mainnet',
+        runMode: 'blob',
+        renewalEpochs: 15,
+        maxEndEpoch: 60,
+        targetCount: 3,
+        writersFingerprint: writersFingerprint(writers),
+        writers,
+        pipelined: true,
+      });
+
+      const registerCalls: string[] = [];
+      const abort1 = new AbortController();
+      const h = makePipelineTestHarness({
+        rows,
+        blobBytes,
+        leases,
+        writers: [w1, w2],
+        onExecuteRegister: (blobId) => {
+          registerCalls.push(blobId);
+          // Abort right after the first blob registers (paid checkpoint created, not yet certified).
+          if (blobId === bPaid && !abort1.signal.aborted) {
+            abort1.abort(new Error('Interrupted after first register'));
+          }
+        },
+      });
+
+      // Pass 1: runs blob 1 (registers & aborts before certify); also stage blob 2 unpaid in SQLite.
+      await runBlobPipeline(
+        {
+          db: h.db,
+          chain: h.chain,
+          store,
+          metadataPool: makeStubMetadataPool(9),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h.chain),
+          runId,
+          runDir,
+          renewalEpochs: 15,
+          workers: 1,
+          chainConcurrency: 1,
+          execute: true,
+          retryOptions: { fetchImpl: h.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1, signal: abort1.signal },
+          signal: abort1.signal,
+        },
+        { limit: 3, maxEndEpoch: 60, optOutOwners: new Set(), writers },
+      );
+
+      // Seed unpaid blob 2 for ownerA directly via store (simulating interruption right after seedMemory).
+      const bPaidRow = store.getMemory(runId, ownerA, bPaid);
+      assert.ok(bPaidRow, 'Expected bPaid row in store');
+      assert.equal(bPaidRow.stage, 'failed_after_payment');
+      assert.equal(store.getJournalEntries(runId, ownerA, bPaid, 'renew.register', 'finalized').length, 1);
+
+      const abortSeed = new AbortController();
+      const origSeed = store.seedMemory.bind(store);
+      store.seedMemory = ((input: Parameters<typeof origSeed>[0]) => {
+        const res = origSeed(input);
+        if (input.blobId === bUnpaid && !abortSeed.signal.aborted) {
+          abortSeed.abort(new Error('Interrupted right after seeding unpaid blob'));
+        }
+        return res;
+      }) as typeof store.seedMemory;
+      try {
+        // Seed bUnpaid via a second interrupted pass before adding ownerA to opt-out.
+        await runBlobPipeline(
+          {
+            db: h.db,
+            chain: h.chain,
+            store,
+            metadataPool: makeStubMetadataPool(9),
+            signers: new Map([
+              [w1.spec.fundingAddress, w1.signer],
+              [w2.spec.fundingAddress, w2.signer],
+            ]),
+            ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h.chain),
+            runId,
+            runDir,
+            renewalEpochs: 15,
+            workers: 1,
+            chainConcurrency: 1,
+            execute: true,
+            retryOptions: { fetchImpl: h.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1, signal: abortSeed.signal },
+            signal: abortSeed.signal,
+          },
+          { limit: 3, maxEndEpoch: 60, optOutOwners: new Set(), writers },
+        );
+      } finally {
+        store.seedMemory = origSeed;
+      }
+
+      // Now seed a second unpaid blob if bUnpaid wasn't reached before bPaid finished, or verify both states.
+      // Ensure bUnpaid is strictly unpaid `seeded` with zero registrations before adding ownerA to optOutOwners.
+      const unpaidRow = store.getMemory(runId, ownerA, bUnpaid);
+      assert.ok(unpaidRow, 'Expected bUnpaid to be seeded before resume');
+      assert.equal(unpaidRow.stage, 'seeded');
+      assert.equal(store.getJournalEntries(runId, ownerA, bUnpaid, 'renew.register', 'finalized').length, 0);
+
+      // Also verify paid-but-unmigrated case on a separate run below; here resume with ownerA newly opted out.
+      const registerCallsBeforeResume = registerCalls.length;
+      const resumed = await runBlobPipeline(
+        {
+          db: h.db,
+          chain: h.chain,
+          store,
+          metadataPool: makeStubMetadataPool(9),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h.chain),
+          runId,
+          runDir,
+          renewalEpochs: 15,
+          workers: 1,
+          chainConcurrency: 1,
+          execute: true,
+          retryOptions: { fetchImpl: h.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1 },
+        },
+        { limit: 3, maxEndEpoch: 60, optOutOwners: new Set([ownerA]), writers },
+      );
+
+      // Zero new register payments for ownerA's unpaid blob; only ownerB registered on resume.
+      const newRegisters = registerCalls.slice(registerCallsBeforeResume);
+      assert.deepEqual(newRegisters, [bOther]);
+      assert.equal(store.getMemory(runId, ownerA, bPaid)?.stage, 'migrated');
+      assert.equal(store.getMemory(runId, ownerA, bUnpaid)?.stage, 'skipped');
+      assert.equal(store.getMemory(runId, ownerA, bUnpaid)?.skipReason, 'opted_out');
+      assert.equal(store.getMemory(runId, ownerB, bOther)?.stage, 'migrated');
+      assert.equal(resumed.skipped, 1);
+      assert.equal(resumed.migrated, 2);
+
+      const report = await verifyRun({ db: h.db, chain: h.chain, store, runId, runDir });
+      assert.equal(report.passed, true);
+      assert.equal(report.counts.pendingSeeded, 0);
+      assert.equal(report.skipsByReason.opted_out, 1);
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('runBlobPipeline reconciles an already-registered checkpoint even when its owner is newly opted out on resume', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-blob-optout-paid-'));
+    const store = new RenewalStore(dir);
+    try {
+      const w1 = makeSigner('w1');
+      const w2 = makeSigner('w2');
+      const writers = [w1.spec, w2.spec];
+      const ownerA = normalizeSuiAddress('0xaa09');
+      const bPaid = blobIdFromInt(4201n);
+      const rows: VectorCandidateRow[] = [
+        { id: 'v1', owner: ownerA, namespace: 'default', blob_id: bPaid, end_epoch: 52, blob_size_bytes: 4 },
+      ];
+      const blobBytes = new Map([[bPaid, new Uint8Array([1, 2, 3, 4])]]);
+      const leases = [{ owner: ownerA, blobId: bPaid, objectId: normalizeSuiAddress('0x409'), storageEndEpoch: 52 }];
+
+      const runId = 'blob-optout-paid-1';
+      const runDir = path.join(dir, 'runs', runId);
+      await mkdir(path.join(runDir, 'ciphertext'), { recursive: true });
+      store.createOrResumeRun({
+        runId,
+        network: 'mainnet',
+        runMode: 'blob',
+        renewalEpochs: 15,
+        maxEndEpoch: 60,
+        targetCount: 1,
+        writersFingerprint: writersFingerprint(writers),
+        writers,
+        pipelined: true,
+      });
+
+      const registerCalls: string[] = [];
+      const abort1 = new AbortController();
+      const h = makePipelineTestHarness({
+        rows,
+        blobBytes,
+        leases,
+        writers: [w1, w2],
+        onExecuteRegister: (blobId) => {
+          registerCalls.push(blobId);
+          abort1.abort(new Error('Interrupted immediately after register'));
+        },
+      });
+
+      await runBlobPipeline(
+        {
+          db: h.db,
+          chain: h.chain,
+          store,
+          metadataPool: makeStubMetadataPool(9),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h.chain),
+          runId,
+          runDir,
+          renewalEpochs: 15,
+          workers: 1,
+          chainConcurrency: 1,
+          execute: true,
+          retryOptions: { fetchImpl: h.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1, signal: abort1.signal },
+          signal: abort1.signal,
+        },
+        { limit: 1, maxEndEpoch: 60, optOutOwners: new Set(), writers },
+      );
+
+      assert.equal(store.getMemory(runId, ownerA, bPaid)?.stage, 'failed_after_payment');
+      assert.equal(registerCalls.length, 1);
+
+      // Simulate a hard crash right after finalized registration before stage transitioned
+      // away from `seeded` so we verify journal-level paid-work detection as well.
+      const crashDb = new DatabaseSync(path.join(dir, 'renewal.sqlite'));
+      try {
+        crashDb
+          .prepare(`UPDATE memories SET stage = 'seeded', last_error = NULL WHERE run_id = ? AND owner = ? AND blob_id = ?`)
+          .run(runId, ownerA, bPaid);
+      } finally {
+        crashDb.close();
+      }
+      assert.equal(store.getMemory(runId, ownerA, bPaid)?.stage, 'seeded');
+      assert.equal(store.getJournalEntries(runId, ownerA, bPaid, 'renew.register', 'finalized').length, 1);
+
+      // Resume with ownerA opted out: must finish the paid checkpoint without re-registering.
+      const res2 = await runBlobPipeline(
+        {
+          db: h.db,
+          chain: h.chain,
+          store,
+          metadataPool: makeStubMetadataPool(9),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h.chain),
+          runId,
+          runDir,
+          renewalEpochs: 15,
+          workers: 1,
+          chainConcurrency: 1,
+          execute: true,
+          retryOptions: { fetchImpl: h.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1 },
+        },
+        { limit: 1, maxEndEpoch: 60, optOutOwners: new Set([ownerA]), writers },
+      );
+
+      assert.equal(registerCalls.length, 1, 'Must reuse finalized register checkpoint with zero new register payments');
+      assert.equal(res2.migrated, 1);
+      assert.equal(store.getMemory(runId, ownerA, bPaid)?.stage, 'migrated');
+      const report = await verifyRun({ db: h.db, chain: h.chain, store, runId, runDir });
+      assert.equal(report.passed, true);
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('runAccountPipeline skips newly opted-out unpaid seeded rows on resume with zero payments and completes the account cleanly', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-acct-optout-resume-'));
+    const store = new RenewalStore(dir);
+    try {
+      const w1 = makeSigner('w1');
+      const w2 = makeSigner('w2');
+      const writers = [w1.spec, w2.spec];
+      const ownerA = normalizeSuiAddress('0xaa11');
+      const ownerB = normalizeSuiAddress('0xbb22');
+      const b1 = blobIdFromInt(4301n);
+      const b2 = blobIdFromInt(4302n);
+      const b3 = blobIdFromInt(4303n);
+
+      const rows: VectorCandidateRow[] = [
+        { id: 'v1', owner: ownerA, namespace: 'default', blob_id: b1, end_epoch: 52, blob_size_bytes: 4 },
+        { id: 'v2', owner: ownerA, namespace: 'default', blob_id: b2, end_epoch: 52, blob_size_bytes: 5 },
+        { id: 'v3', owner: ownerB, namespace: 'default', blob_id: b3, end_epoch: 53, blob_size_bytes: 6 },
+      ];
+      const blobBytes = new Map([
+        [b1, new Uint8Array([1, 2, 3, 4])],
+        [b2, new Uint8Array([5, 6, 7, 8, 9])],
+        [b3, new Uint8Array([10, 11, 12, 13, 14, 15])],
+      ]);
+      const leases = [
+        { owner: ownerA, blobId: b1, objectId: normalizeSuiAddress('0x431'), storageEndEpoch: 52 },
+        { owner: ownerA, blobId: b2, objectId: normalizeSuiAddress('0x432'), storageEndEpoch: 52 },
+        { owner: ownerB, blobId: b3, objectId: normalizeSuiAddress('0x433'), storageEndEpoch: 53 },
+      ];
+
+      const runId = 'acct-optout-resume-1';
+      const runDir = path.join(dir, 'runs', runId);
+      await mkdir(path.join(runDir, 'ciphertext'), { recursive: true });
+      store.createOrResumeRun({
+        runId,
+        network: 'mainnet',
+        runMode: 'account',
+        renewalEpochs: 15,
+        maxEndEpoch: 60,
+        targetCount: 2,
+        writersFingerprint: writersFingerprint(writers),
+        writers,
+        pipelined: true,
+      });
+
+      const registerCalls: Array<{ owner: string; blobId: string }> = [];
+      const abort1 = new AbortController();
+      const h = makePipelineTestHarness({
+        rows,
+        blobBytes,
+        leases,
+        writers: [w1, w2],
+        onExecuteRegister: (blobId, owner) => registerCalls.push({ owner, blobId }),
+      });
+
+      // Abort immediately after seeding ownerA's first blob so it stays `seeded` with zero registrations.
+      const origSeed = store.seedMemory.bind(store);
+      store.seedMemory = ((input: Parameters<typeof origSeed>[0]) => {
+        const res = origSeed(input);
+        if (!abort1.signal.aborted) {
+          abort1.abort(new Error('Interrupted after seeding first blob before payment'));
+        }
+        return res;
+      }) as typeof store.seedMemory;
+      try {
+        await runAccountPipeline(
+          {
+            db: h.db,
+            chain: h.chain,
+            store,
+            metadataPool: makeStubMetadataPool(9),
+            signers: new Map([
+              [w1.spec.fundingAddress, w1.signer],
+              [w2.spec.fundingAddress, w2.signer],
+            ]),
+            ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h.chain),
+            runId,
+            runDir,
+            renewalEpochs: 15,
+            workers: 1,
+            chainConcurrency: 1,
+            execute: true,
+            retryOptions: { fetchImpl: h.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1, signal: abort1.signal },
+            signal: abort1.signal,
+          },
+          { limit: 2, maxEndEpoch: 60, optOutOwners: new Set(), writers },
+        );
+      } finally {
+        store.seedMemory = origSeed;
+      }
+
+      assert.equal(registerCalls.length, 0, 'Pass 1 must abort before any registration');
+      assert.equal(store.getMemory(runId, ownerA, b1)?.stage, 'seeded');
+      assert.equal(store.getRunAccount(runId, ownerA)?.status, 'running');
+
+      // Add ownerA to optOutOwners and resume: zero payments for ownerA, ownerA completes, ownerB migrates.
+      const res2 = await runAccountPipeline(
+        {
+          db: h.db,
+          chain: h.chain,
+          store,
+          metadataPool: makeStubMetadataPool(9),
+          signers: new Map([
+            [w1.spec.fundingAddress, w1.signer],
+            [w2.spec.fundingAddress, w2.signer],
+          ]),
+          ledger: new AddressBalanceLedger(new Set(writers.map((w) => w.fundingAddress)), h.chain),
+          runId,
+          runDir,
+          renewalEpochs: 15,
+          workers: 1,
+          chainConcurrency: 1,
+          execute: true,
+          retryOptions: { fetchImpl: h.fetchImpl, sleep: async () => {}, maxAttempts: 2, baseDelayMs: 1 },
+        },
+        { limit: 2, maxEndEpoch: 60, optOutOwners: new Set([ownerA]), writers },
+      );
+
+      assert.deepEqual(
+        registerCalls,
+        [{ owner: ownerB, blobId: b3 }],
+        'Zero new payments must occur for newly opted-out ownerA',
+      );
+      assert.equal(store.getMemory(runId, ownerA, b1)?.stage, 'skipped');
+      assert.equal(store.getMemory(runId, ownerA, b1)?.skipReason, 'opted_out');
+      assert.equal(store.getRunAccount(runId, ownerA)?.status, 'complete');
+      assert.equal(store.getRunAccount(runId, ownerB)?.status, 'complete');
+      assert.equal(store.getMemory(runId, ownerB, b3)?.stage, 'migrated');
+      assert.equal(res2.migrated, 1);
+      assert.equal(res2.skipped, 1);
+
+      const report = await verifyRun({ db: h.db, chain: h.chain, store, runId, runDir });
+      assert.equal(report.passed, true);
+      assert.equal(report.counts.pendingSeeded, 0);
+      assert.equal(report.counts.incompleteAccounts, 0);
+      assert.equal(report.skipsByReason.opted_out, 2); // b1 (resumed unpaid) + b2 (freshly scanned)
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('CLI run and verify fail closed on A->B database identity mismatch before chain/DB work without printing credentials', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'renewal-db-bind-cli-'));
+    try {
+      const stateDir = path.join(dir, 'state');
+      const writersPath = path.join(dir, 'writers.json');
+      const writers = [makeWriter('w1'), makeWriter('w2')];
+      await writeFile(writersPath, JSON.stringify(writers));
+
+      const dbUrlAlpha = 'postgresql://operator_a:AlphaSuperSecret99@127.0.0.1:5432/alpha?sslmode=disable';
+      const dbUrlBeta = 'postgresql://operator_b:BetaSuperSecret88@127.0.0.1:5432/beta?sslmode=disable';
+      const betaIdentity = formatDatabaseIdentity(dbUrlBeta);
+      const alphaIdentity = formatDatabaseIdentity(dbUrlAlpha);
+      assert.equal(betaIdentity, 'postgresql://127.0.0.1:5432/beta');
+      assert.equal(alphaIdentity, 'postgresql://127.0.0.1:5432/alpha');
+
+      const runId = 'db-bind-test-1';
+      const store = new RenewalStore(stateDir, { readOnly: false });
+      try {
+        store.createOrResumeRun({
+          runId,
+          network: 'testnet',
+          runMode: 'blob',
+          dbIdentity: betaIdentity,
+          renewalEpochs: 5,
+          maxEndEpoch: 60,
+          targetCount: 1,
+          writersFingerprint: writersFingerprint(writers),
+          writers,
+          pipelined: true,
+        });
+      } finally {
+        store.close();
+      }
+
+      // Generated resume command must never include credentials or DATABASE_URL.
+      const resumeCmd = buildRenewalResumeCommand({
+        network: 'testnet',
+        mode: 'blob',
+        count: 1,
+        renewalEpochs: 5,
+        maxEndEpoch: 60,
+        runId,
+        stateDir,
+        defaultStateDir: path.join(dir, 'default-state'),
+        writersFile: writersPath,
+        noEnvFiles: true,
+        allowProduction: false,
+        allowSingleWriter: false,
+        useAdvisoryLock: true,
+        skipProvenanceCheck: false,
+      });
+      assert.ok(!resumeCmd.includes('BetaSuperSecret88'));
+      assert.ok(!resumeCmd.includes('DATABASE_URL'));
+
+      const cliPath = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
+      const execFileAsync = promisify(execFile);
+      const childEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        DATABASE_URL: dbUrlAlpha,
+      };
+
+      // Running resume with DATABASE_URL=alpha against a run bound to beta must fail closed before RPC/DB.
+      let runErr: any = null;
+      try {
+        await execFileAsync(
+          process.execPath,
+          [
+            '--import',
+            'tsx',
+            cliPath,
+            'run',
+            '--ci',
+            '--network',
+            'testnet',
+            '--mode',
+            'blob',
+            '--count',
+            '1',
+            '--renewal-epochs',
+            '5',
+            '--max-end-epoch',
+            '60',
+            '--state-dir',
+            stateDir,
+            '--writers-file',
+            writersPath,
+            '--no-env-files',
+            '--run-id',
+            runId,
+            '--execute',
+          ],
+          { env: childEnv, timeout: 15_000 },
+        );
+      } catch (err) {
+        runErr = err;
+      }
+      assert.ok(runErr, 'Expected resumed run against mismatched DB alpha to fail closed');
+      const runOutput = `${runErr.stdout ?? ''}\n${runErr.stderr ?? ''}`;
+      assert.match(runOutput, /bound to database postgresql:\/\/127\.0\.0\.1:5432\/beta/);
+      assert.match(runOutput, /cannot run against postgresql:\/\/127\.0\.0\.1:5432\/alpha/);
+      assert.ok(!runOutput.includes('AlphaSuperSecret99'), 'Must never leak alpha DB password');
+      assert.ok(!runOutput.includes('BetaSuperSecret88'), 'Must never leak beta DB password');
+
+      // Implicit resume (without --run-id) also fails closed against mismatched DB alpha.
+      let implicitErr: any = null;
+      try {
+        await execFileAsync(
+          process.execPath,
+          [
+            '--import',
+            'tsx',
+            cliPath,
+            'run',
+            '--ci',
+            '--network',
+            'testnet',
+            '--mode',
+            'blob',
+            '--count',
+            '1',
+            '--renewal-epochs',
+            '5',
+            '--max-end-epoch',
+            '60',
+            '--state-dir',
+            stateDir,
+            '--writers-file',
+            writersPath,
+            '--no-env-files',
+            '--execute',
+          ],
+          { env: childEnv, timeout: 15_000 },
+        );
+      } catch (err) {
+        implicitErr = err;
+      }
+      assert.ok(implicitErr, 'Expected implicit resume against mismatched DB alpha to fail closed');
+      const implicitOut = `${implicitErr.stdout ?? ''}\n${implicitErr.stderr ?? ''}`;
+      assert.match(implicitOut, /bound to database postgresql:\/\/127\.0\.0\.1:5432\/beta/);
+      assert.ok(!implicitOut.includes('AlphaSuperSecret99'));
+
+      // Verify against mismatched DB alpha also fails closed before querying alpha.
+      let verifyErr: any = null;
+      try {
+        await execFileAsync(
+          process.execPath,
+          [
+            '--import',
+            'tsx',
+            cliPath,
+            'verify',
+            '--ci',
+            '--network',
+            'testnet',
+            '--state-dir',
+            stateDir,
+            '--no-env-files',
+            '--run-id',
+            runId,
+          ],
+          { env: childEnv, timeout: 15_000 },
+        );
+      } catch (err) {
+        verifyErr = err;
+      }
+      assert.ok(verifyErr, 'Expected verify against mismatched DB alpha to fail closed');
+      const verifyOut = `${verifyErr.stdout ?? ''}\n${verifyErr.stderr ?? ''}`;
+      assert.match(verifyOut, /bound to database postgresql:\/\/127\.0\.0\.1:5432\/beta/);
+      assert.match(verifyOut, /cannot verify against postgresql:\/\/127\.0\.0\.1:5432\/alpha/);
+      assert.ok(!verifyOut.includes('AlphaSuperSecret99'));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

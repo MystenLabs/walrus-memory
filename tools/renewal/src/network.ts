@@ -221,6 +221,69 @@ export function parseDatabaseUrl(databaseUrl: string): URL {
   return parsed;
 }
 
+/**
+ * Derive a canonical, non-secret database identity (`postgresql://<host>:<port>/<db>`)
+ * from `DATABASE_URL` (matching `postgres` env fallback for `PGHOST`, `PGPORT`, and
+ * `PGDATABASE`) so resumed runs verify they target the same database without storing or
+ * printing credentials, usernames, or query parameters.
+ */
+export function formatDatabaseIdentity(
+  databaseUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const parsed = parseDatabaseUrl(databaseUrl.trim());
+
+  let decodedUrlHost = parsed.hostname.trim();
+  if (decodedUrlHost.includes('%')) {
+    try {
+      decodedUrlHost = decodeURIComponent(decodedUrlHost).trim();
+    } catch {
+      throw new Error('DATABASE_URL contains an invalid percent-encoded host');
+    }
+  }
+  const effectiveHostRaw = decodedUrlHost || env.PGHOST?.trim() || 'localhost';
+  if (/[@\x00-\x1f\x7f]/.test(effectiveHostRaw)) {
+    throw new Error('DATABASE_URL host contains invalid characters');
+  }
+  const hostPart = effectiveHostRaw.includes('/')
+    ? `socket(${effectiveHostRaw.replace(/\/+$/, '') || '/'})`
+    : effectiveHostRaw.toLowerCase().replace(/\.+$/, '');
+
+  const portRaw = parsed.port.trim() || env.PGPORT?.trim() || '5432';
+  const portNum = Number(portRaw);
+  if (!/^\d+$/.test(portRaw) || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    throw new Error('DATABASE_URL port (or PGPORT) must be a valid TCP port (1-65535)');
+  }
+
+  const strippedPath = parsed.pathname.startsWith('/') ? parsed.pathname.slice(1) : parsed.pathname;
+  if (/[/@\x00-\x1f\x7f]/.test(strippedPath)) {
+    throw new Error(
+      'DATABASE_URL must specify a valid single-segment database name without "/" or "@" (percent-encode special characters in passwords)',
+    );
+  }
+  let urlDbName = strippedPath;
+  if (urlDbName.includes('%')) {
+    try {
+      urlDbName = decodeURIComponent(urlDbName);
+    } catch {
+      throw new Error('DATABASE_URL contains an invalid percent-encoded database name');
+    }
+  }
+  const dbName = urlDbName.trim() || env.PGDATABASE?.trim() || '';
+  if (!dbName) {
+    throw new Error(
+      'DATABASE_URL must specify an explicit database name (or set PGDATABASE) so resumed runs bind unambiguously to one database',
+    );
+  }
+  if (/[/@\x00-\x1f\x7f]/.test(dbName)) {
+    throw new Error(
+      'DATABASE_URL must specify a valid single-segment database name without "/" or "@" (percent-encode special characters in passwords)',
+    );
+  }
+
+  return `postgresql://${hostPart}:${portNum}/${dbName}`;
+}
+
 export function isLocalDatabaseHost(hostname: string): boolean {
   const host = hostname.trim().toLowerCase();
   return host === '' || LOOPBACK_HOSTS.has(host);
