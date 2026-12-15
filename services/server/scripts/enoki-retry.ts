@@ -94,6 +94,35 @@ export function isTransientEnokiClientErrorBody(body: string | undefined): boole
     }
 }
 
+/**
+ * Parse a 3-digit HTTP status from an `Enoki API error (<status>): ...` string
+ * (matching the last occurrence, mirroring `WalletJobError::enoki_http_status`).
+ */
+export function parseEnokiErrorStatus(message: string | undefined): number | null {
+    if (!message) return null;
+    const lower = message.toLowerCase();
+    const idx = lower.lastIndexOf("enoki api error (");
+    if (idx === -1) return null;
+    const afterPrefix = message.slice(idx + "enoki api error (".length);
+    const sep = afterPrefix.indexOf("):");
+    if (sep === -1) return null;
+    const statusStr = afterPrefix.slice(0, sep);
+    if (!/^\d{3}$/.test(statusStr)) return null;
+    return Number(statusStr);
+}
+
+/**
+ * True when an `Enoki API error (400): <json>` error string carries a
+ * transient wrapped-outage body per `isTransientEnokiClientErrorBody`.
+ */
+export function isTransientEnoki400ErrorMessage(message: string | undefined): boolean {
+    if (parseEnokiErrorStatus(message) !== 400 || !message) return false;
+    const idx = message.toLowerCase().lastIndexOf("enoki api error (");
+    const afterPrefix = message.slice(idx + "enoki api error (".length);
+    const sep = afterPrefix.indexOf("):");
+    return isTransientEnokiClientErrorBody(afterPrefix.slice(sep + 2).trim());
+}
+
 export function getEnokiRetryDelayMs(input: EnokiRetryInput): number | null {
     if (input.attempt >= input.maxAttempts) return null;
 

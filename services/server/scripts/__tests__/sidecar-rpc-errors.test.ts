@@ -93,6 +93,46 @@ test("durable classification never treats bare digits in deterministic failures 
     assert.equal(isRetryableSharedInfraError(new Error("service temporarily unavailable")), true);
 });
 
+test("wrapped Enoki 400 outages classify as shared-infra across pre-submit and post-submit durable paths", () => {
+    const wrappedOutages = [
+        'Enoki API error (400): {"errors":[{"code":"transaction_build_failed","message":"Service Unavailable"}]}',
+        'Enoki API error (400): {"errors":[{"code":"transaction_build_failed","message":"DEADLINE_EXCEEDED"}]}',
+        'Enoki API error (400): {"errors":[{"code":"transaction_build_failed","message":"Service%20Unavailable"}]}',
+    ];
+    for (const message of wrappedOutages) {
+        const plainErr = Object.assign(new Error(message), { status: 400 });
+        const flaggedErr = Object.assign(new Error(message), { status: 400, sharedInfraTransient: true });
+        for (const err of [plainErr, flaggedErr]) {
+            assert.equal(isRetryableSharedInfraError(err), true, message);
+            assert.deepEqual(classifyDurableSideEffectError(err, true, false), {
+                code: "NO_SIDE_EFFECT",
+                causeCode: "SHARED_SERVICE_UNAVAILABLE",
+            });
+            assert.deepEqual(classifyDurableSideEffectError(err, true, true), {
+                code: "SHARED_SERVICE_UNAVAILABLE",
+            });
+        }
+    }
+
+    const deterministicEnoki4xx = [
+        'Enoki API error (400): {"errors":[{"code":"transaction_build_failed","message":"CommandArgumentError"}]}',
+        'Enoki API error (400): {"errors":[{"code":"transaction_build_failed","message":"Service Unavailable"},{"code":"invalid_request","message":"bad"}]}',
+        'Enoki API error (400): {"errors":[{"code":"transaction_build_failed","message":"Transaction resolution failed: MoveAbort in 1st command, check_timeout"}]}',
+        'Enoki API error (403): {"errors":[{"code":"transaction_build_failed","message":"Service Unavailable"}]}',
+        'Enoki API error (400): {"errors":[{"code":"transaction_build_failed","message":"provided version doesn\'t match for object 0xabc"}]}',
+    ];
+    for (const message of deterministicEnoki4xx) {
+        const err = Object.assign(new Error(message), { status: 400 });
+        assert.equal(isRetryableSharedInfraError(err), false, message);
+        assert.deepEqual(classifyDurableSideEffectError(err, true, false), {
+            code: "NO_SIDE_EFFECT",
+        });
+        assert.deepEqual(classifyDurableSideEffectError(err, true, true), {
+            code: "DURABLE_SIDE_EFFECT_VERIFY_FAILED",
+        });
+    }
+});
+
 test("a finalized failed transaction clears ambiguity but consumes the data budget", () => {
     const failure = new FinalizedTransactionFailure("transaction failed on chain");
     assert.deepEqual(classifyDurableSideEffectError(failure, true, true), {

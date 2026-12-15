@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
     getEnokiRetryDelayMs,
     isSponsoredTransactionInvalidatedMessage,
+    isTransientEnoki400ErrorMessage,
     isTransientEnokiClientErrorBody,
     isTransientEnokiStatus,
     parseRetryAfterMs,
@@ -135,4 +136,23 @@ test("retries Enoki 400 transaction_build_failed wrapped upstream outages only",
             body,
         );
     }
+
+    assert.equal(
+        isTransientEnoki400ErrorMessage(
+            'Enoki API error (400): {"errors":[{"code":"transaction_build_failed","message":"Service Unavailable"}]}',
+        ),
+        true,
+    );
+    assert.equal(
+        isTransientEnoki400ErrorMessage(
+            'Enoki API error (403): {"errors":[{"code":"transaction_build_failed","message":"Service Unavailable"}]}',
+        ),
+        false,
+    );
+    assert.equal(
+        isTransientEnoki400ErrorMessage(
+            'Enoki API error (400): {"errors":[{"code":"transaction_build_failed","message":"Service Unavailable"},{"code":"invalid_request","message":"bad"}]}',
+        ),
+        false,
+    );
 });

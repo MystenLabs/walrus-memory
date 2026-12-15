@@ -4789,6 +4789,69 @@ impl WalletJobError {
             .is_some_and(|status| status == 408 || status == 429 || (500..=599).contains(&status))
     }
 
+    /// Unwrap an outer sidecar JSON error envelope (`{"error":"..."}`) when
+    /// present so nested Enoki JSON payloads can be parsed with `serde_json`.
+    fn unwrap_enoki_error_text(msg: &str) -> std::borrow::Cow<'_, str> {
+        if let Some(start) = msg.find('{') {
+            if let Ok(envelope) = serde_json::from_str::<serde_json::Value>(&msg[start..]) {
+                if let Some(inner) = envelope.get("error").and_then(serde_json::Value::as_str) {
+                    return std::borrow::Cow::Owned(inner.to_string());
+                }
+            }
+        }
+        std::borrow::Cow::Borrowed(msg)
+    }
+
+    /// True if `msg` carries an Enoki HTTP 400 JSON body whose `errors` array
+    /// is non-empty and every entry is a non-`MoveAbort` `transaction_build_failed`
+    /// wrapping a transient upstream fullnode outage/timeout.
+    ///
+    /// Mirrors `isTransientEnokiClientErrorBody` / `isTransientEnoki400ErrorMessage`
+    /// in `scripts/enoki-retry.ts`; keep both in sync.
+    fn is_transient_enoki_400_outage(msg: &str) -> bool {
+        let unwrapped = Self::unwrap_enoki_error_text(msg);
+        if Self::enoki_http_status(&unwrapped) != Some(400) {
+            return false;
+        }
+        let lower = unwrapped.to_ascii_lowercase();
+        let Some(prefix_idx) = lower.rfind("enoki api error (") else {
+            return false;
+        };
+        let after_prefix = &unwrapped[prefix_idx + "enoki api error (".len()..];
+        let Some((_, body_after_status)) = after_prefix.split_once("):") else {
+            return false;
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body_after_status.trim()) else {
+            return false;
+        };
+        let Some(errors) = parsed.get("errors").and_then(serde_json::Value::as_array) else {
+            return false;
+        };
+        if errors.is_empty() {
+            return false;
+        }
+        errors.iter().all(|entry| {
+            let Some(code) = entry.get("code").and_then(serde_json::Value::as_str) else {
+                return false;
+            };
+            let Some(message) = entry.get("message").and_then(serde_json::Value::as_str) else {
+                return false;
+            };
+            if !code.eq_ignore_ascii_case("transaction_build_failed") {
+                return false;
+            }
+            let decoded = Self::decode_percent_escapes_lower(message);
+            !decoded.contains("moveabort")
+                && !decoded.contains("move abort")
+                && (decoded.contains("service unavailable")
+                    || decoded.contains("temporarily unavailable")
+                    || decoded.contains("timed out")
+                    || decoded.contains("timeout")
+                    || decoded.contains("deadline_exceeded")
+                    || decoded.contains("deadline exceeded"))
+        })
+    }
+
     /// Recoverable Sui/Enoki state, lock, congestion, and sponsorship errors
     /// that may be wrapped inside an Enoki HTTP 400/404 response body (including
     /// percent-encoded dry-run messages). Must be checked BEFORE
@@ -4812,25 +4875,11 @@ impl WalletJobError {
         {
             return true;
         }
-        // Enoki 4xx `transaction_build_failed` wrapping an upstream Sui fullnode
-        // outage/timeout (e.g. `Service Unavailable`, `Temporarily Unavailable`,
-        // timeout). Slice after `"enoki api error ("` so an outer wrapper header
-        // such as `durable Walrus upload failed (503 Service Unavailable):` cannot
-        // false-match a deterministic `transaction_build_failed` error.
-        if let Some((_, enoki_body)) = decoded.rsplit_once("enoki api error (") {
-            if Self::enoki_http_status(msg).is_some()
-                && Self::has_enoki_error_code(enoki_body, "transaction_build_failed")
-                && !enoki_body.contains("moveabort")
-                && !enoki_body.contains("move abort")
-                && (enoki_body.contains("service unavailable")
-                    || enoki_body.contains("temporarily unavailable")
-                    || enoki_body.contains("timed out")
-                    || enoki_body.contains("timeout")
-                    || enoki_body.contains("deadline_exceeded")
-                    || enoki_body.contains("deadline exceeded"))
-            {
-                return true;
-            }
+        // Enoki HTTP 400 `transaction_build_failed` wrapping an upstream Sui
+        // fullnode outage/timeout (all entries in the JSON `errors` array must
+        // match, mirroring `isTransientEnokiClientErrorBody` in `enoki-retry.ts`).
+        if Self::is_transient_enoki_400_outage(msg) {
+            return true;
         }
         // Expired or missing Enoki sponsorship (HTTP 400/404) — matches
         // `isSponsoredTransactionInvalidatedMessage` in `scripts/enoki-retry.ts`.
@@ -9235,13 +9284,23 @@ the checkpoint it replied about",
             );
         }
 
-        // Deterministic Enoki 400 errors — including those wrapped inside durable
-        // upload's `(503 Service Unavailable)` HTTP status header — MUST stay Permanent.
+        // Deterministic Enoki 4xx errors — including those wrapped inside durable
+        // upload's `(503 Service Unavailable)` HTTP status header, mixed
+        // transient+deterministic error arrays, and non-400 statuses — MUST stay Permanent.
         let permanent_cases = [
             "Internal Error: durable Walrus upload failed (503 Service Unavailable): {\"error\":\"Enoki API error (400): {\\\"errors\\\":[{\\\"code\\\":\\\"transaction_build_failed\\\",\\\"message\\\":\\\"CommandArgumentError\\\"}]}\",\"code\":\"NO_SIDE_EFFECT\"}",
             "durable Walrus upload failed (503 Service Unavailable): {\"error\":\"Enoki API error (400): {\\\"errors\\\":[{\\\"code\\\":\\\"transaction_build_failed\\\",\\\"message\\\":\\\"InvalidTransaction\\\"}]}\",\"code\":\"NO_SIDE_EFFECT\"}",
             "walrus set-metadata-batch failed (500): Enoki API error (400): {\"errors\":[{\"code\":\"transaction_build_failed\",\"message\":\"Transaction resolution failed: MoveAbort in 1st command, check_timeout\"}]}",
             "walrus set-metadata-batch failed (500): Enoki API error (400): {\"errors\":[{\"code\":\"invalid_request\",\"message\":\"CommandArgumentError\"}]}",
+            // Mixed error arrays: must fail closed when any entry is not a transient outage.
+            "Enoki API error (400): {\"errors\":[{\"code\":\"transaction_build_failed\",\"message\":\"Service Unavailable\"},{\"code\":\"invalid_request\",\"message\":\"bad\"}]}",
+            "Internal Error: durable Walrus upload failed (503 Service Unavailable): {\"error\":\"Enoki API error (400): {\\\"errors\\\":[{\\\"code\\\":\\\"transaction_build_failed\\\",\\\"message\\\":\\\"CommandArgumentError\\\"},{\\\"code\\\":\\\"transaction_build_failed\\\",\\\"message\\\":\\\"Request Timeout\\\"}]}\",\"code\":\"NO_SIDE_EFFECT\"}",
+            // Non-400 Enoki 4xx statuses must not match the HTTP 400 wrapped-outage rule.
+            "Enoki API error (403): {\"errors\":[{\"code\":\"transaction_build_failed\",\"message\":\"Service Unavailable\"}]}",
+            "Enoki API error (422): {\"errors\":[{\"code\":\"transaction_build_failed\",\"message\":\"Service Unavailable\"}]}",
+            // Empty or non-JSON Enoki 400 payloads stay Permanent.
+            "Enoki API error (400): {\"errors\":[]}",
+            "Enoki API error (400): transaction_build_failed Service Unavailable",
         ];
         for msg in permanent_cases {
             let classified = WalletJobError::classify_sidecar_error(msg);

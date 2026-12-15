@@ -48,13 +48,14 @@ async function buildSponsoredResponse(
     };
 }
 
-test("POST /walrus/set-metadata-batch rebuilds and recovers on Enoki 400 provided version skew", async (t) => {
+test("POST /walrus/set-metadata* recovers from Enoki 400 version skew and emits 503 SHARED_SERVICE_UNAVAILABLE after submissionStarted", async (t) => {
     const blobObjectId = `0x${"b".repeat(64)}`;
     const owner = `0x${"1".repeat(64)}`;
     const packageId = `0x${"2".repeat(64)}`;
     let objectResolveCalls = 0;
     let sponsorCalls = 0;
     let executedDigest = "";
+    let scenario: "version_skew" | "post_submit_outage" = "version_skew";
 
     t.mock.method(suiClient, "getObject", async () => ({
         object: { owner: { AddressOwner: writer.toSuiAddress() } },
@@ -91,6 +92,18 @@ test("POST /walrus/set-metadata-batch rebuilds and recovers on Enoki 400 provide
         const payload = JSON.parse(String(init?.body));
         if (url.endsWith("/transaction-blocks/sponsor")) {
             sponsorCalls += 1;
+            if (scenario === "post_submit_outage") {
+                if (sponsorCalls === 1) {
+                    const sponsored = await buildSponsoredResponse(
+                        payload.transactionBlockKindBytes, payload.sender, "meta-expired-handle", sponsorCalls,
+                    );
+                    return Response.json({ data: { bytes: sponsored.bytes, digest: sponsored.handle } });
+                }
+                return Response.json(
+                    { errors: [{ code: "transaction_build_failed", message: "Service Unavailable" }] },
+                    { status: 400 },
+                );
+            }
             if (sponsorCalls === 1) {
                 return Response.json(
                     {
@@ -111,6 +124,12 @@ test("POST /walrus/set-metadata-batch rebuilds and recovers on Enoki 400 provide
             );
             executedDigest = sponsored.digest;
             return Response.json({ data: { bytes: sponsored.bytes, digest: sponsored.handle } });
+        }
+        if (scenario === "post_submit_outage") {
+            return Response.json(
+                { errors: [{ code: "expired", message: "Sponsored transaction has expired" }] },
+                { status: 400 },
+            );
         }
         assert.equal(payload.digest, "meta-handle-1");
         return Response.json({ data: { digest: executedDigest } });
@@ -146,6 +165,21 @@ test("POST /walrus/set-metadata-batch rebuilds and recovers on Enoki 400 provide
         2,
         "submitRebuildableWalletTransaction must rebuild fresh tx bytes instead of callEnoki replaying stale bytes",
     );
+
+    // Durable single-blob route: attempt 1 reaches execute (submissionStarted = true)
+    // and expires; retry sponsor hits sustained Enoki 400 Service Unavailable.
+    // Must classify as HTTP 503 SHARED_SERVICE_UNAVAILABLE, never HTTP 422.
+    scenario = "post_submit_outage";
+    sponsorCalls = 0;
+    const postSubmitResp = await nativeFetch(`http://127.0.0.1:${address.port}/walrus/set-metadata`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ blobObjectId, owner, packageId, sealAbi: "v1", keyIndex: 0 }),
+    });
+    const postSubmitBody = await postSubmitResp.json();
+    assert.equal(postSubmitResp.status, 503, JSON.stringify(postSubmitBody));
+    assert.equal(postSubmitBody.code, "SHARED_SERVICE_UNAVAILABLE");
+    assert.equal(sponsorCalls, 3, "1 initial sponsor + 2 exhausted retry sponsor attempts");
 });
 
 test("POST /walrus/upload-step-v3 retries Enoki 400 Service Unavailable and fails fast on deterministic 400", async (t) => {
@@ -153,7 +187,7 @@ test("POST /walrus/upload-step-v3 retries Enoki 400 Service Unavailable and fail
     t.after(resetUploadStepFlightsForTests);
     const encoded = { step: "encoded", blobId: "test-blob", rootHash: "test-root", unencodedSize: 4 };
     let sponsorCalls = 0;
-    let mode: "transient_outage" | "deterministic_error" = "deterministic_error";
+    let mode: "transient_outage" | "exhausted_outage" | "deterministic_error" = "deterministic_error";
 
     t.mock.method(getWalrusClient(), "getBlobType", async () => `${process.env.WALRUS_PACKAGE_ID}::blob::Blob`);
     t.mock.method(suiClient.ledgerService, "getServiceInfo", async () => ({
@@ -186,7 +220,7 @@ test("POST /walrus/upload-step-v3 retries Enoki 400 Service Unavailable and fail
                 { status: 400 },
             );
         }
-        if (sponsorCalls === 1) {
+        if (mode === "exhausted_outage" || sponsorCalls === 1) {
             return Response.json(
                 { errors: [{ code: "transaction_build_failed", message: "Service Unavailable" }] },
                 { status: 400 },
@@ -233,6 +267,16 @@ test("POST /walrus/upload-step-v3 retries Enoki 400 Service Unavailable and fail
     assert.equal(deterministic.body.causeCode, undefined);
     assert.match(deterministic.body.error, /CommandArgumentError/);
     assert.equal(sponsorCalls, 1, "deterministic Enoki 400 must fail fast without retrying");
+
+    // Exhausted Enoki 400 Service Unavailable pre-submit must propagate
+    // causeCode: SHARED_SERVICE_UNAVAILABLE so Rust parks it on congestion requeue.
+    sponsorCalls = 0;
+    mode = "exhausted_outage";
+    const exhausted = await postUploadStep("enoki-400-service-unavailable-exhausted");
+    assert.equal(exhausted.status, 503, JSON.stringify(exhausted.body));
+    assert.equal(exhausted.body.code, "NO_SIDE_EFFECT");
+    assert.equal(exhausted.body.causeCode, "SHARED_SERVICE_UNAVAILABLE");
+    assert.equal(sponsorCalls, 2, "callEnoki must exhaust both attempts before surfacing SHARED_SERVICE_UNAVAILABLE");
 
     sponsorCalls = 0;
     mode = "transient_outage";
