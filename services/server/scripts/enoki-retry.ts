@@ -1,3 +1,5 @@
+import { decodePercentEscapes } from "./walrus-error-detection.js";
+
 export type EnokiRetryPolicy = {
     maxAttempts: number;
     baseDelayMs: number;
@@ -55,11 +57,49 @@ export function isSponsoredTransactionInvalidatedMessage(message: string | undef
         || /"code"\s*:\s*"not_found"/i.test(message);
 }
 
+const TRANSIENT_ENOKI_BUILD_OUTAGE_PATTERN =
+    /service unavailable|temporarily unavailable|timed out|timeout|deadline[_ ]exceeded/i;
+
+/**
+ * True when an Enoki HTTP 400 body is a `transaction_build_failed` wrapper
+ * around a transient upstream fullnode outage/timeout (e.g. `Service Unavailable`).
+ *
+ * Stale object version skew (`provided version doesn't match`) is intentionally
+ * not retried inside `callEnoki` (which replays identical bytes); instead
+ * `submitRebuildableWalletTransaction` handles it via
+ * `isWalrusReferencedObjectStale` with fresh transaction rebuilds.
+ */
+export function isTransientEnokiClientErrorBody(body: string | undefined): boolean {
+    if (!body) return false;
+    try {
+        const parsed = JSON.parse(body) as {
+            errors?: Array<{ code?: unknown; message?: unknown }>;
+        };
+        if (!Array.isArray(parsed?.errors) || parsed.errors.length === 0) {
+            return false;
+        }
+        return parsed.errors.every((entry) => {
+            if (typeof entry?.code !== "string" || typeof entry?.message !== "string") {
+                return false;
+            }
+            if (entry.code.toLowerCase() !== "transaction_build_failed") {
+                return false;
+            }
+            const decoded = decodePercentEscapes(entry.message);
+            return !/move\s*abort/i.test(decoded)
+                && TRANSIENT_ENOKI_BUILD_OUTAGE_PATTERN.test(decoded);
+        });
+    } catch {
+        return false;
+    }
+}
+
 export function getEnokiRetryDelayMs(input: EnokiRetryInput): number | null {
     if (input.attempt >= input.maxAttempts) return null;
 
     const retryable = input.transportError
-        || (typeof input.status === "number" && isTransientEnokiStatus(input.status));
+        || (typeof input.status === "number" && isTransientEnokiStatus(input.status))
+        || (input.status === 400 && isTransientEnokiClientErrorBody(input.body));
     if (!retryable) return null;
 
     const hintedDelayMs = parseRetryAfterMs(input.retryAfter)

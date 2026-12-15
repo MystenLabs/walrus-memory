@@ -4804,6 +4804,34 @@ impl WalletJobError {
         {
             return true;
         }
+        // Stale object version skew on Enoki's backend Sui fullnode (HTTP 400
+        // `transaction_build_failed` or dry-run) — matches
+        // `isWalrusReferencedObjectStale` in `scripts/walrus-error-detection.ts`.
+        if decoded.contains("provided version doesn't match")
+            || decoded.contains("provided version does not match")
+        {
+            return true;
+        }
+        // Enoki 4xx `transaction_build_failed` wrapping an upstream Sui fullnode
+        // outage/timeout (e.g. `Service Unavailable`, `Temporarily Unavailable`,
+        // timeout). Slice after `"enoki api error ("` so an outer wrapper header
+        // such as `durable Walrus upload failed (503 Service Unavailable):` cannot
+        // false-match a deterministic `transaction_build_failed` error.
+        if let Some((_, enoki_body)) = decoded.rsplit_once("enoki api error (") {
+            if Self::enoki_http_status(msg).is_some()
+                && Self::has_enoki_error_code(enoki_body, "transaction_build_failed")
+                && !enoki_body.contains("moveabort")
+                && !enoki_body.contains("move abort")
+                && (enoki_body.contains("service unavailable")
+                    || enoki_body.contains("temporarily unavailable")
+                    || enoki_body.contains("timed out")
+                    || enoki_body.contains("timeout")
+                    || enoki_body.contains("deadline_exceeded")
+                    || enoki_body.contains("deadline exceeded"))
+            {
+                return true;
+            }
+        }
         // Expired or missing Enoki sponsorship (HTTP 400/404) — matches
         // `isSponsoredTransactionInvalidatedMessage` in `scripts/enoki-retry.ts`.
         if decoded.contains("sponsored transaction has expired")
@@ -9163,6 +9191,78 @@ the checkpoint it replied about",
             assert!(
                 !classified.is_refundable_infra_failure(),
                 "expected non-refundable for deterministic Enoki 4xx: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn enoki_400_version_skew_and_wrapped_outage_classify_as_transient() {
+        let transient_cases = [
+            // Exact production error 1 (WALM-1139): Enoki fullnode lagging 1-2 versions
+            // behind mysten-rpc.mainnet.sui.io right after certify_blob.
+            "Internal Error: walrus set-metadata-batch failed (500): Enoki API error (400): {\"errors\":[{\"code\":\"transaction_build_failed\",\"message\":\"provided version doesn't match for object 0x8af74bd9..., provided: 1141509253 actual: 0x440a0c83\"}]}",
+            "walrus set-metadata-batch failed (500): Enoki API error (400): {\"errors\":[{\"code\":\"transaction_build_failed\",\"message\":\"provided%20version%20doesn%27t%20match%20for%20object%200x8af74bd9\"}]}",
+            "Enoki API error (400): {\"errors\":[{\"code\":\"transaction_build_failed\",\"message\":\"provided version does not match for object 0x8af74bd9\"}]}",
+            // Exact production error 2 (WALM-1139): durable upload register wrapping
+            // Enoki HTTP 400 transaction_build_failed -> Service Unavailable.
+            "Internal Error: durable Walrus upload failed (503 Service Unavailable): {\"error\":\"Enoki API error (400): {\\\"errors\\\":[{\\\"code\\\":\\\"transaction_build_failed\\\",\\\"message\\\":\\\"Service Unavailable\\\"}]}\",\"code\":\"NO_SIDE_EFFECT\"}",
+            "durable Walrus upload failed (503 Service Unavailable): {\"error\":\"Enoki API error (400): {\\\"errors\\\":[{\\\"code\\\":\\\"transaction_build_failed\\\",\\\"message\\\":\\\"Temporarily Unavailable\\\"}]}\",\"code\":\"NO_SIDE_EFFECT\"}",
+            "Enoki API error (400): {\"errors\":[{\"code\":\"transaction_build_failed\",\"message\":\"Request Timeout\"}]}",
+            "Enoki API error (400): {\"errors\":[{\"code\":\"transaction_build_failed\",\"message\":\"upstream timed out\"}]}",
+            "Enoki API error (400): {\"errors\":[{\"code\":\"transaction_build_failed\",\"message\":\"DEADLINE_EXCEEDED\"}]}",
+            "Enoki API error (400): {\"errors\":[{\"code\":\"transaction_build_failed\",\"message\":\"Service%20Unavailable\"}]}",
+        ];
+        for msg in transient_cases {
+            let classified = WalletJobError::classify_sidecar_error(msg);
+            assert!(
+                matches!(classified, WalletJobError::Transient(_)),
+                "expected Transient for {msg}, got {classified:?}"
+            );
+            assert!(
+                !classified.aborts_retries(),
+                "expected retryable (non-aborting) for {msg}"
+            );
+            assert!(
+                classified.is_refundable_infra_failure(),
+                "expected refundable infra failure for {msg}"
+            );
+            assert!(
+                matches!(
+                    classified.into_apalis_error(),
+                    apalis::prelude::Error::Failed(_)
+                ),
+                "expected Apalis Error::Failed (retryable) for {msg}"
+            );
+        }
+
+        // Deterministic Enoki 400 errors — including those wrapped inside durable
+        // upload's `(503 Service Unavailable)` HTTP status header — MUST stay Permanent.
+        let permanent_cases = [
+            "Internal Error: durable Walrus upload failed (503 Service Unavailable): {\"error\":\"Enoki API error (400): {\\\"errors\\\":[{\\\"code\\\":\\\"transaction_build_failed\\\",\\\"message\\\":\\\"CommandArgumentError\\\"}]}\",\"code\":\"NO_SIDE_EFFECT\"}",
+            "durable Walrus upload failed (503 Service Unavailable): {\"error\":\"Enoki API error (400): {\\\"errors\\\":[{\\\"code\\\":\\\"transaction_build_failed\\\",\\\"message\\\":\\\"InvalidTransaction\\\"}]}\",\"code\":\"NO_SIDE_EFFECT\"}",
+            "walrus set-metadata-batch failed (500): Enoki API error (400): {\"errors\":[{\"code\":\"transaction_build_failed\",\"message\":\"Transaction resolution failed: MoveAbort in 1st command, check_timeout\"}]}",
+            "walrus set-metadata-batch failed (500): Enoki API error (400): {\"errors\":[{\"code\":\"invalid_request\",\"message\":\"CommandArgumentError\"}]}",
+        ];
+        for msg in permanent_cases {
+            let classified = WalletJobError::classify_sidecar_error(msg);
+            assert!(
+                classified.is_permanent(),
+                "expected Permanent for deterministic Enoki 400 {msg}, got {classified:?}"
+            );
+            assert!(
+                classified.aborts_retries(),
+                "expected aborting for deterministic Enoki 400 {msg}"
+            );
+            assert!(
+                !classified.is_refundable_infra_failure(),
+                "expected non-refundable for deterministic Enoki 400 {msg}"
+            );
+            assert!(
+                matches!(
+                    classified.into_apalis_error(),
+                    apalis::prelude::Error::Abort(_)
+                ),
+                "expected Apalis Error::Abort for deterministic Enoki 400 {msg}"
             );
         }
     }

@@ -33,23 +33,29 @@ export function isWalrusPackageVersionMismatch(message: string): boolean {
  * `decodeURIComponent` throws on a truncated `%` sequence, so only complete
  * `%HH` bytes are expanded. One pass is enough: production encodes once.
  */
-function decodePercentEscapes(message: string): string {
+export function decodePercentEscapes(message: string): string {
     return message.replace(/%([0-9a-fA-F]{2})/g, (_match, hex: string) =>
         String.fromCharCode(Number.parseInt(hex, 16)),
     );
 }
 
 /**
- * Detect Enoki dry-run failures caused by a transaction that references a
- * Walrus/Sui object version that is no longer available. This is recoverable
- * when the sidecar rebuilds the transaction and resubmits it.
+ * Detect Enoki dry-run or transaction-build failures caused by a transaction
+ * that references a Walrus/Sui object version that is stale or ahead of
+ * Enoki's backend Sui fullnode. This is recoverable when the sidecar waits
+ * briefly, rebuilds the transaction, and resubmits it.
  */
 export function isWalrusReferencedObjectStale(message: string): boolean {
     if (!message) return false;
     const decoded = decodePercentEscapes(message);
-    return /dry_run_failed/i.test(decoded)
+    if (
+        /dry_run_failed/i.test(decoded)
         && /could not find the referenced object/i.test(decoded)
-        && /at version/i.test(decoded);
+        && /at version/i.test(decoded)
+    ) {
+        return true;
+    }
+    return /provided version (?:doesn't|does not) match/i.test(decoded);
 }
 
 export type EnokiSponsoredTransactionInvalidation = "expired" | "referenced_object_stale";

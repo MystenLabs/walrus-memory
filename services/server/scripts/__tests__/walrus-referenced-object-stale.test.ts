@@ -87,3 +87,27 @@ test("does not classify unrelated Enoki 400 errors as rebuildable", () => {
     assert.equal(isEnokiSponsoredTransactionExpired(message), false);
     assert.equal(classifyEnokiSponsoredTransactionInvalidation(message), null);
 });
+
+test("detects Enoki transaction_build_failed provided version skew as stale referenced object", () => {
+    // Production WALM-1139: Enoki's backend fullnode lagged 1-2 versions behind
+    // mysten-rpc.mainnet.sui.io right after certify_blob on set-metadata-batch.
+    const prodMessage =
+        "Enoki API error (400): {\"errors\":[{\"code\":\"transaction_build_failed\"," +
+        "\"message\":\"provided version doesn't match for object 0x8af74bd9..., " +
+        "provided: 1141509253 actual: 0x440a0c83\"}]}";
+    const percentEncoded =
+        "Enoki API error (400): {\"errors\":[{\"code\":\"transaction_build_failed\"," +
+        "\"message\":\"provided%20version%20doesn%27t%20match%20for%20object%200x8af74bd9\"}]}";
+
+    assert.equal(isWalrusReferencedObjectStale(prodMessage), true);
+    assert.equal(classifyEnokiSponsoredTransactionInvalidation(prodMessage), "referenced_object_stale");
+    assert.equal(isWalrusReferencedObjectStale(percentEncoded), true);
+    assert.equal(classifyEnokiSponsoredTransactionInvalidation(percentEncoded), "referenced_object_stale");
+
+    // Deterministic transaction_build_failed errors must not trigger rebuild retries.
+    const deterministic =
+        "Enoki API error (400): {\"errors\":[{\"code\":\"transaction_build_failed\"," +
+        "\"message\":\"CommandArgumentError\"}]}";
+    assert.equal(isWalrusReferencedObjectStale(deterministic), false);
+    assert.equal(classifyEnokiSponsoredTransactionInvalidation(deterministic), null);
+});
