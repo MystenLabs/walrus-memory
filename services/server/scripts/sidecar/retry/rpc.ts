@@ -3,6 +3,8 @@
  * transient availability errors.
  */
 
+import { isTransientEnoki400ErrorMessage, parseEnokiErrorStatus } from "../../enoki-retry.js";
+
 // gRPC status codes (from @protobuf-ts/runtime-rpc's RpcError.code, used by
 // SuiGrpcClient) that map to the same transient conditions the JSON-RPC string
 // matching below covers. gRPC errors don't carry "429"/"503"/"timeout" text, so
@@ -75,6 +77,9 @@ export class DurableSideEffectVerifyError extends Error {
  * instead of becoming a budget-free infinite retry.
  */
 export function isRetryableSharedInfraError(err: any): boolean {
+    if (err?.sharedInfraTransient === true) {
+        return true;
+    }
     if (typeof err?.code === "string" && RETRYABLE_GRPC_CODES.has(err.code)) {
         return true;
     }
@@ -86,7 +91,15 @@ export function isRetryableSharedInfraError(err: any): boolean {
     if (typeof connectionCode === "string" && RETRYABLE_CONNECTION_CODES.has(connectionCode)) {
         return true;
     }
-    const msg = String(err?.message || err).toLowerCase();
+    const rawMsg = String(err?.message || err);
+    const enokiStatus = parseEnokiErrorStatus(rawMsg);
+    if (enokiStatus !== null) {
+        if (enokiStatus === 408 || enokiStatus === 429 || (enokiStatus >= 500 && enokiStatus <= 599)) {
+            return true;
+        }
+        return enokiStatus === 400 && isTransientEnoki400ErrorMessage(rawMsg);
+    }
+    const msg = rawMsg.toLowerCase();
     return msg.includes("rate limit")
         || msg.includes("rate-limit")
         || msg.includes("ratelimit")

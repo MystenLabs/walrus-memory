@@ -10,7 +10,11 @@ import { Buffer } from "buffer";
 import { setTimeout as sleepWithSignal } from "node:timers/promises";
 import type { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import type { Transaction } from "@mysten/sui/transactions";
-import { getEnokiRetryDelayMs, isSponsoredTransactionInvalidatedMessage } from "../enoki-retry.js";
+import {
+    getEnokiRetryDelayMs,
+    isSponsoredTransactionInvalidatedMessage,
+    isTransientEnokiClientErrorBody,
+} from "../enoki-retry.js";
 import {
     ENOKI_API_BASE_URL,
     ENOKI_API_KEY,
@@ -227,10 +231,17 @@ export async function callEnoki<T>(path: string, payload: unknown): Promise<T> {
                 await sleepWithSignal(retryDelayMs, undefined, { signal });
                 continue;
             }
-            // Structured status keeps the strict durable-path classifier
+            // Structured status (plus sharedInfraTransient for wrapped HTTP 400
+            // upstream outages) keeps the strict durable-path classifier
             // treating Enoki outages as shared-infra (budget-free).
-            const error = new Error(`Enoki API error (${resp.status}): ${text}`);
-            (error as Error & { status?: number }).status = resp.status;
+            const error = new Error(`Enoki API error (${resp.status}): ${text}`) as Error & {
+                status?: number;
+                sharedInfraTransient?: boolean;
+            };
+            error.status = resp.status;
+            if (resp.status === 400 && isTransientEnokiClientErrorBody(text)) {
+                error.sharedInfraTransient = true;
+            }
             throw error;
         }
 
