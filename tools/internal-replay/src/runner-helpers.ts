@@ -1,12 +1,15 @@
 import { createGuardedFetch, resolveNetworkConfig } from '@memwal/tools-shared/network';
-import type {
-  AuditResult,
-  ReplayEvent,
-  ReplayRunResult,
-  ReplayRunnerDeps,
-  RunAuditParams,
-  RunVerifyParams,
-  VerifyResult,
+import {
+  EMPTY_AUDIT,
+  EMPTY_SEAL,
+  EMPTY_WINDOW,
+  type AuditResult,
+  type ReplayEvent,
+  type ReplayRunResult,
+  type ReplayRunnerDeps,
+  type RunAuditParams,
+  type RunVerifyParams,
+  type VerifyResult,
 } from './runner-types.js';
 import { checkOnChainSealAccounts } from './seal.js';
 import {
@@ -45,35 +48,52 @@ export function chunkArray<T>(items: readonly T[], size: number): T[][] {
 }
 
 /**
- * Pick target job IDs: honors explicit `--ids` (filtered to eligible), or selects
- * a diverse `--canary N` mix covering both claim-token and tokenless `/api/analyze`
- * jobs when both are present.
+ * Pick target eligible rows (preserving exact `source_apalis_id` bindings):
+ * rejects explicitly empty selectors and `--canary` combined with explicit `--ids`,
+ * honors deduplicated explicit IDs intersected with eligible rows, or selects a
+ * diverse `--canary N` mix covering claim-token and tokenless `/api/analyze` rows.
  */
-export function selectTargetIds(
-  eligibleRows: readonly Pick<EligibleJobRow, 'remember_job_id' | 'has_claim_token'>[],
-  opts: { ids?: readonly string[]; canary?: number } = {},
-): string[] {
-  const ids = opts.ids ?? [];
+export function selectTargetRows<T extends Pick<EligibleJobRow, 'remember_job_id' | 'has_claim_token'>>(
+  eligibleRows: readonly T[],
+  opts: { ids?: readonly string[]; canary?: number; explicitIdsProvided?: boolean } = {},
+): T[] {
+  const ids = opts.ids ? [...new Set(opts.ids)] : [];
   const canary = opts.canary ?? 0;
-  const eligibleSet = new Set(eligibleRows.map((r) => r.remember_job_id));
-  if (ids.length > 0) return ids.filter((id) => eligibleSet.has(id));
+  if (opts.explicitIdsProvided && ids.length === 0) {
+    throw new Error('Explicit --ids/--ids-file resolved to 0 job IDs; refusing to broaden target scope');
+  }
+  if ((opts.explicitIdsProvided || ids.length > 0) && canary > 0) {
+    throw new Error('Pass either --canary or explicit --ids/--ids-file, not both');
+  }
+  if (ids.length > 0) {
+    const byId = new Map(eligibleRows.map((r) => [r.remember_job_id, r]));
+    return ids.map((id) => byId.get(id)).filter((r): r is T => r !== undefined);
+  }
   if (canary > 0) {
-    const withToken = eligibleRows.filter((r) => r.has_claim_token).map((r) => r.remember_job_id);
-    const withoutToken = eligibleRows
-      .filter((r) => !r.has_claim_token)
-      .map((r) => r.remember_job_id);
+    const withToken = eligibleRows.filter((r) => r.has_claim_token);
+    const withoutToken = eligibleRows.filter((r) => !r.has_claim_token);
     if (canary >= 2 && withToken.length > 0 && withoutToken.length > 0) {
       const picked = [...withToken.slice(0, canary - 1), withoutToken[0]];
-      const pickedSet = new Set(picked);
+      const pickedSet = new Set(picked.map((r) => r.remember_job_id));
       for (const r of eligibleRows) {
         if (picked.length >= canary) break;
-        if (!pickedSet.has(r.remember_job_id)) picked.push(r.remember_job_id);
+        if (!pickedSet.has(r.remember_job_id)) {
+          picked.push(r);
+          pickedSet.add(r.remember_job_id);
+        }
       }
       return picked;
     }
-    return eligibleRows.slice(0, canary).map((r) => r.remember_job_id);
+    return eligibleRows.slice(0, canary);
   }
-  return eligibleRows.map((r) => r.remember_job_id);
+  return [...eligibleRows];
+}
+
+export function selectTargetIds(
+  eligibleRows: readonly Pick<EligibleJobRow, 'remember_job_id' | 'has_claim_token'>[],
+  opts: { ids?: readonly string[]; canary?: number; explicitIdsProvided?: boolean } = {},
+): string[] {
+  return selectTargetRows(eligibleRows, opts).map((r) => r.remember_job_id);
 }
 
 export function summarizeBatchVerification(
@@ -102,39 +122,6 @@ export function summarizeBatchVerification(
   return counts;
 }
 
-const EMPTY_AUDIT: AuditSummaryRow = {
-  window_failed_total: 0,
-  eligible_total: 0,
-  eligible_owners: 0,
-  eligible_accounts: 0,
-  eligible_with_claim_token: 0,
-  eligible_analyze_no_token: 0,
-  excluded_tombstoned: 0,
-  excluded_in_vectors: 0,
-  excluded_deactivated: 0,
-  max_projected_owner_bytes: 0,
-  owners_over_quota: 0,
-};
-
-const EMPTY_WINDOW: WindowOutcomeSummaryRow = {
-  window_total: 0,
-  done_count: 0,
-  done_with_blob_count: 0,
-  done_with_vector_count: 0,
-  done_missing_vector_count: 0,
-  failed_count: 0,
-  running_count: 0,
-  pending_count: 0,
-  uploaded_count: 0,
-  duplicate_vector_jobs: 0,
-  leaked_reservations: 0,
-  active_reservations: 0,
-  pre_replay_done_untouched: 0,
-  pre_replay_done_replayed: 0,
-  replayed_done_count: 0,
-  duplicate_apalis_done_jobs: 0,
-};
-
 export async function runAudit(params: RunAuditParams, deps: ReplayRunnerDeps): Promise<AuditResult> {
   const networkConfig = resolveNetworkConfig(params.network, { suiGraphqlUrl: params.suiGraphqlUrl });
   const guardedFetch = createGuardedFetch(deps.fetchImpl ?? globalThis.fetch, networkConfig.network);
@@ -155,8 +142,32 @@ export async function runAudit(params: RunAuditParams, deps: ReplayRunnerDeps): 
   const audit = auditRow ?? { ...EMPTY_AUDIT };
   deps.onEvent?.({ stage: 'audit', databaseIdentity: deps.db.identity, audit });
 
+  const candidateRows = await deps.db.queryJson<EligibleJobRow>(
+    buildEligibleJobsSql({ ...windowOpts, asJson: true }),
+  );
+  if (candidateRows.length === 0) {
+    deps.onEvent?.({
+      stage: 'seal_check',
+      checked: 0,
+      passedCount: 0,
+      excludedCount: 0,
+      excluded: [],
+    });
+    return {
+      network: networkConfig.network,
+      databaseIdentity: deps.db.identity,
+      audit,
+      seal: { ...EMPTY_SEAL },
+      eligibleRows: [],
+    };
+  }
+
+  const candidateTargets = candidateRows.map((r) => ({
+    rememberJobId: r.remember_job_id,
+    sourceApalisId: r.source_apalis_id,
+  }));
   const sealInputs = await deps.db.queryJson<SealCheckInputRow>(
-    buildSealCheckInputsSql({ ...windowOpts, asJson: true }),
+    buildSealCheckInputsSql({ ...windowOpts, candidateTargets, asJson: true }),
   );
   const seal = await checkOnChainSealAccounts(sealInputs, {
     network: networkConfig.network,
@@ -173,13 +184,15 @@ export async function runAudit(params: RunAuditParams, deps: ReplayRunnerDeps): 
     excluded: seal.excluded,
   });
 
-  const effectiveOpts: ReplayWindowOptions = {
-    ...windowOpts,
-    excludeIds: [...new Set([...(params.excludeIds ?? []), ...seal.excludedJobIds])],
-  };
-  const eligibleRows = await deps.db.queryJson<EligibleJobRow>(
-    buildEligibleJobsSql({ ...effectiveOpts, asJson: true }),
-  );
+  const passedSet = new Set(seal.passedJobIds);
+  const checkedSet = new Set([...seal.passedJobIds, ...seal.excludedJobIds]);
+  const unchecked = candidateRows.filter((r) => !checkedSet.has(r.remember_job_id));
+  if (unchecked.length > 0) {
+    throw new Error(
+      `Aborting on candidate drift: ${unchecked.length} eligible job(s) were not covered by SEAL check inputs`,
+    );
+  }
+  const eligibleRows = candidateRows.filter((r) => passedSet.has(r.remember_job_id));
   return { network: networkConfig.network, databaseIdentity: deps.db.identity, audit, seal, eligibleRows };
 }
 
@@ -191,13 +204,17 @@ export async function runVerify(params: RunVerifyParams, deps: ReplayRunnerDeps)
       createdTo: params.createdTo,
       killedFrom: params.killedFrom,
       killedTo: params.killedTo,
+      errorSubstring: params.errorSubstring,
+      excludeIds: params.excludeIds,
+      excludeOwners: params.excludeOwners,
+      excludeAccounts: params.excludeAccounts,
       asJson: true,
     }),
   );
   const windowSummary = windowRow ?? { ...EMPTY_WINDOW };
   deps.onEvent?.({ stage: 'verify_window', summary: windowSummary });
 
-  const ids = params.ids ?? [];
+  const ids = params.ids ? [...new Set(params.ids)] : [];
   let batchRows: VerifyBatchRow[] = [];
   let batchSummary: BatchVerificationSummary | null = null;
   if (ids.length > 0) {
@@ -207,25 +224,41 @@ export async function runVerify(params: RunVerifyParams, deps: ReplayRunnerDeps)
     batchSummary = summarizeBatchVerification(batchRows);
     deps.onEvent?.({ stage: 'verify_batch', summary: batchSummary, rows: batchRows });
   }
-  const windowOk =
+
+  const safetyOk =
     Number(windowSummary.duplicate_vector_jobs) === 0 &&
     Number(windowSummary.leaked_reservations) === 0 &&
     Number(windowSummary.pre_replay_done_replayed) === 0 &&
     Number(windowSummary.duplicate_apalis_done_jobs) === 0 &&
-    Number(windowSummary.done_missing_vector_count) === 0;
+    Number(windowSummary.done_missing_vector_count) === 0 &&
+    Number(windowSummary.done_missing_blob_count) === 0;
+  const expectedDone = Number(windowSummary.expected_done_count);
+  const windowCompleteOk =
+    ids.length > 0 ||
+    (expectedDone > 0 &&
+      Number(windowSummary.failed_count) === 0 &&
+      Number(windowSummary.running_count) === 0 &&
+      Number(windowSummary.pending_count) === 0 &&
+      Number(windowSummary.uploaded_count) === 0 &&
+      Number(windowSummary.done_count) === expectedDone &&
+      Number(windowSummary.done_with_blob_count) === expectedDone &&
+      Number(windowSummary.done_with_vector_count) === expectedDone);
   const batchOk =
-    !batchSummary ||
-    (batchSummary.failed === 0 &&
+    ids.length === 0 ||
+    (batchSummary !== null &&
+      batchSummary.total === ids.length &&
+      batchSummary.done === ids.length &&
+      batchSummary.vectorOk === ids.length &&
+      batchSummary.failed === 0 &&
       batchSummary.inFlight === 0 &&
       batchSummary.duplicateVectors === 0 &&
-      batchSummary.leakedReservations === 0 &&
-      batchSummary.vectorOk === batchSummary.done);
+      batchSummary.leakedReservations === 0);
   return {
     network: networkConfig.network,
     databaseIdentity: deps.db.identity,
     windowSummary,
     batchSummary,
     batchRows,
-    ok: windowOk && batchOk,
+    ok: safetyOk && windowCompleteOk && batchOk,
   };
 }

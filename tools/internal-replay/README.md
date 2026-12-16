@@ -5,43 +5,45 @@ Bounded, idempotent operational CLI (`@memwal/internal-replay`) for auditing, re
 ## Prerequisites
 
 - **Node.js `>=22.13.0`** (`.nvmrc`) and `pnpm@9.12.3`.
-- **Direct Postgres URL** via `DATABASE_URL` (prefer Doppler). Non-localhost hosts require `--allow-production`. Live `--execute` runs acquire a Postgres session advisory lock and reject `-pooler` hosts.
+- **Direct Postgres URL** via `DATABASE_URL` env var (inject via secret manager CLI such as `op run` / `doppler run` or masked interactive prompt; never passed in CLI argv). Non-localhost hosts require `--allow-production`. Live `--execute` runs always acquire a Postgres session advisory lock and reject `-pooler` hosts.
 - **Sui GraphQL access** (`SUI_GRAPHQL_URL`, defaults to `https://graphql.mainnet.sui.io/graphql` on mainnet and `https://graphql.testnet.sui.io/graphql` on testnet).
 
-## Usage with Doppler
+## Usage
+
+Use `pnpm -s` (`--silent`) so piped stdout stays clean JSONL and pnpm never echoes launcher headers:
 
 ```sh
 # Grouped help
-pnpm --filter @memwal/internal-replay start -- --help
-pnpm --filter @memwal/internal-replay start -- <audit|run|verify|emit-sql> --help
+pnpm -s --filter @memwal/internal-replay start -- --help
+pnpm -s --filter @memwal/internal-replay start -- <audit|run|verify|emit-sql> --help
 
 # Interactive wizard on TTY
-doppler run -p walrus-memory -c prd -- pnpm --filter @memwal/internal-replay start
+doppler run -p walrus-memory -c prd -- pnpm -s --filter @memwal/internal-replay start
 
 # 1. Read-only preflight audit (window counts, owner quota projection, on-chain SEAL check)
-doppler run -p walrus-memory -c prd -- pnpm --filter @memwal/internal-replay start -- \
+doppler run -p walrus-memory -c prd -- pnpm -s --filter @memwal/internal-replay start -- \
   audit --network mainnet --allow-production
 
 # 2. Dry-run preview (default when --execute is omitted; zero DB writes)
-doppler run -p walrus-memory -c prd -- pnpm --filter @memwal/internal-replay start -- \
+doppler run -p walrus-memory -c prd -- pnpm -s --filter @memwal/internal-replay start -- \
   run --network mainnet --allow-production --canary 5
 
 # 3. Execute canary batch (diverse mix of claim-token + tokenless /api/analyze jobs)
-doppler run -p walrus-memory -c prd -- pnpm --filter @memwal/internal-replay start -- \
+doppler run -p walrus-memory -c prd -- pnpm -s --filter @memwal/internal-replay start -- \
   run --network mainnet --allow-production --canary 5 --execute
 
 # 4. Execute full paced replay (10 jobs/batch across 16-wallet pool)
-doppler run -p walrus-memory -c prd -- pnpm --filter @memwal/internal-replay start -- \
+doppler run -p walrus-memory -c prd -- pnpm -s --filter @memwal/internal-replay start -- \
   run --network mainnet --allow-production --batch-size 10 --execute
 
 # 5. Post-replay full outage-window verification
-doppler run -p walrus-memory -c prd -- pnpm --filter @memwal/internal-replay start -- \
+doppler run -p walrus-memory -c prd -- pnpm -s --filter @memwal/internal-replay start -- \
   verify --network mainnet --allow-production
 
 # 6. Offline SQL emission (zero DB or network access)
-pnpm --filter @memwal/internal-replay start -- emit-sql --kind audit
-pnpm --filter @memwal/internal-replay start -- emit-sql --kind window-summary
-pnpm --filter @memwal/internal-replay start -- emit-sql --kind batch --dry-run --ids <uuid>
+pnpm -s --filter @memwal/internal-replay start -- emit-sql --kind audit
+pnpm -s --filter @memwal/internal-replay start -- emit-sql --kind window-summary
+pnpm -s --filter @memwal/internal-replay start -- emit-sql --kind batch --dry-run --ids <uuid>
 ```
 
 ## Modes

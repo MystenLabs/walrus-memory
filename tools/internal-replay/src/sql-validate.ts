@@ -5,6 +5,7 @@ const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 const ISO_TS_RE =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
 const JOB_ID_RE = /^[0-9a-fA-F-]{8,64}$/;
+const APALIS_ID_RE = /^[0-9A-Za-z._:-]{1,128}$/;
 const SUI_ADDR_RE = /^0x[0-9a-fA-F]{1,64}$/;
 const SAFE_TAG_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
 
@@ -23,6 +24,13 @@ export function assertIsoTimestamp(value: unknown, label: string): string {
 export function assertJobId(id: unknown): string {
   if (typeof id !== 'string' || !JOB_ID_RE.test(id)) {
     throw new Error(`Invalid remember_job_id: ${String(id)}`);
+  }
+  return id;
+}
+
+export function assertApalisId(id: unknown): string {
+  if (typeof id !== 'string' || !APALIS_ID_RE.test(id)) {
+    throw new Error(`Invalid apalis job id: ${String(id)}`);
   }
   return id;
 }

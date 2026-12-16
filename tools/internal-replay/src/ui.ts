@@ -180,7 +180,7 @@ export function renderAuditSummary(ui: TerminalUi, result: AuditResult): void {
 export function renderReplaySummary(
   ui: TerminalUi,
   result: ReplayRunResult,
-  resumeCommand: string,
+  resumeCommand?: string,
 ): void {
   if (ui.format === 'json') {
     ui.writeJsonLine({
@@ -221,8 +221,7 @@ export function renderReplaySummary(
       summaryLines: [
         `Completed ${result.completedBatches}/${result.totalBatches} batch(es); advisory lock released.`,
       ],
-      retryLabel: 'Resume / re-run command:',
-      retryCommand: resumeCommand,
+      ...(resumeCommand ? { retryLabel: 'Resume / re-run command:', retryCommand: resumeCommand } : {}),
     });
     return;
   }
@@ -249,16 +248,17 @@ export function renderVerifySummary(ui: TerminalUi, result: VerifyResult): void 
 
   ui.table('Outage Window Outcomes', ['Metric', 'Value'], [
     ['Overall status', result.ok ? 'PASS' : 'FAIL'],
-    ['Window total', String(w.window_total)],
+    ['Window total / Excluded / Expected', `${w.window_total} / ${w.excluded_count} / ${w.expected_done_count}`],
     ['Done (with blob / with vector)', `${w.done_count} (${w.done_with_blob_count} / ${w.done_with_vector_count})`],
-    ['Done missing vector', String(w.done_missing_vector_count)],
+    ['Done missing vector / blob', `${w.done_missing_vector_count} / ${w.done_missing_blob_count}`],
     ['Failed / Running / Pending / Uploaded', `${w.failed_count} / ${w.running_count} / ${w.pending_count} / ${w.uploaded_count}`],
     ['Duplicate vector jobs', String(w.duplicate_vector_jobs)],
     ['Leaked / Active reservations', `${w.leaked_reservations} / ${w.active_reservations}`],
     ['Pre-replay done untouched', String(w.pre_replay_done_untouched)],
     ['Pre-replay done replayed (must be 0)', String(w.pre_replay_done_replayed)],
     ['Replayed done count', String(w.replayed_done_count)],
-    ['Duplicate apalis Done jobs', String(w.duplicate_apalis_done_jobs)],
+    ['Congestion-requeued apalis jobs', String(w.requeued_apalis_jobs)],
+    ['Duplicate-effect apalis jobs (must be 0)', String(w.duplicate_apalis_done_jobs)],
   ]);
   if (result.batchSummary) {
     const b = result.batchSummary;

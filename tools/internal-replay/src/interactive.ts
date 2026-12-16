@@ -49,7 +49,7 @@ export async function promptInteractiveReplayOptions(
 
   const envCopy: NodeJS.ProcessEnv = { ...(io.env ?? process.env) };
   const secrets = createSecretTracker(envCopy);
-  if (initial.databaseUrl) secrets.addDatabaseUrl(initial.databaseUrl);
+  if (initial.interactiveDatabaseUrl) secrets.addDatabaseUrl(initial.interactiveDatabaseUrl);
   const session = createPromptSession(io, () => secrets.getTokens());
 
   try {
@@ -83,7 +83,7 @@ export async function promptInteractiveReplayOptions(
       env: envCopy,
       startDirs: io.startDirs,
     });
-    const envDbUrl = initial.databaseUrl || envCopy.DATABASE_URL || '';
+    const envDbUrl = initial.interactiveDatabaseUrl || envCopy.DATABASE_URL || '';
     if (envDbUrl) secrets.addDatabaseUrl(envDbUrl);
 
     if (mode === 'run') {
@@ -110,12 +110,13 @@ export async function promptInteractiveReplayOptions(
         initialSource: source,
         initialAllowRemote: allowRemote,
         networkLabel: network,
-        requireDirectLock: mode === 'run' && execute && initial.useAdvisoryLock,
+        requireDirectLock: mode === 'run' && execute,
         defaultConfirmValue: false,
+        env: envCopy,
       });
     let dbControls = makeDbControls(
       envDbUrl,
-      initial.databaseUrl ? 'CLI --database-url' : (envRes.keySources.DATABASE_URL ?? 'unset'),
+      initial.interactiveDatabaseUrl ? 'interactive input' : (envRes.keySources.DATABASE_URL ?? 'unset'),
       initial.allowProduction,
     );
     if (!(await dbControls.ensureValidAndConfirmed())) return null;
@@ -136,14 +137,25 @@ export async function promptInteractiveReplayOptions(
             ]
           : []),
       ],
-      confirmMessage: mode === 'run' && execute ? 'Proceed with LIVE --execute replay?' : `Run ${mode}?`,
-      confirmInitialValue: !(mode === 'run' && execute),
+      confirmMessage: () =>
+        mode === 'run' && execute
+          ? '⚠️  Proceed with LIVE --execute replay (mutates Postgres under advisory lock)?'
+          : `Run ${mode}?`,
+      confirmInitialValue: () => !(mode === 'run' && execute),
       getEditOptions: () => [
         { value: 'db', label: 'DATABASE_URL', hint: maskDatabaseUrl(dbControls.databaseUrl) },
         ...(mode === 'run'
           ? [
               { value: 'execute' as const, label: 'Dry-run vs --execute', hint: execute ? 'execute' : 'dry-run' },
-              { value: 'batch' as const, label: 'Canary / Batch size', hint: `canary=${canary}, batch=${batchSize}` },
+              ...(!initial.explicitIdsProvided
+                ? [
+                    {
+                      value: 'batch' as const,
+                      label: 'Canary / Batch size',
+                      hint: `canary=${canary}, batch=${batchSize}`,
+                    },
+                  ]
+                : []),
               { value: 'tag' as const, label: 'Replay tag', hint: tag },
             ]
           : []),
@@ -184,7 +196,7 @@ export async function promptInteractiveReplayOptions(
           ...initial,
           mode,
           network,
-          databaseUrl: dbControls.databaseUrl,
+          interactiveDatabaseUrl: dbControls.databaseUrl,
           allowProduction: dbControls.allowRemote,
           execute,
           dryRun: mode === 'run' && !execute,

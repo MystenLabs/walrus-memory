@@ -1,4 +1,5 @@
 import {
+  assertApalisId,
   assertIsoTimestamp,
   assertJobId,
   assertPositiveInt,
@@ -12,17 +13,21 @@ import {
 import {
   DEFAULT_MAX_STORAGE_BYTES,
   FORGOTTEN_IN_FLIGHT_JOB_ERROR,
+  type BatchTargetTuple,
   type ReplayWindowOptions,
 } from './types.js';
 
 export {
   FORGOTTEN_IN_FLIGHT_JOB_ERROR,
+  assertApalisId,
   assertIsoTimestamp,
   assertJobId,
   assertPositiveInt,
   assertSafeTag,
+  assertSuiAddr,
   deterministicReplayUlid,
   sqlLiteral,
+  sqlTextArray,
   validateWindow,
 };
 
@@ -68,6 +73,7 @@ export function buildEligibilityPredicates(
             OR NOT EXISTS (
                 SELECT 1 FROM remember_jobs r2
                 WHERE r2.owner = r.owner
+                  AND r2.namespace = r.namespace
                   AND r2.request_fingerprint = r.request_fingerprint
                   AND r2.id <> r.id
                   AND r2.status IN ('done', 'uploaded', 'running', 'pending')
@@ -78,6 +84,7 @@ export function buildEligibilityPredicates(
             OR NOT EXISTS (
                 SELECT 1 FROM remember_jobs r2
                 WHERE r2.owner = r.owner
+                  AND r2.namespace = r.namespace
                   AND r2.idempotency_key = r.idempotency_key
                   AND r2.id <> r.id
                   AND r2.status IN ('done', 'uploaded', 'running', 'pending')
@@ -170,16 +177,40 @@ summary AS (
 ${finalizeRowsSelect('summary', Boolean(opts.asJson))}`;
 }
 
-export function buildSealCheckInputsSql(opts: ReplayWindowOptions): string {
-  const predicates = buildEligibilityPredicates(opts);
-  return `WITH eligible AS (
+export function buildSealCheckInputsSql(
+  opts: ReplayWindowOptions & { candidateTargets?: readonly BatchTargetTuple[] },
+): string {
+  const targets = opts.candidateTargets;
+  const targetTuples =
+    targets && targets.length > 0
+      ? targets.map(
+          (t) =>
+            `(${sqlLiteral(assertJobId(t.rememberJobId))}, ${sqlLiteral(assertApalisId(t.sourceApalisId))})`,
+        )
+      : null;
+  const predicates = buildEligibilityPredicates(
+    opts,
+    targetTuples ? ['aj.id = ct.source_apalis_id'] : [],
+  );
+  const candidateCte = targetTuples
+    ? `candidate_targets(remember_job_id, source_apalis_id) AS (
+    VALUES
+        ${targetTuples.join(',\n        ')}
+),
+`
+    : '';
+  const fromClause = targetTuples
+    ? `FROM candidate_targets ct
+    JOIN remember_jobs r ON r.id = ct.remember_job_id`
+    : 'FROM remember_jobs r';
+  return `WITH ${candidateCte}eligible AS (
     SELECT DISTINCT ON (r.id)
         r.id,
         r.owner,
         aj.job->'operation'->>'account_id' AS account_id,
         aj.job->'operation'->>'package_id' AS package_id,
         decode(aj.job->'operation'->>'encrypted_b64', 'base64') AS raw_ct
-    FROM remember_jobs r
+    ${fromClause}
     ${buildMatchedSourceJoin(opts)}
     WHERE ${predicates.join('\n      AND ')}
     ORDER BY r.id, aj.run_at DESC

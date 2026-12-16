@@ -4,10 +4,10 @@ import {
   buildParseArgsOptions,
   parseOptionalNonNegInt,
   parsePositiveInt,
-  shellQuote,
 } from '@memwal/tools-shared/cli';
 import type { OutputFormat } from '@memwal/tools-shared/format';
 import type { NetworkName } from '@memwal/tools-shared/network';
+import { buildReplayResumeCommand, type BuildResumeCommandOptions } from './cli-resume.js';
 import {
   EMIT_SQL_KINDS,
   REPLAY_BIN_PREFIX,
@@ -16,7 +16,7 @@ import {
   formatReplayMainUsage,
   formatReplayModeUsage,
 } from './cli-specs.js';
-import { assertSafeTag } from './sql-validate.js';
+import { assertJobId, assertSafeTag } from './sql-validate.js';
 import {
   DEFAULT_CREATED_FROM,
   DEFAULT_CREATED_TO,
@@ -35,8 +35,10 @@ export {
   REPLAY_BIN_PREFIX,
   REPLAY_CLI_MODES,
   REPLAY_MODE_SPECS,
+  buildReplayResumeCommand,
   formatReplayMainUsage,
   formatReplayModeUsage,
+  type BuildResumeCommandOptions,
 };
 
 export interface ParsedReplayArgs {
@@ -46,7 +48,8 @@ export interface ParsedReplayArgs {
   ci: boolean;
   network: NetworkName;
   suiGraphqlUrl?: string;
-  databaseUrl?: string;
+  /** Internal-only DB URL populated by interactive masked prompt; never parsed from CLI argv. */
+  interactiveDatabaseUrl?: string;
   allowProduction: boolean;
   envFiles: string[];
   noEnvFiles: boolean;
@@ -62,6 +65,9 @@ export interface ParsedReplayArgs {
   excludeAccounts: string[];
   tag: string;
   ids: string[];
+  idsFile?: string;
+  hasInlineIds: boolean;
+  explicitIdsProvided: boolean;
   canary: number;
   batchSize: number;
   walletPoolSize: number;
@@ -71,7 +77,6 @@ export interface ParsedReplayArgs {
   batchTimeoutSecs: number;
   execute: boolean;
   dryRun: boolean;
-  useAdvisoryLock: boolean;
   emitKind: EmitSqlKind;
   asJson: boolean;
 }
@@ -90,25 +95,6 @@ function readIdsFile(filePath: string): string[] {
     return parsed.map((v) => String(v).trim()).filter(Boolean);
   }
   return raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-}
-
-export function buildReplayResumeCommand(args: ParsedReplayArgs): string {
-  const mode = args.mode ?? 'run';
-  const parts = [REPLAY_BIN_PREFIX, '--', mode, '--network', args.network];
-  if (mode === 'run') {
-    parts.push(args.execute ? '--execute' : '--dry-run');
-    parts.push('--tag', shellQuote(args.tag));
-    if (args.canary > 0) parts.push('--canary', String(args.canary));
-    else parts.push('--batch-size', String(args.batchSize));
-  } else if (mode === 'verify') {
-    parts.push('--tag', shellQuote(args.tag));
-  }
-  if (args.allowProduction) parts.push('--allow-production');
-  if (!args.useAdvisoryLock && mode === 'run') parts.push('--no-advisory-lock');
-  if (args.ids.length > 0 && args.ids.length <= 5) {
-    parts.push('--ids', shellQuote(args.ids.join(',')));
-  }
-  return parts.join(' ');
 }
 
 export function defaultParsedReplayArgs(mode: ReplayCliMode | null = null): ParsedReplayArgs {
@@ -132,6 +118,8 @@ export function defaultParsedReplayArgs(mode: ReplayCliMode | null = null): Pars
     excludeAccounts: [],
     tag: DEFAULT_REPLAY_TAG,
     ids: [],
+    hasInlineIds: false,
+    explicitIdsProvided: false,
     canary: 0,
     batchSize: 10,
     walletPoolSize: DEFAULT_WALLET_POOL_SIZE,
@@ -141,7 +129,6 @@ export function defaultParsedReplayArgs(mode: ReplayCliMode | null = null): Pars
     batchTimeoutSecs: 300,
     execute: false,
     dryRun: false,
-    useAdvisoryLock: true,
     emitKind: 'audit',
     asJson: false,
   };
@@ -196,9 +183,34 @@ export function parseReplayArgs(rawArgv: readonly string[]): ParsedReplayArgs {
   if (!EMIT_SQL_KINDS.includes(emitKindRaw)) {
     throw new Error(`Unsupported --kind ${JSON.stringify(emitKindRaw)}; expected ${EMIT_SQL_KINDS.join(', ')}`);
   }
-  const ids = splitCsvValues(v.ids as string[] | undefined);
-  if (typeof v['ids-file'] === 'string' && v['ids-file'].trim()) {
-    ids.push(...readIdsFile(v['ids-file'].trim()));
+
+  const hasInlineIds = v.ids !== undefined;
+  const rawIdsFile = typeof v['ids-file'] === 'string' ? v['ids-file'].trim() : undefined;
+  const hasIdsFile = v['ids-file'] !== undefined;
+  const explicitIdsProvided = hasInlineIds || hasIdsFile;
+  const rawIds: string[] = [];
+  if (hasInlineIds) {
+    const inline = splitCsvValues(v.ids as string[] | undefined);
+    if (inline.length === 0) {
+      throw new Error('--ids resolved to 0 job IDs; refusing to broaden target scope');
+    }
+    rawIds.push(...inline);
+  }
+  if (hasIdsFile) {
+    if (!rawIdsFile) {
+      throw new Error('--ids-file path must be non-empty');
+    }
+    const fromFile = readIdsFile(rawIdsFile);
+    if (fromFile.length === 0) {
+      throw new Error(`--ids-file (${rawIdsFile}) resolved to 0 job IDs; refusing to broaden target scope`);
+    }
+    rawIds.push(...fromFile);
+  }
+  const ids = [...new Set(rawIds.map((id) => assertJobId(id)))];
+
+  const canary = parseOptionalNonNegInt(v.canary as string | undefined, '--canary') ?? 0;
+  if (explicitIdsProvided && canary > 0) {
+    throw new Error('Pass either --canary or explicit --ids/--ids-file, not both');
   }
   const execute = Boolean(v.execute);
   const dryRun = Boolean(v['dry-run']);
@@ -214,7 +226,6 @@ export function parseReplayArgs(rawArgv: readonly string[]): ParsedReplayArgs {
     ci: Boolean(v.ci),
     network: networkRaw,
     suiGraphqlUrl: typeof v['sui-graphql-url'] === 'string' ? v['sui-graphql-url'] : undefined,
-    databaseUrl: typeof v['database-url'] === 'string' ? v['database-url'] : undefined,
     allowProduction: Boolean(v['allow-production']),
     envFiles: (v['env-file'] as string[] | undefined) ?? [],
     noEnvFiles: Boolean(v['no-env-files']),
@@ -230,7 +241,10 @@ export function parseReplayArgs(rawArgv: readonly string[]): ParsedReplayArgs {
     excludeAccounts: splitCsvValues(v['exclude-accounts'] as string[] | undefined),
     tag,
     ids,
-    canary: parseOptionalNonNegInt(v.canary as string | undefined, '--canary') ?? 0,
+    idsFile: rawIdsFile || undefined,
+    hasInlineIds,
+    explicitIdsProvided,
+    canary,
     batchSize: parsePositiveInt(v['batch-size'] as string | undefined, 10, '--batch-size', 500),
     walletPoolSize: parsePositiveInt(
       v['wallet-pool-size'] as string | undefined,
@@ -260,7 +274,6 @@ export function parseReplayArgs(rawArgv: readonly string[]): ParsedReplayArgs {
     ),
     execute,
     dryRun,
-    useAdvisoryLock: !Boolean(v['no-advisory-lock']),
     emitKind: emitKindRaw,
     asJson: Boolean(v['as-json']),
   };

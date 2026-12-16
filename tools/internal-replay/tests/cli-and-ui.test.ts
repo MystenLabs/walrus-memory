@@ -19,13 +19,14 @@ test('CLI help, arg parsing, --ids-file, and offline emit-sql work across all ki
     writeFileSync(jsonFile, JSON.stringify([ID1]), 'utf8');
     writeFileSync(txtFile, `${ID2}\n`, 'utf8');
 
-    assert.deepEqual(parseReplayArgs(['--', 'run', '--ids-file', jsonFile, '--canary', '5']).ids, [ID1]);
+    assert.deepEqual(parseReplayArgs(['--', 'run', '--ids-file', jsonFile]).ids, [ID1]);
     assert.deepEqual(parseReplayArgs(['verify', '--ids-file', txtFile]).ids, [ID2]);
     assert.throws(() => parseReplayArgs(['run', '--dry-run', '--execute']), /not both/);
+    assert.throws(() => parseReplayArgs(['run', '--ids-file', jsonFile, '--canary', '5']), /not both/);
 
     const helpOut = makeBufferStream(false);
     assert.equal(await runReplayCli(['--', '--help'], { stdout: helpOut.stream, registerSignals: false }), 0);
-    assert.match(helpOut.output(), /pnpm --filter @memwal\/internal-replay start/);
+    assert.match(helpOut.output(), /pnpm -s --filter @memwal\/internal-replay start/);
     assert.match(helpOut.output(), /emit-sql/);
 
     for (const [kind, extra, pat] of [
@@ -89,7 +90,7 @@ test('dual-mode output renders JSONL when piped, pretty tables + Safe-to-Interru
     });
     assert.equal(codeTty, 0);
     assert.match(ttyOut.output(), /Safe to Interrupt Anytime/);
-    assert.match(ttyOut.output(), /pnpm --filter @memwal\/internal-replay start -- audit/);
+    assert.match(ttyOut.output(), /pnpm -s --filter @memwal\/internal-replay start -- audit/);
     assert.match(ttyOut.output(), /Audit Summary/);
     assert.ok(!ttyOut.output().includes(secretPass));
 
@@ -108,9 +109,9 @@ test('fatal errors scrub DATABASE_URL credentials and mainnet never auto-loads i
   const secretPass = 'FatalSecretPass_XyZ987654!';
   const dbUrl = `postgresql://ops:${secretPass}@db.prod.example.com:5432/memwal`;
   const fatalOut = makeBufferStream(false);
-  const fatalCode = await runReplayCli(['audit', '--network', 'mainnet', '--database-url', dbUrl], {
+  const fatalCode = await runReplayCli(['audit', '--network', 'mainnet'], {
     stdout: fatalOut.stream,
-    env: {},
+    env: { DATABASE_URL: dbUrl },
     createDb: () => {
       throw new Error(`connect failed for ${dbUrl} (password=${secretPass})`);
     },
@@ -224,46 +225,42 @@ test('failed createReplayDb leaves no orphan log file and leaks zero signal list
   }
 });
 
-test('interactive wizard re-validates -pooler when toggling dry-run to --execute', async () => {
-  const input = new PassThrough();
-  const output = new PassThrough();
-  let captured = '';
-  output.on('data', (chunk) => { captured += chunk.toString('utf8'); });
-  Object.assign(input, { isTTY: true, setRawMode: () => {} });
-  Object.assign(output, { isTTY: true, columns: 100 });
+test('interactive wizard re-validates -pooler and recomputes default-No live confirm when toggling dry-run to --execute', async () => {
+  const mkPair = () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let captured = '';
+    output.on('data', (c) => { captured += c.toString('utf8'); });
+    Object.assign(input, { isTTY: true, setRawMode: () => {} });
+    Object.assign(output, { isTTY: true, columns: 100 });
+    return { input, output, getCaptured: () => captured };
+  };
+  const initial = parseReplayArgs(['run', '--network', 'mainnet', '--allow-production']);
+  const env = { DATABASE_URL: 'postgresql://u:SecretPass_123456!@ep-db-pooler.aws.neon.tech:5432/memwal' };
 
-  const initial = parseReplayArgs([
-    'run', '--network', 'mainnet', '--allow-production',
-    '--database-url', 'postgresql://u:SecretPass_123456!@ep-db-pooler.aws.neon.tech:5432/memwal',
-  ]);
-  const promise = promptInteractiveReplayOptions('run', initial, {
-    input,
-    output,
-    interceptStderr: false,
-    skipIntro: true,
-    env: {},
-  });
-
-  // 1) Network: Enter (mainnet), 2) Execution: Enter (dry-run), 3) Review confirm: 'n' -> Enter (edit),
-  // 4) Edit field: Down Arrow (execute) -> Enter, 5) Enable LIVE --execute: 'y' -> Enter,
-  // 6) Rejects -pooler and prompts new direct DB URL: enter localhost URL -> Enter,
-  // 7) Review confirm (default false for LIVE): 'y' -> Enter
-  const steps: Array<[number, string]> = [
-    [25, '\r'],
-    [70, '\r'],
-    [120, 'n\r'],
-    [170, '\x1b[B\r'],
-    [220, 'y\r'],
+  // Bare Enter after toggling to LIVE --execute must default to No (re-enter edit menu -> Cancel).
+  const p1 = mkPair();
+  const res1Promise = promptInteractiveReplayOptions('run', initial, { ...p1, interceptStderr: false, skipIntro: true, env });
+  for (const [d, k] of [
+    [25, '\r'], [70, '\r'], [120, 'n\r'], [170, '\x1b[B\r'], [220, 'y\r'],
     [280, 'postgresql://u:DirectPass_123456!@localhost:5432/memwal\r'],
-    [350, 'y\r'],
-  ];
-  for (const [delay, keys] of steps) setTimeout(() => input.write(keys), delay);
+    [350, '\r'], [410, '\x1b[B\x1b[B\x1b[B\x1b[B\r'],
+  ] as const) setTimeout(() => p1.input.write(k), d);
+  assert.equal(await res1Promise, null, 'bare Enter on toggled LIVE confirm must default to No');
+  assert.match(p1.getCaptured(), /-pooler/);
+  assert.match(p1.getCaptured(), /Proceed with LIVE --execute replay/);
+  assert.ok(!p1.getCaptured().includes('SecretPass_123456!'));
+  assert.ok(!p1.getCaptured().includes('DirectPass_123456!'));
 
-  const updated = await promise;
-  assert.ok(updated, 'wizard should finish with updated direct URL');
+  // Explicit 'y' confirms LIVE --execute with the new direct URL.
+  const p2 = mkPair();
+  const res2Promise = promptInteractiveReplayOptions('run', initial, { ...p2, interceptStderr: false, skipIntro: true, env });
+  for (const [d, k] of [
+    [25, '\r'], [70, '\r'], [120, 'n\r'], [170, '\x1b[B\r'], [220, 'y\r'],
+    [280, 'postgresql://u:DirectPass_123456!@localhost:5432/memwal\r'], [350, 'y\r'],
+  ] as const) setTimeout(() => p2.input.write(k), d);
+  const updated = await res2Promise;
+  assert.ok(updated);
   assert.equal(updated.execute, true);
-  assert.equal(updated.databaseUrl, 'postgresql://u:DirectPass_123456!@localhost:5432/memwal');
-  assert.match(captured, /-pooler/);
-  assert.ok(!captured.includes('SecretPass_123456!'));
-  assert.ok(!captured.includes('DirectPass_123456!'));
+  assert.equal(updated.interactiveDatabaseUrl, 'postgresql://u:DirectPass_123456!@localhost:5432/memwal');
 });

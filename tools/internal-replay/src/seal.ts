@@ -182,6 +182,7 @@ export async function checkOnChainSealAccounts(
 
   const passed: SealPassedAccount[] = [];
   const excluded: SealExcludedAccount[] = [];
+  const passedJobIds: string[] = [];
   const excludedJobIds: string[] = [];
 
   for (let i = 0; i < records.length; i += chunkSize) {
@@ -214,15 +215,17 @@ export async function checkOnChainSealAccounts(
         rec,
         objects[j] as SuiGraphqlMoveObject | null | undefined,
       );
+      const jobIds = Array.isArray(rec.job_ids) ? rec.job_ids : [];
       if (verdict.ok) {
         passed.push({
           account_id: rec.account_id,
           owner: rec.owner,
           job_count: rec.job_count,
           on_chain_counter: verdict.onChainCounter ?? '0',
+          job_ids: jobIds,
         });
+        passedJobIds.push(...jobIds);
       } else {
-        const jobIds = Array.isArray(rec.job_ids) ? rec.job_ids : [];
         excluded.push({
           account_id: rec.account_id,
           owner: rec.owner,
@@ -239,6 +242,7 @@ export async function checkOnChainSealAccounts(
     checked: records.length,
     passedCount: passed.length,
     excludedCount: excluded.length,
+    passedJobIds,
     excludedJobIds,
     passed,
     excluded,

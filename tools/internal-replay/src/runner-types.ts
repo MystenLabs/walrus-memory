@@ -102,3 +102,50 @@ export interface VerifyResult {
   batchRows: VerifyBatchRow[];
   ok: boolean;
 }
+
+export const EMPTY_AUDIT: AuditSummaryRow = {
+  window_failed_total: 0,
+  eligible_total: 0,
+  eligible_owners: 0,
+  eligible_accounts: 0,
+  eligible_with_claim_token: 0,
+  eligible_analyze_no_token: 0,
+  excluded_tombstoned: 0,
+  excluded_in_vectors: 0,
+  excluded_deactivated: 0,
+  max_projected_owner_bytes: 0,
+  owners_over_quota: 0,
+};
+
+export const EMPTY_SEAL: SealCheckSummary = {
+  checked: 0,
+  passedCount: 0,
+  excludedCount: 0,
+  passedJobIds: [],
+  excludedJobIds: [],
+  passed: [],
+  excluded: [],
+};
+
+export const EMPTY_WINDOW: WindowOutcomeSummaryRow = {
+  window_total: 0,
+  excluded_count: 0,
+  expected_done_count: 0,
+  done_count: 0,
+  done_with_blob_count: 0,
+  done_with_vector_count: 0,
+  done_missing_vector_count: 0,
+  done_missing_blob_count: 0,
+  failed_count: 0,
+  running_count: 0,
+  pending_count: 0,
+  uploaded_count: 0,
+  duplicate_vector_jobs: 0,
+  leaked_reservations: 0,
+  active_reservations: 0,
+  pre_replay_done_untouched: 0,
+  pre_replay_done_replayed: 0,
+  replayed_done_count: 0,
+  requeued_apalis_jobs: 0,
+  duplicate_apalis_done_jobs: 0,
+};

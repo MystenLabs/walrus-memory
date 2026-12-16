@@ -17,7 +17,7 @@ import {
   type ReplayCliMode,
 } from './types.js';
 
-export const REPLAY_BIN_PREFIX = 'pnpm --filter @memwal/internal-replay start';
+export const REPLAY_BIN_PREFIX = 'pnpm -s --filter @memwal/internal-replay start';
 export const REPLAY_CLI_MODES: readonly ReplayCliMode[] = ['audit', 'run', 'verify', 'emit-sql'];
 export const EMIT_SQL_KINDS: readonly EmitSqlKind[] = [
   'audit',
@@ -42,7 +42,6 @@ const WINDOW_OPTIONS: readonly CliOptionDef[] = [
 const DB_AND_NETWORK_OPTIONS: readonly CliOptionDef[] = [
   { name: 'network', type: 'string', default: 'mainnet', valueHint: '<mainnet|testnet>', description: 'Target Sui network (default: mainnet)' },
   { name: 'sui-graphql-url', type: 'string', valueHint: '<url>', description: 'Override Sui GraphQL URL (default per --network)' },
-  { name: 'database-url', type: 'string', valueHint: '<url>', description: 'Postgres connection URL (defaults to DATABASE_URL env)' },
   { name: 'allow-production', type: 'boolean', default: false, description: 'Required to connect to a non-localhost Postgres host' },
   { name: 'env-file', type: 'string', multiple: true, valueHint: '<path>', description: 'Load env vars from file (fails closed if missing; shell env wins)' },
   { name: 'no-env-files', type: 'boolean', default: false, description: 'Disable implicit testnet .env auto-loading' },
@@ -78,7 +77,10 @@ export const REPLAY_MODE_SPECS: Readonly<Record<ReplayCliMode, CliModeSpec<Repla
     description:
       'Runs read-only SQL checks on the failed remember_jobs window, verifies owner storage quotas, and queries Sui GraphQL multiGetObjects to fence rotated/inactive/quarantined SEAL accounts.',
     usage: 'audit [options]',
-    envNotes: ['DATABASE_URL (recommended via Doppler)', 'SUI_GRAPHQL_URL (optional override)'],
+    envNotes: [
+      'DATABASE_URL (inject via secret manager CLI such as op run / doppler run, or masked interactive prompt)',
+      'SUI_GRAPHQL_URL (optional override)',
+    ],
     interruptNote: 'Read-only; safe to Ctrl-C at any time with zero database writes.',
     optionGroups: [
       { title: 'Window & Filters', options: WINDOW_OPTIONS },
@@ -94,15 +96,17 @@ export const REPLAY_MODE_SPECS: Readonly<Record<ReplayCliMode, CliModeSpec<Repla
     description:
       'Runs preflight audit + on-chain SEAL check, then replays eligible jobs in paced batches across the relayer wallet pool. Defaults to dry-run preview; pass --execute to mutate Postgres under a session advisory lock.',
     usage: 'run [options]',
-    envNotes: ['DATABASE_URL (direct non-pooler URL required for --execute)', 'SUI_GRAPHQL_URL (optional)'],
+    envNotes: [
+      'DATABASE_URL (direct non-pooler URL required for --execute; inject via secret manager CLI or masked prompt)',
+      'SUI_GRAPHQL_URL (optional)',
+    ],
     interruptNote: 'Ctrl-C stops new batch enqueues, finishes the current poll check, and releases the advisory lock.',
     optionGroups: [
       {
         title: 'Execution & Safety',
         options: [
-          { name: 'execute', type: 'boolean', default: false, description: 'Mutate Postgres and enqueue apalis.jobs (default: dry-run preview)' },
+          { name: 'execute', type: 'boolean', default: false, description: 'Mutate Postgres and enqueue apalis.jobs under a direct session advisory lock (default: dry-run preview)' },
           { name: 'dry-run', type: 'boolean', default: false, description: 'Explicit read-only dry-run preview (default when --execute omitted)' },
-          { name: 'no-advisory-lock', type: 'boolean', default: false, description: 'Skip Postgres session advisory lock on --execute (not recommended)' },
         ],
       },
       { title: 'Batching & Tagging', options: BATCH_OPTIONS },
@@ -119,7 +123,7 @@ export const REPLAY_MODE_SPECS: Readonly<Record<ReplayCliMode, CliModeSpec<Repla
     description:
       'Runs read-only verification across the full outage window (and optional explicit --ids batch) checking vector_entries parity, zero duplicate vectors, zero leaked storage_reservations, and untouched pre-replay done rows.',
     usage: 'verify [options]',
-    envNotes: ['DATABASE_URL (recommended via Doppler)'],
+    envNotes: ['DATABASE_URL (inject via secret manager CLI such as op run / doppler run, or masked prompt)'],
     interruptNote: 'Read-only; safe to Ctrl-C at any time.',
     optionGroups: [
       {

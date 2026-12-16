@@ -52,17 +52,21 @@ function parseJsonRowsValue<T>(raw: unknown): T[] {
 export function createReplayDb(options: CreateReplayDbOptions): ReplayDb {
   const databaseUrl = options.databaseUrl?.trim() ?? '';
   if (!databaseUrl) {
-    throw new Error('DATABASE_URL is required (set DATABASE_URL via Doppler/env or pass --database-url)');
+    throw new Error(
+      'DATABASE_URL is required (inject via secret manager CLI / environment or enter via interactive prompt)',
+    );
   }
-  assertDatabaseHostAllowed(
+  const hostCheck = assertDatabaseHostAllowed(
     databaseUrl,
     options.allowProduction,
     options.requireDirectForAdvisoryLock,
     '--allow-production',
+    options.env,
   );
   const identity = formatDatabaseIdentity(databaseUrl, options.env);
   const sqlFactory = options.sqlFactory ?? postgres;
   const sql = sqlFactory(databaseUrl, {
+    ...(hostCheck.urlHostEmpty ? { host: hostCheck.rawHostString } : {}),
     max: 4,
     idle_timeout: 20,
     max_lifetime: 300,
@@ -99,7 +103,7 @@ export function createReplayAdvisoryLock(
   onLoss?: (reason: string) => void,
   options: PostgresAdvisoryLockOptions = {},
 ): PostgresAdvisoryLock {
-  assertDatabaseHostAllowed(databaseUrl, true, true, '--allow-production');
+  assertDatabaseHostAllowed(databaseUrl, true, true, '--allow-production', options.env);
   return new PostgresAdvisoryLock(databaseUrl, REPLAY_ADVISORY_LOCK_KEY, onLoss, {
     toolLabel: 'replay',
     ...options,

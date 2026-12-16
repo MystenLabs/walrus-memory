@@ -77,8 +77,14 @@ export interface EligibleJobRow {
   account_id: string;
 }
 
+export interface BatchTargetTuple {
+  rememberJobId: string;
+  sourceApalisId: string;
+}
+
 export interface ReplayBatchOptions extends ReplayWindowOptions {
-  batchIds: readonly string[];
+  batchIds?: readonly string[];
+  batchTargets?: readonly BatchTargetTuple[];
   tag: string;
   walletPoolSize?: number;
   startWalletIndex?: number;
@@ -123,10 +129,13 @@ export interface VerifyBatchRow {
 
 export interface WindowOutcomeSummaryRow {
   window_total: number;
+  excluded_count: number;
+  expected_done_count: number;
   done_count: number;
   done_with_blob_count: number;
   done_with_vector_count: number;
   done_missing_vector_count: number;
+  done_missing_blob_count: number;
   failed_count: number;
   running_count: number;
   pending_count: number;
@@ -137,6 +146,7 @@ export interface WindowOutcomeSummaryRow {
   pre_replay_done_untouched: number;
   pre_replay_done_replayed: number;
   replayed_done_count: number;
+  requeued_apalis_jobs: number;
   duplicate_apalis_done_jobs: number;
 }
 
@@ -158,6 +168,7 @@ export interface SealPassedAccount {
   owner: string;
   job_count: number;
   on_chain_counter: string;
+  job_ids: string[];
 }
 
 export interface SealExcludedAccount {
@@ -172,6 +183,7 @@ export interface SealCheckSummary {
   checked: number;
   passedCount: number;
   excludedCount: number;
+  passedJobIds: string[];
   excludedJobIds: string[];
   passed: SealPassedAccount[];
   excluded: SealExcludedAccount[];
@@ -199,6 +211,7 @@ export interface ReplayRunConfig extends ReplayWindowOptions {
   pollIntervalSecs: number;
   batchTimeoutSecs: number;
   ids: readonly string[];
+  explicitIdsProvided?: boolean;
   dryRun: boolean;
   execute: boolean;
 }

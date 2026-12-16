@@ -6,6 +6,7 @@ import {
   runAudit,
   runVerify,
   selectTargetIds,
+  selectTargetRows,
   summarizeBatchVerification,
   type AuditResult,
   type ReplayEvent,
@@ -30,6 +31,7 @@ export {
   runAudit,
   runVerify,
   selectTargetIds,
+  selectTargetRows,
   summarizeBatchVerification,
   type AuditResult,
   type ReplayEvent,
@@ -63,6 +65,9 @@ export async function runReplay(
   let advisoryLock: AdvisoryLockHandle | null = null;
   try {
     if (execute) {
+      if (!deps.createAdvisoryLock) {
+        throw new Error('Cannot execute replay without a direct Postgres session advisory lock');
+      }
       const shortChainId = await deps.db.assertChainWatermark(
         networkConfig.network,
         'execute replay',
@@ -72,16 +77,14 @@ export async function runReplay(
         network: networkConfig.network,
         shortChainId,
       });
-      if (deps.createAdvisoryLock) {
-        advisoryLock = deps.createAdvisoryLock((reason) => {
-          if (!lockLostReason) {
-            lockLostReason = reason;
-            lockAbort.abort(new Error(reason));
-          }
-        });
-        await advisoryLock.acquire();
-        deps.onEvent?.({ stage: 'advisory_lock_acquired', lockKey: REPLAY_ADVISORY_LOCK_KEY });
-      }
+      advisoryLock = deps.createAdvisoryLock((reason) => {
+        if (!lockLostReason) {
+          lockLostReason = reason;
+          lockAbort.abort(new Error(reason));
+        }
+      });
+      await advisoryLock.acquire();
+      deps.onEvent?.({ stage: 'advisory_lock_acquired', lockKey: REPLAY_ADVISORY_LOCK_KEY });
     }
 
     const auditSignal = deps.signal
@@ -89,17 +92,9 @@ export async function runReplay(
       : lockAbort.signal;
     const auditRes = await runAudit(
       {
+        ...config,
         network: networkConfig.network,
         suiGraphqlUrl: networkConfig.suiGraphqlUrl,
-        createdFrom: config.createdFrom,
-        createdTo: config.createdTo,
-        killedFrom: config.killedFrom,
-        killedTo: config.killedTo,
-        errorSubstring: config.errorSubstring,
-        excludeIds: config.excludeIds,
-        excludeOwners: config.excludeOwners,
-        excludeAccounts: config.excludeAccounts,
-        maxStorageBytes: config.maxStorageBytes,
       },
       { ...deps, signal: auditSignal },
     );
@@ -121,12 +116,17 @@ export async function runReplay(
       excludeOwners: config.excludeOwners,
       excludeAccounts: config.excludeAccounts,
     };
-    const targetIds = selectTargetIds(auditRes.eligibleRows, {
+    const targetRows = selectTargetRows(auditRes.eligibleRows, {
       ids: config.ids,
       canary: config.canary,
+      explicitIdsProvided: config.explicitIdsProvided,
     });
+    if (targetRows.length > 0 && auditRes.seal.checked === 0) {
+      throw new Error('Aborting: zero SEAL accounts were verified for a non-empty target batch');
+    }
+    const targetIds = targetRows.map((r) => r.remember_job_id);
     const effectiveBatchSize = config.canary > 0 ? config.canary : config.batchSize;
-    const batches = chunkArray(targetIds, effectiveBatchSize);
+    const batches = chunkArray(targetRows, effectiveBatchSize);
     deps.onEvent?.({
       stage: 'plan',
       execute,
@@ -160,10 +160,11 @@ export async function runReplay(
         break;
       }
 
-      const batchIds = batches[idx];
+      const batchRows = batches[idx];
+      const batchIds = batchRows.map((r) => r.remember_job_id);
       const batchSql = buildReplayBatchSql({
         ...effectiveOpts,
-        batchIds,
+        batchTargets: batchRows.map((r) => ({ rememberJobId: r.remember_job_id, sourceApalisId: r.source_apalis_id })),
         tag: config.tag,
         walletPoolSize: config.walletPoolSize,
         startWalletIndex: walletCursor,
@@ -237,10 +238,12 @@ export async function runReplay(
             rows: lastRows,
           });
           if (
+            summary.total !== batchIds.length ||
+            summary.done !== batchIds.length ||
             summary.failed > 0 ||
             summary.duplicateVectors > 0 ||
             summary.leakedReservations > 0 ||
-            summary.vectorOk !== summary.done
+            summary.vectorOk !== batchIds.length
           ) {
             throw new Error(`Batch ${idx + 1} failed verification: ${JSON.stringify(summary)}`);
           }

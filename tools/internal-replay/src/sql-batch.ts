@@ -1,4 +1,5 @@
 import {
+  assertApalisId,
   assertJobId,
   assertPositiveInt,
   assertSafeTag,
@@ -7,19 +8,21 @@ import {
   deterministicReplayUlid,
   finalizeRowsSelect,
   sqlLiteral,
-  validateWindow,
 } from './sql-audit.js';
+import { buildVerifyBatchSql, buildWindowOutcomeSummarySql } from './sql-verify.js';
 import {
   DEFAULT_MAX_ATTEMPTS,
   DEFAULT_WALLET_POOL_SIZE,
   FORGOTTEN_IN_FLIGHT_JOB_ERROR,
   type ReplayBatchOptions,
-  type ReplayWindowOptions,
 } from './types.js';
+
+export { buildVerifyBatchSql, buildWindowOutcomeSummarySql };
 
 export function buildReplayBatchSql(opts: ReplayBatchOptions): string {
   const {
     batchIds,
+    batchTargets,
     tag,
     walletPoolSize = DEFAULT_WALLET_POOL_SIZE,
     startWalletIndex = 0,
@@ -27,8 +30,11 @@ export function buildReplayBatchSql(opts: ReplayBatchOptions): string {
     dryRun = false,
     asJson = false,
   } = opts;
-  if (!Array.isArray(batchIds) || batchIds.length === 0) {
-    throw new Error('batchIds must be a non-empty array');
+
+  const hasTargets = Array.isArray(batchTargets) && batchTargets.length > 0;
+  const hasIds = Array.isArray(batchIds) && batchIds.length > 0;
+  if (!hasTargets && !hasIds) {
+    throw new Error('batchIds or batchTargets must be a non-empty array');
   }
   assertSafeTag(tag);
   assertPositiveInt(walletPoolSize, 'walletPoolSize');
@@ -38,18 +44,30 @@ export function buildReplayBatchSql(opts: ReplayBatchOptions): string {
   }
 
   const seen = new Set<string>();
-  const tuples = batchIds.map((rawId, idx) => {
-    const id = assertJobId(rawId);
-    if (seen.has(id)) throw new Error(`Duplicate remember_job_id in batch: ${id}`);
-    seen.add(id);
-    const taskId = deterministicReplayUlid(tag, id);
-    const walletIdx = (startWalletIndex + idx) % walletPoolSize;
-    return `(${sqlLiteral(id)}, ${sqlLiteral(taskId)}, ${walletIdx})`;
-  });
+  const tuples = hasTargets
+    ? batchTargets.map((target, idx) => {
+        const id = assertJobId(target.rememberJobId);
+        const sourceId = assertApalisId(target.sourceApalisId);
+        if (seen.has(id)) throw new Error(`Duplicate remember_job_id in batch: ${id}`);
+        seen.add(id);
+        const taskId = deterministicReplayUlid(tag, id);
+        const walletIdx = (startWalletIndex + idx) % walletPoolSize;
+        return `(${sqlLiteral(id)}, ${sqlLiteral(sourceId)}, ${sqlLiteral(taskId)}, ${walletIdx})`;
+      })
+    : batchIds!.map((rawId, idx) => {
+        const id = assertJobId(rawId);
+        if (seen.has(id)) throw new Error(`Duplicate remember_job_id in batch: ${id}`);
+        seen.add(id);
+        const taskId = deterministicReplayUlid(tag, id);
+        const walletIdx = (startWalletIndex + idx) % walletPoolSize;
+        return `(${sqlLiteral(id)}, ${sqlLiteral(taskId)}, ${walletIdx})`;
+      });
 
-  const predicates = buildEligibilityPredicates(opts, [
+  const extraPredicates = [
     'NOT EXISTS (SELECT 1 FROM apalis.jobs existing WHERE existing.id = req.apalis_task_id)',
-  ]);
+    ...(hasTargets ? ['aj.id = req.source_apalis_id'] : []),
+  ];
+  const predicates = buildEligibilityPredicates(opts, extraPredicates);
 
   const rebuiltJobExpr = `jsonb_set(
         jsonb_set(
@@ -59,7 +77,11 @@ export function buildReplayBatchSql(opts: ReplayBatchOptions): string {
         '{operation,rate_limit_charge}', 'null'::jsonb, true
     )`;
 
-  const candidatesCte = `WITH requested(remember_job_id, apalis_task_id, wallet_index) AS (
+  const requestedHeader = hasTargets
+    ? 'WITH requested(remember_job_id, source_apalis_id, apalis_task_id, wallet_index) AS ('
+    : 'WITH requested(remember_job_id, apalis_task_id, wallet_index) AS (';
+
+  const candidatesCte = `${requestedHeader}
     VALUES
         ${tuples.join(',\n        ')}
 ),
@@ -173,106 +195,4 @@ receipt AS (
     ORDER BY ij.remember_job_id
 )
 ${finalizeRowsSelect('receipt', Boolean(asJson))}`;
-}
-
-export function buildVerifyBatchSql(
-  jobIds: readonly string[],
-  tag: string,
-  opts: { asJson?: boolean } = {},
-): string {
-  if (!Array.isArray(jobIds) || jobIds.length === 0) {
-    throw new Error('jobIds must be a non-empty array');
-  }
-  assertSafeTag(tag);
-  const tuples = jobIds.map((rawId) => {
-    const id = assertJobId(rawId);
-    return `(${sqlLiteral(id)}, ${sqlLiteral(deterministicReplayUlid(tag, id))})`;
-  });
-  return `WITH tracked(remember_job_id, apalis_task_id) AS (
-    VALUES
-        ${tuples.join(',\n        ')}
-),
-report AS (
-    SELECT
-        t.remember_job_id,
-        r.status AS remember_status,
-        r.blob_id,
-        r.error_msg,
-        aj.status AS apalis_status,
-        aj.attempts AS apalis_attempts,
-        (SELECT COUNT(*)::int FROM vector_entries ve WHERE ve.id = t.remember_job_id) AS vector_rows,
-        (SELECT COUNT(*)::int FROM storage_reservations sr WHERE sr.id = t.remember_job_id) AS active_reservations
-    FROM tracked t
-    LEFT JOIN remember_jobs r ON r.id = t.remember_job_id
-    LEFT JOIN apalis.jobs aj ON aj.id = t.apalis_task_id
-    ORDER BY t.remember_job_id
-)
-${finalizeRowsSelect('report', Boolean(opts.asJson))}`;
-}
-
-/**
- * Full outage-window outcome verifier: checks status counts, vector_entries 1:1 presence
- * and zero duplicates, zero leaked storage_reservations, and confirms jobs that were already
- * `done` in the outage window were never touched or replayed.
- */
-export function buildWindowOutcomeSummarySql(opts: ReplayWindowOptions): string {
-  const { createdFrom, createdTo, killedTo } = validateWindow(opts);
-  return `WITH window_jobs AS (
-    SELECT r.id, r.owner, r.namespace, r.status, r.blob_id, r.created_at, r.updated_at
-    FROM remember_jobs r
-    WHERE r.created_at >= ${sqlLiteral(createdFrom)}::timestamptz
-      AND r.created_at <= ${sqlLiteral(createdTo)}::timestamptz
-),
-job_metrics AS (
-    SELECT
-        wj.id,
-        wj.status,
-        wj.blob_id,
-        wj.updated_at,
-        (SELECT COUNT(*)::int FROM vector_entries ve WHERE ve.id = wj.id) AS vector_rows,
-        (SELECT COUNT(*)::int FROM storage_reservations sr WHERE sr.id = wj.id) AS reservation_rows,
-        (SELECT COUNT(*)::int FROM storage_reservations sr WHERE sr.id = wj.id AND sr.expires_at > NOW()) AS active_reservation_rows,
-        (SELECT COUNT(*)::int FROM apalis.jobs aj
-          WHERE aj.job_type = 'wallet_jobs'
-            AND aj.job->'operation'->>'op' = 'upload_and_transfer'
-            AND aj.job->'operation'->>'remember_job_id' = wj.id
-            AND aj.status = 'Done') AS apalis_done_rows,
-        EXISTS (
-            SELECT 1 FROM apalis.jobs aj
-            WHERE aj.job_type = 'wallet_jobs'
-              AND aj.job->'operation'->>'op' = 'upload_and_transfer'
-              AND aj.job->'operation'->>'remember_job_id' = wj.id
-              AND aj.status = 'Done'
-              AND aj.run_at <= ${sqlLiteral(killedTo)}::timestamptz
-        ) AS had_pre_replay_done_apalis,
-        EXISTS (
-            SELECT 1 FROM apalis.jobs aj
-            WHERE aj.job_type = 'wallet_jobs'
-              AND aj.job->'operation'->>'op' = 'upload_and_transfer'
-              AND aj.job->'operation'->>'remember_job_id' = wj.id
-              AND aj.run_at > ${sqlLiteral(killedTo)}::timestamptz
-        ) AS has_post_window_apalis
-    FROM window_jobs wj
-),
-summary AS (
-    SELECT
-        COUNT(*)::int AS window_total,
-        COUNT(*) FILTER (WHERE status = 'done')::int AS done_count,
-        COUNT(*) FILTER (WHERE status = 'done' AND blob_id IS NOT NULL)::int AS done_with_blob_count,
-        COUNT(*) FILTER (WHERE status = 'done' AND vector_rows = 1)::int AS done_with_vector_count,
-        COUNT(*) FILTER (WHERE status = 'done' AND vector_rows = 0)::int AS done_missing_vector_count,
-        COUNT(*) FILTER (WHERE status = 'failed')::int AS failed_count,
-        COUNT(*) FILTER (WHERE status = 'running')::int AS running_count,
-        COUNT(*) FILTER (WHERE status = 'pending')::int AS pending_count,
-        COUNT(*) FILTER (WHERE status = 'uploaded')::int AS uploaded_count,
-        COUNT(*) FILTER (WHERE vector_rows > 1)::int AS duplicate_vector_jobs,
-        COALESCE(SUM(reservation_rows), 0)::int AS leaked_reservations,
-        COALESCE(SUM(active_reservation_rows), 0)::int AS active_reservations,
-        COUNT(*) FILTER (WHERE status = 'done' AND updated_at <= ${sqlLiteral(killedTo)}::timestamptz AND NOT has_post_window_apalis)::int AS pre_replay_done_untouched,
-        COUNT(*) FILTER (WHERE had_pre_replay_done_apalis AND has_post_window_apalis)::int AS pre_replay_done_replayed,
-        COUNT(*) FILTER (WHERE status = 'done' AND updated_at > ${sqlLiteral(killedTo)}::timestamptz)::int AS replayed_done_count,
-        COUNT(*) FILTER (WHERE apalis_done_rows > 1)::int AS duplicate_apalis_done_jobs
-    FROM job_metrics
-)
-${finalizeRowsSelect('summary', Boolean(opts.asJson))}`;
 }

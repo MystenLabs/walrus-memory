@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveToolEnvDefaults, resolveToolLogPath } from '@memwal/tools-shared/env';
@@ -79,7 +80,6 @@ export async function runReplayCli(
   try {
     let args = parseReplayArgs(argv);
     requestedFormat = args.format;
-    if (args.databaseUrl) secrets.addDatabaseUrl(args.databaseUrl);
 
     if (args.help) {
       writeLine(stdout, args.mode ? formatReplayModeUsage(args.mode) : formatReplayMainUsage());
@@ -108,7 +108,7 @@ export async function runReplayCli(
       if (!updated) return 130;
       args = updated;
       mode = updated.mode ?? mode;
-      if (args.databaseUrl) secrets.addDatabaseUrl(args.databaseUrl);
+      if (args.interactiveDatabaseUrl) secrets.addDatabaseUrl(args.interactiveDatabaseUrl);
     }
 
     if (mode === 'emit-sql') {
@@ -123,11 +123,11 @@ export async function runReplayCli(
       env,
       startDirs: deps.startDirs,
     });
-    const databaseUrl = args.databaseUrl ?? env.DATABASE_URL ?? '';
+    const databaseUrl = args.interactiveDatabaseUrl ?? env.DATABASE_URL ?? '';
     const suiGraphqlUrl = args.suiGraphqlUrl ?? env.SUI_GRAPHQL_URL;
     secrets.addDatabaseUrl(databaseUrl);
 
-    const requireDirectLock = mode === 'run' && args.execute && args.useAdvisoryLock;
+    const requireDirectLock = mode === 'run' && args.execute;
     const db = (deps.createDb ?? createReplayDb)({
       databaseUrl,
       allowProduction: args.allowProduction,
@@ -175,14 +175,22 @@ export async function runReplayCli(
         ? AbortSignal.any([deps.signal, controller.signal])
         : controller.signal;
 
-      const resumeCmd = buildReplayResumeCommand(args);
+      let persistedIdsFile: string | undefined;
+      if (args.ids.length > 5 && !(args.idsFile && !args.hasInlineIds)) {
+        const logDir = path.dirname(logPath);
+        mkdirSync(logDir, { recursive: true, mode: 0o700 });
+        persistedIdsFile = path.join(logDir, `${mode}-${logId}-target-ids.json`);
+        writeFileSync(persistedIdsFile, `${JSON.stringify(args.ids, null, 2)}\n`, { mode: 0o600 });
+      }
+      const resumeCmd = buildReplayResumeCommand(args, { persistedIdsFile });
       ui.renderInterruptBanner({
         message:
           mode === 'run' && args.execute
             ? 'Ctrl-C stops new batch enqueues, finishes the current poll check, and releases the Postgres advisory lock.'
             : 'Read-only / dry-run command. Safe to interrupt at any time.',
-        resumeLabel: 'Resume / re-run command:',
-        resumeCommand: resumeCmd,
+        ...(resumeCmd
+          ? { resumeLabel: 'Resume / re-run command:', resumeCommand: resumeCmd }
+          : {}),
       });
 
       const activeUi = ui;
@@ -225,14 +233,16 @@ export async function runReplayCli(
           pollIntervalSecs: args.pollIntervalSecs,
           batchTimeoutSecs: args.batchTimeoutSecs,
           ids: args.ids,
+          explicitIdsProvided: args.explicitIdsProvided,
           dryRun: args.dryRun,
           execute: args.execute,
         },
         {
           ...commonDeps,
-          createAdvisoryLock: args.useAdvisoryLock
-            ? (onLoss) => (deps.createLock ?? createReplayAdvisoryLock)(databaseUrl, onLoss)
-            : undefined,
+          createAdvisoryLock: (onLoss) =>
+            deps.createLock
+              ? deps.createLock(databaseUrl, onLoss)
+              : createReplayAdvisoryLock(databaseUrl, onLoss, { env }),
         },
       );
       renderReplaySummary(activeUi, res, resumeCmd);

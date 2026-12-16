@@ -108,9 +108,9 @@ export function makeStubDb(opts: {
     },
   ];
   const eligible: EligibleJobRow[] = opts.eligible ?? [
-    { remember_job_id: ID1, owner: OWNER, namespace: 'default', created_at: DEFAULT_CREATED_FROM, has_claim_token: true, source_apalis_id: '01A', account_id: ACCOUNT },
-    { remember_job_id: ID2, owner: OWNER, namespace: 'default', created_at: DEFAULT_CREATED_FROM, has_claim_token: true, source_apalis_id: '01B', account_id: ACCOUNT },
-    { remember_job_id: ID3, owner: OWNER, namespace: 'default', created_at: DEFAULT_CREATED_FROM, has_claim_token: false, source_apalis_id: '01C', account_id: ACCOUNT },
+    { remember_job_id: ID1, owner: OWNER, namespace: 'default', created_at: DEFAULT_CREATED_FROM, has_claim_token: true, source_apalis_id: '01J0000000000000000000001A', account_id: ACCOUNT },
+    { remember_job_id: ID2, owner: OWNER, namespace: 'default', created_at: DEFAULT_CREATED_FROM, has_claim_token: true, source_apalis_id: '01J0000000000000000000001B', account_id: ACCOUNT },
+    { remember_job_id: ID3, owner: OWNER, namespace: 'default', created_at: DEFAULT_CREATED_FROM, has_claim_token: false, source_apalis_id: '01J0000000000000000000001C', account_id: ACCOUNT },
   ];
 
   const db: ReplayDb = {
@@ -134,7 +134,7 @@ export function makeStubDb(opts: {
         }] as T[];
       }
       if (sqlQuery.includes('all_headers_valid')) return sealInputs as T[];
-      if (sqlQuery.includes('AS source_apalis_id') && !sqlQuery.includes('WITH requested(')) return eligible as T[];
+      if (sqlQuery.includes('AS source_apalis_id') && !sqlQuery.includes('WITH requested(') && !sqlQuery.includes('candidate_targets(')) return eligible as T[];
       if (sqlQuery.includes('rebuilt_congestion_requeues')) {
         return [{ remember_job_id: ID1, apalis_task_id: '01R1', wallet_index: 0, eligible: true }] as T[];
       }
@@ -159,10 +159,13 @@ export function makeStubDb(opts: {
       if (sqlQuery.includes('pre_replay_done_untouched')) {
         return [{
           window_total: 210,
+          excluded_count: 0,
+          expected_done_count: 210,
           done_count: 210,
           done_with_blob_count: 210,
           done_with_vector_count: 210,
           done_missing_vector_count: 0,
+          done_missing_blob_count: 0,
           failed_count: 0,
           running_count: 0,
           pending_count: 0,
@@ -173,6 +176,7 @@ export function makeStubDb(opts: {
           pre_replay_done_untouched: 2,
           pre_replay_done_replayed: 0,
           replayed_done_count: 208,
+          requeued_apalis_jobs: 0,
           duplicate_apalis_done_jobs: 0,
           ...opts.windowOutcome,
         }] as T[];
