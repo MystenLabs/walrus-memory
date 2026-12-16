@@ -17,12 +17,15 @@
     "verify:memwal": "tsx scripts/verify-memwal-credentials.ts",
     "check:compatibility": "node scripts/check-compatibility-contract.mjs",
     "check:mcp-pin": "node scripts/check-mcp-pin.mjs",
+    "test:tools": "pnpm --filter './tools/*' test",
+    "tool:renewal": "pnpm --filter @memwal/internal-renewal start --",
+    "tool:replay": "pnpm --filter @memwal/internal-replay start --",
     "tx:publish": "tsx scripts/build-publish-tx.ts",
     "tx:create-caps": "tsx scripts/build-migration-caps-tx.ts",
     "tx:finalize": "tsx scripts/build-finalize-tx.ts",
     "tx:burn-cap": "tsx scripts/build-burn-cap-tx.ts",
     "distribute:funds": "tsx scripts/distribute-funds.ts",
-    "clean": "rm -rf node_modules apps/*/node_modules packages/*/node_modules",
+    "clean": "rm -rf node_modules apps/*/node_modules packages/*/node_modules tools/*/node_modules",
     "changeset": "changeset",
     "changeset:add": "changeset add",
     "version": "changeset version",
@@ -78,6 +81,7 @@
     "packages/*",
     "apps/*",
     "services/*",
-    "docs"
+    "docs",
+    "tools/*"
   ]
 }
