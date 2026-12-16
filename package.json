@@ -74,7 +74,8 @@
       "undici@^7": "^7.29.1",
       "vue": "^3.5.42",
       "vite@^7": "^7.3.7",
-      "undici@^6": "^6.27.0"
+      "undici@^6": "^6.27.0",
+      "@mysten/walrus@1.0.4>@mysten/walrus-wasm": "0.2.0"
     }
   },
   "workspaces": [

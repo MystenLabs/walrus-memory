@@ -37,6 +37,7 @@ overrides:
   vue: ^3.5.42
   vite@^7: ^7.3.7
   undici@^6: ^6.27.0
+  '@mysten/walrus@1.0.4>@mysten/walrus-wasm': 0.2.0
 
 importers:
 
@@ -13672,7 +13673,7 @@ snapshots:
       '@mysten/bcs': 2.0.3
       '@mysten/sui': 2.8.0(typescript@5.9.3)
       '@mysten/utils': 0.3.1
-      '@mysten/walrus-wasm': 0.2.2
+      '@mysten/walrus-wasm': 0.2.0
       dataloader: 2.2.3
 
   '@mysten/walrus@1.1.7(@mysten/sui@2.17.0(typescript@5.9.3))':
