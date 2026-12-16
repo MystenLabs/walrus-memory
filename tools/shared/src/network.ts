@@ -6,6 +6,8 @@ import {
   isLocalDatabaseHost,
   isPooledDatabaseHost,
   parseDatabaseUrl,
+  resolveEffectiveDatabaseHosts,
+  type ResolvedDatabaseHosts,
 } from './db-url.js';
 import {
   decodeBase58,
@@ -23,6 +25,8 @@ export {
   normalizeSuiAddressStrict,
   parseDatabaseUrl,
   parseOwnerAddresses,
+  resolveEffectiveDatabaseHosts,
+  type ResolvedDatabaseHosts,
 };
 
 export type NetworkName = 'mainnet' | 'testnet';

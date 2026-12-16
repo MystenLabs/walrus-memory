@@ -1,6 +1,6 @@
 import postgres from 'postgres';
 import { LocalRunLock, type LocalRunLockOptions } from './local-lock.js';
-import { NETWORK_DEFAULTS, type NetworkName } from './network.js';
+import { assertDatabaseHostAllowed, NETWORK_DEFAULTS, type NetworkName } from './network.js';
 
 export { LocalRunLock, type LocalRunLockOptions };
 
@@ -14,6 +14,7 @@ export interface PostgresAdvisoryLockOptions {
   heartbeatMs?: number;
   heartbeatTimeoutMs?: number;
   unlockTimeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
   sqlFactory?: typeof postgres;
 }
 
@@ -54,6 +55,7 @@ export class PostgresAdvisoryLock {
   private readonly heartbeatMs: number;
   private readonly heartbeatTimeoutMs: number;
   private readonly unlockTimeoutMs: number;
+  private readonly env?: NodeJS.ProcessEnv;
   private readonly sqlFactory: typeof postgres;
 
   constructor(
@@ -78,6 +80,7 @@ export class PostgresAdvisoryLock {
       this.heartbeatMs = optionsOrHeartbeatMs.heartbeatMs ?? 15_000;
       this.heartbeatTimeoutMs = optionsOrHeartbeatMs.heartbeatTimeoutMs ?? 10_000;
       this.unlockTimeoutMs = optionsOrHeartbeatMs.unlockTimeoutMs ?? 3_000;
+      this.env = optionsOrHeartbeatMs.env;
       this.sqlFactory = optionsOrHeartbeatMs.sqlFactory ?? postgres;
     }
   }
@@ -115,7 +118,9 @@ export class PostgresAdvisoryLock {
     this.lost = false;
     this.acquired = false;
     this.heartbeatInFlight = false;
+    const hostCheck = assertDatabaseHostAllowed(this.databaseUrl, true, true, '--allow-production', this.env);
     this.sql = this.sqlFactory(this.databaseUrl, {
+      ...(hostCheck.urlHostEmpty ? { host: hostCheck.rawHostString } : {}),
       max: 1,
       idle_timeout: 0,
       max_lifetime: 0,

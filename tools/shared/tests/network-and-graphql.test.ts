@@ -135,6 +135,8 @@ describe('network, Sui address, and DB host guards', () => {
 
     assert.equal(isLocalDatabaseHost('localhost'), true);
     assert.equal(isLocalDatabaseHost('127.0.0.1'), true);
+    assert.equal(isLocalDatabaseHost('/var/run/postgresql'), true);
+    assert.equal(isLocalDatabaseHost(''), false);
     assert.equal(isLocalDatabaseHost('db.neon.tech'), false);
     assert.equal(isPooledDatabaseHost('ep-foo-pooler.aws.neon.tech'), true);
 
@@ -146,10 +148,35 @@ describe('network, Sui address, and DB host guards', () => {
       () => assertDatabaseHostAllowed('postgresql://u:p@ep-foo-pooler.aws.neon.tech/app', true, true),
       /pooler/,
     );
-    assert.deepEqual(
-      assertDatabaseHostAllowed('postgresql://u:p@ep-foo-pooler.aws.neon.tech/app', true, false),
-      { hostname: 'ep-foo-pooler.aws.neon.tech', isLocal: false, isPooled: true },
+    assert.throws(
+      () => assertDatabaseHostAllowed('postgres:///memwal', false, false, '--allow-production', { PGHOST: 'example-pooler.invalid' }),
+      /--allow-production/,
     );
+    assert.throws(
+      () => assertDatabaseHostAllowed('postgres:///memwal', true, true, '--allow-production', { PGHOST: 'example-pooler.invalid' }),
+      /pooler/,
+    );
+    assert.throws(
+      () => assertDatabaseHostAllowed('postgres://u:p@localhost:5432,example-pooler.invalid:5432/memwal', false, false),
+      /--allow-production/,
+    );
+    assert.throws(
+      () => assertDatabaseHostAllowed('postgres://u:p@localhost:5432,example-pooler.invalid:5432/memwal', true, true),
+      /pooler/,
+    );
+    assert.throws(
+      () => assertDatabaseHostAllowed('postgres://u:p@localhost:5432/memwal?host=example-pooler.invalid', true, true),
+      /\?host=/,
+    );
+    const pooledReadOnly = assertDatabaseHostAllowed('postgresql://u:p@ep-foo-pooler.aws.neon.tech/app', true, false);
+    assert.equal(pooledReadOnly.hostname, 'ep-foo-pooler.aws.neon.tech');
+    assert.equal(pooledReadOnly.isLocal, false);
+    assert.equal(pooledReadOnly.isPooled, true);
+    assert.equal(pooledReadOnly.urlHostEmpty, false);
+    const localImplicit = assertDatabaseHostAllowed('postgres:///memwal', false, true, '--allow-production', {});
+    assert.equal(localImplicit.hostname, 'localhost');
+    assert.equal(localImplicit.isLocal, true);
+    assert.equal(localImplicit.urlHostEmpty, true);
   });
 });
 

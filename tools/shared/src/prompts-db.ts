@@ -1,34 +1,35 @@
 import * as clack from '@clack/prompts';
-import { isLocalDatabaseHost, isPooledDatabaseHost, parseDatabaseUrl } from './network.js';
+import {
+  assertDatabaseHostAllowed,
+  isLocalDatabaseHost,
+  resolveEffectiveDatabaseHosts,
+} from './network.js';
 import { cleanError } from './retry.js';
 import { maskDatabaseUrl, type SecretTracker } from './scrub.js';
 import type { PromptSession } from './prompts.js';
 
 export function validateInteractiveDatabaseUrl(
   rawUrl: string,
-  options: { requireDirectLock: boolean },
+  options: { requireDirectLock: boolean; env?: NodeJS.ProcessEnv },
 ): string | undefined {
   const trimmed = rawUrl.trim();
   if (!trimmed) return 'DATABASE_URL is required';
-  let parsed: URL;
   try {
-    parsed = parseDatabaseUrl(trimmed);
+    const resolved = resolveEffectiveDatabaseHosts(trimmed, options.env);
+    if (resolved.urlHostEmpty && !options.env?.PGHOST?.trim()) {
+      return 'DATABASE_URL must include a hostname';
+    }
+    assertDatabaseHostAllowed(trimmed, true, options.requireDirectLock, '--allow-production', options.env);
+    return undefined;
   } catch (err) {
     return cleanError(err);
   }
-  if (!parsed.hostname) {
-    return 'DATABASE_URL must include a hostname';
-  }
-  if (options.requireDirectLock && isPooledDatabaseHost(parsed.hostname)) {
-    return `Database host ${JSON.stringify(parsed.hostname)} looks like a connection pooler (-pooler); direct connection URL is required for advisory locks (or pass --no-advisory-lock)`;
-  }
-  return undefined;
 }
 
-function isNonLocalDb(rawUrl: string): boolean {
+function isNonLocalDb(rawUrl: string, env?: NodeJS.ProcessEnv): boolean {
   try {
-    const host = parseDatabaseUrl(rawUrl).hostname;
-    return Boolean(host) && !isLocalDatabaseHost(host);
+    const { hosts } = resolveEffectiveDatabaseHosts(rawUrl, env);
+    return hosts.some((h) => !isLocalDatabaseHost(h));
   } catch {
     return true;
   }
@@ -39,18 +40,19 @@ export interface PromptDatabaseUrlInputParams {
   sourceLabel: string;
   networkLabel: string;
   requireDirectLock: boolean;
+  env?: NodeJS.ProcessEnv;
   onUpdate: (url: string) => void;
 }
 
 export async function promptDatabaseUrlInput(
   params: PromptDatabaseUrlInputParams,
 ): Promise<{ databaseUrl: string; source: string } | null> {
-  const { session, sourceLabel, networkLabel, requireDirectLock, onUpdate } = params;
+  const { session, sourceLabel, networkLabel, requireDirectLock, env, onUpdate } = params;
   const entered = await session.runPrompt(() =>
     clack.password({
       ...session.common,
       message: `Enter direct ${networkLabel} Postgres DATABASE_URL [${sourceLabel}]:`,
-      validate: (val) => validateInteractiveDatabaseUrl(val ?? '', { requireDirectLock }),
+      validate: (val) => validateInteractiveDatabaseUrl(val ?? '', { requireDirectLock, env }),
     }),
   );
   if (entered === null) return null;
@@ -70,6 +72,7 @@ export interface DatabaseWizardControlsParams {
   networkLabel: string;
   requireDirectLock: boolean;
   defaultConfirmValue: boolean;
+  env?: NodeJS.ProcessEnv;
 }
 
 export interface DatabaseWizardControls {
@@ -85,7 +88,7 @@ export interface DatabaseWizardControls {
 export function createDatabaseWizardControls(
   params: DatabaseWizardControlsParams,
 ): DatabaseWizardControls {
-  const { session, secrets, networkLabel, requireDirectLock, defaultConfirmValue } = params;
+  const { session, secrets, networkLabel, requireDirectLock, defaultConfirmValue, env } = params;
   const flagName = params.flagName ?? '--allow-production';
   const hostLabel = params.hostLabel ?? 'Database host';
   let databaseUrl = params.initialUrl;
@@ -94,7 +97,7 @@ export function createDatabaseWizardControls(
   let allowRemoteSource = params.initialAllowRemote ? `CLI ${flagName}` : 'not needed';
 
   const confirmRemoteHost = async (forceReconfirm: boolean): Promise<boolean> => {
-    if (!isNonLocalDb(databaseUrl)) {
+    if (!isNonLocalDb(databaseUrl, env)) {
       allowRemote = false;
       allowRemoteSource = 'localhost';
       return true;
@@ -147,6 +150,7 @@ export function createDatabaseWizardControls(
       sourceLabel: dbSource,
       networkLabel,
       requireDirectLock,
+      env,
       onUpdate: (url) => secrets.addDatabaseUrl(url),
     });
     if (!res) return false;
@@ -157,7 +161,7 @@ export function createDatabaseWizardControls(
 
   const ensureValidAndConfirmed = async (): Promise<boolean> => {
     if (databaseUrl) {
-      const err = validateInteractiveDatabaseUrl(databaseUrl, { requireDirectLock });
+      const err = validateInteractiveDatabaseUrl(databaseUrl, { requireDirectLock, env });
       if (err) {
         clack.log.warn(`⚠️ Invalid DATABASE_URL from ${dbSource}: ${secrets.scrub(err)}`, {
           ...session.common,
@@ -176,7 +180,7 @@ export function createDatabaseWizardControls(
     get dbSource() { return dbSource; },
     get allowRemote() { return allowRemote; },
     get allowRemoteSource() { return allowRemoteSource; },
-    get isNonLocal() { return Boolean(databaseUrl) && isNonLocalDb(databaseUrl); },
+    get isNonLocal() { return Boolean(databaseUrl) && isNonLocalDb(databaseUrl, env); },
     promptDb,
     ensureValidAndConfirmed,
   };
