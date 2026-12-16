@@ -11,33 +11,60 @@ export interface ResolvedDatabaseHosts {
   readonly urlHostEmpty: boolean;
 }
 
-function stripHostPort(entry: string): string {
+export interface DatabaseConnectionOptions {
+  host?: string;
+  port?: number;
+  database?: string;
+}
+
+export interface ResolvedDatabaseTarget extends ResolvedDatabaseHosts {
+  readonly port: number;
+  readonly database: string;
+  readonly identity: string;
+  readonly connectionOptions: DatabaseConnectionOptions;
+}
+
+function parseHostPortEntry(entry: string): { host: string; port?: string } {
   const trimmed = entry.trim();
-  if (!trimmed) return '';
-  if (trimmed.startsWith('/')) return trimmed;
+  if (!trimmed) return { host: '' };
+  if (trimmed.startsWith('/')) return { host: trimmed };
   if (trimmed.startsWith('[')) {
     const end = trimmed.indexOf(']');
-    return end === -1 ? trimmed : trimmed.slice(0, end + 1);
+    if (end === -1) return { host: trimmed };
+    const after = trimmed.slice(end + 1);
+    return {
+      host: trimmed.slice(0, end + 1),
+      ...(after.startsWith(':') ? { port: after.slice(1) } : {}),
+    };
   }
   const firstColon = trimmed.indexOf(':');
   const lastColon = trimmed.lastIndexOf(':');
   if (firstColon !== -1 && firstColon === lastColon) {
-    return trimmed.slice(0, firstColon);
+    return { host: trimmed.slice(0, firstColon), port: trimmed.slice(firstColon + 1) };
   }
-  return trimmed;
+  return { host: trimmed };
 }
 
-function splitHostList(raw: string): string[] {
-  const parts = raw.split(',').map((part) => stripHostPort(part));
-  if (parts.length === 0 || parts.some((h) => !h)) {
+function splitHostEntries(raw: string): Array<{ host: string; port?: string }> {
+  const entries = raw.split(',').map((part) => parseHostPortEntry(part));
+  if (entries.length === 0 || entries.some((e) => !e.host)) {
     throw new Error('DATABASE_URL contains an empty host entry');
   }
-  for (const h of parts) {
-    if (/[@\x00-\x1f\x7f\s]/.test(h)) {
+  for (const e of entries) {
+    if (/[@\x00-\x1f\x7f\s]/.test(e.host)) {
       throw new Error('DATABASE_URL host contains invalid characters');
     }
+    if (e.port !== undefined) validatePortRaw(e.port);
   }
-  return parts;
+  return entries;
+}
+
+function validatePortRaw(portRaw: string): number {
+  const portNum = Number(portRaw);
+  if (!/^\d+$/.test(portRaw) || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    throw new Error('DATABASE_URL port (or PGPORT) must be a valid TCP port (1-65535)');
+  }
+  return portNum;
 }
 
 function extractRawAuthorityHosts(databaseUrl: string): {
@@ -112,21 +139,32 @@ export function resolveEffectiveDatabaseHosts(
   }
   const urlHostEmpty = rawHost.length === 0;
   const effectiveRaw = urlHostEmpty ? (env.PGHOST?.trim() || 'localhost') : rawHost;
-  const hosts = splitHostList(effectiveRaw);
-  return { hosts, rawHostString: effectiveRaw, urlHostEmpty };
+  const entries = splitHostEntries(effectiveRaw);
+  return { hosts: entries.map((e) => e.host), rawHostString: effectiveRaw, urlHostEmpty };
 }
 
 /**
- * Derive a canonical, non-secret database identity (`postgresql://<host>:<port>/<db>`)
- * from `DATABASE_URL` (matching `postgres` env fallback for `PGHOST`, `PGPORT`, and
- * `PGDATABASE`) without storing or printing credentials, usernames, or query parameters.
+ * Resolve one canonical host, port, database name, non-secret identity, and
+ * explicit `postgres@3.4.8` connection overrides (`host`/`port`/`database`)
+ * so displayed identity, query client, and advisory lock always target the
+ * exact same server even when `env` differs from `process.env`.
  */
-export function formatDatabaseIdentity(
+export function resolveDatabaseConnectionTarget(
   databaseUrl: string,
   env: NodeJS.ProcessEnv = process.env,
-): string {
-  const parsed = parseDatabaseUrl(databaseUrl.trim());
-  const { hosts } = resolveEffectiveDatabaseHosts(databaseUrl, env);
+): ResolvedDatabaseTarget {
+  const { rawHost, sanitizedForUrl } = extractRawAuthorityHosts(databaseUrl);
+  const parsed = parseDatabaseUrl(sanitizedForUrl);
+  if (parsed.searchParams.has('host')) {
+    throw new Error(
+      'DATABASE_URL must not specify a ?host= query parameter; put the host explicitly in the URL authority',
+    );
+  }
+  const urlHostEmpty = rawHost.length === 0;
+  const effectiveRaw = urlHostEmpty ? (env.PGHOST?.trim() || 'localhost') : rawHost;
+  const entries = splitHostEntries(effectiveRaw);
+  const hosts = entries.map((e) => e.host);
+
   const hostPart = hosts
     .map((h) =>
       h.includes('/')
@@ -135,11 +173,10 @@ export function formatDatabaseIdentity(
     )
     .join(',');
 
-  const portRaw = parsed.port.trim() || env.PGPORT?.trim() || '5432';
-  const portNum = Number(portRaw);
-  if (!/^\d+$/.test(portRaw) || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-    throw new Error('DATABASE_URL port (or PGPORT) must be a valid TCP port (1-65535)');
-  }
+  const entryPort = entries.length === 1 ? entries[0].port : undefined;
+  const urlPortEmpty = parsed.port.trim().length === 0;
+  const portRaw = parsed.port.trim() || entryPort || env.PGPORT?.trim() || '5432';
+  const port = validatePortRaw(portRaw);
 
   const strippedPath = parsed.pathname.startsWith('/') ? parsed.pathname.slice(1) : parsed.pathname;
   if (/[/@\x00-\x1f\x7f]/.test(strippedPath)) {
@@ -155,19 +192,42 @@ export function formatDatabaseIdentity(
       throw new Error('DATABASE_URL contains an invalid percent-encoded database name');
     }
   }
-  const dbName = urlDbName.trim() || env.PGDATABASE?.trim() || '';
-  if (!dbName) {
+  const urlDatabaseEmpty = urlDbName.trim().length === 0;
+  const database = urlDbName.trim() || env.PGDATABASE?.trim() || '';
+  if (!database) {
     throw new Error(
       'DATABASE_URL must specify an explicit database name (or set PGDATABASE) so resumed runs bind unambiguously to one database',
     );
   }
-  if (/[/@\x00-\x1f\x7f]/.test(dbName)) {
+  if (/[/@\x00-\x1f\x7f]/.test(database)) {
     throw new Error(
       'DATABASE_URL must specify a valid single-segment database name without "/" or "@" (percent-encode special characters in passwords)',
     );
   }
 
-  return `postgresql://${hostPart}:${portNum}/${dbName}`;
+  const connectionOptions: DatabaseConnectionOptions = {
+    ...(urlHostEmpty ? { host: effectiveRaw } : {}),
+    ...(urlPortEmpty ? { port } : {}),
+    ...(urlDatabaseEmpty ? { database } : {}),
+  };
+
+  return {
+    hosts,
+    rawHostString: effectiveRaw,
+    urlHostEmpty,
+    port,
+    database,
+    identity: `postgresql://${hostPart}:${port}/${database}`,
+    connectionOptions,
+  };
+}
+
+/** Derive a canonical, non-secret database identity (`postgresql://<host>:<port>/<db>`). */
+export function formatDatabaseIdentity(
+  databaseUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return resolveDatabaseConnectionTarget(databaseUrl, env).identity;
 }
 
 export function isLocalDatabaseHost(hostname: string): boolean {

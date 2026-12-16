@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import postgres from 'postgres';
 import {
   classifyGraphqlErrors,
   fetchSuiGraphqlChainId,
@@ -19,6 +20,7 @@ import {
   normalizeSuiAddressStrict,
   parseDatabaseUrl,
   parseOwnerAddresses,
+  resolveDatabaseConnectionTarget,
   resolveNetworkConfig,
   shortChainIdFromBase58,
 } from '../src/network.js';
@@ -120,7 +122,7 @@ describe('network, Sui address, and DB host guards', () => {
     );
   });
 
-  it('validates Postgres URLs, canonical DB identities, and host/pooler guards', () => {
+  it('validates Postgres URLs, canonical DB identities, and host/pooler guards', async () => {
     assert.throws(() => parseDatabaseUrl('http://localhost/db'), /postgres:\/\/ or postgresql:\/\//);
     assert.equal(
       formatDatabaseIdentity('postgres://user:secret@DB.Example.COM.:5433/memwal?sslmode=require'),
@@ -177,6 +179,22 @@ describe('network, Sui address, and DB host guards', () => {
     assert.equal(localImplicit.hostname, 'localhost');
     assert.equal(localImplicit.isLocal, true);
     assert.equal(localImplicit.urlHostEmpty, true);
+
+    const target = resolveDatabaseConnectionTarget('postgres:///memwal', { PGPORT: '41003' });
+    assert.equal(target.identity, 'postgresql://localhost:41003/memwal');
+    assert.deepEqual(target.connectionOptions, { host: 'localhost', port: 41003 });
+    const realClient = postgres('postgres:///memwal', { ...target.connectionOptions, max: 1 });
+    assert.deepEqual(realClient.options.host, ['localhost']);
+    assert.deepEqual(realClient.options.port, [41003]);
+    assert.equal(realClient.options.database, 'memwal');
+    await realClient.end({ timeout: 1 });
+
+    const dbFallback = resolveDatabaseConnectionTarget('postgresql://u:p@localhost/', {
+      PGPORT: '41009',
+      PGDATABASE: 'alt_db',
+    });
+    assert.equal(dbFallback.identity, 'postgresql://localhost:41009/alt_db');
+    assert.deepEqual(dbFallback.connectionOptions, { port: 41009, database: 'alt_db' });
   });
 });
 

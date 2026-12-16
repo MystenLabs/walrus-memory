@@ -1,6 +1,11 @@
 import postgres from 'postgres';
 import { LocalRunLock, type LocalRunLockOptions } from './local-lock.js';
-import { assertDatabaseHostAllowed, NETWORK_DEFAULTS, type NetworkName } from './network.js';
+import {
+  assertDatabaseHostAllowed,
+  NETWORK_DEFAULTS,
+  resolveDatabaseConnectionTarget,
+  type NetworkName,
+} from './network.js';
 
 export { LocalRunLock, type LocalRunLockOptions };
 
@@ -118,9 +123,10 @@ export class PostgresAdvisoryLock {
     this.lost = false;
     this.acquired = false;
     this.heartbeatInFlight = false;
-    const hostCheck = assertDatabaseHostAllowed(this.databaseUrl, true, true, '--allow-production', this.env);
+    assertDatabaseHostAllowed(this.databaseUrl, true, true, '--allow-production', this.env);
+    const target = resolveDatabaseConnectionTarget(this.databaseUrl, this.env);
     this.sql = this.sqlFactory(this.databaseUrl, {
-      ...(hostCheck.urlHostEmpty ? { host: hostCheck.rawHostString } : {}),
+      ...target.connectionOptions,
       max: 1,
       idle_timeout: 0,
       max_lifetime: 0,

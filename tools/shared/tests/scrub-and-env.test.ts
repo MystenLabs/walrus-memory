@@ -18,6 +18,8 @@ import {
   DEFAULT_NON_SECRET_JSON_KEYS,
   createSecretTracker,
   extractDatabaseSecretTokens,
+  extractUrlSecretTokens,
+  hasUrlCredentials,
   jsonStable,
   jsonStableScrubbed,
   maskDatabaseUrl,
@@ -57,10 +59,18 @@ describe('scrub primitives', () => {
 
     const tracker = createSecretTracker({
       DATABASE_URL: `postgresql://u:${secret}@db.example.com/memwal`,
+      SUI_GRAPHQL_URL: 'https://gql.example.com/graphql?api_key=GqlApiSecret99!',
       MEMWAL_PRIVATE_KEY: 'suiprivkey1qqqqqqqqqqqq',
       CUSTOM_API_SECRET: 'CustomTokenVal88',
     }, ['CUSTOM_API_SECRET']);
     assert.equal(tracker.scrub(`leak ${secret} CustomTokenVal88`), 'leak [REDACTED] [REDACTED]');
+    assert.equal(hasUrlCredentials('https://gql.example.com/graphql?api_key=GqlApiSecret99!'), true);
+    assert.equal(hasUrlCredentials('https://user:pass@gql.example.com/graphql'), true);
+    assert.equal(hasUrlCredentials('https://graphql.mainnet.sui.io/graphql'), false);
+    assert.ok(extractUrlSecretTokens('https://gql.example.com/graphql?api_key=GqlApiSecret99!').includes('GqlApiSecret99!'));
+    const scrubbedGql = tracker.scrub('failed https://gql.example.com/graphql?api_key=GqlApiSecret99! raw=GqlApiSecret99!');
+    assert.doesNotMatch(scrubbedGql, /GqlApiSecret99!/);
+    assert.ok(scrubbedGql.includes('api_key=[REDACTED]'));
 
     assert.equal(jsonStable({ n: 42n, s: 'ok' }), '{"n":"42","s":"ok"}');
 
