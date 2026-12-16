@@ -5,6 +5,7 @@ import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs, promisify } from 'node:util';
+import { assertDatabaseChainWatermark } from '@memwal/tools-shared/pg-lock';
 import { Transaction } from '@mysten/sui/transactions';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
 import postgres from 'postgres';
@@ -28,10 +29,9 @@ import {
 import { MetadataWorkerPool } from './metadata.js';
 import {
   MAX_WALRUS_EPOCHS,
-  NETWORK_DEFAULTS,
   assertChainIdentity,
   assertDatabaseHostAllowed,
-  isForbiddenFetchUrl,
+  createGuardedFetch,
   resolveNetworkConfig,
 } from './network.js';
 import {
@@ -379,38 +379,10 @@ export async function truncateRehearsalCohort(sql: SqlQueryable, seedTag: string
  *   (so server-only databases without an indexer `watermarks` table still fail closed).
  */
 export async function assertNotMainnetDatabase(sql: SqlQueryable): Promise<void> {
-  const [hasWatermarks] = await sql`
-    SELECT to_regclass('watermarks') IS NOT NULL AS exists
-  `;
-  if (hasWatermarks?.exists) {
-    const rows = await sql`
-      SELECT DISTINCT encode(chain_id, 'hex') AS hex_chain_id
-      FROM watermarks
-    `;
-    if (rows.length === 0) {
-      throw new Error(
-        'REFUSING to seed against a database with empty watermarks table (cannot verify testnet chain_id)',
-      );
-    }
-    for (const row of rows) {
-      if (row.hex_chain_id === null || row.hex_chain_id === undefined || String(row.hex_chain_id) === '') {
-        throw new Error(
-          'REFUSING to seed against a database with NULL watermarks.chain_id (cannot verify testnet chain_id)',
-        );
-      }
-      const hex = String(row.hex_chain_id).toLowerCase();
-      if (hex.startsWith(NETWORK_DEFAULTS.mainnet.shortChainId)) {
-        throw new Error(
-          `REFUSING to seed against a MAINNET database (watermarks.chain_id starts with ${NETWORK_DEFAULTS.mainnet.shortChainId})`,
-        );
-      }
-      if (!hex.startsWith(NETWORK_DEFAULTS.testnet.shortChainId)) {
-        throw new Error(
-          `REFUSING to seed against a non-testnet database (watermarks.chain_id ${JSON.stringify(hex)} does not match testnet ${NETWORK_DEFAULTS.testnet.shortChainId})`,
-        );
-      }
-    }
-  }
+  await assertDatabaseChainWatermark(sql, 'testnet', {
+    requireTable: false,
+    actionLabel: 'seed',
+  });
 
   const [nonRehearsalVectors] = await sql`
     SELECT EXISTS (
@@ -513,23 +485,7 @@ async function upsertRehearsalVectorEntry(
 }
 
 function createTestnetGuardedFetch(nativeFetch: typeof fetch, defaultTimeoutMs = 60_000): typeof fetch {
-  return (async (input: any, init?: any) => {
-    const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-    if (isForbiddenFetchUrl(rawUrl, 'testnet')) {
-      throw new Error(`Forbidden service or cross-network request blocked: ${rawUrl}`);
-    }
-    if (init?.signal != null) {
-      return nativeFetch(input, init);
-    }
-    if (input instanceof Request && input.signal != null) {
-      if (init && 'signal' in init) {
-        const { signal: _nullSignal, ...restInit } = init;
-        return nativeFetch(input, restInit);
-      }
-      return nativeFetch(input, init);
-    }
-    return nativeFetch(input, { ...(init ?? {}), signal: AbortSignal.timeout(defaultTimeoutMs) });
-  }) as typeof fetch;
+  return createGuardedFetch(nativeFetch, 'testnet', defaultTimeoutMs);
 }
 
 export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> {

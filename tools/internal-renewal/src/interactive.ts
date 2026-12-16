@@ -1,7 +1,16 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import type { Readable, Writable } from 'node:stream';
+import type { Writable } from 'node:stream';
 import * as clack from '@clack/prompts';
+import {
+  createDatabaseWizardControls,
+  createPromptSession,
+  renderModeDescriptionNote as renderSharedModeDescriptionNote,
+  runReviewEditLoop,
+  type InteractiveIo,
+  type PromptSession,
+} from '@memwal/tools-shared/prompts';
+import { createSecretTracker } from '@memwal/tools-shared/scrub';
 import {
   CLI_MODES,
   CLI_MODE_SPECS,
@@ -16,151 +25,13 @@ import {
   resolveDefaultSeedStateDir,
   resolveDefaultStateDir,
 } from './env.js';
-import {
-  MAX_WALRUS_EPOCHS,
-  isLocalDatabaseHost,
-  isPooledDatabaseHost,
-  parseDatabaseUrl,
-} from './network.js';
+import { MAX_WALRUS_EPOCHS } from './network.js';
 import type { SeedCliOptions } from './rehearsal-seed.js';
 import { cleanError } from './retry.js';
 import { RenewalStore, resolveStateDir, validateRunId, type RunMode } from './store.js';
-import {
-  attachStderrInterceptor,
-  extractDatabaseSecretTokens,
-  maskDatabaseUrl,
-  renderTable,
-  scrubCredentials,
-  wrapDisplayText,
-} from './ui.js';
+import { maskDatabaseUrl } from './ui.js';
 
-export interface InteractiveIo {
-  input?: Readable;
-  output?: Writable;
-  interceptStderr?: boolean;
-  skipIntro?: boolean;
-  env?: NodeJS.ProcessEnv;
-  startDirs?: string[];
-}
-
-function unwrapPrompt<T>(value: T, io: { output?: Writable }): Exclude<T, symbol> | null {
-  if (clack.isCancel(value)) {
-    clack.cancel('Cancelled by user.', io);
-    return null;
-  }
-  return value as Exclude<T, symbol>;
-}
-
-function createPromptSession(io: InteractiveIo, getSecretTokens: () => string[]) {
-  if (!io.input && !process.stdin.isTTY) {
-    throw new Error('Interactive mode requires a TTY stdin (pass --ci or explicit flags for non-interactive runs)');
-  }
-  const common = {
-    ...(io.input ? { input: io.input } : {}),
-    ...(io.output ? { output: io.output } : {}),
-  };
-  const bufferedStderr: Array<{ kind: 'warning' | 'error'; line: string }> = [];
-  let promptActive = false;
-
-  const emitCaptured = (entry: { kind: 'warning' | 'error'; line: string }) => {
-    const clean = scrubCredentials(entry.line, getSecretTokens());
-    if (!clean) return;
-    if (entry.kind === 'warning') {
-      clack.log.warn(`⚠️ Warning: ${clean}`, { ...common, spacing: 1 });
-    } else {
-      clack.log.error(`❌ Error: ${clean}`, { ...common, spacing: 1 });
-    }
-  };
-  const flushBufferedStderr = () => {
-    while (bufferedStderr.length > 0) {
-      emitCaptured(bufferedStderr.shift()!);
-    }
-  };
-
-  const shouldInterceptStderr = io.interceptStderr ?? !io.output;
-  const detachStderr = shouldInterceptStderr
-    ? attachStderrInterceptor((kind, line) => {
-        if (promptActive) bufferedStderr.push({ kind, line });
-        else emitCaptured({ kind, line });
-      })
-    : null;
-
-  const runPrompt = async <T>(fn: () => Promise<T>): Promise<Exclude<T, symbol> | null> => {
-    flushBufferedStderr();
-    promptActive = true;
-    let raw: T;
-    try {
-      raw = await fn();
-    } finally {
-      promptActive = false;
-    }
-    const value = unwrapPrompt(raw, common);
-    flushBufferedStderr();
-    return value;
-  };
-
-  const settleStartupWarnings = async () => {
-    if (shouldInterceptStderr) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      flushBufferedStderr();
-    }
-  };
-
-  const close = () => {
-    promptActive = false;
-    detachStderr?.();
-    flushBufferedStderr();
-  };
-
-  return { common, runPrompt, settleStartupWarnings, close };
-}
-
-function createSecretTracker(env: NodeJS.ProcessEnv) {
-  const tokens = new Set<string>();
-  const addDatabaseUrl = (url?: string) => {
-    for (const token of extractDatabaseSecretTokens(url)) {
-      tokens.add(token);
-    }
-  };
-  addDatabaseUrl(env.DATABASE_URL);
-  if (env.MEMWAL_PRIVATE_KEY?.trim()) tokens.add(env.MEMWAL_PRIVATE_KEY.trim());
-  if (env.MEMWAL_OWNER_BEARER_TOKEN?.trim()) tokens.add(env.MEMWAL_OWNER_BEARER_TOKEN.trim());
-  return {
-    addDatabaseUrl,
-    getTokens: () => [...tokens],
-    scrub: (text: string) => scrubCredentials(text, [...tokens]),
-  };
-}
-
-function validateInteractiveDatabaseUrl(
-  rawUrl: string,
-  options: { requireDirectLock: boolean },
-): string | undefined {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return 'DATABASE_URL is required';
-  let parsed: URL;
-  try {
-    parsed = parseDatabaseUrl(trimmed);
-  } catch (err) {
-    return cleanError(err);
-  }
-  if (!parsed.hostname) {
-    return 'DATABASE_URL must include a hostname';
-  }
-  if (options.requireDirectLock && isPooledDatabaseHost(parsed.hostname)) {
-    return `Database host ${JSON.stringify(parsed.hostname)} looks like a connection pooler (-pooler); direct connection URL is required for advisory locks (or pass --no-advisory-lock)`;
-  }
-  return undefined;
-}
-
-function isNonLocalDb(rawUrl: string): boolean {
-  try {
-    const host = parseDatabaseUrl(rawUrl).hostname;
-    return Boolean(host) && !isLocalDatabaseHost(host);
-  } catch {
-    return true;
-  }
-}
+export type { InteractiveIo };
 
 function resolveStateDirSource(
   stateDir: string,
@@ -180,162 +51,8 @@ function resolveStateDirSource(
   return 'CLI --state-dir';
 }
 
-async function promptDatabaseUrlInput(params: {
-  session: ReturnType<typeof createPromptSession>;
-  sourceLabel: string;
-  networkLabel: string;
-  requireDirectLock: boolean;
-  onUpdate: (url: string) => void;
-}): Promise<{ databaseUrl: string; source: string } | null> {
-  const { session, sourceLabel, networkLabel, requireDirectLock, onUpdate } = params;
-  const entered = await session.runPrompt(() =>
-    clack.password({
-      ...session.common,
-      message: `Enter direct ${networkLabel} Postgres DATABASE_URL [${sourceLabel}]:`,
-      validate: (val) => validateInteractiveDatabaseUrl(val ?? '', { requireDirectLock }),
-    }),
-  );
-  if (entered === null) return null;
-  const url = entered.trim();
-  onUpdate(url);
-  return { databaseUrl: url, source: 'interactive input' };
-}
-
-function createDatabaseWizardControls(params: {
-  session: ReturnType<typeof createPromptSession>;
-  secrets: ReturnType<typeof createSecretTracker>;
-  initialUrl: string;
-  initialSource: string;
-  initialAllowRemote: boolean;
-  flagName: '--allow-production' | '--allow-rehearsal-db';
-  hostLabel: string;
-  networkLabel: string;
-  requireDirectLock: boolean;
-  defaultConfirmValue: boolean;
-}) {
-  const {
-    session,
-    secrets,
-    flagName,
-    hostLabel,
-    networkLabel,
-    requireDirectLock,
-    defaultConfirmValue,
-  } = params;
-  let databaseUrl = params.initialUrl;
-  let dbSource = params.initialSource;
-  let allowRemote = params.initialAllowRemote;
-  let allowRemoteSource = params.initialAllowRemote ? `CLI ${flagName}` : 'not needed';
-
-  const confirmRemoteHost = async (forceReconfirm: boolean): Promise<boolean> => {
-    if (!isNonLocalDb(databaseUrl)) {
-      allowRemote = false;
-      allowRemoteSource = 'localhost';
-      return true;
-    }
-    if (forceReconfirm) {
-      allowRemote = false;
-    }
-    if (allowRemote) {
-      return true;
-    }
-    const allow = await session.runPrompt(() =>
-      clack.confirm({
-        ...session.common,
-        message: `⚠️  ${hostLabel} ${maskDatabaseUrl(databaseUrl)} is non-localhost. Enable ${flagName}?`,
-        initialValue: defaultConfirmValue,
-      }),
-    );
-    if (allow === null) return false;
-    if (allow) {
-      allowRemote = true;
-      allowRemoteSource = 'confirmed';
-      return true;
-    }
-    const nextAction = await session.runPrompt(() =>
-      clack.select<'reenter' | 'cancel'>({
-        ...session.common,
-        message: `${flagName} is required for non-localhost host ${maskDatabaseUrl(databaseUrl)}. What next?`,
-        initialValue: 'reenter',
-        options: [
-          {
-            value: 'reenter',
-            label: 'Enter a different DATABASE_URL',
-            hint: 'Switch to localhost or another database URL',
-          },
-          {
-            value: 'cancel',
-            label: 'Cancel',
-            hint: `Exit without enabling ${flagName}`,
-          },
-        ],
-      }),
-    );
-    if (nextAction === null) return false;
-    if (nextAction === 'cancel') {
-      clack.cancel(`Cancelled (${flagName} is required for non-localhost databases).`, session.common);
-      return false;
-    }
-    return promptDb();
-  };
-
-  const promptDb = async (): Promise<boolean> => {
-    const res = await promptDatabaseUrlInput({
-      session,
-      sourceLabel: dbSource,
-      networkLabel,
-      requireDirectLock,
-      onUpdate: (url) => {
-        secrets.addDatabaseUrl(url);
-      },
-    });
-    if (!res) return false;
-    databaseUrl = res.databaseUrl;
-    dbSource = res.source;
-    return confirmRemoteHost(true);
-  };
-
-  const ensureValidAndConfirmed = async (): Promise<boolean> => {
-    if (databaseUrl) {
-      const err = validateInteractiveDatabaseUrl(databaseUrl, { requireDirectLock });
-      if (err) {
-        clack.log.warn(
-          `⚠️ Invalid DATABASE_URL from ${dbSource}: ${secrets.scrub(err)}`,
-          { ...session.common, spacing: 1 },
-        );
-        databaseUrl = '';
-        dbSource = 'invalid env';
-      }
-    }
-    if (!databaseUrl) {
-      return promptDb();
-    }
-    return confirmRemoteHost(false);
-  };
-
-  return {
-    get databaseUrl() {
-      return databaseUrl;
-    },
-    get dbSource() {
-      return dbSource;
-    },
-    get allowRemote() {
-      return allowRemote;
-    },
-    get allowRemoteSource() {
-      return allowRemoteSource;
-    },
-    get isNonLocal() {
-      return Boolean(databaseUrl) && isNonLocalDb(databaseUrl);
-    },
-    promptDb,
-    ensureValidAndConfirmed,
-  };
-}
-
 async function promptWritersFileInput(params: {
-  session: ReturnType<typeof createPromptSession>;
+  session: PromptSession;
   currentPath: string | undefined;
   sourceLabel: string;
   label: string;
@@ -369,16 +86,7 @@ export function renderModeDescriptionNote(
   mode: CliMode,
   common: { output?: Writable } = {},
 ): void {
-  const spec = CLI_MODE_SPECS[mode];
-  const cols =
-    (common.output as { columns?: number } | undefined)?.columns ??
-    (common.output ? 80 : process.stdout.columns || 80);
-  const wrapWidth = Math.min(104, Math.max(40, cols - 10));
-  clack.note(
-    wrapDisplayText(spec.description, wrapWidth),
-    `${spec.emoji} About ${spec.title}`,
-    common,
-  );
+  renderSharedModeDescriptionNote(CLI_MODE_SPECS[mode], common);
 }
 
 /** Step 1 when launching interactively without a mode: ask which CLI mode to run first. */
@@ -916,150 +624,114 @@ export async function promptInteractivePlanOrRun(
       | 'maxEndEpoch'
       | 'owners'
       | 'workers'
-      | 'chainConcurrency'
-      | 'cancel';
+      | 'chainConcurrency';
 
-    while (true) {
-      const ownersDisplay =
-        owners.length > 0 && ownersFile
-          ? `${owners.join(', ')} + file ${ownersFile}`
+    const getWritersDisplay = () =>
+      writersFile ? writersFile : `${fundingAliases.length} CLI key(s): ${fundingAliases.join(', ')}`;
+    const isLiveMainnetRun = mode === 'run' && network === 'mainnet';
+    const planRunHandlers: Record<PlanRunEditField, () => Promise<boolean>> = {
+      databaseUrl: dbWizard.promptDb,
+      writersFile: promptWriters,
+      stateDir: promptStateDir,
+      strategy: promptStrategy,
+      count: promptCount,
+      renewalEpochs: promptRenewalEpochs,
+      maxEndEpoch: promptMaxEndEpoch,
+      owners: () => promptOwners(true),
+      workers: promptWorkers,
+      chainConcurrency: promptChainConcurrency,
+    };
+    const confirmed = await runReviewEditLoop<PlanRunEditField>({
+      session,
+      reviewTitle: `Review ${mode.toUpperCase()} Configuration`,
+      getRows: () => {
+        const ownersDisplay =
+          owners.length > 0 && ownersFile
+            ? `${owners.join(', ')} + file ${ownersFile}`
+            : owners.length > 0
+              ? owners.join(', ')
+              : ownersFile
+                ? `file: ${ownersFile}`
+                : '(all eligible owners)';
+        const ownersSource = resumingSavedRun
+          ? 'saved run'
           : owners.length > 0
-            ? owners.join(', ')
+            ? 'interactive'
             : ownersFile
-              ? `file: ${ownersFile}`
-              : '(all eligible owners)';
-      const ownersSource = resumingSavedRun
-        ? 'saved run'
-        : owners.length > 0
-          ? 'interactive'
-          : ownersFile
-            ? 'CLI --owners-file'
-            : 'interactive';
-      const writersDisplay = writersFile
-        ? writersFile
-        : `${fundingAliases.length} CLI key(s): ${fundingAliases.join(', ')}`;
-      const rows: string[][] = [
-        ['CLI Mode', mode, 'selected'],
-        ['Network', network, 'interactive'],
-        ['Strategy', runStrategy, resumingSavedRun ? 'saved run' : 'interactive'],
-        ['Target Count', `${count} ${runStrategy === 'account' ? 'accounts' : 'blobs'}`, resumingSavedRun ? 'saved run' : 'interactive'],
-        ['Renewal Epochs', `${renewalEpochs}${maxEndEpoch !== null ? ` (maxEndEpoch <= ${maxEndEpoch})` : ''}`, resumingSavedRun ? 'saved run' : 'interactive'],
-        ['Owners Filter', ownersDisplay, ownersSource],
-      ];
-      if (optOutFile) {
-        rows.push(['Opt-Out File', optOutFile, 'CLI --opt-out-file']);
-      }
-      rows.push(
-        [writersFile ? 'Writers File' : 'Writers', writersDisplay, writersSource],
-        ['Database Host', maskDatabaseUrl(dbWizard.databaseUrl), dbWizard.dbSource],
-      );
-      if (dbWizard.isNonLocal) {
-        rows.push([
-          'Allow Production',
-          dbWizard.allowRemote ? 'YES (--allow-production)' : 'NO',
-          dbWizard.allowRemoteSource,
-        ]);
-      }
-      rows.push(
-        ['State Dir', stateDir, stateDirSource],
-        ['Workers / Chain', `${workers} / ${chainConcurrency}`, 'interactive'],
-      );
-      if (mode === 'run') {
-        rows.push(['Run ID', runId ?? (newRun ? '(fresh --new-run)' : '(auto)'), resumingSavedRun ? 'saved run' : 'interactive']);
-        rows.push(['Execute', execute ? 'YES (--execute)' : 'NO', 'confirmed']);
-      }
-      clack.log.message(renderTable(`Review ${mode.toUpperCase()} Configuration`, ['Parameter', 'Value', 'Source'], rows), {
-        ...session.common,
-        spacing: 1,
-      });
-
-      const isLiveMainnetRun = mode === 'run' && network === 'mainnet';
-      const proceed = await session.runPrompt(() =>
-        clack.confirm({
-          ...session.common,
-          message: isLiveMainnetRun
-            ? '⚠️  LIVE MAINNET RUN (--execute): submit real mainnet transactions spending SUI/WAL? (select No to edit any value or cancel)'
-            : `Proceed with \`renewal ${mode}\`? (select No to edit any value, including .env values)`,
-          initialValue: !isLiveMainnetRun,
-        }),
-      );
-      if (proceed === null) return null;
-      if (proceed) {
-        return {
-          opts: {
-            ...initial,
-            command: mode,
-            network,
-            mode: runStrategy,
-            count,
-            renewalEpochs,
-            maxEndEpoch,
-            workers,
-            chainConcurrency,
-            runId,
-            newRun,
-            execute,
-            allowProduction: dbWizard.allowRemote,
-            stateDir,
-            stateDirOverride:
-              stateDirSource === 'interactive input' ? stateDir : initial.stateDirOverride,
-            writersFile: writersFile || undefined,
-            fundingAliases,
-            fundingPublicKeys,
-            owners,
-            ownersFile,
-          },
-          databaseUrl: dbWizard.databaseUrl,
-        };
-      }
-
-      const editOptions: Array<{ value: PlanRunEditField; label: string; hint?: string }> = [
-        { value: 'databaseUrl', label: 'Database URL', hint: `${maskDatabaseUrl(dbWizard.databaseUrl)} [${dbWizard.dbSource}]` },
-        { value: 'writersFile', label: 'Writers file', hint: `${writersDisplay} [${writersSource}]` },
-        { value: 'stateDir', label: 'State Dir', hint: `${stateDir} [${stateDirSource}]` },
-      ];
-      if (!resumingSavedRun) {
-        editOptions.push(
-          { value: 'strategy', label: 'Strategy (--mode)', hint: runStrategy },
-          { value: 'count', label: 'Target count', hint: String(count) },
-          { value: 'renewalEpochs', label: 'Renewal epochs', hint: String(renewalEpochs) },
-          { value: 'maxEndEpoch', label: 'Max end epoch', hint: maxEndEpoch !== null ? String(maxEndEpoch) : '(none)' },
-          { value: 'owners', label: 'Owners filter', hint: owners.length > 0 ? `${owners.length} owner(s)` : ownersFile ? `file: ${ownersFile}` : '(all)' },
+              ? 'CLI --owners-file'
+              : 'interactive';
+        const rows: string[][] = [
+          ['CLI Mode', mode, 'selected'],
+          ['Network', network, 'interactive'],
+          ['Strategy', runStrategy, resumingSavedRun ? 'saved run' : 'interactive'],
+          ['Target Count', `${count} ${runStrategy === 'account' ? 'accounts' : 'blobs'}`, resumingSavedRun ? 'saved run' : 'interactive'],
+          ['Renewal Epochs', `${renewalEpochs}${maxEndEpoch !== null ? ` (maxEndEpoch <= ${maxEndEpoch})` : ''}`, resumingSavedRun ? 'saved run' : 'interactive'],
+          ['Owners Filter', ownersDisplay, ownersSource],
+        ];
+        if (optOutFile) rows.push(['Opt-Out File', optOutFile, 'CLI --opt-out-file']);
+        rows.push(
+          [writersFile ? 'Writers File' : 'Writers', getWritersDisplay(), writersSource],
+          ['Database Host', maskDatabaseUrl(dbWizard.databaseUrl), dbWizard.dbSource],
         );
-      }
-      editOptions.push(
+        if (dbWizard.isNonLocal) {
+          rows.push(['Allow Production', dbWizard.allowRemote ? 'YES (--allow-production)' : 'NO', dbWizard.allowRemoteSource]);
+        }
+        rows.push(['State Dir', stateDir, stateDirSource], ['Workers / Chain', `${workers} / ${chainConcurrency}`, 'interactive']);
+        if (mode === 'run') {
+          rows.push(['Run ID', runId ?? (newRun ? '(fresh --new-run)' : '(auto)'), resumingSavedRun ? 'saved run' : 'interactive']);
+          rows.push(['Execute', execute ? 'YES (--execute)' : 'NO', 'confirmed']);
+        }
+        return rows;
+      },
+      confirmMessage: isLiveMainnetRun
+        ? '⚠️  LIVE MAINNET RUN (--execute): submit real mainnet transactions spending SUI/WAL? (select No to edit any value or cancel)'
+        : `Proceed with \`renewal ${mode}\`? (select No to edit any value, including .env values)`,
+      confirmInitialValue: !isLiveMainnetRun,
+      getEditOptions: () => [
+        { value: 'databaseUrl', label: 'Database URL', hint: `${maskDatabaseUrl(dbWizard.databaseUrl)} [${dbWizard.dbSource}]` },
+        { value: 'writersFile', label: 'Writers file', hint: `${getWritersDisplay()} [${writersSource}]` },
+        { value: 'stateDir', label: 'State Dir', hint: `${stateDir} [${stateDirSource}]` },
+        ...(!resumingSavedRun
+          ? [
+              { value: 'strategy' as const, label: 'Strategy (--mode)', hint: runStrategy },
+              { value: 'count' as const, label: 'Target count', hint: String(count) },
+              { value: 'renewalEpochs' as const, label: 'Renewal epochs', hint: String(renewalEpochs) },
+              { value: 'maxEndEpoch' as const, label: 'Max end epoch', hint: maxEndEpoch !== null ? String(maxEndEpoch) : '(none)' },
+              { value: 'owners' as const, label: 'Owners filter', hint: owners.length > 0 ? `${owners.length} owner(s)` : ownersFile ? `file: ${ownersFile}` : '(all)' },
+            ]
+          : []),
         { value: 'workers', label: 'Workers', hint: String(workers) },
         { value: 'chainConcurrency', label: 'Chain concurrency', hint: String(chainConcurrency) },
-        { value: 'cancel', label: 'Cancel run', hint: 'Exit without running' },
-      );
-
-      const field = await session.runPrompt(() =>
-        clack.select<PlanRunEditField>({
-          ...session.common,
-          message: 'Which parameter would you like to edit?',
-          options: editOptions,
-        }),
-      );
-      if (field === null) return null;
-      if (field === 'cancel') {
-        clack.cancel('Cancelled by user.', session.common);
-        return null;
-      }
-
-      const handlers: Record<Exclude<PlanRunEditField, 'cancel'>, () => Promise<boolean>> = {
-        databaseUrl: dbWizard.promptDb,
-        writersFile: promptWriters,
-        stateDir: promptStateDir,
-        strategy: promptStrategy,
-        count: promptCount,
-        renewalEpochs: promptRenewalEpochs,
-        maxEndEpoch: promptMaxEndEpoch,
-        owners: () => promptOwners(true),
-        workers: promptWorkers,
-        chainConcurrency: promptChainConcurrency,
-      };
-      if (!(await handlers[field]())) return null;
-    }
+      ],
+      onEditField: (field) => planRunHandlers[field](),
+    });
+    if (!confirmed) return null;
+    return {
+      opts: {
+        ...initial,
+        command: mode,
+        network,
+        mode: runStrategy,
+        count,
+        renewalEpochs,
+        maxEndEpoch,
+        workers,
+        chainConcurrency,
+        runId,
+        newRun,
+        execute,
+        allowProduction: dbWizard.allowRemote,
+        stateDir,
+        stateDirOverride:
+          stateDirSource === 'interactive input' ? stateDir : initial.stateDirOverride,
+        writersFile: writersFile || undefined,
+        fundingAliases,
+        fundingPublicKeys,
+        owners,
+        ownersFile,
+      },
+      databaseUrl: dbWizard.databaseUrl,
+    };
   } finally {
     session.close();
   }
@@ -1255,79 +927,53 @@ export async function promptInteractiveVerify(
     };
     if (!(await promptVerifyConcurrency())) return null;
 
-    type VerifyEditField = 'databaseUrl' | 'runId' | 'stateDir' | 'verifyConcurrency' | 'cancel';
-    while (true) {
-      const verifyRows: string[][] = [
-        ['Network', network, 'interactive'],
-        ['Run ID', runId, runIdSource],
-        ['State Dir', stateDir, stateDirSource],
-        ['Database Host', maskDatabaseUrl(dbWizard.databaseUrl), dbWizard.dbSource],
-      ];
-      if (dbWizard.isNonLocal) {
-        verifyRows.push([
-          'Allow Production',
-          dbWizard.allowRemote ? 'YES (--allow-production)' : 'NO',
-          dbWizard.allowRemoteSource,
-        ]);
-      }
-      verifyRows.push(['Verify Concurrency', String(verifyConcurrency), 'interactive']);
-      clack.log.message(
-        renderTable('Review VERIFY Configuration', ['Parameter', 'Value', 'Source'], verifyRows),
-        { ...session.common, spacing: 1 },
-      );
-
-      const proceed = await session.runPrompt(() =>
-        clack.confirm({
-          ...session.common,
-          message: 'Proceed with verification audit? (select No to edit any value, including .env values)',
-          initialValue: true,
-        }),
-      );
-      if (proceed === null) return null;
-      if (proceed) {
-        return {
-          opts: {
-            ...initial,
-            command: 'verify',
-            network,
-            runId,
-            stateDir,
-            stateDirOverride:
-              stateDirSource === 'interactive input' ? stateDir : initial.stateDirOverride,
-            verifyConcurrency,
-            allowProduction: dbWizard.allowRemote,
-          },
-          databaseUrl: dbWizard.databaseUrl,
-        };
-      }
-
-      const field = await session.runPrompt(() =>
-        clack.select<VerifyEditField>({
-          ...session.common,
-          message: 'Which parameter would you like to edit?',
-          options: [
-            { value: 'databaseUrl', label: 'Database URL', hint: `${maskDatabaseUrl(dbWizard.databaseUrl)} [${dbWizard.dbSource}]` },
-            { value: 'runId', label: 'Run ID', hint: runId },
-            { value: 'stateDir', label: 'State Dir', hint: `${stateDir} [${stateDirSource}]` },
-            { value: 'verifyConcurrency', label: 'Audit concurrency', hint: String(verifyConcurrency) },
-            { value: 'cancel', label: 'Cancel run', hint: 'Exit without running' },
-          ],
-        }),
-      );
-      if (field === null) return null;
-      if (field === 'cancel') {
-        clack.cancel('Cancelled by user.', session.common);
-        return null;
-      }
-
-      const handlers: Record<Exclude<VerifyEditField, 'cancel'>, () => Promise<boolean>> = {
-        databaseUrl: dbWizard.promptDb,
-        runId: promptRunId,
-        stateDir: promptStateDir,
-        verifyConcurrency: promptVerifyConcurrency,
-      };
-      if (!(await handlers[field]())) return null;
-    }
+    type VerifyEditField = 'databaseUrl' | 'runId' | 'stateDir' | 'verifyConcurrency';
+    const verifyHandlers: Record<VerifyEditField, () => Promise<boolean>> = {
+      databaseUrl: dbWizard.promptDb,
+      runId: promptRunId,
+      stateDir: promptStateDir,
+      verifyConcurrency: promptVerifyConcurrency,
+    };
+    const confirmed = await runReviewEditLoop<VerifyEditField>({
+      session,
+      reviewTitle: 'Review VERIFY Configuration',
+      getRows: () => {
+        const rows: string[][] = [
+          ['Network', network, 'interactive'],
+          ['Run ID', runId, runIdSource],
+          ['State Dir', stateDir, stateDirSource],
+          ['Database Host', maskDatabaseUrl(dbWizard.databaseUrl), dbWizard.dbSource],
+        ];
+        if (dbWizard.isNonLocal) {
+          rows.push(['Allow Production', dbWizard.allowRemote ? 'YES (--allow-production)' : 'NO', dbWizard.allowRemoteSource]);
+        }
+        rows.push(['Verify Concurrency', String(verifyConcurrency), 'interactive']);
+        return rows;
+      },
+      confirmMessage: 'Proceed with verification audit? (select No to edit any value, including .env values)',
+      getEditOptions: () => [
+        { value: 'databaseUrl', label: 'Database URL', hint: `${maskDatabaseUrl(dbWizard.databaseUrl)} [${dbWizard.dbSource}]` },
+        { value: 'runId', label: 'Run ID', hint: runId },
+        { value: 'stateDir', label: 'State Dir', hint: `${stateDir} [${stateDirSource}]` },
+        { value: 'verifyConcurrency', label: 'Audit concurrency', hint: String(verifyConcurrency) },
+      ],
+      onEditField: (field) => verifyHandlers[field](),
+    });
+    if (!confirmed) return null;
+    return {
+      opts: {
+        ...initial,
+        command: 'verify',
+        network,
+        runId,
+        stateDir,
+        stateDirOverride:
+          stateDirSource === 'interactive input' ? stateDir : initial.stateDirOverride,
+        verifyConcurrency,
+        allowProduction: dbWizard.allowRemote,
+      },
+      databaseUrl: dbWizard.databaseUrl,
+    };
   } finally {
     session.close();
   }
@@ -1673,123 +1319,81 @@ export async function promptInteractiveRehearsalSeed(
       | 'stateDir'
       | 'truncateExisting'
       | 'workers'
-      | 'chainConcurrency'
-      | 'cancel';
+      | 'chainConcurrency';
 
-    while (true) {
-      const reviewRows: string[][] = [
-        ['Action', dryRun ? 'Dry run (no chain/DB writes)' : 'Live testnet seed', 'interactive'],
-        ['Seed Tag', seedTag, 'interactive'],
-        ['Count / Owners', `${count} memories across ${ownerCount} synthetic owners`, 'interactive'],
-        ['Seed Epochs', String(seedEpochs), 'interactive'],
-      ];
-      if (!dryRun) {
-        reviewRows.push(['Writers File', writersFile ?? '(missing)', writersSource]);
-        reviewRows.push([
-          'Database Host',
-          dbWizard.databaseUrl ? maskDatabaseUrl(dbWizard.databaseUrl) : '(missing)',
-          dbWizard.dbSource,
-        ]);
-        if (dbWizard.isNonLocal) {
-          reviewRows.push([
-            'Allow Rehearsal DB',
-            dbWizard.allowRemote ? 'YES (--allow-rehearsal-db)' : 'NO',
-            dbWizard.allowRemoteSource,
-          ]);
+    const seedHandlers: Record<SeedEditField, () => Promise<boolean>> = {
+      dryRun: async () => {
+        const prev = dryRun;
+        if (!(await promptDryRun())) return false;
+        return prev && !dryRun ? ensureLiveDefaults() : true;
+      },
+      seedTag: promptSeedTag,
+      count: promptCount,
+      ownerCount: promptOwnerCount,
+      seedEpochs: promptSeedEpochs,
+      writersFile: promptWriters,
+      databaseUrl: dbWizard.promptDb,
+      stateDir: promptStateDir,
+      truncateExisting: promptTruncate,
+      workers: promptWorkers,
+      chainConcurrency: promptChainConc,
+    };
+    const confirmed = await runReviewEditLoop<SeedEditField>({
+      session,
+      reviewTitle: 'Review REHEARSAL-SEED Configuration',
+      getRows: () => {
+        const rows: string[][] = [
+          ['Action', dryRun ? 'Dry run (no chain/DB writes)' : 'Live testnet seed', 'interactive'],
+          ['Seed Tag', seedTag, 'interactive'],
+          ['Count / Owners', `${count} memories across ${ownerCount} synthetic owners`, 'interactive'],
+          ['Seed Epochs', String(seedEpochs), 'interactive'],
+        ];
+        if (!dryRun) {
+          rows.push(['Writers File', writersFile ?? '(missing)', writersSource]);
+          rows.push(['Database Host', dbWizard.databaseUrl ? maskDatabaseUrl(dbWizard.databaseUrl) : '(missing)', dbWizard.dbSource]);
+          if (dbWizard.isNonLocal) {
+            rows.push(['Allow Rehearsal DB', dbWizard.allowRemote ? 'YES (--allow-rehearsal-db)' : 'NO', dbWizard.allowRemoteSource]);
+          }
+          rows.push(['State Dir', stateDir, stateDirSource], ['Truncate Existing', truncateExisting ? 'YES' : 'NO', 'interactive'], ['Workers / Chain', `${workers} / ${chainConcurrency}`, 'interactive']);
         }
-        reviewRows.push(['State Dir', stateDir, stateDirSource]);
-        reviewRows.push(['Truncate Existing', truncateExisting ? 'YES' : 'NO', 'interactive']);
-        reviewRows.push(['Workers / Chain', `${workers} / ${chainConcurrency}`, 'interactive']);
-      }
-      clack.log.message(renderTable('Review REHEARSAL-SEED Configuration', ['Parameter', 'Value', 'Source'], reviewRows), {
-        ...session.common,
-        spacing: 1,
-      });
-
-      const proceed = await session.runPrompt(() =>
-        clack.confirm({
-          ...session.common,
-          message: 'Proceed with rehearsal seed? (select No to edit any value, including .env values)',
-          initialValue: true,
-        }),
-      );
-      if (proceed === null) return null;
-      if (proceed) {
-        return {
-          ...initial,
-          dryRun,
-          seedTag,
-          count,
-          ownerCount,
-          seedEpochs,
-          writersFile,
-          stateDir,
-          allowRehearsalDb: dbWizard.allowRemote,
-          truncateExisting,
-          workers,
-          chainConcurrency,
-          databaseUrlOverride: dbWizard.databaseUrl || undefined,
-        };
-      }
-
-      const editOptions: Array<{ value: SeedEditField; label: string; hint?: string }> = [
+        return rows;
+      },
+      confirmMessage: 'Proceed with rehearsal seed? (select No to edit any value, including .env values)',
+      getEditOptions: () => [
         { value: 'dryRun', label: 'Action', hint: dryRun ? 'dry-run' : 'live testnet seed' },
         { value: 'seedTag', label: 'Seed tag', hint: seedTag },
         { value: 'count', label: 'Count', hint: String(count) },
         { value: 'ownerCount', label: 'Owner count', hint: String(ownerCount) },
         { value: 'seedEpochs', label: 'Seed epochs', hint: String(seedEpochs) },
-      ];
-      if (!dryRun) {
-        editOptions.push(
-          { value: 'writersFile', label: 'Writers file', hint: `${writersFile ?? '(missing)'} [${writersSource}]` },
-          {
-            value: 'databaseUrl',
-            label: 'Database URL',
-            hint: `${dbWizard.databaseUrl ? maskDatabaseUrl(dbWizard.databaseUrl) : '(missing)'} [${dbWizard.dbSource}]`,
-          },
-          { value: 'stateDir', label: 'State Dir', hint: `${stateDir} [${stateDirSource}]` },
-          { value: 'truncateExisting', label: 'Truncate existing', hint: truncateExisting ? 'YES' : 'NO' },
-          { value: 'workers', label: 'Workers', hint: String(workers) },
-          { value: 'chainConcurrency', label: 'Chain concurrency', hint: String(chainConcurrency) },
-        );
-      }
-      editOptions.push({ value: 'cancel', label: 'Cancel run', hint: 'Exit without running' });
-
-      const field = await session.runPrompt(() =>
-        clack.select<SeedEditField>({
-          ...session.common,
-          message: 'Which parameter would you like to edit?',
-          options: editOptions,
-        }),
-      );
-      if (field === null) return null;
-      if (field === 'cancel') {
-        clack.cancel('Cancelled by user.', session.common);
-        return null;
-      }
-
-      const handlers: Record<Exclude<SeedEditField, 'cancel'>, () => Promise<boolean>> = {
-        dryRun: async () => {
-          const prev = dryRun;
-          if (!(await promptDryRun())) return false;
-          if (prev && !dryRun) {
-            return ensureLiveDefaults();
-          }
-          return true;
-        },
-        seedTag: promptSeedTag,
-        count: promptCount,
-        ownerCount: promptOwnerCount,
-        seedEpochs: promptSeedEpochs,
-        writersFile: promptWriters,
-        databaseUrl: dbWizard.promptDb,
-        stateDir: promptStateDir,
-        truncateExisting: promptTruncate,
-        workers: promptWorkers,
-        chainConcurrency: promptChainConc,
-      };
-      if (!(await handlers[field]())) return null;
-    }
+        ...(!dryRun
+          ? [
+              { value: 'writersFile' as const, label: 'Writers file', hint: `${writersFile ?? '(missing)'} [${writersSource}]` },
+              { value: 'databaseUrl' as const, label: 'Database URL', hint: `${dbWizard.databaseUrl ? maskDatabaseUrl(dbWizard.databaseUrl) : '(missing)'} [${dbWizard.dbSource}]` },
+              { value: 'stateDir' as const, label: 'State Dir', hint: `${stateDir} [${stateDirSource}]` },
+              { value: 'truncateExisting' as const, label: 'Truncate existing', hint: truncateExisting ? 'YES' : 'NO' },
+              { value: 'workers' as const, label: 'Workers', hint: String(workers) },
+              { value: 'chainConcurrency' as const, label: 'Chain concurrency', hint: String(chainConcurrency) },
+            ]
+          : []),
+      ],
+      onEditField: (field) => seedHandlers[field](),
+    });
+    if (!confirmed) return null;
+    return {
+      ...initial,
+      dryRun,
+      seedTag,
+      count,
+      ownerCount,
+      seedEpochs,
+      writersFile,
+      stateDir,
+      allowRehearsalDb: dbWizard.allowRemote,
+      truncateExisting,
+      workers,
+      chainConcurrency,
+      databaseUrlOverride: dbWizard.databaseUrl || undefined,
+    };
   } finally {
     session.close();
   }

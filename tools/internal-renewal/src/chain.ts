@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { classifyGraphqlErrors } from '@memwal/tools-shared/graphql';
+import { runAbortableRpc, withRpcTimeout } from '@memwal/tools-shared/retry';
 import { bcs } from '@mysten/sui/bcs';
 import { SuiGraphQLClient } from '@mysten/sui/graphql';
 import { SuiGrpcClient } from '@mysten/sui/grpc';
@@ -16,7 +18,7 @@ import {
   queryTrustedOwnerBlobLeases,
   reduceBlobLeases,
   type BlobLease,
-} from '../../../services/server/scripts/sidecar/walrus-leases.js';
+} from 'memwal-server-scripts/walrus-leases';
 import type { NetworkConfig } from './network.js';
 import { SUI_COIN_TYPE, isForbiddenFetchUrl } from './network.js';
 import {
@@ -42,63 +44,14 @@ const RPC_EXEC_TIMEOUT_MS = 60_000;
 const RECONCILE_NOT_FOUND_CONFIRM_ATTEMPTS = 3;
 const RECONCILE_NOT_FOUND_CONFIRM_DELAY_MS = 500;
 
+export { runAbortableRpc, withRpcTimeout };
+
 function makeRpcAbortError(label: string, signal: AbortSignal): Error {
   const reason = signal.reason;
   if (reason instanceof Error) return reason;
   const err = new Error(typeof reason === 'string' && reason ? reason : `${label} aborted`);
   err.name = 'AbortError';
   return err;
-}
-
-export async function runAbortableRpc<T>(
-  label: string,
-  timeoutMs: number,
-  outerSignal: AbortSignal | undefined,
-  fn: (signal: AbortSignal) => Promise<T>,
-): Promise<T> {
-  if (outerSignal?.aborted) {
-    throw makeRpcAbortError(label, outerSignal);
-  }
-  const ac = new AbortController();
-  let timer: NodeJS.Timeout | undefined;
-  let onOuterAbort: (() => void) | undefined;
-  try {
-    const promise = fn(ac.signal);
-    // Prevent unhandled rejections if timeout or abort wins before the underlying RPC settles.
-    promise.catch(() => {});
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          const err = new Error(`${label} timed out after ${timeoutMs}ms`);
-          err.name = 'TimeoutError';
-          ac.abort(err);
-          reject(err);
-        }, timeoutMs);
-        if (outerSignal) {
-          onOuterAbort = () => {
-            const err = makeRpcAbortError(label, outerSignal);
-            ac.abort(err);
-            reject(err);
-          };
-          outerSignal.addEventListener('abort', onOuterAbort, { once: true });
-        }
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-    if (outerSignal && onOuterAbort) outerSignal.removeEventListener('abort', onOuterAbort);
-  }
-}
-
-export function withRpcTimeout<T>(
-  label: string,
-  promise: Promise<T>,
-  timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<T> {
-  promise.catch(() => {});
-  return runAbortableRpc(label, timeoutMs, signal, () => promise);
 }
 
 const WALRUS_METADATA_BCS = bcs.struct('Metadata', {
@@ -1071,15 +1024,7 @@ export class LiveChainClient implements ChainClient {
     client.query = (async (options: any) => {
       const res = await origQuery({ ...options, signal: options?.signal ?? signal });
       if (Array.isArray(res?.errors) && res.errors.length > 0) {
-        const msg = res.errors.map((e: any) => String(e?.message ?? 'unknown GraphQL error')).join('; ');
-        if (
-          /rate|limit|429|timeout|timed out|unavailable|overload|internal|busy|temporar|try again/i.test(
-            msg,
-          )
-        ) {
-          throw Object.assign(new Error(`Sui GraphQL transient error: ${msg}`), { status: 503 });
-        }
-        throw new SystemicRunError(`Sui GraphQL error: ${msg}`);
+        throw classifyGraphqlErrors(res.errors);
       }
       return res;
     }) as typeof client.query;

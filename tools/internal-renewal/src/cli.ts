@@ -7,6 +7,7 @@ import { parseArgs, promisify } from 'node:util';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
 import { LiveChainClient } from './chain.js';
 import {
+  RENEWAL_BIN_PREFIX,
   buildParseArgsOptions,
   buildPlanRetryCommand,
   buildRenewalResumeCommand,
@@ -38,11 +39,12 @@ import {
 } from './interactive.js';
 import { MetadataWorkerPool } from './metadata.js';
 import {
+  DEFAULT_FETCH_TIMEOUT_MS,
   MAX_WALRUS_EPOCHS,
   assertChainIdentity,
   assertDatabaseHostAllowed,
+  createGuardedFetch,
   formatDatabaseIdentity,
-  isForbiddenFetchUrl,
   resolveNetworkConfig,
   type NetworkConfig,
 } from './network.js';
@@ -139,7 +141,8 @@ export interface CliOptions {
   databaseUrlOverride?: string;
 }
 
-export function parseCliArgs(argv: string[]): CliOptions {
+export function parseCliArgs(rawArgv: string[]): CliOptions {
+  const argv = rawArgv[0] === '--' ? rawArgv.slice(1) : rawArgv;
   if (argv.length === 0 || argv[0] === '-h' || argv[0] === '--help') {
     console.log(formatMainUsage());
     process.exit(0);
@@ -291,31 +294,7 @@ async function resolveWritersFromCli(
   );
 }
 
-export const DEFAULT_FETCH_TIMEOUT_MS = 60_000;
-
-export function createGuardedFetch(
-  nativeFetch: typeof fetch,
-  network: 'mainnet' | 'testnet',
-  defaultTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
-): typeof fetch {
-  return (async (input: any, init?: any) => {
-    const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-    if (isForbiddenFetchUrl(rawUrl, network)) {
-      throw new Error(`Forbidden service or cross-network request blocked: ${rawUrl}`);
-    }
-    if (init?.signal != null) {
-      return nativeFetch(input, init);
-    }
-    if (input instanceof Request && input.signal != null) {
-      if (init && 'signal' in init) {
-        const { signal: _nullSignal, ...restInit } = init;
-        return nativeFetch(input, restInit);
-      }
-      return nativeFetch(input, init);
-    }
-    return nativeFetch(input, { ...(init ?? {}), signal: AbortSignal.timeout(defaultTimeoutMs) });
-  }) as typeof fetch;
-}
+export { DEFAULT_FETCH_TIMEOUT_MS, createGuardedFetch };
 
 function installFetchGuard(network: 'mainnet' | 'testnet'): void {
   globalThis.fetch = createGuardedFetch(globalThis.fetch, network);
@@ -1035,7 +1014,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
           walrusAggregatorUrl: opts.walrusAggregatorUrl,
         });
         const statusParts = [
-          'npm --prefix tools/renewal start -- status',
+          `${RENEWAL_BIN_PREFIX} -- status`,
           '--network', networkConfig.network,
           '--run-id', shellQuote(activeRunId),
         ];
@@ -1438,7 +1417,8 @@ async function runModeInteractive(
 }
 
 async function main(): Promise<void> {
-  const argv = process.argv.slice(2);
+  const rawArgv = process.argv.slice(2);
+  const argv = rawArgv[0] === '--' ? rawArgv.slice(1) : rawArgv;
   if (argv.length > 0 && (argv[0] === '-h' || argv[0] === '--help')) {
     console.log(formatMainUsage());
     return;

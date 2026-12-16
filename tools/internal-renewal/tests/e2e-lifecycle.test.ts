@@ -656,7 +656,7 @@ test('stale E2E session guard excludes current runTag, flags stale tags, and fai
     (err: unknown) => {
       assert.ok(err instanceof StaleE2eSessionsError);
       assert.deepEqual(err.staleRunTags, []);
-      assert.equal(err.cleanupCommand, 'npm --prefix tools/renewal start -- e2e-cleanup');
+      assert.equal(err.cleanupCommand, 'pnpm --filter @memwal/internal-renewal start -- e2e-cleanup');
       assert.match(err.message, /Found 3 stale E2E row\(s\)/);
       return true;
     },
@@ -705,7 +705,7 @@ test('stale E2E session guard excludes current runTag, flags stale tags, and fai
       assert.equal(err.totalStaleRows, 30);
       assert.equal(
         err.cleanupCommand,
-        'npm --prefix tools/renewal start -- e2e-cleanup --ci --run-tag 19f39f77 --run-tag 2cec0005',
+        'pnpm --filter @memwal/internal-renewal start -- e2e-cleanup --ci --run-tag 19f39f77 --run-tag 2cec0005',
       );
       assert.match(err.message, /renew-e2e-19f39f77-bulk \(15\)/);
       assert.match(err.message, /e2e-cleanup --ci --run-tag 19f39f77 --run-tag 2cec0005/);
@@ -722,7 +722,7 @@ test('stale E2E session guard excludes current runTag, flags stale tags, and fai
     ],
   };
   const expectedExplicitCleanup =
-    `npm --prefix tools/renewal start -- e2e-cleanup --ci --run-tag stale01 --owner ${OWNER_A} --env-file '/tmp/my env.env'`;
+    `pnpm --filter @memwal/internal-renewal start -- e2e-cleanup --ci --run-tag stale01 --owner ${OWNER_A} --env-file '/tmp/my env.env'`;
   await assert.rejects(
     () =>
       assertNoStaleE2eSessions(

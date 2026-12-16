@@ -1,59 +1,71 @@
-import { appendFileSync, mkdirSync } from 'node:fs';
-import path from 'node:path';
-import { Writable } from 'node:stream';
+import type { Writable } from 'node:stream';
 import { stripVTControlCharacters, styleText } from 'node:util';
 import * as clack from '@clack/prompts';
+import {
+  DEFAULT_TABLE_MAX_WIDTH,
+  clipDisplayText,
+  displayWidth,
+  formatByteSize,
+  formatDurationMs,
+  formatFrostOrMist,
+  renderTable,
+  resolveOutputFormat,
+  shortIdentifier,
+  wrapDisplayText,
+  type OutputFormat,
+  type OutputStreamLike,
+  type ResolvedOutputFormat,
+} from '@memwal/tools-shared/format';
+import {
+  extractDatabaseSecretTokens,
+  jsonStableScrubbed,
+  maskDatabaseUrl,
+  scrubCredentials,
+} from '@memwal/tools-shared/scrub';
+import {
+  MultiRowSpinner,
+  SPINNER_FRAMES,
+  ScrubbedFileLogger,
+  attachStderrInterceptor,
+  classifyStderrLine,
+  collectInterruptCommands,
+  formatClippedDetailLine,
+  formatClippedSpinnerLine,
+  formatInterruptBannerBody,
+  formatSpinnerClearSequence,
+  toClackWritable,
+  type CopyableCommand,
+  type InterruptBannerOptions,
+} from '@memwal/tools-shared/terminal';
 import type { PlanSummary, ScanProgressUpdate } from './cohort.js';
 import type { BlobStepName, ReconcileProgressUpdate } from './renew.js';
 import type { RunMode } from './store.js';
 import type { RunSummarySnapshot, VerifyProgressUpdate } from './verify.js';
 
-export type OutputFormat = 'auto' | 'pretty' | 'json';
-export type ResolvedOutputFormat = 'pretty' | 'json';
+export {
+  DEFAULT_TABLE_MAX_WIDTH,
+  attachStderrInterceptor,
+  classifyStderrLine,
+  clipDisplayText,
+  displayWidth,
+  extractDatabaseSecretTokens,
+  formatByteSize,
+  formatDurationMs,
+  formatFrostOrMist,
+  jsonStableScrubbed,
+  maskDatabaseUrl,
+  renderTable,
+  resolveOutputFormat,
+  scrubCredentials,
+  shortIdentifier,
+  wrapDisplayText,
+  type CopyableCommand,
+  type InterruptBannerOptions,
+  type OutputFormat,
+  type OutputStreamLike,
+  type ResolvedOutputFormat,
+};
 
-export interface OutputStreamLike {
-  write(chunk: string): boolean | void;
-  isTTY?: boolean;
-  columns?: number;
-}
-
-export interface CopyableCommand {
-  label: string;
-  command: string;
-}
-
-export interface InterruptBannerOptions {
-  title?: string;
-  message: string;
-  resumeLabel?: string;
-  resumeCommand?: string;
-  extraHints?: string[];
-  extraCommands?: CopyableCommand[];
-}
-
-function formatInterruptBannerBody(options: InterruptBannerOptions): string {
-  const lines = [options.message];
-  for (const hint of options.extraHints ?? []) {
-    if (hint) lines.push('', hint);
-  }
-  return lines.join('\n');
-}
-
-function collectInterruptCommands(options: InterruptBannerOptions): CopyableCommand[] {
-  const commands: CopyableCommand[] = [];
-  if (options.resumeCommand) {
-    commands.push({
-      label: options.resumeLabel ?? 'Resume / retry:',
-      command: options.resumeCommand,
-    });
-  }
-  for (const extra of options.extraCommands ?? []) {
-    if (extra.command.trim()) commands.push(extra);
-  }
-  return commands;
-}
-
-const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
 const STEP_LABELS: Readonly<Record<BlobStepName, string>> = {
   fetch: 'fetch',
   verify_source: 'source',
@@ -73,156 +85,10 @@ const STEP_ORDER: readonly BlobStepName[] = [
   'verify_db',
 ];
 
-const NODE_TRACE_HINT_RE = /^\(Use `node --trace-/i;
-const WARNING_LINE_RE = /(DeprecationWarning|ExperimentalWarning|MaxListenersExceededWarning|Warning:|\[DEP\d+\])/i;
-
-const COMMON_DEV_PASSWORDS = new Set([
-  'postgres',
-  'postgresql',
-  'memwal',
-  'password',
-  'passw0rd',
-  'testnet',
-  'mainnet',
-  'localhost',
-  'database',
-  'renewal',
-  'walrus',
-  'development',
-  'changeme',
-  'admin123',
-  '12345678',
-]);
-
-const NON_SECRET_JSON_KEYS = new Set([
-  'at',
-  'event',
-  'runId',
-  'network',
-  'runMode',
-  'status',
-  'owner',
-  'blobId',
-  'oldObjectId',
-  'newObjectId',
-  'writer',
-  'writerAddress',
-  'registerDigest',
-  'certifyDigest',
-  'reportPath',
-  'relayerUrl',
-  'stateDir',
-  'namespace',
-  'phase',
-]);
-
-function isHighEntropyLiteralSecret(token: string, excludedLower: ReadonlySet<string>): boolean {
-  if (token.length < 8) return false;
-  const lower = token.toLowerCase();
-  if (COMMON_DEV_PASSWORDS.has(lower) || excludedLower.has(lower)) return false;
-  if (/^\d+$/.test(token)) return false;
-  if (new Set(token).size < 3) return false;
-  return true;
-}
-
-export function maskDatabaseUrl(rawUrl: string): string {
-  try {
-    const u = new URL(rawUrl);
-    return u.hostname || '[invalid url]';
-  } catch {
-    return '[invalid url]';
-  }
-}
-
-/**
- * Extract high-entropy raw and URL-decoded password tokens from a Postgres connection URL
- * (supporting both userinfo passwords and `?password=` query params) while excluding short
- * or common dev literals so structured output/paths/URLs are never corrupted.
- */
-export function extractDatabaseSecretTokens(databaseUrl?: string): string[] {
-  const trimmed = databaseUrl?.trim();
-  if (!trimmed) return [];
-  const tokens = new Set<string>();
-  try {
-    const parsed = new URL(trimmed);
-    const excludedLower = new Set<string>();
-    const addExcluded = (raw: string | undefined | null) => {
-      if (!raw) return;
-      excludedLower.add(raw.toLowerCase());
-      try {
-        excludedLower.add(decodeURIComponent(raw).toLowerCase());
-      } catch {
-        // Ignore malformed percent-encoding.
-      }
-    };
-    addExcluded(parsed.username);
-    addExcluded(parsed.hostname);
-    for (const seg of parsed.pathname.split('/')) {
-      addExcluded(seg);
-    }
-
-    const addCandidate = (raw: string | undefined | null) => {
-      if (!raw) return;
-      if (isHighEntropyLiteralSecret(raw, excludedLower)) {
-        tokens.add(raw);
-      }
-      try {
-        const decoded = decodeURIComponent(raw);
-        if (decoded && isHighEntropyLiteralSecret(decoded, excludedLower)) {
-          tokens.add(decoded);
-        }
-      } catch {
-        // Keep raw password token if malformed percent-encoding.
-      }
-    };
-
-    if (parsed.password) {
-      addCandidate(parsed.password);
-    }
-    for (const [key, val] of parsed.searchParams) {
-      if (key.toLowerCase() === 'password') addCandidate(val);
-    }
-    for (const match of parsed.search.matchAll(/[?&]password=([^&#]+)/gi)) {
-      if (match[1]) addCandidate(match[1]);
-    }
-  } catch {
-    // Fall back to pattern scrubbing only.
-  }
-  return [...tokens];
-}
-
-/** Redact common secret patterns (Postgres credentials, query passwords, Bearer tokens, Sui private keys) and literal tokens. */
-export function scrubCredentials(text: string, extraSecrets: readonly string[] = []): string {
-  let out = text
-    .replace(/suiprivkey1[a-z0-9]+/gi, '[REDACTED]')
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, '[REDACTED]')
-    .replace(/(postgres(?:ql)?:\/\/)[^/\s:@?#"'`]*:[^\s/?#"'`]+@/gi, '$1[REDACTED]@')
-    .replace(/([?&]password=)[^&\s#"'`]+/gi, '$1[REDACTED]');
-  if (extraSecrets.length > 0) {
-    const sorted = [...new Set(extraSecrets.filter((s) => s.length >= 8))].sort(
-      (a, b) => b.length - a.length,
-    );
-    for (const secret of sorted) {
-      out = out.split(secret).join('[REDACTED]');
-    }
-  }
-  return out;
-}
-
-/** Serialize JSONL/JSON payloads while scrubbing string values before JSON escaping without corrupting structured non-secret keys. */
-export function jsonStableScrubbed(
-  value: unknown,
-  scrub: (text: string) => string,
-  structuralScrub?: (text: string) => string,
-): string {
-  const safeKeyScrub = structuralScrub ?? scrubCredentials;
-  return JSON.stringify(value, (k, v) => {
-    if (typeof v === 'bigint') return v.toString();
-    if (typeof v === 'string') {
-      return NON_SECRET_JSON_KEYS.has(k) ? safeKeyScrub(v) : scrub(v);
-    }
-    return v;
-  });
+function normalizePositiveColumns(columns: number | undefined): number | undefined {
+  return typeof columns === 'number' && Number.isFinite(columns) && columns > 0
+    ? Math.floor(columns)
+    : undefined;
 }
 
 /** Determine whether a run still has unfinished migration/reconcile work that can be resumed. */
@@ -246,369 +112,6 @@ export function hasIncompleteRunWork(
     source.counts.failedAfterPayment > 0 ||
     source.counts.incompleteAccounts > 0
   );
-}
-
-export function classifyStderrLine(rawLine: string): 'ignore' | 'warning' | 'error' {
-  const line = stripVTControlCharacters(rawLine).trim();
-  if (!line) return 'ignore';
-  if (NODE_TRACE_HINT_RE.test(line)) return 'ignore';
-  if (WARNING_LINE_RE.test(line)) return 'warning';
-  return 'error';
-}
-
-export function attachStderrInterceptor(onLine: (kind: 'warning' | 'error', line: string) => void): () => void {
-  const savedWrite = process.stderr.write;
-  const originalWrite = savedWrite.bind(process.stderr);
-  let buffer = '';
-  let reentrant = false;
-  let detached = false;
-
-  const flushLines = (flushRemainder: boolean) => {
-    while (true) {
-      const nl = buffer.indexOf('\n');
-      if (nl === -1) break;
-      const line = buffer.slice(0, nl);
-      buffer = buffer.slice(nl + 1);
-      const kind = classifyStderrLine(line);
-      if (kind !== 'ignore') onLine(kind, stripVTControlCharacters(line).trim());
-    }
-    if (flushRemainder && buffer.trim()) {
-      const line = buffer;
-      buffer = '';
-      const kind = classifyStderrLine(line);
-      if (kind !== 'ignore') onLine(kind, stripVTControlCharacters(line).trim());
-    }
-  };
-
-  const wrapped = ((
-    chunk: Uint8Array | string,
-    encodingOrCb?: BufferEncoding | ((err?: Error | null) => void),
-    cb?: (err?: Error | null) => void,
-  ): boolean => {
-    if (detached || reentrant) {
-      return originalWrite(chunk as any, encodingOrCb as any, cb);
-    }
-    const callback = typeof encodingOrCb === 'function' ? encodingOrCb : cb;
-    const encoding = typeof encodingOrCb === 'string' ? encodingOrCb : 'utf8';
-    const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString(encoding);
-
-    reentrant = true;
-    try {
-      buffer += text;
-      flushLines(false);
-    } finally {
-      reentrant = false;
-    }
-    callback?.(null);
-    return true;
-  }) as typeof process.stderr.write;
-
-  process.stderr.write = wrapped;
-
-  return () => {
-    if (detached) return;
-    detached = true;
-    try {
-      if (buffer.length > 0 && !reentrant) {
-        reentrant = true;
-        try {
-          flushLines(true);
-        } finally {
-          reentrant = false;
-        }
-      }
-    } finally {
-      if (process.stderr.write === wrapped) {
-        process.stderr.write = savedWrite;
-      }
-    }
-  };
-}
-
-function normalizePositiveColumns(columns: number | undefined): number | undefined {
-  return typeof columns === 'number' && Number.isFinite(columns) && columns > 0
-    ? Math.floor(columns)
-    : undefined;
-}
-
-function toClackWritable(stream: OutputStreamLike): Writable {
-  if (stream instanceof Writable) return stream;
-  const writable = new Writable({
-    write(chunk, _encoding, callback) {
-      stream.write(typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
-      callback();
-    },
-  });
-  Object.defineProperty(writable, 'isTTY', { get: () => Boolean(stream.isTTY) });
-  Object.defineProperty(writable, 'columns', { get: () => stream.columns });
-  return writable;
-}
-
-export function resolveOutputFormat(
-  requested: OutputFormat,
-  isTTY = Boolean(process.stdout.isTTY),
-): ResolvedOutputFormat {
-  if (requested === 'pretty') return 'pretty';
-  if (requested === 'json') return 'json';
-  return isTTY ? 'pretty' : 'json';
-}
-
-export function formatDurationMs(ms: number): string {
-  if (!Number.isFinite(ms) || ms < 0) return '0ms';
-  const roundedMs = Math.round(ms);
-  if (roundedMs < 1_000) return `${roundedMs}ms`;
-
-  const centis = Math.round(ms / 10);
-  if (centis < 1_000) return `${(centis / 100).toFixed(2)}s`;
-
-  const decis = Math.round(ms / 100);
-  if (decis < 600) return `${(decis / 10).toFixed(1)}s`;
-
-  const totalSecs = Math.round(ms / 1_000);
-  if (totalSecs < 3_600) {
-    const mins = Math.floor(totalSecs / 60);
-    const remSecs = totalSecs % 60;
-    return `${mins}m ${remSecs}s`;
-  }
-
-  const totalMins = Math.floor(totalSecs / 60);
-  const hrs = Math.floor(totalMins / 60);
-  const remMins = totalMins % 60;
-  return `${hrs}h ${remMins}m`;
-}
-
-export function shortIdentifier(value: string, head = 8, tail = 6): string {
-  if (!value || value.length <= head + tail + 2) return value;
-  return `${value.slice(0, head)}..${value.slice(-tail)}`;
-}
-
-export function formatFrostOrMist(raw: string): string {
-  const trimmed = raw.trim();
-  if (!/^[+-]?\d+$/.test(trimmed)) return raw;
-  const value = BigInt(trimmed);
-  const negative = value < 0n;
-  const abs = negative ? -value : value;
-  const roundedMicros = (abs + 500n) / 1_000n;
-  const whole = roundedMicros / 1_000_000n;
-  const frac = (roundedMicros % 1_000_000n).toString().padStart(6, '0');
-  const sign = negative && roundedMicros > 0n ? '-' : '';
-  return `${sign}${whole}.${frac}`;
-}
-
-export const DEFAULT_TABLE_MAX_WIDTH = 120;
-
-const GRAPHEME_SEGMENTER = new Intl.Segmenter('en', { granularity: 'grapheme' });
-const ZERO_WIDTH_CLUSTER_RE = /^[\p{Cc}\p{Cf}\p{Mn}\p{Me}\p{Default_Ignorable_Code_Point}]+$/u;
-const EMOJI_PRESENTATION_RE = /\p{Emoji_Presentation}/u;
-const REGIONAL_INDICATOR_RE = /\p{Regional_Indicator}/u;
-
-function isWideCodePoint(cp: number): boolean {
-  return (
-    (cp >= 0x1100 && cp <= 0x115f) ||
-    cp === 0x2329 ||
-    cp === 0x232a ||
-    (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
-    (cp >= 0xac00 && cp <= 0xd7a3) ||
-    (cp >= 0xf900 && cp <= 0xfaff) ||
-    (cp >= 0xfe10 && cp <= 0xfe6f) ||
-    (cp >= 0xff00 && cp <= 0xff60) ||
-    (cp >= 0xffe0 && cp <= 0xffe6) ||
-    (cp >= 0x20000 && cp <= 0x3fffd)
-  );
-}
-
-function graphemeWidth(cluster: string): number {
-  if (ZERO_WIDTH_CLUSTER_RE.test(cluster)) return 0;
-  if (
-    cluster.includes('\uFE0F') ||
-    (EMOJI_PRESENTATION_RE.test(cluster) && !cluster.includes('\uFE0E')) ||
-    REGIONAL_INDICATOR_RE.test(cluster) ||
-    isWideCodePoint(cluster.codePointAt(0) ?? 0)
-  ) {
-    return 2;
-  }
-  return 1;
-}
-
-function splitGraphemeClusters(text: string): Array<{ cluster: string; width: number }> {
-  const clean = stripVTControlCharacters(text);
-  const out: Array<{ cluster: string; width: number }> = [];
-  for (const { segment } of GRAPHEME_SEGMENTER.segment(clean)) {
-    out.push({ cluster: segment, width: graphemeWidth(segment) });
-  }
-  return out;
-}
-
-export function displayWidth(text: string): number {
-  let total = 0;
-  for (const item of splitGraphemeClusters(text)) {
-    total += item.width;
-  }
-  return total;
-}
-
-function padDisplayEnd(text: string, targetWidth: number): string {
-  const pad = Math.max(0, targetWidth - displayWidth(text));
-  return `${text}${' '.repeat(pad)}`;
-}
-
-const SOFT_BREAK_CHARS = new Set([' ', '/', ',', '·', '-']);
-
-function wrapSingleLine(line: string, maxWidth: number): string[] {
-  const limit = Math.max(1, maxWidth);
-  const clusters = splitGraphemeClusters(line);
-  if (clusters.length === 0) return [''];
-  let total = 0;
-  for (const c of clusters) total += c.width;
-  if (total <= limit) return [line];
-
-  const wrapped: string[] = [];
-  let start = 0;
-  while (start < clusters.length) {
-    let width = 0;
-    let end = start;
-    let lastBreakEnd = -1;
-    while (end < clusters.length) {
-      const nextW = clusters[end].width;
-      if (width + nextW > limit) break;
-      width += nextW;
-      end += 1;
-      if (SOFT_BREAK_CHARS.has(clusters[end - 1].cluster) && width >= Math.ceil(limit * 0.4)) {
-        lastBreakEnd = end;
-      }
-    }
-    if (end === start) {
-      // Single wide glyph exceeds limit=1; still advance by 1 cluster to prevent infinite loop.
-      end = start + 1;
-    } else if (end < clusters.length && lastBreakEnd > start) {
-      end = lastBreakEnd;
-    }
-    const segment = clusters
-      .slice(start, end)
-      .map((c) => c.cluster)
-      .join('')
-      .trimEnd();
-    wrapped.push(segment);
-    start = end;
-    while (start < clusters.length && clusters[start].cluster === ' ') {
-      start += 1;
-    }
-  }
-  return wrapped.length > 0 ? wrapped : [''];
-}
-
-export function clipDisplayText(text: string, maxWidth: number): string {
-  const limit = Math.max(1, maxWidth);
-  const clean = stripVTControlCharacters(text).replace(/\s+/g, ' ').trim();
-  if (displayWidth(clean) <= limit) return clean;
-  if (limit <= 3) {
-    let out = '';
-    let w = 0;
-    for (const c of splitGraphemeClusters(clean)) {
-      if (w + c.width > limit) break;
-      out += c.cluster;
-      w += c.width;
-    }
-    return out;
-  }
-  const budget = limit - 3;
-  let out = '';
-  let w = 0;
-  for (const c of splitGraphemeClusters(clean)) {
-    if (w + c.width > budget) break;
-    out += c.cluster;
-    w += c.width;
-  }
-  return `${out.trimEnd()}...`;
-}
-
-export function wrapDisplayText(text: string, maxWidth: number): string {
-  return text
-    .split('\n')
-    .flatMap((line) => (line === '' ? [''] : wrapSingleLine(line, maxWidth)))
-    .join('\n');
-}
-
-function normalizeTableText(text: string): string {
-  return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\t/g, '  ');
-}
-
-export function renderTable(
-  title: string,
-  headers: string[],
-  rows: string[][],
-  maxWidth = DEFAULT_TABLE_MAX_WIDTH,
-): string {
-  const cols = headers.length;
-  const overhead = 1 + cols * 3;
-  const effectiveMaxWidth = Math.max(overhead + cols, maxWidth);
-  const contentBudget = effectiveMaxWidth - overhead;
-
-  const normalizedHeaders = headers.map(normalizeTableText);
-  const normalizedRows = rows.map((row) =>
-    normalizedHeaders.map((_, col) => normalizeTableText(row[col] ?? '')),
-  );
-
-  const widths = normalizedHeaders.map((h, col) => {
-    let w = Math.max(1, ...h.split('\n').map((l) => displayWidth(l)));
-    for (const r of normalizedRows) {
-      const cell = r[col] ?? '';
-      for (const line of cell.split('\n')) {
-        const lw = displayWidth(line);
-        if (lw > w) w = lw;
-      }
-    }
-    return w;
-  });
-
-  // Water-fill shrink only the widest columns so total line width stays strictly <= maxWidth.
-  let totalContentWidth = widths.reduce((a, b) => a + b, 0);
-  while (totalContentWidth > contentBudget) {
-    const maxColWidth = Math.max(...widths);
-    if (maxColWidth <= 1) break;
-    for (let i = 0; i < widths.length && totalContentWidth > contentBudget; i++) {
-      if (widths[i] === maxColWidth) {
-        widths[i] -= 1;
-        totalContentWidth -= 1;
-      }
-    }
-  }
-
-  const border = (left: string, mid: string, right: string) =>
-    `${left}${widths.map((w) => '─'.repeat(w + 2)).join(mid)}${right}`;
-  const renderRowLines = (cells: string[]): string[] => {
-    const wrapped = widths.map((w, i) =>
-      (cells[i] ?? '').split('\n').flatMap((l) => wrapSingleLine(l, w)),
-    );
-    const height = Math.max(1, ...wrapped.map((lines) => lines.length));
-    const out: string[] = [];
-    for (let lineIdx = 0; lineIdx < height; lineIdx++) {
-      out.push(
-        `│${widths.map((w, col) => ` ${padDisplayEnd(wrapped[col][lineIdx] ?? '', w)} `).join('│')}│`,
-      );
-    }
-    return out;
-  };
-
-  const titleLines = normalizeTableText(title)
-    .split('\n')
-    .flatMap((line) => wrapSingleLine(line, effectiveMaxWidth));
-  const lines = [
-    ...titleLines,
-    border('┌', '┬', '┐'),
-    ...renderRowLines(normalizedHeaders),
-    border('├', '┼', '┤'),
-    ...normalizedRows.flatMap(renderRowLines),
-    border('└', '┴', '┘'),
-  ];
-  return lines.join('\n');
-}
-
-export function formatByteSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${Math.round(bytes)} B`;
 }
 
 interface ActiveBlobTracker {
@@ -923,45 +426,6 @@ export function createReconcileProgressFormatter(): (update: ReconcileProgressUp
   };
 }
 
-function formatClippedSpinnerLine(
-  rawFrame: string,
-  body: string,
-  maxCols: number,
-  paintFrame: (frame: string) => string,
-): string {
-  const limit = Math.max(1, maxCols);
-  // Plain prefix is `${clack.S_BAR}  ${rawFrame} ` = 5 visible columns.
-  const plainPrefixLen = 5;
-  if (limit <= plainPrefixLen) {
-    const plain = `${clack.S_BAR}  ${rawFrame} ${body}`;
-    return clipDisplayText(plain, limit);
-  }
-  const avail = limit - plainPrefixLen;
-  const clippedBody = clipDisplayText(body, avail);
-  return `${clack.S_BAR}  ${paintFrame(rawFrame)} ${clippedBody}`;
-}
-
-function formatClippedDetailLine(
-  body: string,
-  maxCols: number,
-  paintDim: (text: string) => string,
-): string {
-  const limit = Math.max(1, maxCols);
-  // Plain prefix is `${clack.S_BAR}    ` = 5 visible columns.
-  const plainPrefixLen = 5;
-  if (limit <= plainPrefixLen) {
-    return clipDisplayText(`${clack.S_BAR}    ${body}`, limit);
-  }
-  const clipped = clipDisplayText(body, limit - plainPrefixLen);
-  return `${clack.S_BAR}    ${paintDim(clipped)}`;
-}
-
-function formatSpinnerClearSequence(renderedLines: number): string {
-  if (renderedLines <= 0) return '';
-  if (renderedLines === 1) return '\r\x1b[2K';
-  return `\x1b[${renderedLines - 1}A\r\x1b[J`;
-}
-
 export class RenewalUi {
   readonly format: ResolvedOutputFormat;
   private readonly stream: OutputStreamLike;
@@ -970,9 +434,7 @@ export class RenewalUi {
   private readonly useColor: boolean;
   private readonly scrub: (text: string) => string;
   private readonly hasCustomScrub: boolean;
-  private logPath: string | null = null;
-  private logDisabled = false;
-  private logWarningEmitted = false;
+  private readonly logger: ScrubbedFileLogger;
   private spinnerTimer: NodeJS.Timeout | null = null;
   private spinnerFrame = 0;
   private spinnerRenderedLines = 0;
@@ -1000,6 +462,10 @@ export class RenewalUi {
     this.hasCustomScrub = Boolean(options.scrub);
     this.scrub = options.scrub ?? ((text) => text);
     this.format = resolveOutputFormat(options.format ?? 'auto', Boolean(this.stream.isTTY));
+    this.logger = new ScrubbedFileLogger({
+      scrub: this.scrub,
+      onWriteError: (targetPath, error) => this.handleLogWriteError(targetPath, error),
+    });
     const backingStream = this.stream;
     const outputStream: OutputStreamLike = {
       get isTTY() {
@@ -1051,10 +517,6 @@ export class RenewalUi {
   }
 
   private handleLogWriteError(targetPath: string, error: unknown): void {
-    this.logDisabled = true;
-    this.logPath = null;
-    if (this.logWarningEmitted) return;
-    this.logWarningEmitted = true;
     try {
       const reason = error instanceof Error ? error.message : String(error);
       const msg = this.scrub(`Log file disabled (${targetPath}): ${reason}`);
@@ -1070,59 +532,18 @@ export class RenewalUi {
   }
 
   get activeLogPath(): string | null {
-    return this.logPath && !this.logDisabled ? this.logPath : null;
+    return this.logger.activeLogPath;
   }
 
   setLogPath(logPath: string, runHeader?: string): void {
-    try {
-      mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
-      const header = runHeader ?? `MemWal Storage Renewal log started at ${new Date().toISOString()}`;
-      const clean = this.scrub(stripVTControlCharacters(header));
-      const stamped = clean
-        .split('\n')
-        .map((line) => `[${new Date().toISOString()}] ${line}`)
-        .join('\n');
-      appendFileSync(logPath, `${stamped}\n`, { mode: 0o600 });
-      this.logPath = logPath;
-      this.logDisabled = false;
-    } catch (error) {
-      this.handleLogWriteError(logPath, error);
-    }
-  }
-
-  private appendLogRaw(raw: string): void {
-    if (!this.logPath || this.logDisabled) return;
-    const clean = this.scrub(stripVTControlCharacters(raw));
-    const lines = clean.split('\n');
-    const stamped = lines
-      .map((line, i) => {
-        if (i === lines.length - 1 && line === '') return '';
-        const trimmed = line.replace(/\r/g, '');
-        return `[${new Date().toISOString()}] ${trimmed}`;
-      })
-      .filter((line, i, arr) => !(i === arr.length - 1 && line === ''))
-      .join('\n');
-    if (stamped.length > 0) {
-      try {
-        appendFileSync(this.logPath, `${stamped}\n`, { mode: 0o600 });
-      } catch (error) {
-        this.handleLogWriteError(this.logPath, error);
-      }
-    }
+    this.logger.setLogPath(
+      logPath,
+      runHeader ?? `MemWal Storage Renewal log started at ${new Date().toISOString()}`,
+    );
   }
 
   appendLogLines(text: string): void {
-    if (!this.logPath || this.logDisabled) return;
-    const clean = this.scrub(stripVTControlCharacters(text));
-    const stamped = clean
-      .split('\n')
-      .map((line) => `[${new Date().toISOString()}] ${line}`)
-      .join('\n');
-    try {
-      appendFileSync(this.logPath, `${stamped}\n`, { mode: 0o600 });
-    } catch (error) {
-      this.handleLogWriteError(this.logPath, error);
-    }
+    this.logger.appendLines(text);
   }
 
   get activeStepLabel(): string | null {
@@ -1153,7 +574,7 @@ export class RenewalUi {
   private writeOutput(chunk: string): void {
     const clean = this.scrub(chunk);
     this.stream.write(clean);
-    this.appendLogRaw(clean);
+    this.logger.appendRaw(clean);
   }
 
   private serializeScrubbedJson(payload: unknown): string {
@@ -1917,8 +1338,9 @@ export class RenewalUi {
         { output: this.clackOutput, spacing: 1 },
       );
     }
-    if (this.logPath) {
-      clack.note(`Full log: ${this.scrub(this.logPath)}`, 'Artifacts', { output: this.clackOutput });
+    const activePlanLog = this.activeLogPath;
+    if (activePlanLog) {
+      clack.note(`Full log: ${this.scrub(activePlanLog)}`, 'Artifacts', { output: this.clackOutput });
     }
     clack.outro(this.paint('green', '✅ Read-only plan complete'), { output: this.clackOutput });
   }
@@ -2132,8 +1554,9 @@ export class RenewalUi {
     if (options.reportPath) {
       notes.push(`Report: ${this.scrub(options.reportPath)}`);
     }
-    if (this.logPath) {
-      notes.push(`Full log: ${this.scrub(this.logPath)}`);
+    const activeRunLog = this.activeLogPath;
+    if (activeRunLog) {
+      notes.push(`Full log: ${this.scrub(activeRunLog)}`);
     }
     if (stoppedMidway && !options.resumeCommand) {
       notes.push(`Resume: re-run with --run-id ${snapshot.runId} (without --new-run) to finish remaining items cleanly.`);
@@ -2195,14 +1618,9 @@ export class E2eTerminalUi {
   private readonly clackOutput: Writable;
   private readonly animateSpinner: boolean;
   private readonly useColor: boolean;
-  private logPath: string | null = null;
-  private logDisabled = false;
-  private logWarningEmitted = false;
+  private readonly logger: ScrubbedFileLogger;
+  private readonly spinner: MultiRowSpinner;
   private readonly scrub: (text: string) => string;
-  private spinnerTimer: NodeJS.Timeout | null = null;
-  private spinnerFrame = 0;
-  private spinnerRenderedLines = 0;
-  private activeSpinner: { label: string; detail: string; lines: string[]; startedAtMs: number } | null = null;
   private summaryRendered = false;
   private readonly warnings: string[] = [];
   private readonly errors: string[] = [];
@@ -2226,20 +1644,22 @@ export class E2eTerminalUi {
         Boolean(this.stream.isTTY) &&
         process.env.NO_COLOR === undefined &&
         process.env.TERM !== 'dumb');
-
-    try {
-      mkdirSync(path.dirname(options.logPath), { recursive: true, mode: 0o700 });
-      const header = options.runHeader ?? `MemWal E2E Live run started at ${new Date().toISOString()}`;
-      const clean = this.scrub(stripVTControlCharacters(header));
-      const stamped = clean
-        .split('\n')
-        .map((line) => `[${new Date().toISOString()}] ${line}`)
-        .join('\n');
-      appendFileSync(options.logPath, `${stamped}\n`, { mode: 0o600 });
-      this.logPath = options.logPath;
-    } catch (error) {
-      this.handleLogWriteError(options.logPath, error);
-    }
+    this.spinner = new MultiRowSpinner({
+      stream: this.stream,
+      enabled: this.animateSpinner,
+      getMaxColumns: () => this.spinnerMaxColumns,
+      scrub: (text) => this.scrub(text),
+      paintFrame: (frame) => this.paint('magenta', frame),
+      paintDetail: (text) => this.paint('dim', text),
+    });
+    this.logger = new ScrubbedFileLogger({
+      scrub: this.scrub,
+      onWriteError: (targetPath, error) => this.handleLogWriteError(targetPath, error),
+    });
+    this.logger.setLogPath(
+      options.logPath,
+      options.runHeader ?? `MemWal E2E Live run started at ${new Date().toISOString()}`,
+    );
 
     const backingStream = this.stream;
     const teeStream: OutputStreamLike = {
@@ -2264,18 +1684,14 @@ export class E2eTerminalUi {
   }
 
   private get activeLogPath(): string | null {
-    return this.logPath && !this.logDisabled ? this.logPath : null;
+    return this.logger.activeLogPath;
   }
 
   private handleLogWriteError(targetPath: string, error: unknown): void {
-    this.logDisabled = true;
-    this.logPath = null;
-    if (this.logWarningEmitted) return;
-    this.logWarningEmitted = true;
     try {
       const reason = error instanceof Error ? error.message : String(error);
       const msg = this.scrub(`Log file disabled (${targetPath}): ${reason}`);
-      this.clearSpinnerLine();
+      this.spinner.clearLine();
       this.stream.write(`\n⚠️ Warning: ${msg}\n`);
     } catch {
       // Ignore broken output stream while warning about log-file write failure.
@@ -2316,7 +1732,7 @@ export class E2eTerminalUi {
   private writeOutput(chunk: string): void {
     const clean = this.scrub(chunk);
     this.stream.write(clean);
-    this.appendLogRaw(clean);
+    this.logger.appendRaw(clean);
   }
 
   private renderScrubbedTable(title: string, headers: string[], rows: string[][]): string {
@@ -2328,93 +1744,14 @@ export class E2eTerminalUi {
     );
   }
 
-  private appendLogRaw(raw: string): void {
-    if (!this.logPath || this.logDisabled) return;
-    const clean = this.scrub(stripVTControlCharacters(raw));
-    const lines = clean.split('\n');
-    const stamped = lines
-      .map((line, i) => {
-        if (i === lines.length - 1 && line === '') return '';
-        const trimmed = line.replace(/\r/g, '');
-        return `[${new Date().toISOString()}] ${trimmed}`;
-      })
-      .filter((line, i, arr) => !(i === arr.length - 1 && line === ''))
-      .join('\n');
-    if (stamped.length > 0) {
-      try {
-        appendFileSync(this.logPath, `${stamped}\n`, { mode: 0o600 });
-      } catch (error) {
-        this.handleLogWriteError(this.logPath, error);
-      }
-    }
-  }
-
   appendLogLines(text: string): void {
-    if (!this.logPath || this.logDisabled) return;
-    const clean = this.scrub(stripVTControlCharacters(text));
-    const stamped = clean
-      .split('\n')
-      .map((line) => `[${new Date().toISOString()}] ${line}`)
-      .join('\n');
-    try {
-      appendFileSync(this.logPath, `${stamped}\n`, { mode: 0o600 });
-    } catch (error) {
-      this.handleLogWriteError(this.logPath, error);
-    }
-  }
-
-  private clearSpinnerLine(): void {
-    if (!this.animateSpinner || this.spinnerRenderedLines <= 0) return;
-    const rendered = this.spinnerRenderedLines;
-    this.spinnerRenderedLines = 0;
-    this.stream.write(formatSpinnerClearSequence(rendered));
+    this.logger.appendLines(text);
   }
 
   private withPausedSpinner(fn: () => void): void {
-    this.clearSpinnerLine();
+    this.spinner.clearLine();
     fn();
-    this.redrawSpinner();
-  }
-
-  private ensureSpinnerTimer(): void {
-    if (!this.animateSpinner || this.spinnerTimer) return;
-    this.spinnerTimer = setInterval(() => {
-      this.spinnerFrame = (this.spinnerFrame + 1) % SPINNER_FRAMES.length;
-      this.redrawSpinner();
-    }, 90);
-    this.spinnerTimer.unref?.();
-    this.redrawSpinner();
-  }
-
-  private redrawSpinner(): void {
-    if (!this.animateSpinner || !this.activeSpinner) return;
-    const rawFrame = SPINNER_FRAMES[this.spinnerFrame];
-    const elapsed = formatDurationMs(Date.now() - this.activeSpinner.startedAtMs);
-    const detail = this.activeSpinner.detail ? ` — ${this.activeSpinner.detail}` : '';
-    const body = `${this.activeSpinner.label}${detail} (${elapsed})`;
-    const maxCols = this.spinnerMaxColumns;
-    const rendered = [
-      formatClippedSpinnerLine(rawFrame, this.scrub(body), maxCols, (f) => this.paint('magenta', f)),
-      ...this.activeSpinner.lines
-        .filter((l) => l.trim().length > 0)
-        .slice(0, MAX_SPINNER_DETAIL_ROWS)
-        .map((line) => formatClippedDetailLine(this.scrub(line), maxCols, (t) => this.paint('dim', t))),
-    ];
-    const clearSeq =
-      this.spinnerRenderedLines > 0
-        ? formatSpinnerClearSequence(this.spinnerRenderedLines)
-        : '\r\x1b[2K';
-    this.stream.write(`${clearSeq}${rendered.join('\n')}`);
-    this.spinnerRenderedLines = rendered.length;
-  }
-
-  private stopSpinner(): void {
-    this.activeSpinner = null;
-    if (this.spinnerTimer) {
-      clearInterval(this.spinnerTimer);
-      this.spinnerTimer = null;
-    }
-    this.clearSpinnerLine();
+    this.spinner.redraw();
   }
 
   close(): void {
@@ -2426,7 +1763,7 @@ export class E2eTerminalUi {
       // Ignore broken output stream while flushing stderr on teardown.
     } finally {
       try {
-        this.stopSpinner();
+        this.spinner.stop();
       } catch {
         // Ignore broken output stream (e.g. EPIPE) while clearing spinner line.
       }
@@ -2492,30 +1829,21 @@ export class E2eTerminalUi {
   }
 
   startPhase(emoji: string, label: string, detail = '', detailLines: string[] = []): void {
-    this.stopSpinner();
+    this.spinner.stop();
     const header = this.scrub(emoji ? `${emoji} ${label}` : label);
     clack.log.step(this.paint(['bold', 'cyan'], header), {
       output: this.clackOutput,
       spacing: 1,
     });
-    this.activeSpinner = { label, detail, lines: [...detailLines], startedAtMs: Date.now() };
-    if (this.animateSpinner) {
-      this.ensureSpinnerTimer();
-    } else {
+    this.spinner.start(label, detail, detailLines);
+    if (!this.animateSpinner) {
       const suffix = detail ? ` — ${detail}` : '';
       clack.log.info(this.scrub(`${label}${suffix}`), { output: this.clackOutput, spacing: 0 });
     }
   }
 
   updateSpinner(detail: string, detailLines?: string[]): void {
-    if (!this.activeSpinner) return;
-    this.activeSpinner.detail = detail;
-    if (detailLines !== undefined) {
-      this.activeSpinner.lines = [...detailLines];
-    }
-    if (this.animateSpinner) {
-      this.redrawSpinner();
-    }
+    this.spinner.update(detail, detailLines);
   }
 
   info(message: string): void {
@@ -2558,8 +1886,10 @@ export class E2eTerminalUi {
   }
 
   completePhase(_emoji: string, label: string, detail?: string): void {
-    const elapsedMs = this.activeSpinner ? Date.now() - this.activeSpinner.startedAtMs : undefined;
-    this.stopSpinner();
+    const elapsedMs = this.spinner.activeStep
+      ? Date.now() - this.spinner.activeStep.startedAtMs
+      : undefined;
+    this.spinner.stop();
     const parts = [this.paint('green', this.scrub(label))];
     if (detail) parts.push(`— ${this.scrub(detail)}`);
     if (elapsedMs !== undefined) parts.push(this.paint('dim', `(${formatDurationMs(elapsedMs)})`));
@@ -2567,8 +1897,10 @@ export class E2eTerminalUi {
   }
 
   failPhase(label: string, errorMessage: string): void {
-    const elapsedMs = this.activeSpinner ? Date.now() - this.activeSpinner.startedAtMs : undefined;
-    this.stopSpinner();
+    const elapsedMs = this.spinner.activeStep
+      ? Date.now() - this.spinner.activeStep.startedAtMs
+      : undefined;
+    this.spinner.stop();
     const cleanLabel = this.scrub(label);
     const cleanErr = this.scrub(errorMessage);
     this.errors.push(`${cleanLabel}: ${cleanErr}`);

@@ -141,7 +141,7 @@ export class CliSigner extends Signer {
     return 'ED25519' as const;
   }
 
-  async sign(_bytes: Uint8Array): Promise<Uint8Array> {
+  async sign(_bytes: Uint8Array): Promise<never> {
     throw new Error('Raw signing disabled; use signTransaction');
   }
 

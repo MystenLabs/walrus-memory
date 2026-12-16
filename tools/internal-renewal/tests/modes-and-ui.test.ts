@@ -2986,7 +2986,7 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
     const execFileAsync = promisify(execFile);
     const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
     const cliEntry = path.join(packageRoot, 'src', 'cli.ts');
-    const tsxLoader = path.join(packageRoot, 'node_modules', 'tsx', 'dist', 'esm', 'index.mjs');
+    const tsxLoader = import.meta.resolve('tsx');
 
     const root = await mkdtemp(path.join(os.tmpdir(), 'renewal-cli-status-env-'));
     try {
@@ -3098,7 +3098,7 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
 describe('unified CLI modes, grouped options, mode-first interactive wizard, and interrupt/resume banners', () => {
   it('enforces mode-grouped flags strictly and formats grouped help + resume commands', () => {
     const mainHelp = formatMainUsage();
-    assert.match(mainHelp, /npm --prefix tools\/renewal start/);
+    assert.match(mainHelp, /pnpm --filter @memwal\/internal-renewal start/);
     for (const mode of CLI_MODES) {
       assert.match(mainHelp, new RegExp(`\\b${mode}\\b`), `Main usage must list mode ${mode}`);
       const modeHelp = formatModeUsage(mode);

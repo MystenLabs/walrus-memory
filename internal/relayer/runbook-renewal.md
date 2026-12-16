@@ -1,7 +1,7 @@
 ---
 title: "Mainnet Memory Renewal Runbook"
 description: >-
-  End-to-end operator runbook for executing, resuming, verifying, and sweeping funds after a MemWal mainnet memory renewal campaign using tools/renewal, timed from a 10,000-memory testnet rehearsal.
+  End-to-end operator runbook for executing, resuming, verifying, and sweeping funds after a MemWal mainnet memory renewal campaign using tools/internal-renewal, timed from a 10,000-memory testnet rehearsal.
 keywords:
   - Walrus Memory
   - MemWal
@@ -30,10 +30,10 @@ questions:
   - "How do I recover and resume a MemWal renewal run after a crash without double-spending WAL?"
   - "How long does a MemWal mainnet memory renewal campaign take?"
 answer: >-
-  Provision 8 dedicated Sui writer wallets funded with settled address-balance SUI and WAL, register all 8 addresses in the relayer's trusted uploader set (TRUSTED_BLOB_UPLOADER_ADDRESSES, verified via public GET /config), and run tools/renewal in epoch-bounded batches starting with the earliest expiring epoch using a direct Postgres URL. Rehearsed on 10,000 synthetic testnet memories, migrate sustains 92.6 memories/min (40.8 memories/min end-to-end including cold public-aggregator prepare) and batched verify completes 10,000 blobs in 20.1s, projecting ~18–41 active hours per 100,000 memories depending on aggregator read latency. On a hard crash, confirm the old PID is gone, remove stale run.lock, and re-run the exact command so reconcilePending finalizes or replays exact saved BCS bytes with zero double-spend.
+  Provision 8 dedicated Sui writer wallets funded with settled address-balance SUI and WAL, register all 8 addresses in the relayer's trusted uploader set (TRUSTED_BLOB_UPLOADER_ADDRESSES, verified via public GET /config), and run tools/internal-renewal in epoch-bounded batches starting with the earliest expiring epoch using a direct Postgres URL. Rehearsed on 10,000 synthetic testnet memories, migrate sustains 92.6 memories/min (40.8 memories/min end-to-end including cold public-aggregator prepare) and batched verify completes 10,000 blobs in 20.1s, projecting ~18–41 active hours per 100,000 memories depending on aggregator read latency. On a hard crash, confirm the old PID is gone, remove stale run.lock, and re-run the exact command so reconcilePending finalizes or replays exact saved BCS bytes with zero double-spend.
 ---
 
-When to use this: executing a mainnet renewal pilot or full mainnet renewal campaign with [`tools/renewal`](../../tools/renewal/README.md).
+When to use this: executing a mainnet renewal pilot or full mainnet renewal campaign with [`tools/internal-renewal`](../../tools/internal-renewal/README.md).
 
 ## Overview and timed schedule
 
@@ -88,7 +88,7 @@ Complete all items before running `plan` or `run`:
    - Sui CLI (`sui --version`) configured for mainnet: `sui client active-env` must print `mainnet`.
    - Dependencies installed from lockfile without lifecycle scripts:
      ```sh
-     npm ci --prefix tools/renewal --ignore-scripts --no-audit --no-fund
+     pnpm install --frozen-lockfile --ignore-scripts --filter '@memwal/internal-renewal...'
      ```
 2. **8 dedicated renewal writer wallets** (private keys stay strictly in the operator's local Sui CLI keystore; never export private keys into Node or git):
    - Generate 8 Ed25519 keys in Sui CLI (`sui client new-address ed25519 renewal-writer-1` through `renewal-writer-8`).
@@ -101,7 +101,7 @@ Complete all items before running `plan` or `run`:
    - Blobs created by unregistered writers are rejected by `/api/restore` and ignored by expiry sweeps; preflight aborts if any writer is missing. No internal sidecar access is needed.
 4. **Writer funding (settled address balance only):**
    - Run read-only `plan` first to obtain exact live `estimatedWal` and `estimatedSui` for the target cohort and `--renewal-epochs` setting, then add at least 10% retry/price-drift headroom and split evenly across all 8 writers (either upfront or per batch).
-   - Deposit SUI and WAL into each writer's **settled address balance** (`sui client send-funds --to <WRITER_ADDR> --amount <BASE_UNITS> [--coin-type <WAL_COIN_TYPE>]`, where `--amount` is in base units: `1 SUI = 1_000_000_000 MIST`, `1 WAL = 1_000_000_000 FROST`). `tools/renewal` enforces `gasPayment = []` and address-balance `FundsWithdrawal` (no owned-coin fallback).
+   - Deposit SUI and WAL into each writer's **settled address balance** (`sui client send-funds --to <WRITER_ADDR> --amount <BASE_UNITS> [--coin-type <WAL_COIN_TYPE>]`, where `--amount` is in base units: `1 SUI = 1_000_000_000 MIST`, `1 WAL = 1_000_000_000 FROST`). `tools/internal-renewal` enforces `gasPayment = []` and address-balance `FundsWithdrawal` (no owned-coin fallback).
 5. **Direct Postgres connection, endpoints, and state directory:**
    - Use a **direct** Postgres host (not a `-pooler` hostname) so `pg_try_advisory_lock` holds a durable session lock and immediately aborts the run if the connection drops.
    - Choose a persistent local state directory with at least **10 GB free disk** per `25,000`-memory batch (stores `renewal.sqlite`, staged ciphertext scratch, `runs/<run-id>/report.json`, `runs/<run-id>/skips.json`, and scrubbed `0600` mode logs `plan-<id>.log`, `run-<run-id>.log`, and `verify-<run-id>.log`) and create it upfront with mode `0700`. (When `--state-dir` / `MEMWAL_RENEWAL_STATE_DIR` is omitted, state defaults to `.local/renewal/state` and logs write under `.local/renewal/`.)
@@ -131,7 +131,7 @@ Owner leases are resolved directly via single-pass Sui gRPC (`SUI_GRPC_URL`, `pa
 Verify cohort size, skips, live WAL pricing, and writer set without touching Postgres or creating SQLite (`plan` also writes a scrubbed log to `$MEMWAL_RENEWAL_STATE_DIR/plan-<id>.log`, including partial progress if interrupted with `Ctrl-C`):
 
 ```sh
-npm --prefix tools/renewal start -- plan \
+pnpm --filter @memwal/internal-renewal start -- plan \
   --network mainnet \
   --count 10000 \
   --renewal-epochs 15 \
@@ -153,7 +153,7 @@ Launch in a persistent `tmux` / `screen` session with `set -o pipefail` so any r
 
 ```sh
 set -o pipefail
-npm --prefix tools/renewal start -- run \
+pnpm --filter @memwal/internal-renewal start -- run \
   --network mainnet \
   --mode blob \
   --count 10000 \
@@ -177,7 +177,7 @@ Pass `--new-run` only when starting the **next** batch after the previous batch 
 From a second terminal, inspect read-only SQLite progress at any time without interfering with locks:
 
 ```sh
-npm --prefix tools/renewal start -- status \
+pnpm --filter @memwal/internal-renewal start -- status \
   --network mainnet \
   --state-dir "$MEMWAL_RENEWAL_STATE_DIR"
 ```
@@ -256,7 +256,7 @@ If the process dies abruptly, `run.lock` remains on disk and up to `chainConcurr
    Never delete `run.lock` while `<PID_FROM_LOCK>` is still alive.
 2. **Inspect read-only SQLite status** to confirm `pendingPrepared` count and last progress:
    ```sh
-   npm --prefix tools/renewal start -- status \
+   pnpm --filter @memwal/internal-renewal start -- status \
      --network mainnet \
      --state-dir "$MEMWAL_RENEWAL_STATE_DIR"
    ```
@@ -267,8 +267,8 @@ If the process dies abruptly, `run.lock` remains on disk and up to `chainConcurr
 4. **Re-run the exact same `run` command.** Startup automatically runs `reconcilePending` across all `pendingPrepared` digests (`renew.register`, `renew.upload_tip`, `renew.certify_transfer`), replays any valid unsubmitted BCS bytes idempotently, skips already-staged/migrated work (`~100ms` when already staged), and resumes remaining memories from their saved checkpoints (`encoded`, `registered`, `uploaded`, `certified`) with **zero double-spend**.
 
 #### Automatic delayed-resume and Walrus protocol recovery
-- **Stale upload-relay tip (>1h after `register`):** If resuming more than an hour after `renew.register` exceeds the upload relay's freshness window (`tx_freshness_threshold_secs`), `tools/renewal` verifies the registered `Blob` is still unexpired, resets `WalrusClient` + clears `@mysten/walrus` entries in `sui.cache`, and submits a standalone `renew.upload_tip` PTB with a fresh 32-byte nonce (capped at 2 per memory).
-- **Cross-epoch confirmation certificate:** Before `certify` (and once on a certify epoch-flip MoveAbort), `tools/renewal` validates the cached confirmation certificate's Walrus epoch, checks on-chain adoption and registered blob expiry, invalidates cached Walrus state, and re-uploads to obtain a fresh certificate for the new epoch.
+- **Stale upload-relay tip (>1h after `register`):** If resuming more than an hour after `renew.register` exceeds the upload relay's freshness window (`tx_freshness_threshold_secs`), `tools/internal-renewal` verifies the registered `Blob` is still unexpired, resets `WalrusClient` + clears `@mysten/walrus` entries in `sui.cache`, and submits a standalone `renew.upload_tip` PTB with a fresh 32-byte nonce (capped at 2 per memory).
+- **Cross-epoch confirmation certificate:** Before `certify` (and once on a certify epoch-flip MoveAbort), `tools/internal-renewal` validates the cached confirmation certificate's Walrus epoch, checks on-chain adoption and registered blob expiry, invalidates cached Walrus state, and re-uploads to obtain a fresh certificate for the new epoch.
 - **Walrus package upgrades & tip-config changes:** On TTL rotation, Walrus package-upgrade MoveAborts (`EWrongVersion` / `::system::inner_mut`), or upload-relay tip-config mismatches, `WalrusClient` and scoped `@mysten/walrus` cache entries on `sui.cache` are invalidated and reloaded automatically.
 
 If a run stops with `failedAfterPayment > 0` (in `--mode account`, the runner also halts before starting subsequent accounts) or a systemic RPC/DB error, resolve the underlying outage (or top up a low writer wallet), then re-run the exact same `run` command. Never delete `renewal.sqlite` while an incomplete run exists.
@@ -278,7 +278,7 @@ If a run stops with `failedAfterPayment > 0` (in `--mode account`, the runner al
 `run` automatically executes `verify` upon completing migration, writing sanitized `report.json` (including per-writer `balanceBefore` and `balanceAfter`) and `skips.json` under `$MEMWAL_RENEWAL_STATE_DIR/runs/<run-id>/` alongside the scrubbed log `$MEMWAL_RENEWAL_STATE_DIR/run-<run-id>.log` (mode `0600`). You can also re-run read-only verification independently (`~20s` per 10,000 memories, writing `$MEMWAL_RENEWAL_STATE_DIR/verify-<run-id>.log`); archive the `run`-generated `report.json` first if you need to keep `balanceBefore`/`balanceAfter`, because standalone `verify` overwrites `report.json` without those before/after snapshots:
 
 ```sh
-npm --prefix tools/renewal start -- verify \
+pnpm --filter @memwal/internal-renewal start -- verify \
   --network mainnet \
   --run-id <RUN_ID> \
   --state-dir "$MEMWAL_RENEWAL_STATE_DIR" \
@@ -340,7 +340,7 @@ For each writer alias (`renewal-writer-1` .. `renewal-writer-8`):
 
 ## Extra CLI modes (testnet E2E & scale rehearsal)
 
-In addition to the four campaign modes (`plan`, `run`, `status`, `verify`), `tools/renewal` provides strictly **dev/testnet-only** modes for pre-campaign validation and throughput benchmarking. All of them fail closed against mainnet or production targets.
+In addition to the four campaign modes (`plan`, `run`, `status`, `verify`), `tools/internal-renewal` provides strictly **dev/testnet-only** modes for pre-campaign validation and throughput benchmarking. All of them fail closed against mainnet or production targets.
 
 ### `e2e` and `e2e-cleanup` (live dev/testnet validation)
 
@@ -358,27 +358,27 @@ In addition to the four campaign modes (`plan`, `run`, `status`, `verify`), `too
 
 ```sh
 # Interactive wizard (defaults to --phase preflight)
-npm --prefix tools/renewal start -- e2e
+pnpm --filter @memwal/internal-renewal start -- e2e
 
 # Non-interactive full run against dev/testnet
-npm --prefix tools/renewal start -- e2e --ci \
+pnpm --filter @memwal/internal-renewal start -- e2e --ci \
   --phase all \
   --owner 0xE2E_OWNER \
   --writers-file .local/renewal/writers.testnet.json
 
 # Delayed post-expiry verification (~25h later, reusing the same tag)
-npm --prefix tools/renewal start -- e2e --ci --phase expiry-verify --run-tag <RUN_TAG>
+pnpm --filter @memwal/internal-renewal start -- e2e --ci --phase expiry-verify --run-tag <RUN_TAG>
 ```
 
 **Cleaning up sessions (`e2e-cleanup`):** Discovers previous `renew-e2e-<tag>-*` sessions across Postgres `vector_entries` and `.local/renewal/` state/logs, forgets all five E2E namespaces (`bulk`, `live`, `forget`, `restore`, `short`) via `/api/forget`, optionally removes `.local/renewal/state/e2e/<tag>` (`--remove-local-state`), and writes a scrubbed log to `.local/renewal/e2e-cleanup-<id>.log`:
 
 ```sh
 # Interactive session picker on a TTY
-npm --prefix tools/renewal start -- e2e-cleanup
+pnpm --filter @memwal/internal-renewal start -- e2e-cleanup
 
 # Non-interactive cleanup of specific tags or all discovered sessions
-npm --prefix tools/renewal start -- e2e-cleanup --ci --run-tag <RUN_TAG> --remove-local-state
-npm --prefix tools/renewal start -- e2e-cleanup --ci --all --remove-local-state
+pnpm --filter @memwal/internal-renewal start -- e2e-cleanup --ci --run-tag <RUN_TAG> --remove-local-state
+pnpm --filter @memwal/internal-renewal start -- e2e-cleanup --ci --all --remove-local-state
 ```
 
 ### `rehearsal-seed` (synthetic testnet scale seeder)
@@ -391,10 +391,10 @@ npm --prefix tools/renewal start -- e2e-cleanup --ci --all --remove-local-state
 
 ```sh
 # Preview synthetic cohort shape & size percentiles (no chain or DB access)
-npm --prefix tools/renewal start -- rehearsal-seed --dry-run
+pnpm --filter @memwal/internal-renewal start -- rehearsal-seed --dry-run
 
 # Seed a 10,000-memory synthetic testnet cohort for scale rehearsal
-npm --prefix tools/renewal start -- rehearsal-seed --ci \
+pnpm --filter @memwal/internal-renewal start -- rehearsal-seed --ci \
   --count 10000 \
   --owner-count 100 \
   --seed-epochs 2 \

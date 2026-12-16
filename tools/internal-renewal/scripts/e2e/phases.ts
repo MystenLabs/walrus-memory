@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
-import { buildE2eCleanupCommand, shellQuote } from '../../src/cli-modes.js';
+import { RENEWAL_BIN_PREFIX, buildE2eCleanupCommand, shellQuote } from '../../src/cli-modes.js';
 import { sleepWithSignal } from '../../src/retry.js';
 import { shortIdentifier } from '../../src/ui.js';
 import { withRateLimitRetry, type E2eMemWalClient } from './client.js';
@@ -119,7 +119,7 @@ export class StaleE2eSessionsError extends Error {
         envFiles: params.explicitEnvFiles,
       });
     } else {
-      const fallbackParts = ['npm --prefix tools/renewal start -- e2e-cleanup'];
+      const fallbackParts = [`${RENEWAL_BIN_PREFIX} -- e2e-cleanup`];
       for (const owner of params.explicitOwners ?? []) {
         fallbackParts.push('--owner', shellQuote(owner));
       }

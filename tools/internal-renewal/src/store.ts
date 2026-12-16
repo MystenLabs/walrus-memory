@@ -1,19 +1,14 @@
-import {
-  chmodSync,
-  closeSync,
-  existsSync,
-  mkdirSync,
-  openSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { LocalRunLock as SharedLocalRunLock } from '@memwal/tools-shared/pg-lock';
+import { jsonStable, jsonStableScrubbed, scrubCredentials } from '@memwal/tools-shared/scrub';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
 import { resolveDefaultStateDir } from './env.js';
 import type { NetworkName } from './network.js';
-import { jsonStableScrubbed, scrubCredentials } from './ui.js';
 import type { WriterSpec } from './writers.js';
+
+export { jsonStable };
 
 export type MemoryStage = 'seeded' | 'migrated' | 'skipped' | 'failed_after_payment';
 
@@ -259,10 +254,6 @@ export function validateRunId(runId: string): string {
   return trimmed;
 }
 
-export function jsonStable(value: unknown): string {
-  return JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
-}
-
 function nowIso(): string {
   return new Date().toISOString();
 }
@@ -278,43 +269,9 @@ export function resolveStateDir(
 }
 
 /** Exclusive local lock file inside stateDir to guard against overlapping local processes. */
-export class LocalRunLock {
-  private fd: number | null = null;
-  readonly lockPath: string;
-
+export class LocalRunLock extends SharedLocalRunLock {
   constructor(stateDir: string) {
-    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-    this.lockPath = path.join(stateDir, 'run.lock');
-  }
-
-  acquire(): void {
-    try {
-      this.fd = openSync(this.lockPath, 'wx', 0o600);
-      writeFileSync(this.fd, JSON.stringify({ pid: process.pid, startedAt: nowIso() }) + '\n');
-    } catch (error: any) {
-      if (error?.code === 'EEXIST') {
-        throw new Error(
-          `Another local renewal process holds ${this.lockPath}; stop it or remove a stale lock file only after confirming no process is running`,
-        );
-      }
-      throw error;
-    }
-  }
-
-  release(): void {
-    if (this.fd !== null) {
-      try {
-        closeSync(this.fd);
-      } catch {
-        // Ignore close errors during cleanup.
-      }
-      this.fd = null;
-      try {
-        if (existsSync(this.lockPath)) unlinkSync(this.lockPath);
-      } catch {
-        // Ignore unlink errors during cleanup.
-      }
-    }
+    super(stateDir, { toolLabel: 'renewal' });
   }
 }
 

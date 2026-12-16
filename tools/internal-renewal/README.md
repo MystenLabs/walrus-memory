@@ -28,7 +28,7 @@ All six execution and audit modes write scrubbed logs under `.local/renewal/` by
 Install dependencies from the committed lockfile without lifecycle scripts:
 
 ```sh
-npm ci --prefix tools/renewal --ignore-scripts --no-audit --no-fund
+pnpm install --frozen-lockfile --ignore-scripts --filter "@memwal/internal-renewal..."
 ```
 
 Create a public writers file (never commit private keys; use `sui keytool list --json` for canonical 33-byte flagged Ed25519 base64 public keys):
@@ -54,13 +54,13 @@ All renewal workflows run through a single CLI (`src/cli.ts`) with seven modes (
 
 ```sh
 # Interactive mode (TTY): asks which CLI mode to run first, explains what it does, then prompts only relevant options
-npm --prefix tools/renewal start
-# or from tools/renewal/:
-npm start
+pnpm --filter @memwal/internal-renewal start
+# or from tools/internal-renewal/:
+pnpm start
 
 # Grouped per-mode CLI reference
-npm --prefix tools/renewal start -- --help
-npm --prefix tools/renewal start -- <plan|run|verify|status|e2e|e2e-cleanup|rehearsal-seed> --help
+pnpm --filter @memwal/internal-renewal start -- --help
+pnpm --filter @memwal/internal-renewal start -- <plan|run|verify|status|e2e|e2e-cleanup|rehearsal-seed> --help
 ```
 
 While running on an interactive TTY, each mode displays a **Safe to Interrupt Anytime** banner with the exact copy-pasteable command to resume or retry (suppressed when stdout is piped so JSONL stays clean).
@@ -82,7 +82,7 @@ export DATABASE_URL='postgresql://user:pass@db-direct.example.com/app?sslmode=re
 Scans the real cohort, prints skip counts, live Walrus WAL cost (`walrus.storageCost`), SUI estimate, writer count, and ETA without modifying Postgres or creating/mutating SQLite:
 
 ```sh
-npm --prefix tools/renewal start -- plan \
+pnpm --filter @memwal/internal-renewal start -- plan \
   --network testnet \
   --mode blob \
   --count 100 \
@@ -101,7 +101,7 @@ Pass repeatable `--owner <0x...>` or `--owners-file <path>` to scope a run to sp
 ### 2. Execute / resume a run
 
 ```sh
-npm --prefix tools/renewal start -- run \
+pnpm --filter @memwal/internal-renewal start -- run \
   --network testnet \
   --mode blob \
   --count 100 \
@@ -126,8 +126,8 @@ Pass `--new-run` to start a new run ID (cross-run deduplication still skips `(ow
 ### 3. Inspect status & re-verify
 
 ```sh
-npm --prefix tools/renewal start -- status --network testnet
-npm --prefix tools/renewal start -- verify --network testnet --run-id <RUN_ID> --allow-production
+pnpm --filter @memwal/internal-renewal start -- status --network testnet
+pnpm --filter @memwal/internal-renewal start -- verify --network testnet --run-id <RUN_ID> --allow-production
 ```
 
 Sanitized outputs (`report.json` and `skips.json`) are written under `<state-dir>/runs/<run-id>/` with mode `0600`. `report.json` includes per-phase timings (`preflight`, `reconcile`, `prepare`, `migrate`, `verify`), throughput (`migratedMemoriesPerMinute`, `endToEndMemoriesPerMinute`), and cohort size-mix percentiles.
@@ -137,7 +137,7 @@ Sanitized outputs (`report.json` and `skips.json`) are written under `<state-dir
 Seeds a synthetic testnet cohort (`src/rehearsal-seed.ts`; strictly locked to Sui/Walrus testnet, fails closed on mainnet/non-testnet watermarks or any non-rehearsal database rows), storing checkpoints in `.local/renewal/state/rehearsal-seed/seed.sqlite` by default, displaying live multi-row account and memory creation progress under the spinner, and writing the full scrubbed seed log to `.local/renewal/rehearsal-seed-<seed-tag>.log`:
 
 ```sh
-npm --prefix tools/renewal start -- rehearsal-seed \
+pnpm --filter @memwal/internal-renewal start -- rehearsal-seed \
   --count 10000 \
   --owner-count 100 \
   --seed-epochs 2 \
@@ -147,7 +147,7 @@ npm --prefix tools/renewal start -- rehearsal-seed \
   --allow-rehearsal-db
 
 # Dry-run cohort shape preview:
-npm --prefix tools/renewal start -- rehearsal-seed --dry-run
+pnpm --filter @memwal/internal-renewal start -- rehearsal-seed --dry-run
 ```
 
 ## Live E2E Orchestrator (`e2e` mode, dev/testnet)
@@ -162,21 +162,21 @@ export MEMWAL_SERVER_URL='https://relayer.dev.memwal.ai'
 export MEMWAL_PRIVATE_KEY='...'
 export MEMWAL_ACCOUNT_ID='0x...'
 
-npm --prefix tools/renewal start -- e2e --ci \
+pnpm --filter @memwal/internal-renewal start -- e2e --ci \
   --phase all \
   --owner 0xE2E_OWNER \
   --owner 0xOPTIONAL_OPTOUT_OWNER \
   --writers-file ./writers.testnet.json
 ```
 
-When repo `.env` (`DATABASE_URL`) and `.local/renewal/` (`e2e-account.env` with `MEMWAL_PRIVATE_KEY`, `MEMWAL_ACCOUNT_ID`, `E2E_OWNER_ADDRESSES` comma-separated up to 2 addresses, plus `writers.testnet.json`; legacy `.local/e2e-renewal/` config is also discovered automatically) are present, `npm --prefix tools/renewal start -- e2e` auto-loads env defaults, defaults `--phase` to `preflight`, uses `.local/renewal/state/e2e/<runTag>` for state, renders pretty `@clack/prompts` terminal progress with spinners, a mode overview, an interrupt/retry banner, and a final summary, and always writes a scrubbed log (including errors/crashes) to `.local/renewal/e2e-<runTag>.log`:
+When repo `.env` (`DATABASE_URL`) and `.local/renewal/` (`e2e-account.env` with `MEMWAL_PRIVATE_KEY`, `MEMWAL_ACCOUNT_ID`, `E2E_OWNER_ADDRESSES` comma-separated up to 2 addresses, plus `writers.testnet.json`; legacy `.local/e2e-renewal/` config is also discovered automatically) are present, `pnpm --filter @memwal/internal-renewal start -- e2e` auto-loads env defaults, defaults `--phase` to `preflight`, uses `.local/renewal/state/e2e/<runTag>` for state, renders pretty `@clack/prompts` terminal progress with spinners, a mode overview, an interrupt/retry banner, and a final summary, and always writes a scrubbed log (including errors/crashes) to `.local/renewal/e2e-<runTag>.log`:
 
 ```sh
 # Interactive mode (default): shows mode overview, skips params already loaded from .env, and lets you select No at the review table to edit any value
-npm --prefix tools/renewal start -- e2e
+pnpm --filter @memwal/internal-renewal start -- e2e
 
 # Non-interactive CI / automated mode
-npm --prefix tools/renewal start -- e2e --ci --phase preflight
+pnpm --filter @memwal/internal-renewal start -- e2e --ci --phase preflight
 ```
 
 Individual phases: `preflight`, `seed`, `stop-resume`, `concurrency`, `expiry-verify`. `preflight` (and `stop-resume`/`concurrency`) fail fast if stale `renew-e2e-*` rows from other run tags exist for `--owner`, printing the exact `e2e-cleanup` command so old sessions cannot consume `--count` slots. Use `--phase expiry-verify --run-tag <tag>` ~25 hours later (after 1 Walrus testnet epoch; waits up to `--expiry-sweep-timeout-sec`, default 420s, for the 5-minute relayer expiry sweep) to verify survival and monotonic `end_epoch` after pre-renewal `Blob` objects naturally expire.
@@ -187,16 +187,16 @@ Discovers previous dev/testnet E2E run-tag sessions across Postgres `vector_entr
 
 ```sh
 # Interactive session picker (default on TTY; skips .env params upfront, editable via Review -> No)
-npm --prefix tools/renewal start -- e2e-cleanup
+pnpm --filter @memwal/internal-renewal start -- e2e-cleanup
 
 # Non-interactive CI cleanup of specific tag(s) or all discovered sessions
-npm --prefix tools/renewal start -- e2e-cleanup --ci --run-tag <tag1> --run-tag <tag2>
-npm --prefix tools/renewal start -- e2e-cleanup --ci --all --remove-local-state
+pnpm --filter @memwal/internal-renewal start -- e2e-cleanup --ci --run-tag <tag1> --run-tag <tag2>
+pnpm --filter @memwal/internal-renewal start -- e2e-cleanup --ci --all --remove-local-state
 ```
 
 ## Offline checks
 
 ```sh
-npm --prefix tools/renewal run typecheck
-npm --prefix tools/renewal test
+pnpm --filter @memwal/internal-renewal run check:types
+pnpm --filter @memwal/internal-renewal test
 ```

@@ -1,5 +1,28 @@
-import path from 'node:path';
-import { parseArgs } from 'node:util';
+import {
+  DEFAULT_SAFE_ID_RE,
+  buildParseArgsOptions as buildSharedParseArgsOptions,
+  formatMainUsage as formatSharedMainUsage,
+  formatModeUsage as formatSharedModeUsage,
+  isSameResolvedPath,
+  parseOptionalNonNegInt,
+  parsePositiveInt,
+  shellQuote,
+  validateSafeId,
+  type CliModeSpec as SharedCliModeSpec,
+  type CliOptionDef,
+  type CliOptionGroup,
+  type ParseArgsOptionsConfig,
+} from '@memwal/tools-shared/cli';
+
+export {
+  parseOptionalNonNegInt,
+  parsePositiveInt,
+  shellQuote,
+  type CliOptionDef,
+  type CliOptionGroup,
+};
+
+export const RENEWAL_BIN_PREFIX = 'pnpm --filter @memwal/internal-renewal start';
 
 export type CliMode = 'plan' | 'run' | 'verify' | 'status' | 'e2e' | 'e2e-cleanup' | 'rehearsal-seed';
 
@@ -13,74 +36,12 @@ export const CLI_MODES: readonly CliMode[] = [
   'rehearsal-seed',
 ];
 
-export interface CliOptionDef {
-  name: string;
-  type: 'string' | 'boolean';
-  multiple?: boolean;
-  short?: string;
-  default?: string | boolean;
-  valueHint?: string;
-  description: string;
-}
+export type CliModeSpec = SharedCliModeSpec<CliMode>;
 
-export interface CliOptionGroup {
-  title: string;
-  options: readonly CliOptionDef[];
-}
-
-export interface CliModeSpec {
-  id: CliMode;
-  emoji: string;
-  title: string;
-  summary: string;
-  description: string;
-  usage: string;
-  envNotes: readonly string[];
-  interruptNote: string;
-  optionGroups: readonly CliOptionGroup[];
-}
-
-export function parsePositiveInt(
-  raw: string | undefined,
-  fallback: number,
-  label: string,
-  max: number,
-): number {
-  if (raw === undefined) return fallback;
-  const trimmed = raw.trim();
-  if (!trimmed || !/^\d+$/.test(trimmed)) {
-    throw new Error(`${label} must be an integer between 1 and ${max}, got ${JSON.stringify(raw)}`);
-  }
-  const n = Number(trimmed);
-  if (!Number.isInteger(n) || n < 1 || n > max) {
-    throw new Error(`${label} must be an integer between 1 and ${max}, got ${JSON.stringify(raw)}`);
-  }
-  return n;
-}
-
-export const E2E_RUN_TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export const E2E_RUN_TAG_RE = DEFAULT_SAFE_ID_RE;
 
 export function validateE2eRunTag(raw: string, label = '--run-tag'): string {
-  const trimmed = raw.trim();
-  if (!trimmed || !E2E_RUN_TAG_RE.test(trimmed) || trimmed.includes('..')) {
-    throw new Error(
-      `${label} must match /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/ without ".." or path separators, got ${JSON.stringify(raw)}`,
-    );
-  }
-  return trimmed;
-}
-
-export function parseOptionalNonNegInt(raw: string | undefined, label: string): number | null {
-  if (raw === undefined) return null;
-  const trimmed = raw.trim();
-  if (!trimmed || !/^\d+$/.test(trimmed)) {
-    throw new Error(`${label} must be a non-negative integer, got ${JSON.stringify(raw)}`);
-  }
-  const n = Number(trimmed);
-  if (!Number.isInteger(n) || n < 0) {
-    throw new Error(`${label} must be a non-negative integer, got ${JSON.stringify(raw)}`);
-  }
-  return n;
+  return validateSafeId(raw, label, E2E_RUN_TAG_RE);
 }
 
 const SHARED_INTERACTIVE_OPTIONS: readonly CliOptionDef[] = [
@@ -134,7 +95,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
     description:
       'Performs a read-only dry-run audit of the renewal cohort before spending any WAL or SUI. It scans Postgres vector_entries, excludes tombstones, pending deletes, opted-out owners, and previously renewed items, and resolves authoritative on-chain leases via Sui gRPC and archival GraphQL provenance against the relayer trustedBlobUploaderAddresses.\n\n' +
       '--mode blob caps at --count unique blobs; --mode account caps at --count eligible accounts. Each blob is priced against live Walrus storage cost to estimate WAL, SUI, skips, and ETA without mutating SQLite or Postgres.',
-    usage: 'npm --prefix tools/renewal start -- plan [options]',
+    usage: `${RENEWAL_BIN_PREFIX} -- plan [options]`,
     envNotes: [
       'DATABASE_URL              Direct Postgres URL (required; never written to disk)',
       'MEMWAL_RENEWAL_STATE_DIR  Local SQLite directory (default: .local/renewal/state)',
@@ -175,7 +136,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
     description:
       'Executes or resumes a crash-safe Walrus Blob renewal campaign (--execute required) without re-encrypting user ciphertext. Startup acquires local run.lock and a Postgres session advisory lock, verifies Sui active-env and relayer uploader provenance, and reconciles any pendingPrepared transactions with zero double-spend.\n\n' +
       'Memories migrate blob-by-blob (--mode blob) or account-by-account (--mode account), journaling every checkpoint to SQLite and monotonically advancing vector_entries.end_epoch and expires_at, then automatically auditing Postgres and Sui and writing report.json. Safe to interrupt anytime with Ctrl-C and resume.',
-    usage: 'npm --prefix tools/renewal start -- run [options] --execute',
+    usage: `${RENEWAL_BIN_PREFIX} -- run [options] --execute`,
     envNotes: [
       'DATABASE_URL              Direct (non-pooler) Postgres URL (required; never written to disk)',
       'MEMWAL_RENEWAL_STATE_DIR  Local SQLite & scratch directory (default: .local/renewal/state)',
@@ -228,7 +189,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
     description:
       'Re-runs the read-only post-run audit for an existing --run-id in local SQLite without mutating Postgres, submitting transactions, or holding locks. It checks pipelineCompleted, confirms zero pending, failed-after-payment, or incomplete account rows, and validates every migrated memory across Postgres and Sui.\n\n' +
       'It confirms owner and blob_id stayed intact and end_epoch and expires_at updated monotonically in Postgres, batch-audits each minted Walrus Blob object and its metadata attributes on chain, writes refreshed report.json and skips.json, and exits non-zero on failure.',
-    usage: 'npm --prefix tools/renewal start -- verify --run-id <RUN_ID> [options]',
+    usage: `${RENEWAL_BIN_PREFIX} -- verify --run-id <RUN_ID> [options]`,
     envNotes: [
       'DATABASE_URL              Direct Postgres URL (required)',
       'MEMWAL_RENEWAL_STATE_DIR  Local SQLite directory (default: .local/renewal/state)',
@@ -271,7 +232,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
     description:
       'Provides a fast, completely offline view of local renewal progress in renewal.sqlite without touching Postgres, Sui RPC, or Walrus. Because it opens SQLite read-only, you can run it from a second terminal alongside an active run without lock contention.\n\n' +
       'Shows the latest run for --network (or a specific --run-id): mode, status (RUNNING, COMPLETE, or STOPPED MIDWAY), migrated/skipped/pending/failed counts, pendingPrepared TXs, account completion or owners touched, phase timings, skips, and writer SUI/WAL spend.',
-    usage: 'npm --prefix tools/renewal start -- status [options]',
+    usage: `${RENEWAL_BIN_PREFIX} -- status [options]`,
     envNotes: [
       'MEMWAL_RENEWAL_STATE_DIR  Local SQLite directory (default: .local/renewal/state)',
     ],
@@ -299,7 +260,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
     description:
       'Validates the full renewal lifecycle end to end against a live dev/testnet MemWal relayer, Postgres DB, and Sui/Walrus testnet before mainnet execution. Upfront guards verify testnet chain identity, relayer /config uploader provenance, and non-production DB hosts before mutating anything.\n\n' +
       'Depending on --phase, it seeds encrypted SDK memories, checks read-only plan, tests SIGINT stop/resume with zero double-spend, runs concurrent SDK/MCP/Read API traffic alongside renewal, or verifies post-expiry sweep survival (expiry-verify). Every run saves a scrubbed e2e-<runTag>.log; clean sessions later with e2e-cleanup.',
-    usage: 'npm --prefix tools/renewal start -- e2e [options]',
+    usage: `${RENEWAL_BIN_PREFIX} -- e2e [options]`,
     envNotes: [
       'Required env (auto-loaded from .env / .local/renewal/e2e-account.env when present):',
       '  DATABASE_URL, MEMWAL_PRIVATE_KEY, MEMWAL_ACCOUNT_ID',
@@ -352,7 +313,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
     description:
       'Discovers previous dev/testnet E2E run-tag sessions by scanning both Postgres vector_entries (renew-e2e-<tag>-* namespaces) and local .local/renewal/ state and logs. Upfront guards verify the relayer and database target testnet before forgetting any memories.\n\n' +
       'In interactive mode, you can pick one or more discovered sessions to clean up at once; in --ci mode, pass repeatable --run-tag or --all. For each selected tag, it forgets all five E2E namespaces via /api/forget, optionally removes local state (--remove-local-state), and writes a scrubbed cleanup log.',
-    usage: 'npm --prefix tools/renewal start -- e2e-cleanup [options]',
+    usage: `${RENEWAL_BIN_PREFIX} -- e2e-cleanup [options]`,
     envNotes: [
       'Required env (auto-loaded from .env / .local/renewal/e2e-account.env when present):',
       '  DATABASE_URL, MEMWAL_PRIVATE_KEY, MEMWAL_ACCOUNT_ID',
@@ -395,7 +356,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
     description:
       'Generates a synthetic testnet cohort (up to 100,000 memories across 5,000 owners) to benchmark renewal throughput, concurrency, WAL/SUI cost, and crash recovery without touching real user data. Strictly testnet-only, it fails closed on non-testnet watermarks or any non-rehearsal DB rows.\n\n' +
       'It samples production-like payload sizes (256B-768KiB) with skewed owners, registers and certifies deletable Walrus Blobs from writer address balances, and upserts vector_entries. Checkpoints save to seed.sqlite so you can interrupt anytime and resume; use --dry-run for shape only.',
-    usage: 'npm --prefix tools/renewal start -- rehearsal-seed [options]',
+    usage: `${RENEWAL_BIN_PREFIX} -- rehearsal-seed [options]`,
     envNotes: [
       'DATABASE_URL      Dedicated rehearsal-only testnet Postgres URL (required unless --dry-run)',
       'SUI_GRPC_URL      Optional testnet Sui gRPC fullnode override',
@@ -445,81 +406,24 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
   },
 };
 
-type ParseArgsOptionConfig = NonNullable<Parameters<typeof parseArgs>[0]>['options'];
-
 /** Derive the exact `node:util` `parseArgs` schema for a given CLI mode from its grouped option spec. */
-export function buildParseArgsOptions(mode: CliMode): NonNullable<ParseArgsOptionConfig> {
-  const options: NonNullable<ParseArgsOptionConfig> = {};
-  for (const group of CLI_MODE_SPECS[mode].optionGroups) {
-    for (const opt of group.options) {
-      const entry: Record<string, unknown> = { type: opt.type };
-      if (opt.multiple) entry.multiple = true;
-      if (opt.short) entry.short = opt.short;
-      if (opt.default !== undefined) entry.default = opt.default;
-      options[opt.name] = entry as any;
-    }
-  }
-  return options;
+export function buildParseArgsOptions(mode: CliMode): NonNullable<ParseArgsOptionsConfig> {
+  return buildSharedParseArgsOptions(CLI_MODE_SPECS[mode]);
 }
 
 export function formatMainUsage(): string {
-  const modeLines = CLI_MODES.map((id) => {
-    const spec = CLI_MODE_SPECS[id];
-    return `  ${id.padEnd(16)} ${spec.summary}`;
+  return formatSharedMainUsage(RENEWAL_BIN_PREFIX, CLI_MODES, CLI_MODE_SPECS, {
+    localBinPrefix: 'pnpm start',
+    localDirHint: 'from tools/internal-renewal/',
+    interactiveHint: [
+      `Run \`pnpm start\` (or \`${RENEWAL_BIN_PREFIX}\`) on a TTY to select a mode first,`,
+      'read what that mode does, and review/enter only the options relevant to that mode.',
+    ].join('\n'),
   });
-  return [
-    'Usage: npm --prefix tools/renewal start -- [mode] [options]',
-    '   or: npm start -- [mode] [options]  (from tools/renewal/)',
-    '',
-    'Interactive mode:',
-    '  Run `npm start` (or `npm --prefix tools/renewal start`) on a TTY to select a mode first,',
-    '  read what that mode does, and review/enter only the options relevant to that mode.',
-    '',
-    'Modes:',
-    ...modeLines,
-    '',
-    'Mode-specific grouped options:',
-    '  npm --prefix tools/renewal start -- <mode> --help',
-  ].join('\n');
 }
 
 export function formatModeUsage(mode: CliMode): string {
-  const spec = CLI_MODE_SPECS[mode];
-  const lines: string[] = [
-    `Usage: ${spec.usage}`,
-    '',
-    `${spec.emoji} ${spec.title} — ${spec.summary}`,
-    '',
-    `Interrupt & Resume: ${spec.interruptNote}`,
-  ];
-
-  if (spec.envNotes.length > 0) {
-    lines.push('', 'Environment:');
-    for (const note of spec.envNotes) {
-      lines.push(`  ${note}`);
-    }
-  }
-
-  for (const group of spec.optionGroups) {
-    lines.push('', `${group.title}:`);
-    for (const opt of group.options) {
-      const shortPart = opt.short ? `-${opt.short}, ` : '    ';
-      const valPart = opt.valueHint ? ` ${opt.valueHint}` : '';
-      const flagLabel = `${shortPart}--${opt.name}${valPart}`;
-      lines.push(`  ${flagLabel.padEnd(36)} ${opt.description}`);
-    }
-  }
-
-  return lines.join('\n');
-}
-
-export function shellQuote(arg: string): string {
-  if (arg.length > 0 && /^[A-Za-z0-9_./:@%+=,-]+$/.test(arg)) return arg;
-  return `'${arg.replace(/'/g, "'\\''")}'`;
-}
-
-function isSamePath(a: string, b?: string): boolean {
-  return Boolean(b && path.resolve(a) === path.resolve(b));
+  return formatSharedModeUsage(CLI_MODE_SPECS[mode], RENEWAL_BIN_PREFIX);
 }
 
 export interface EndpointOverrideCommandParams {
@@ -581,7 +485,7 @@ export function buildPlanRetryCommand(params: {
   skipProvenanceCheck?: boolean;
 } & EndpointOverrideCommandParams): string {
   const parts = [
-    'npm --prefix tools/renewal start -- plan --ci',
+    `${RENEWAL_BIN_PREFIX} -- plan --ci`,
     '--network', params.network,
     '--mode', params.mode,
     '--count', String(params.count),
@@ -591,7 +495,7 @@ export function buildPlanRetryCommand(params: {
     parts.push('--max-end-epoch', String(params.maxEndEpoch));
   }
   if (params.writersFile) {
-    if (!isSamePath(params.writersFile, params.defaultWritersFile)) {
+    if (!isSameResolvedPath(params.writersFile, params.defaultWritersFile)) {
       parts.push('--writers-file', shellQuote(params.writersFile));
     }
   } else {
@@ -612,7 +516,7 @@ export function buildPlanRetryCommand(params: {
   if (params.chainConcurrency !== undefined && params.chainConcurrency !== 4) {
     parts.push('--chain-concurrency', String(params.chainConcurrency));
   }
-  if (params.stateDir && !isSamePath(params.stateDir, params.defaultStateDir)) {
+  if (params.stateDir && !isSameResolvedPath(params.stateDir, params.defaultStateDir)) {
     parts.push('--state-dir', shellQuote(params.stateDir));
   }
   for (const envFile of params.envFiles ?? []) {
@@ -650,14 +554,14 @@ export function buildVerifyRetryCommand(params: {
   walrusAggregatorUrl?: string;
 }): string {
   const parts = [
-    'npm --prefix tools/renewal start -- verify --ci',
+    `${RENEWAL_BIN_PREFIX} -- verify --ci`,
     '--network', params.network,
     '--run-id', shellQuote(params.runId),
   ];
   if (params.verifyConcurrency !== undefined && params.verifyConcurrency !== 8) {
     parts.push('--verify-concurrency', String(params.verifyConcurrency));
   }
-  if (params.stateDir && !isSamePath(params.stateDir, params.defaultStateDir)) {
+  if (params.stateDir && !isSameResolvedPath(params.stateDir, params.defaultStateDir)) {
     parts.push('--state-dir', shellQuote(params.stateDir));
   }
   for (const envFile of params.envFiles ?? []) {
@@ -702,7 +606,7 @@ export function buildRenewalResumeCommand(params: {
   skipProvenanceCheck?: boolean;
 } & EndpointOverrideCommandParams): string {
   const parts = [
-    'npm --prefix tools/renewal start -- run --ci',
+    `${RENEWAL_BIN_PREFIX} -- run --ci`,
     '--network', params.network,
     '--mode', params.mode,
     '--count', String(params.count),
@@ -712,7 +616,7 @@ export function buildRenewalResumeCommand(params: {
     parts.push('--max-end-epoch', String(params.maxEndEpoch));
   }
   if (params.writersFile) {
-    if (!isSamePath(params.writersFile, params.defaultWritersFile)) {
+    if (!isSameResolvedPath(params.writersFile, params.defaultWritersFile)) {
       parts.push('--writers-file', shellQuote(params.writersFile));
     }
   } else {
@@ -742,7 +646,7 @@ export function buildRenewalResumeCommand(params: {
   if (params.maxPerMinute !== undefined) {
     parts.push('--max-per-minute', String(params.maxPerMinute));
   }
-  if (!isSamePath(params.stateDir, params.defaultStateDir)) {
+  if (!isSameResolvedPath(params.stateDir, params.defaultStateDir)) {
     parts.push('--state-dir', shellQuote(params.stateDir));
   }
   parts.push('--run-id', shellQuote(params.runId));
@@ -783,14 +687,14 @@ export function buildE2eRetryCommand(params: {
   deleteOldBlob?: boolean;
 }): string {
   const parts = [
-    'npm --prefix tools/renewal start -- e2e --ci',
+    `${RENEWAL_BIN_PREFIX} -- e2e --ci`,
     '--phase', shellQuote(params.phase),
     '--run-tag', shellQuote(params.runTag),
   ];
   for (const owner of params.owners ?? []) {
     parts.push('--owner', shellQuote(owner));
   }
-  if (params.writersFile && !isSamePath(params.writersFile, params.defaultWritersFile)) {
+  if (params.writersFile && !isSameResolvedPath(params.writersFile, params.defaultWritersFile)) {
     parts.push('--writers-file', shellQuote(params.writersFile));
   }
   for (const envFile of params.envFiles ?? []) {
@@ -837,7 +741,7 @@ export function buildE2eCleanupCommand(params: {
   envFiles?: string[];
   removeLocalState?: boolean;
 }): string {
-  const parts = ['npm --prefix tools/renewal start -- e2e-cleanup --ci'];
+  const parts = [`${RENEWAL_BIN_PREFIX} -- e2e-cleanup --ci`];
   if (params.all) {
     parts.push('--all');
   } else {
@@ -876,13 +780,13 @@ export function buildRehearsalSeedResumeCommand(params: {
   relayUrl?: string;
 }): string {
   const parts = [
-    'npm --prefix tools/renewal start -- rehearsal-seed --ci',
+    `${RENEWAL_BIN_PREFIX} -- rehearsal-seed --ci`,
     '--seed-tag', shellQuote(params.seedTag),
     '--count', String(params.count),
     '--owner-count', String(params.ownerCount),
     '--seed-epochs', String(params.seedEpochs),
   ];
-  if (params.writersFile && !isSamePath(params.writersFile, params.defaultWritersFile)) {
+  if (params.writersFile && !isSameResolvedPath(params.writersFile, params.defaultWritersFile)) {
     parts.push('--writers-file', shellQuote(params.writersFile));
   }
   if (params.workers !== undefined && params.workers !== 16) {
@@ -894,7 +798,7 @@ export function buildRehearsalSeedResumeCommand(params: {
   if (params.metadataThreads !== undefined && params.metadataThreads !== 8) {
     parts.push('--metadata-threads', String(params.metadataThreads));
   }
-  if (!isSamePath(params.stateDir, params.defaultStateDir)) {
+  if (!isSameResolvedPath(params.stateDir, params.defaultStateDir)) {
     parts.push('--state-dir', shellQuote(params.stateDir));
   }
   if (params.allowRehearsalDb) {

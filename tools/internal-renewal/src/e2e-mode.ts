@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { parseArgs } from 'node:util';
 import * as clack from '@clack/prompts';
+import { createPromptSession, renderModeDescriptionNote } from '@memwal/tools-shared/prompts';
 import {
   CLI_MODE_SPECS,
   buildE2eCleanupCommand,
@@ -21,13 +22,11 @@ import {
 } from './env.js';
 import { cleanError } from './retry.js';
 import {
-  attachStderrInterceptor,
   E2eTerminalUi,
   formatDurationMs,
   maskDatabaseUrl,
   renderTable,
   shortIdentifier,
-  wrapDisplayText,
   type E2eRunSummary,
   type E2eSummaryPhaseRow,
 } from './ui.js';
@@ -447,14 +446,6 @@ export function resolveE2eRunConfig(
   return finalizeE2eConfig(draft);
 }
 
-function unwrapPrompt<T>(value: T, io: { output?: Writable }): Exclude<T, symbol> | null {
-  if (clack.isCancel(value)) {
-    clack.cancel('Cancelled by user.', io);
-    return null;
-  }
-  return value as Exclude<T, symbol>;
-}
-
 /**
  * Interactive setup wizard (`@clack/prompts`): lets the operator review where each parameter
  * came from and edit/confirm every value before launching the live E2E run.
@@ -463,93 +454,33 @@ export async function promptInteractiveE2eConfig(
   draft: DraftE2eConfig,
   io: { input?: Readable; output?: Writable; interceptStderr?: boolean; skipIntro?: boolean } = {},
 ): Promise<ParsedE2eConfig | null> {
-  if (!io.input && !process.stdin.isTTY) {
-    throw new Error('Interactive mode requires a TTY stdin (pass --ci for non-interactive runs)');
-  }
-  const common = {
-    ...(io.input ? { input: io.input } : {}),
-    ...(io.output ? { output: io.output } : {}),
-  };
   const updated: DraftE2eConfig = {
     ...draft,
     owners: [...draft.owners],
     sources: { ...draft.sources },
   };
-
-  const scrubWizardLine = (line: string): string => {
+  const getWizardTokens = (): string[] => {
     const tokens: string[] = [];
     if (updated.delegatePrivateKey) tokens.push(updated.delegatePrivateKey);
     if (updated.databaseUrl) tokens.push(...extractDatabasePasswordTokens(updated.databaseUrl));
     if (updated.ownerBearerToken) tokens.push(updated.ownerBearerToken);
-    return scrubSecrets(line, tokens);
+    return tokens;
   };
-
-  const bufferedStderr: Array<{ kind: 'warning' | 'error'; line: string }> = [];
-  let promptActive = false;
-  const emitCaptured = (entry: { kind: 'warning' | 'error'; line: string }) => {
-    const clean = scrubWizardLine(entry.line);
-    if (!clean) return;
-    if (entry.kind === 'warning') {
-      clack.log.warn(`⚠️ Warning: ${clean}`, { ...common, spacing: 1 });
-    } else {
-      clack.log.error(`❌ Error: ${clean}`, { ...common, spacing: 1 });
-    }
-  };
-  const flushBufferedStderr = () => {
-    while (bufferedStderr.length > 0) {
-      emitCaptured(bufferedStderr.shift()!);
-    }
-  };
-
-  const shouldInterceptStderr = io.interceptStderr ?? !io.output;
-  const detachStderr = shouldInterceptStderr
-    ? attachStderrInterceptor((kind, line) => {
-        if (promptActive) {
-          bufferedStderr.push({ kind, line });
-        } else {
-          emitCaptured({ kind, line });
-        }
-      })
-    : null;
-
-  const runPrompt = async <T>(fn: () => Promise<T>): Promise<Exclude<T, symbol> | null> => {
-    flushBufferedStderr();
-    promptActive = true;
-    let raw: T;
-    try {
-      raw = await fn();
-    } finally {
-      promptActive = false;
-    }
-    const value = unwrapPrompt(raw, common);
-    flushBufferedStderr();
-    return value;
-  };
+  const scrubWizardLine = (line: string): string => scrubSecrets(line, getWizardTokens());
+  const session = createPromptSession(io, getWizardTokens);
+  const { common, runPrompt } = session;
 
   try {
     if (!io.skipIntro) {
       clack.intro('🧪 MemWal E2E Live — Interactive Mode', common);
     }
-    const e2eSpec = CLI_MODE_SPECS.e2e;
-    const cols =
-      (common.output as { columns?: number } | undefined)?.columns ??
-      (common.output ? 80 : process.stdout.columns || 80);
-    const noteWrapWidth = Math.min(104, Math.max(40, cols - 10));
-    clack.note(
-      wrapDisplayText(e2eSpec.description, noteWrapWidth),
-      `${e2eSpec.emoji} About ${e2eSpec.title}`,
-      common,
-    );
+    renderModeDescriptionNote(CLI_MODE_SPECS.e2e, common);
     const envNote =
       updated.loadedEnvFiles.length > 0
         ? updated.loadedEnvFiles.map((f) => `• ${formatSourceLabel(f, updated.repoRoot)}`).join('\n')
         : '• (none loaded — enter values manually or pass --env-file)';
     clack.note(`Loaded env files:\n${envNote}`, 'Parameter Sources', common);
-
-    if (shouldInterceptStderr) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      flushBufferedStderr();
-    }
+    await session.settleStartupWarnings();
 
     const promptPhase = async (): Promise<boolean> => {
       const phaseChoice = await runPrompt(() =>
@@ -1023,9 +954,7 @@ export async function promptInteractiveE2eConfig(
   } catch (err) {
     throw new Error(scrubWizardLine(cleanError(err)));
   } finally {
-    promptActive = false;
-    detachStderr?.();
-    flushBufferedStderr();
+    session.close();
   }
 }
 

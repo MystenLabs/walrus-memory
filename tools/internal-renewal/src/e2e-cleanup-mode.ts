@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { parseArgs } from 'node:util';
 import * as clack from '@clack/prompts';
+import { createPromptSession, renderModeDescriptionNote } from '@memwal/tools-shared/prompts';
 import {
   CLI_MODE_SPECS,
   E2E_RUN_TAG_RE,
@@ -22,11 +23,9 @@ import {
 } from './env.js';
 import { cleanError } from './retry.js';
 import {
-  attachStderrInterceptor,
   E2eTerminalUi,
   renderTable,
   shortIdentifier,
-  wrapDisplayText,
   type E2eSummaryPhaseRow,
 } from './ui.js';
 import { E2eMemWalClient } from '../scripts/e2e/client.js';
@@ -529,14 +528,6 @@ export function finalizeE2eCleanupConfig(
   };
 }
 
-function unwrapPrompt<T>(value: T, io: { output?: Writable }): Exclude<T, symbol> | null {
-  if (clack.isCancel(value)) {
-    clack.cancel('Cleanup cancelled by user.', io);
-    return null;
-  }
-  return value as Exclude<T, symbol>;
-}
-
 async function defaultDiscoverSessions(draft: DraftE2eCleanupConfig): Promise<E2eSessionInfo[]> {
   if (!draft.databaseUrl || draft.owners.length === 0) {
     return mergeE2eSessions({
@@ -570,91 +561,34 @@ export async function promptInteractiveE2eCleanup(
     discoverSessions?: (draft: DraftE2eCleanupConfig) => Promise<E2eSessionInfo[]>;
   } = {},
 ): Promise<{ config: ParsedE2eCleanupConfig; sessions: E2eSessionInfo[] } | null> {
-  if (!io.input && !process.stdin.isTTY) {
-    throw new Error('Interactive mode requires a TTY stdin (pass --ci with --run-tag or --all)');
-  }
-  const common = {
-    ...(io.input ? { input: io.input } : {}),
-    ...(io.output ? { output: io.output } : {}),
-  };
   const updated: DraftE2eCleanupConfig = {
     ...draft,
     owners: [...draft.owners],
     runTags: [...draft.runTags],
     sources: { ...draft.sources },
   };
-
-  const scrubWizardLine = (line: string): string => {
+  const getWizardTokens = (): string[] => {
     const tokens: string[] = [];
     if (updated.delegatePrivateKey) tokens.push(updated.delegatePrivateKey);
     if (updated.databaseUrl) tokens.push(...extractDatabasePasswordTokens(updated.databaseUrl));
     if (updated.ownerBearerToken) tokens.push(updated.ownerBearerToken);
-    return scrubSecrets(line, tokens);
+    return tokens;
   };
-
-  const bufferedStderr: Array<{ kind: 'warning' | 'error'; line: string }> = [];
-  let promptActive = false;
-  const emitCaptured = (entry: { kind: 'warning' | 'error'; line: string }) => {
-    const clean = scrubWizardLine(entry.line);
-    if (!clean) return;
-    if (entry.kind === 'warning') {
-      clack.log.warn(`⚠️ Warning: ${clean}`, { ...common, spacing: 1 });
-    } else {
-      clack.log.error(`❌ Error: ${clean}`, { ...common, spacing: 1 });
-    }
-  };
-  const flushBufferedStderr = () => {
-    while (bufferedStderr.length > 0) {
-      emitCaptured(bufferedStderr.shift()!);
-    }
-  };
-
-  const shouldInterceptStderr = io.interceptStderr ?? !io.output;
-  const detachStderr = shouldInterceptStderr
-    ? attachStderrInterceptor((kind, line) => {
-        if (promptActive) bufferedStderr.push({ kind, line });
-        else emitCaptured({ kind, line });
-      })
-    : null;
-
-  const runPrompt = async <T>(fn: () => Promise<T>): Promise<Exclude<T, symbol> | null> => {
-    flushBufferedStderr();
-    promptActive = true;
-    let raw: T;
-    try {
-      raw = await fn();
-    } finally {
-      promptActive = false;
-    }
-    const value = unwrapPrompt(raw, common);
-    flushBufferedStderr();
-    return value;
-  };
+  const scrubWizardLine = (line: string): string => scrubSecrets(line, getWizardTokens());
+  const session = createPromptSession(io, getWizardTokens);
+  const { common, runPrompt } = session;
 
   try {
     if (!io.skipIntro) {
       clack.intro('🧹 MemWal E2E Cleanup — Interactive Mode', common);
     }
-    const spec = CLI_MODE_SPECS['e2e-cleanup'];
-    const cols =
-      (common.output as { columns?: number } | undefined)?.columns ??
-      (common.output ? 80 : process.stdout.columns || 80);
-    const noteWrapWidth = Math.min(104, Math.max(40, cols - 10));
-    clack.note(
-      wrapDisplayText(spec.description, noteWrapWidth),
-      `${spec.emoji} About ${spec.title}`,
-      common,
-    );
+    renderModeDescriptionNote(CLI_MODE_SPECS['e2e-cleanup'], common);
     const envNote =
       updated.loadedEnvFiles.length > 0
         ? updated.loadedEnvFiles.map((f) => `• ${formatSourceLabel(f, updated.repoRoot)}`).join('\n')
         : '• (none loaded — enter values manually or pass --env-file)';
     clack.note(`Loaded env files:\n${envNote}`, 'Parameter Sources', common);
-
-    if (shouldInterceptStderr) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      flushBufferedStderr();
-    }
+    await session.settleStartupWarnings();
 
     const promptOwners = async (): Promise<boolean> => {
       const ownerInput = await runPrompt(() =>
@@ -1089,9 +1023,7 @@ export async function promptInteractiveE2eCleanup(
   } catch (err) {
     throw new Error(scrubWizardLine(cleanError(err)));
   } finally {
-    promptActive = false;
-    detachStderr?.();
-    flushBufferedStderr();
+    session.close();
   }
 }
 

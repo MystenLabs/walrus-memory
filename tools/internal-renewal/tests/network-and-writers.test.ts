@@ -4,7 +4,7 @@ import { describe, it } from 'node:test';
 import { Transaction, coinWithBalance } from '@mysten/sui/transactions';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
 import { blobIdFromInt, blobIdToInt } from '@mysten/walrus';
-import { blobIdFromU256 } from '../../../services/server/scripts/sidecar/walrus-leases.js';
+import { blobIdFromU256 } from 'memwal-server-scripts/walrus-leases';
 import {
   LiveChainClient,
   assertRelayerProvenance,
