@@ -104,6 +104,8 @@ whole-system-documents/
 .gitnexus
 AGENTS.md
 CLAUDE.md
+!tools/AGENTS.md
+!tools/CLAUDE.md
 
 .codacy
 .github/instructions
@@ -125,6 +127,7 @@ plans/
 
 # Local secrets, env, and dev state — never commit
 .local/
+.worktrees/
 
 # Benchmark archives + working analysis notes
 # Kept locally under
