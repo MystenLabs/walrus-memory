@@ -33,7 +33,7 @@ const WINDOW_OPTIONS: readonly CliOptionDef[] = [
   { name: 'created-to', type: 'string', valueHint: '<iso>', description: `Outage window end (default: ${DEFAULT_CREATED_TO})` },
   { name: 'killed-from', type: 'string', valueHint: '<iso>', description: `Killed apalis window start (default: ${DEFAULT_KILLED_FROM})` },
   { name: 'killed-to', type: 'string', valueHint: '<iso>', description: `Killed apalis window end (default: ${DEFAULT_KILLED_TO})` },
-  { name: 'error-substring', type: 'string', valueHint: '<text>', description: `Required error_msg substring (default: ${DEFAULT_ERROR_SUBSTRING})` },
+  { name: 'error-substring', type: 'string', valueHint: '<text>', description: `Required literal error_msg substring (non-empty; default: ${DEFAULT_ERROR_SUBSTRING})` },
   { name: 'exclude-ids', type: 'string', multiple: true, valueHint: '<id,...>', description: 'Comma-separated remember_job_id values to exclude' },
   { name: 'exclude-owners', type: 'string', multiple: true, valueHint: '<0x...>', description: 'Comma-separated Sui owner addresses to exclude' },
   { name: 'exclude-accounts', type: 'string', multiple: true, valueHint: '<0x...>', description: 'Comma-separated MemWal account object IDs to exclude' },
@@ -41,7 +41,8 @@ const WINDOW_OPTIONS: readonly CliOptionDef[] = [
 
 const DB_AND_NETWORK_OPTIONS: readonly CliOptionDef[] = [
   { name: 'network', type: 'string', default: 'mainnet', valueHint: '<mainnet|testnet>', description: 'Target Sui network (default: mainnet)' },
-  { name: 'sui-graphql-url', type: 'string', valueHint: '<url>', description: 'Override Sui GraphQL URL (default per --network)' },
+  { name: 'sui-graphql-url', type: 'string', valueHint: '<url>', description: 'Public Sui GraphQL URL override (use SUI_GRAPHQL_URL env var for private/credential-bearing endpoints)' },
+  { name: 'expected-db-identity', type: 'string', valueHint: '<uri>', description: 'Require resolved non-secret DB identity (postgresql://host:port/db) to match before connecting' },
   { name: 'allow-production', type: 'boolean', default: false, description: 'Required to connect to a non-localhost Postgres host' },
   { name: 'env-file', type: 'string', multiple: true, valueHint: '<path>', description: 'Load env vars from file (fails closed if missing; shell env wins)' },
   { name: 'no-env-files', type: 'boolean', default: false, description: 'Disable implicit testnet .env auto-loading' },

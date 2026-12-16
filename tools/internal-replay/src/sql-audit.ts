@@ -1,5 +1,6 @@
 import {
   assertApalisId,
+  assertErrorSubstring,
   assertIsoTimestamp,
   assertJobId,
   assertPositiveInt,
@@ -20,6 +21,7 @@ import {
 export {
   FORGOTTEN_IN_FLIGHT_JOB_ERROR,
   assertApalisId,
+  assertErrorSubstring,
   assertIsoTimestamp,
   assertJobId,
   assertPositiveInt,
@@ -91,8 +93,9 @@ export function buildEligibilityPredicates(
             )
         )`,
   ];
-  if (opts.errorSubstring) {
-    clauses.push(`COALESCE(r.error_msg, '') LIKE ${sqlLiteral(`%${opts.errorSubstring}%`)}`);
+  if (opts.errorSubstring !== undefined) {
+    const literalNeedle = assertErrorSubstring(opts.errorSubstring);
+    clauses.push(`strpos(COALESCE(r.error_msg, ''), ${sqlLiteral(literalNeedle)}) > 0`);
   }
   const excludeIdsArr = sqlTextArray(opts.excludeIds, (v) => assertJobId(v), 'excludeIds');
   if (excludeIdsArr) clauses.push(`NOT (r.id = ANY(${excludeIdsArr}))`);

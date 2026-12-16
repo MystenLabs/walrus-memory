@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveToolEnvDefaults, resolveToolLogPath } from '@memwal/tools-shared/env';
@@ -8,9 +7,11 @@ import type { InteractiveIo } from '@memwal/tools-shared/prompts';
 import { createSecretTracker, jsonStableScrubbed, scrubCredentials } from '@memwal/tools-shared/scrub';
 import {
   buildReplayResumeCommand,
+  buildReplayVerifyIdsCommand,
   formatReplayMainUsage,
   formatReplayModeUsage,
   parseReplayArgs,
+  persistTargetIdsFile,
   type ParsedReplayArgs,
 } from './cli-modes.js';
 import {
@@ -123,17 +124,29 @@ export async function runReplayCli(
       env,
       startDirs: deps.startDirs,
     });
-    const databaseUrl = args.interactiveDatabaseUrl ?? env.DATABASE_URL ?? '';
+    const envDatabaseUrl = env.DATABASE_URL ?? '';
+    const hasInteractiveDbOverride = Boolean(
+      args.interactiveDatabaseUrl && args.interactiveDatabaseUrl !== envDatabaseUrl,
+    );
+    const databaseUrl = args.interactiveDatabaseUrl ?? envDatabaseUrl;
     const suiGraphqlUrl = args.suiGraphqlUrl ?? env.SUI_GRAPHQL_URL;
     secrets.addDatabaseUrl(databaseUrl);
+    secrets.addEndpointUrl(suiGraphqlUrl);
 
     const requireDirectLock = mode === 'run' && args.execute;
     const db = (deps.createDb ?? createReplayDb)({
       databaseUrl,
       allowProduction: args.allowProduction,
       requireDirectForAdvisoryLock: requireDirectLock,
+      expectedDbIdentity: args.expectedDbIdentity,
       env,
     });
+    if (args.expectedDbIdentity && db.identity !== args.expectedDbIdentity) {
+      await db.close();
+      throw new Error(
+        `Database identity mismatch: expected ${args.expectedDbIdentity}, resolved ${db.identity}`,
+      );
+    }
 
     const controller = new AbortController();
     let caughtSignal: 'SIGINT' | 'SIGTERM' | null = null;
@@ -175,22 +188,22 @@ export async function runReplayCli(
         ? AbortSignal.any([deps.signal, controller.signal])
         : controller.signal;
 
-      let persistedIdsFile: string | undefined;
-      if (args.ids.length > 5 && !(args.idsFile && !args.hasInlineIds)) {
-        const logDir = path.dirname(logPath);
-        mkdirSync(logDir, { recursive: true, mode: 0o700 });
-        persistedIdsFile = path.join(logDir, `${mode}-${logId}-target-ids.json`);
-        writeFileSync(persistedIdsFile, `${JSON.stringify(args.ids, null, 2)}\n`, { mode: 0o600 });
-      }
-      const resumeCmd = buildReplayResumeCommand(args, { persistedIdsFile });
+      const logDir = path.dirname(logPath);
+      const persistedIdsFile =
+        args.ids.length > 5 && !(args.idsFile && !args.hasInlineIds)
+          ? persistTargetIdsFile(logDir, `${mode}-${logId}-target-ids.json`, args.ids)
+          : undefined;
+      let resumeCmd = buildReplayResumeCommand(args, {
+        persistedIdsFile,
+        hasInteractiveDbOverride,
+        databaseIdentity: db.identity,
+      });
       ui.renderInterruptBanner({
         message:
           mode === 'run' && args.execute
             ? 'Ctrl-C stops new batch enqueues, finishes the current poll check, and releases the Postgres advisory lock.'
             : 'Read-only / dry-run command. Safe to interrupt at any time.',
-        ...(resumeCmd
-          ? { resumeLabel: 'Resume / re-run command:', resumeCommand: resumeCmd }
-          : {}),
+        ...(resumeCmd ? { resumeLabel: 'Resume / re-run command:', resumeCommand: resumeCmd } : {}),
       });
 
       const activeUi = ui;
@@ -200,7 +213,16 @@ export async function runReplayCli(
         sleep: deps.sleep,
         now: deps.now,
         signal: effectiveSignal,
-        onEvent: (ev: Parameters<typeof handleReplayEvent>[1]) => handleReplayEvent(activeUi, ev),
+        onEvent: (ev: Parameters<typeof handleReplayEvent>[1]) => {
+          if (ev.stage === 'plan' && mode === 'run' && args.execute && args.canary > 0 && ev.targetIds.length > 0) {
+            const canaryFile = persistTargetIdsFile(logDir, `${mode}-${logId}-canary-ids.json`, ev.targetIds);
+            resumeCmd = buildReplayVerifyIdsCommand(args, canaryFile, {
+              databaseIdentity: db.identity,
+              hasInteractiveDbOverride,
+            });
+          }
+          handleReplayEvent(activeUi, ev);
+        },
       };
       const windowOpts = pickWindowOpts(args);
 
@@ -220,23 +242,7 @@ export async function runReplayCli(
       }
 
       const res = await runReplay(
-        {
-          network: args.network,
-          suiGraphqlUrl,
-          ...windowOpts,
-          tag: args.tag,
-          walletPoolSize: args.walletPoolSize,
-          startWalletIndex: args.startWalletIndex,
-          maxAttempts: args.maxAttempts,
-          batchSize: args.batchSize,
-          canary: args.canary,
-          pollIntervalSecs: args.pollIntervalSecs,
-          batchTimeoutSecs: args.batchTimeoutSecs,
-          ids: args.ids,
-          explicitIdsProvided: args.explicitIdsProvided,
-          dryRun: args.dryRun,
-          execute: args.execute,
-        },
+        { ...windowOpts, ...args, suiGraphqlUrl },
         {
           ...commonDeps,
           createAdvisoryLock: (onLoss) =>

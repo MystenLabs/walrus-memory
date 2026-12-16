@@ -42,6 +42,13 @@ export function assertSafeTag(tag: unknown): string {
   return tag;
 }
 
+export function assertErrorSubstring(value: unknown): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new Error('--error-substring must be a non-empty literal substring');
+  }
+  return value;
+}
+
 export function assertPositiveInt(value: unknown, label: string): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
     throw new Error(`${label} must be a positive integer, got ${String(value)}`);

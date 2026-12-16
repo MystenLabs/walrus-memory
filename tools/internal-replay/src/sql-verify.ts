@@ -1,4 +1,5 @@
 import {
+  assertErrorSubstring,
   assertJobId,
   assertSafeTag,
   assertSuiAddr,
@@ -108,10 +109,9 @@ export function buildWindowOutcomeSummarySql(opts: ReplayWindowOptions): string 
                 )
             )`,
   ];
-  if (opts.errorSubstring) {
-    nonReplayableFailedPreds.push(
-      `COALESCE(wj.error_msg, '') NOT LIKE ${sqlLiteral(`%${opts.errorSubstring}%`)}`,
-    );
+  if (opts.errorSubstring !== undefined) {
+    const literalNeedle = assertErrorSubstring(opts.errorSubstring);
+    nonReplayableFailedPreds.push(`strpos(COALESCE(wj.error_msg, ''), ${sqlLiteral(literalNeedle)}) = 0`);
   }
   nonReplayableFailedPreds.push(`NOT EXISTS (
                 SELECT 1 FROM apalis.jobs aj
@@ -122,7 +122,12 @@ export function buildWindowOutcomeSummarySql(opts: ReplayWindowOptions): string 
                   AND aj.job->'operation'->>'op' = 'upload_and_transfer'
                   AND aj.job->'operation'->>'remember_job_id' = wj.id
             )`);
-  exclusionReasons.push(`(wj.status = 'failed' AND (${nonReplayableFailedPreds.join('\n            OR ')}))`);
+  // Never exclude a failed job that already had a post-window replay attempt:
+  // workers overwrite `remember_jobs.error_msg` on terminal failure, so attempted
+  // replays must remain in scope unless explicitly excluded by ID/owner/account.
+  exclusionReasons.push(
+    `(wj.status = 'failed' AND COALESCE(pwa.total_rows, 0) = 0 AND (${nonReplayableFailedPreds.join('\n            OR ')}))`,
+  );
 
   return `WITH window_jobs AS (
     SELECT

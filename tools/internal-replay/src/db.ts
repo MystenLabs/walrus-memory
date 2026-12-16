@@ -1,7 +1,7 @@
 import postgres from 'postgres';
 import {
   assertDatabaseHostAllowed,
-  formatDatabaseIdentity,
+  resolveDatabaseConnectionTarget,
   type NetworkName,
 } from '@memwal/tools-shared/network';
 import {
@@ -31,6 +31,7 @@ export interface CreateReplayDbOptions {
   databaseUrl: string;
   allowProduction: boolean;
   requireDirectForAdvisoryLock: boolean;
+  expectedDbIdentity?: string;
   env?: NodeJS.ProcessEnv;
   sqlFactory?: typeof postgres;
 }
@@ -56,17 +57,23 @@ export function createReplayDb(options: CreateReplayDbOptions): ReplayDb {
       'DATABASE_URL is required (inject via secret manager CLI / environment or enter via interactive prompt)',
     );
   }
-  const hostCheck = assertDatabaseHostAllowed(
+  assertDatabaseHostAllowed(
     databaseUrl,
     options.allowProduction,
     options.requireDirectForAdvisoryLock,
     '--allow-production',
     options.env,
   );
-  const identity = formatDatabaseIdentity(databaseUrl, options.env);
+  const target = resolveDatabaseConnectionTarget(databaseUrl, options.env);
+  if (options.expectedDbIdentity && target.identity !== options.expectedDbIdentity) {
+    throw new Error(
+      `Database identity mismatch: expected ${options.expectedDbIdentity}, resolved ${target.identity}`,
+    );
+  }
+  const identity = target.identity;
   const sqlFactory = options.sqlFactory ?? postgres;
   const sql = sqlFactory(databaseUrl, {
-    ...(hostCheck.urlHostEmpty ? { host: hostCheck.rawHostString } : {}),
+    ...target.connectionOptions,
     max: 4,
     idle_timeout: 20,
     max_lifetime: 300,

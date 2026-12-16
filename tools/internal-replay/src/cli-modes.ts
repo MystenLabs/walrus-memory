@@ -7,7 +7,13 @@ import {
 } from '@memwal/tools-shared/cli';
 import type { OutputFormat } from '@memwal/tools-shared/format';
 import type { NetworkName } from '@memwal/tools-shared/network';
-import { buildReplayResumeCommand, type BuildResumeCommandOptions } from './cli-resume.js';
+import { hasUrlCredentials } from '@memwal/tools-shared/scrub';
+import {
+  buildReplayResumeCommand,
+  buildReplayVerifyIdsCommand,
+  persistTargetIdsFile,
+  type BuildResumeCommandOptions,
+} from './cli-resume.js';
 import {
   EMIT_SQL_KINDS,
   REPLAY_BIN_PREFIX,
@@ -16,7 +22,7 @@ import {
   formatReplayMainUsage,
   formatReplayModeUsage,
 } from './cli-specs.js';
-import { assertJobId, assertSafeTag } from './sql-validate.js';
+import { assertErrorSubstring, assertJobId, assertSafeTag } from './sql-validate.js';
 import {
   DEFAULT_CREATED_FROM,
   DEFAULT_CREATED_TO,
@@ -36,8 +42,10 @@ export {
   REPLAY_CLI_MODES,
   REPLAY_MODE_SPECS,
   buildReplayResumeCommand,
+  buildReplayVerifyIdsCommand,
   formatReplayMainUsage,
   formatReplayModeUsage,
+  persistTargetIdsFile,
   type BuildResumeCommandOptions,
 };
 
@@ -48,6 +56,7 @@ export interface ParsedReplayArgs {
   ci: boolean;
   network: NetworkName;
   suiGraphqlUrl?: string;
+  expectedDbIdentity?: string;
   /** Internal-only DB URL populated by interactive masked prompt; never parsed from CLI argv. */
   interactiveDatabaseUrl?: string;
   allowProduction: boolean;
@@ -218,6 +227,19 @@ export function parseReplayArgs(rawArgv: readonly string[]): ParsedReplayArgs {
     throw new Error('Pass either --dry-run or --execute, not both');
   }
   const tag = assertSafeTag(String(v.tag ?? DEFAULT_REPLAY_TAG));
+  const errorSubstring = assertErrorSubstring(
+    v['error-substring'] !== undefined ? v['error-substring'] : DEFAULT_ERROR_SUBSTRING,
+  );
+  const suiGraphqlUrl = typeof v['sui-graphql-url'] === 'string' ? v['sui-graphql-url'] : undefined;
+  if (suiGraphqlUrl && hasUrlCredentials(suiGraphqlUrl)) {
+    throw new Error(
+      'Do not pass credentials or API keys in --sui-graphql-url; set SUI_GRAPHQL_URL in the environment instead',
+    );
+  }
+  const expectedDbIdentity =
+    typeof v['expected-db-identity'] === 'string' && v['expected-db-identity'].trim()
+      ? v['expected-db-identity'].trim()
+      : undefined;
 
   return {
     ...defaultParsedReplayArgs(mode),
@@ -225,7 +247,8 @@ export function parseReplayArgs(rawArgv: readonly string[]): ParsedReplayArgs {
     interactive: Boolean(v.interactive),
     ci: Boolean(v.ci),
     network: networkRaw,
-    suiGraphqlUrl: typeof v['sui-graphql-url'] === 'string' ? v['sui-graphql-url'] : undefined,
+    suiGraphqlUrl,
+    expectedDbIdentity,
     allowProduction: Boolean(v['allow-production']),
     envFiles: (v['env-file'] as string[] | undefined) ?? [],
     noEnvFiles: Boolean(v['no-env-files']),
@@ -235,7 +258,7 @@ export function parseReplayArgs(rawArgv: readonly string[]): ParsedReplayArgs {
     createdTo: String(v['created-to'] ?? DEFAULT_CREATED_TO),
     killedFrom: String(v['killed-from'] ?? DEFAULT_KILLED_FROM),
     killedTo: String(v['killed-to'] ?? DEFAULT_KILLED_TO),
-    errorSubstring: String(v['error-substring'] ?? DEFAULT_ERROR_SUBSTRING),
+    errorSubstring,
     excludeIds: splitCsvValues(v['exclude-ids'] as string[] | undefined),
     excludeOwners: splitCsvValues(v['exclude-owners'] as string[] | undefined),
     excludeAccounts: splitCsvValues(v['exclude-accounts'] as string[] | undefined),
@@ -246,32 +269,11 @@ export function parseReplayArgs(rawArgv: readonly string[]): ParsedReplayArgs {
     explicitIdsProvided,
     canary,
     batchSize: parsePositiveInt(v['batch-size'] as string | undefined, 10, '--batch-size', 500),
-    walletPoolSize: parsePositiveInt(
-      v['wallet-pool-size'] as string | undefined,
-      DEFAULT_WALLET_POOL_SIZE,
-      '--wallet-pool-size',
-      256,
-    ),
-    startWalletIndex:
-      parseOptionalNonNegInt(v['start-wallet-index'] as string | undefined, '--start-wallet-index') ?? 0,
-    maxAttempts: parsePositiveInt(
-      v['max-attempts'] as string | undefined,
-      DEFAULT_MAX_ATTEMPTS,
-      '--max-attempts',
-      50,
-    ),
-    pollIntervalSecs: parsePositiveInt(
-      v['poll-interval-secs'] as string | undefined,
-      5,
-      '--poll-interval-secs',
-      300,
-    ),
-    batchTimeoutSecs: parsePositiveInt(
-      v['batch-timeout-secs'] as string | undefined,
-      300,
-      '--batch-timeout-secs',
-      3600,
-    ),
+    walletPoolSize: parsePositiveInt(v['wallet-pool-size'] as string | undefined, DEFAULT_WALLET_POOL_SIZE, '--wallet-pool-size', 256),
+    startWalletIndex: parseOptionalNonNegInt(v['start-wallet-index'] as string | undefined, '--start-wallet-index') ?? 0,
+    maxAttempts: parsePositiveInt(v['max-attempts'] as string | undefined, DEFAULT_MAX_ATTEMPTS, '--max-attempts', 50),
+    pollIntervalSecs: parsePositiveInt(v['poll-interval-secs'] as string | undefined, 5, '--poll-interval-secs', 300),
+    batchTimeoutSecs: parsePositiveInt(v['batch-timeout-secs'] as string | undefined, 300, '--batch-timeout-secs', 3600),
     execute,
     dryRun,
     emitKind: emitKindRaw,

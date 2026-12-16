@@ -133,6 +133,7 @@ export async function runReplay(
       dryRun: !execute,
       eligibleTotal: auditRes.eligibleRows.length,
       targetTotal: targetIds.length,
+      targetIds,
       batchCount: batches.length,
       batchSize: effectiveBatchSize,
       canary: config.canary,

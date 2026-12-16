@@ -30,6 +30,7 @@ export type ReplayEvent =
       dryRun: boolean;
       eligibleTotal: number;
       targetTotal: number;
+      targetIds: string[];
       batchCount: number;
       batchSize: number;
       canary: number;
