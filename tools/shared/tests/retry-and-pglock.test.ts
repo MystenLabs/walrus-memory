@@ -209,14 +209,36 @@ describe('Postgres advisory lock, watermark guard, and LocalRunLock', () => {
       ),
       NETWORK_DEFAULTS.testnet.shortChainId,
     );
+    assert.equal(
+      await assertDatabaseChainWatermark(
+        makeSql(true, [{ hex_chain_id: null }, { hex_chain_id: `${NETWORK_DEFAULTS.mainnet.shortChainId}abcd` }]),
+        'mainnet',
+      ),
+      NETWORK_DEFAULTS.mainnet.shortChainId,
+    );
+    await assert.rejects(
+      () => assertDatabaseChainWatermark(makeSql(true, [{ hex_chain_id: null }]), 'mainnet'),
+      /NULL watermarks\.chain_id/,
+    );
     await assert.rejects(
       () =>
         assertDatabaseChainWatermark(
-          makeSql(true, [{ hex_chain_id: `${NETWORK_DEFAULTS.mainnet.shortChainId}abcd` }]),
+          makeSql(true, [{ hex_chain_id: null }, { hex_chain_id: `${NETWORK_DEFAULTS.mainnet.shortChainId}abcd` }]),
           'testnet',
           { actionLabel: 'run replay' },
         ),
       /MAINNET database/,
+    );
+    await assert.rejects(
+      () =>
+        assertDatabaseChainWatermark(
+          makeSql(true, [
+            { hex_chain_id: `${NETWORK_DEFAULTS.mainnet.shortChainId}abcd` },
+            { hex_chain_id: `${NETWORK_DEFAULTS.testnet.shortChainId}abcd` },
+          ]),
+          'mainnet',
+        ),
+      /TESTNET database/,
     );
     await assert.rejects(
       () => assertDatabaseChainWatermark(makeSql(false, []), 'mainnet', { requireTable: true }),

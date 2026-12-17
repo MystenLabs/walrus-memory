@@ -270,13 +270,18 @@ export async function assertDatabaseChainWatermark(
       `REFUSING to ${action} against a database with an empty watermarks table (cannot verify ${expectedNetwork} watermarks.chain_id)`,
     );
   }
+  const nonNullHexes: string[] = [];
   for (const row of rows) {
-    if (row.hex_chain_id === null || row.hex_chain_id === undefined || String(row.hex_chain_id) === '') {
-      throw new Error(
-        `REFUSING to ${action} against a database with NULL watermarks.chain_id (cannot verify ${expectedNetwork} chain_id)`,
-      );
-    }
-    const hex = String(row.hex_chain_id).toLowerCase();
+    if (row.hex_chain_id === null || row.hex_chain_id === undefined) continue;
+    const hex = String(row.hex_chain_id).trim().toLowerCase();
+    if (hex) nonNullHexes.push(hex);
+  }
+  if (nonNullHexes.length === 0) {
+    throw new Error(
+      `REFUSING to ${action} against a database with NULL watermarks.chain_id (cannot verify ${expectedNetwork} chain_id)`,
+    );
+  }
+  for (const hex of nonNullHexes) {
     if (hex.startsWith(opposite.shortChainId)) {
       throw new Error(
         `REFUSING to ${action} against a ${opposite.network.toUpperCase()} database (watermarks.chain_id starts with ${opposite.shortChainId})`,
