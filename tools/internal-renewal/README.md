@@ -65,7 +65,7 @@ pnpm --filter @memwal/internal-renewal start -- <plan|run|verify|status|e2e|e2e-
 
 While running on an interactive TTY, each mode displays a **Safe to Interrupt Anytime** banner with the exact copy-pasteable command to resume or retry (suppressed when stdout is piped so JSONL stays clean).
 
-Secrets are read strictly from environment variables and are never written to disk (mainnet never auto-loads implicit `.env` files). To provision the dedicated least-privilege `"tools-renewal"` Postgres role for `plan`/`run`/`verify`, run [`setup-role.sql`](./setup-role.sql) (idempotent; replace only the password placeholder):
+Secrets are read strictly from environment variables and are never written to disk (mainnet never auto-loads implicit `.env` files). To provision the dedicated least-privilege `"tools-renewal"` Postgres role for `plan`/`run`/`verify`, run [`setup-role.sql`](./setup-role.sql) as-is (idempotent, zero placeholders; Postgres generates a 244-bit random password on first run and returns it once in the final `SELECT` row):
 
 ```sh
 export TOOLS_RENEWAL_DATABASE_URL='postgresql://tools-renewal:pass@db-direct.example.com/app?sslmode=require'

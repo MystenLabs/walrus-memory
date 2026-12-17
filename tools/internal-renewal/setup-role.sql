@@ -36,27 +36,39 @@
  *   UPDATE(importance), which are only used by testnet-only `rehearsal-seed`
  *   and `e2e` harness modes against disposable non-production databases.
  *
- * USAGE & IDEMPOTENCY
- * -------------------
- * 1. Replace the password placeholder in the CREATE ROLE statement below with a
- *    strong generated password (it is the only placeholder in this file).
- * 2. Run this script while connected to the target database (e.g. memwal or
- *    neondb) as the database/table owner (e.g. neondb_owner on Neon).
- * 3. Safe to re-run: creates "tools-renewal" only if it does not already exist
- *    (preserving any existing password), resets role attributes, revokes
- *    direct grants on managed schema/tables, and re-applies the exact minimal
- *    privilege set inside a single transaction.
+ * USAGE, PASSWORD GENERATION & IDEMPOTENCY
+ * ----------------------------------------
+ * 1. Zero placeholders — run this script as-is while connected to the target
+ *    database (e.g. memwal or neondb) as the database/table owner (e.g.
+ *    neondb_owner on Neon).
+ * 2. On first run, Postgres generates a 64-char URL-safe hex password (244 bits
+ *    of CSPRNG entropy via built-in gen_random_uuid(), zero extensions needed)
+ *    and returns it ONCE in the final SELECT result row. Save it into your
+ *    secret manager as TOOLS_RENEWAL_DATABASE_URL and clear your SQL result tab.
+ * 3. Safe to re-run (or to run after creating the role in Neon Console): if
+ *    "tools-renewal" already exists, its password is NOT overwritten (final row
+ *    returns NULL), role attributes are normalized, direct grants on managed
+ *    schema/tables are revoked, and the exact minimal grant set is re-applied.
  * ============================================================================
  */
 
 BEGIN;
 
--- Create the dedicated login role only if it does not already exist so re-runs
--- are idempotent and never clobber an already-provisioned password.
+-- Create the dedicated login role with a Postgres-generated 244-bit CSPRNG
+-- password only if it does not already exist, so re-runs are idempotent and
+-- never overwrite an already-provisioned (or Neon-managed) password.
 DO $$
+DECLARE
+    v_password text;
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'tools-renewal') THEN
-        CREATE ROLE "tools-renewal" WITH LOGIN PASSWORD '<password>';
+        v_password := replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', '');
+        EXECUTE format('CREATE ROLE "tools-renewal" WITH LOGIN PASSWORD %L', v_password);
+        -- Stash the one-time password in a session GUC so the post-COMMIT SELECT can return and wipe it.
+        PERFORM set_config('tools_role.renewal_password', v_password, false);
+    ELSE
+        -- Clear any stale GUC value when the role already exists so password is reported as unchanged.
+        PERFORM set_config('tools_role.renewal_password', '', false);
     END IF;
 END
 $$;
@@ -108,3 +120,19 @@ GRANT UPDATE (
 ) ON TABLE public.vector_entries TO "tools-renewal";
 
 COMMIT;
+
+-- Return the one-time generated password as the final query result (displayed
+-- cleanly by Neon SQL Editor, psql, and GUI clients) and immediately wipe the
+-- session GUC in the same statement.
+WITH captured AS MATERIALIZED (
+    SELECT NULLIF(current_setting('tools_role.renewal_password', true), '') AS pw
+)
+SELECT
+    'tools-renewal' AS role_name,
+    CASE
+        WHEN pw IS NOT NULL THEN 'created'
+        ELSE 'already_exists (password unchanged)'
+    END AS status,
+    pw AS generated_password
+FROM captured
+WHERE set_config('tools_role.renewal_password', '', false) = '';
