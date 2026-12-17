@@ -68,7 +68,7 @@ test('dual-mode output renders JSONL when piped, pretty tables + Safe-to-Interru
     const jsonOut = makeBufferStream(false);
     const codeJson = await runReplayCli(['audit', '--network', 'mainnet', '--state-dir', stateJson], {
       stdout: jsonOut.stream,
-      env: { DATABASE_URL: dbUrl },
+      env: { TOOLS_REPLAY_DATABASE_URL: dbUrl },
       createDb: () => makeStubDb().db,
       fetchImpl: makeSealFetch('0'),
       registerSignals: false,
@@ -83,7 +83,7 @@ test('dual-mode output renders JSONL when piped, pretty tables + Safe-to-Interru
     const ttyOut = makeBufferStream(true);
     const codeTty = await runReplayCli(['audit', '--network', 'mainnet', '--state-dir', stateTty], {
       stdout: ttyOut.stream,
-      env: { DATABASE_URL: dbUrl },
+      env: { TOOLS_REPLAY_DATABASE_URL: dbUrl },
       createDb: () => makeStubDb().db,
       fetchImpl: makeSealFetch('0'),
       registerSignals: false,
@@ -105,13 +105,13 @@ test('dual-mode output renders JSONL when piped, pretty tables + Safe-to-Interru
   }
 });
 
-test('fatal errors scrub DATABASE_URL credentials and mainnet never auto-loads implicit .env', async () => {
+test('fatal errors scrub TOOLS_REPLAY_DATABASE_URL credentials and mainnet never auto-loads implicit .env', async () => {
   const secretPass = 'FatalSecretPass_XyZ987654!';
   const dbUrl = `postgresql://ops:${secretPass}@db.prod.example.com:5432/memwal`;
   const fatalOut = makeBufferStream(false);
   const fatalCode = await runReplayCli(['audit', '--network', 'mainnet'], {
     stdout: fatalOut.stream,
-    env: { DATABASE_URL: dbUrl },
+    env: { TOOLS_REPLAY_DATABASE_URL: dbUrl },
     createDb: () => {
       throw new Error(`connect failed for ${dbUrl} (password=${secretPass})`);
     },
@@ -126,7 +126,7 @@ test('fatal errors scrub DATABASE_URL credentials and mainnet never auto-loads i
   const wsDir = mkdtempSync(path.join(tmpdir(), 'replay-env-'));
   try {
     writeFileSync(path.join(wsDir, 'pnpm-workspace.yaml'), 'packages:\n  - tools/*\n', 'utf8');
-    writeFileSync(path.join(wsDir, '.env'), 'DATABASE_URL=postgresql://u:p@localhost:5432/memwal\n', 'utf8');
+    writeFileSync(path.join(wsDir, '.env'), 'TOOLS_REPLAY_DATABASE_URL=postgresql://u:p@localhost:5432/memwal\n', 'utf8');
 
     let seenUrlMainnet = '';
     const mainnetOut = makeBufferStream(false);
@@ -136,7 +136,7 @@ test('fatal errors scrub DATABASE_URL credentials and mainnet never auto-loads i
       startDirs: [wsDir],
       createDb: (opts) => {
         seenUrlMainnet = opts.databaseUrl;
-        if (!opts.databaseUrl) throw new Error('DATABASE_URL is required');
+        if (!opts.databaseUrl) throw new Error('TOOLS_REPLAY_DATABASE_URL is required');
         return makeStubDb().db;
       },
       registerSignals: false,
@@ -210,7 +210,7 @@ test('failed createReplayDb leaves no orphan log file and leaks zero signal list
       ['run', '--execute', '--network', 'mainnet', '--state-dir', stateDir, '--no-env-files'],
       {
         stdout: out.stream,
-        env: { DATABASE_URL: 'postgresql://ops:SecretPass_998877!@db.prod.example.com:5432/memwal' },
+        env: { TOOLS_REPLAY_DATABASE_URL: 'postgresql://ops:SecretPass_998877!@db.prod.example.com:5432/memwal' },
         registerSignals: true,
       },
     );
@@ -236,7 +236,7 @@ test('interactive wizard re-validates -pooler and recomputes default-No live con
     return { input, output, getCaptured: () => captured };
   };
   const initial = parseReplayArgs(['run', '--network', 'mainnet', '--allow-production']);
-  const env = { DATABASE_URL: 'postgresql://u:SecretPass_123456!@ep-db-pooler.aws.neon.tech:5432/memwal' };
+  const env = { TOOLS_REPLAY_DATABASE_URL: 'postgresql://u:SecretPass_123456!@ep-db-pooler.aws.neon.tech:5432/memwal' };
 
   // Bare Enter after toggling to LIVE --execute must default to No (re-enter edit menu -> Cancel).
   const p1 = mkPair();

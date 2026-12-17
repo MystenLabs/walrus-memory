@@ -420,7 +420,7 @@ export function resolveE2eCleanupDraftConfig(
   const all = Boolean(values.all);
   const removeLocalState = Boolean(values['remove-local-state']);
 
-  const databaseUrl = env.DATABASE_URL?.trim() || undefined;
+  const databaseUrl = env.TOOLS_RENEWAL_DATABASE_URL?.trim() || undefined;
   const delegatePrivateKey = env.MEMWAL_PRIVATE_KEY?.trim() || undefined;
   const accountId = env.MEMWAL_ACCOUNT_ID?.trim() || undefined;
   const serverUrl = env.MEMWAL_SERVER_URL?.trim() || 'https://relayer.dev.memwal.ai';
@@ -450,7 +450,7 @@ export function resolveE2eCleanupDraftConfig(
         ? `env MEMWAL_SERVER_URL (${formatSourceLabel(defaults.envSources.MEMWAL_SERVER_URL, anchorRoot)})`
         : 'default',
       databaseUrl: databaseUrl
-        ? `env DATABASE_URL (${formatSourceLabel(defaults.envSources.DATABASE_URL, anchorRoot)})`
+        ? `env TOOLS_RENEWAL_DATABASE_URL (${formatSourceLabel(defaults.envSources.TOOLS_RENEWAL_DATABASE_URL, anchorRoot)})`
         : 'missing',
       accountId: accountId
         ? `env MEMWAL_ACCOUNT_ID (${formatSourceLabel(defaults.envSources.MEMWAL_ACCOUNT_ID, anchorRoot)})`
@@ -478,7 +478,7 @@ export function finalizeE2eCleanupConfig(
       'At least 1 owner address is required via --owner <0x...> or E2E_OWNER_ADDRESSES',
     );
   }
-  if (!draft.databaseUrl) throw new Error('DATABASE_URL env var is required (set in env or repo .env)');
+  if (!draft.databaseUrl) throw new Error('TOOLS_RENEWAL_DATABASE_URL env var is required (set in env or repo .env)');
   assertSafeTestnetDatabaseUrl(draft.databaseUrl);
   assertSafeTestnetServerUrl(draft.serverUrl);
   if (!draft.delegatePrivateKey) {
@@ -644,7 +644,7 @@ export async function promptInteractiveE2eCleanup(
       const dbInput = await runPrompt(() =>
         clack.password({
           ...common,
-          message: `Enter direct testnet Postgres DATABASE_URL [${updated.sources.databaseUrl}]:`,
+          message: `Enter direct testnet Postgres TOOLS_RENEWAL_DATABASE_URL [${updated.sources.databaseUrl}]:`,
           validate: (val) => {
             try {
               assertSafeTestnetDatabaseUrl((val ?? '').trim());
@@ -861,7 +861,7 @@ export async function promptInteractiveE2eCleanup(
         emptyOptions.push({
           value: 'edit',
           label: 'Edit database URL or owner',
-          hint: 'Fix .env DATABASE_URL / owner and re-scan',
+          hint: 'Fix .env TOOLS_RENEWAL_DATABASE_URL / owner and re-scan',
         });
       }
       if (dbSafe) {
@@ -918,7 +918,7 @@ export async function promptInteractiveE2eCleanup(
 
     while (true) {
       if (!isSafeTestnetDbConfigured()) {
-        clack.log.warn('⚠️ DATABASE_URL must be a direct non-production testnet Postgres URL.', {
+        clack.log.warn('⚠️ TOOLS_RENEWAL_DATABASE_URL must be a direct non-production testnet Postgres URL.', {
           ...common,
           spacing: 1,
         });

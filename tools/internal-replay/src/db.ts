@@ -13,6 +13,7 @@ import {
 
 // Deterministic 64-bit Postgres session advisory lock key distinct from renewal's key.
 export const REPLAY_ADVISORY_LOCK_KEY = '5928374619204817263';
+export const REPLAY_DATABASE_URL_ENV = 'TOOLS_REPLAY_DATABASE_URL';
 
 export interface ReplayDb {
   readonly identity: string;
@@ -54,7 +55,7 @@ export function createReplayDb(options: CreateReplayDbOptions): ReplayDb {
   const databaseUrl = options.databaseUrl?.trim() ?? '';
   if (!databaseUrl) {
     throw new Error(
-      'DATABASE_URL is required (inject via secret manager CLI / environment or enter via interactive prompt)',
+      `${REPLAY_DATABASE_URL_ENV} is required (inject via secret manager CLI / environment or enter via interactive prompt)`,
     );
   }
   assertDatabaseHostAllowed(

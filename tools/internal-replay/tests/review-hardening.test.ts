@@ -96,7 +96,7 @@ test('Finding 2: resume command preserves custom windows/exclusions, suppresses 
       ['run', '--dry-run', '--ids', [ID1, ID2, ID3, ID4, ID5, ID6].join(','), '--state-dir', dir],
       {
         stdout: out.stream,
-        env: { DATABASE_URL: 'postgresql://u:p@localhost:5432/memwal' },
+        env: { TOOLS_REPLAY_DATABASE_URL: 'postgresql://u:p@localhost:5432/memwal' },
         createDb: () => makeStubDb().db,
         fetchImpl: makeSealFetch('0'),
         registerSignals: false,
@@ -273,13 +273,13 @@ test('Finding 7: rejects --database-url in argv and verifies silent pnpm -s laun
       encoding: 'utf8',
       env: {
         ...process.env,
-        DATABASE_URL: `postgresql://ops:${dummySecret}@db.prod.example.com:5432/memwal`,
+        TOOLS_REPLAY_DATABASE_URL: `postgresql://ops:${dummySecret}@db.prod.example.com:5432/memwal`,
       },
     },
   );
   assert.equal(proc.status, 1);
-  assert.ok(!proc.stdout.includes(dummySecret), 'stdout must never leak DATABASE_URL secret');
-  assert.ok(!proc.stderr.includes(dummySecret), 'stderr must never leak DATABASE_URL secret');
+  assert.ok(!proc.stdout.includes(dummySecret), 'stdout must never leak TOOLS_REPLAY_DATABASE_URL secret');
+  assert.ok(!proc.stderr.includes(dummySecret), 'stderr must never leak TOOLS_REPLAY_DATABASE_URL secret');
   assert.doesNotMatch(proc.stdout, /^> @memwal\/internal-replay/m, 'silent launcher must not emit pnpm header');
   const parsed = JSON.parse(proc.stdout.trim()) as { event: string; error: string };
   assert.equal(parsed.event, 'fatal');

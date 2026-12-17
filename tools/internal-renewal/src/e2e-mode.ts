@@ -290,7 +290,7 @@ export function resolveE2eDraftConfig(
     '--expiry-sweep-timeout-sec',
   );
 
-  const databaseUrl = env.DATABASE_URL?.trim() || undefined;
+  const databaseUrl = env.TOOLS_RENEWAL_DATABASE_URL?.trim() || undefined;
   const delegatePrivateKey = env.MEMWAL_PRIVATE_KEY?.trim() || undefined;
   const accountId = env.MEMWAL_ACCOUNT_ID?.trim() || undefined;
   const serverUrl = env.MEMWAL_SERVER_URL?.trim() || 'https://relayer.dev.memwal.ai';
@@ -335,7 +335,7 @@ export function resolveE2eDraftConfig(
         ? `env MEMWAL_SERVER_URL (${formatSourceLabel(defaults.envSources.MEMWAL_SERVER_URL, anchorRoot)})`
         : 'default',
       databaseUrl: databaseUrl
-        ? `env DATABASE_URL (${formatSourceLabel(defaults.envSources.DATABASE_URL, anchorRoot)})`
+        ? `env TOOLS_RENEWAL_DATABASE_URL (${formatSourceLabel(defaults.envSources.TOOLS_RENEWAL_DATABASE_URL, anchorRoot)})`
         : 'missing',
       accountId: accountId
         ? `env MEMWAL_ACCOUNT_ID (${formatSourceLabel(defaults.envSources.MEMWAL_ACCOUNT_ID, anchorRoot)})`
@@ -391,7 +391,7 @@ export function finalizeE2eConfig(draft: DraftE2eConfig): ParsedE2eConfig {
   const stopAfter = deriveStopAfter(draft.bulkCount);
   validateStopAfterBounds(draft.phase, draft.bulkCount, stopAfter);
 
-  if (!draft.databaseUrl) throw new Error('DATABASE_URL env var is required (set in env or repo .env)');
+  if (!draft.databaseUrl) throw new Error('TOOLS_RENEWAL_DATABASE_URL env var is required (set in env or repo .env)');
   if (!draft.delegatePrivateKey) {
     throw new Error(
       'MEMWAL_PRIVATE_KEY env var is required (set in env or .local/renewal/e2e-account.env)',
@@ -609,7 +609,7 @@ export async function promptInteractiveE2eConfig(
       const dbInput = await runPrompt(() =>
         clack.password({
           ...common,
-          message: `Enter direct testnet Postgres DATABASE_URL [${updated.sources.databaseUrl}]:`,
+          message: `Enter direct testnet Postgres TOOLS_RENEWAL_DATABASE_URL [${updated.sources.databaseUrl}]:`,
           validate: (val) => {
             try {
               assertSafeTestnetDatabaseUrl((val ?? '').trim());

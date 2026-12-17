@@ -293,7 +293,7 @@ export async function runStopResumePhase(
 
   // 1. Read-only plan must not create SQLite or mutate Postgres.
   ctx.onProgress?.('stop_resume_step', { step: 'plan', status: 'started' });
-  const childEnv = { DATABASE_URL: ctx.databaseUrl };
+  const childEnv = { TOOLS_RENEWAL_DATABASE_URL: ctx.databaseUrl };
   const planRes = await spawnRenewalCli({
     args: ['plan', ...common, '--state-dir', planStateDir],
     env: childEnv,

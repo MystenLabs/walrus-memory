@@ -380,7 +380,7 @@ export class RenewalStore {
       }
       if (existing.dbIdentity && existing.dbIdentity !== dbIdentity) {
         throw new Error(
-          `Saved run ${params.runId} is bound to database ${existing.dbIdentity}, cannot resume against ${dbIdentity ?? '(unspecified)'}; set DATABASE_URL to the original database before resuming`,
+          `Saved run ${params.runId} is bound to database ${existing.dbIdentity}, cannot resume against ${dbIdentity ?? '(unspecified)'}; set TOOLS_RENEWAL_DATABASE_URL to the original database before resuming`,
         );
       }
       if (existing.writersFingerprint !== params.writersFingerprint) {

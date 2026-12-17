@@ -10,14 +10,15 @@ import type { PromptSession } from './prompts.js';
 
 export function validateInteractiveDatabaseUrl(
   rawUrl: string,
-  options: { requireDirectLock: boolean; env?: NodeJS.ProcessEnv },
+  options: { requireDirectLock: boolean; env?: NodeJS.ProcessEnv; envVarName?: string },
 ): string | undefined {
+  const envVarName = options.envVarName ?? 'DATABASE_URL';
   const trimmed = rawUrl.trim();
-  if (!trimmed) return 'DATABASE_URL is required';
+  if (!trimmed) return `${envVarName} is required`;
   try {
     const resolved = resolveEffectiveDatabaseHosts(trimmed, options.env);
     if (resolved.urlHostEmpty && !options.env?.PGHOST?.trim()) {
-      return 'DATABASE_URL must include a hostname';
+      return `${envVarName} must include a hostname`;
     }
     assertDatabaseHostAllowed(trimmed, true, options.requireDirectLock, '--allow-production', options.env);
     return undefined;
@@ -41,6 +42,7 @@ export interface PromptDatabaseUrlInputParams {
   networkLabel: string;
   requireDirectLock: boolean;
   env?: NodeJS.ProcessEnv;
+  envVarName?: string;
   onUpdate: (url: string) => void;
 }
 
@@ -48,11 +50,12 @@ export async function promptDatabaseUrlInput(
   params: PromptDatabaseUrlInputParams,
 ): Promise<{ databaseUrl: string; source: string } | null> {
   const { session, sourceLabel, networkLabel, requireDirectLock, env, onUpdate } = params;
+  const envVarName = params.envVarName ?? 'DATABASE_URL';
   const entered = await session.runPrompt(() =>
     clack.password({
       ...session.common,
-      message: `Enter direct ${networkLabel} Postgres DATABASE_URL [${sourceLabel}]:`,
-      validate: (val) => validateInteractiveDatabaseUrl(val ?? '', { requireDirectLock, env }),
+      message: `Enter direct ${networkLabel} Postgres ${envVarName} [${sourceLabel}]:`,
+      validate: (val) => validateInteractiveDatabaseUrl(val ?? '', { requireDirectLock, env, envVarName }),
     }),
   );
   if (entered === null) return null;
@@ -73,6 +76,7 @@ export interface DatabaseWizardControlsParams {
   requireDirectLock: boolean;
   defaultConfirmValue: boolean;
   env?: NodeJS.ProcessEnv;
+  envVarName?: string;
 }
 
 export interface DatabaseWizardControls {
@@ -89,6 +93,7 @@ export function createDatabaseWizardControls(
   params: DatabaseWizardControlsParams,
 ): DatabaseWizardControls {
   const { session, secrets, networkLabel, requireDirectLock, defaultConfirmValue, env } = params;
+  const envVarName = params.envVarName ?? 'DATABASE_URL';
   const flagName = params.flagName ?? '--allow-production';
   const hostLabel = params.hostLabel ?? 'Database host';
   let databaseUrl = params.initialUrl;
@@ -125,7 +130,7 @@ export function createDatabaseWizardControls(
         options: [
           {
             value: 'reenter',
-            label: 'Enter a different DATABASE_URL',
+            label: `Enter a different ${envVarName}`,
             hint: 'Switch to localhost or another database URL',
           },
           {
@@ -151,6 +156,7 @@ export function createDatabaseWizardControls(
       networkLabel,
       requireDirectLock,
       env,
+      envVarName,
       onUpdate: (url) => secrets.addDatabaseUrl(url),
     });
     if (!res) return false;
@@ -161,9 +167,9 @@ export function createDatabaseWizardControls(
 
   const ensureValidAndConfirmed = async (): Promise<boolean> => {
     if (databaseUrl) {
-      const err = validateInteractiveDatabaseUrl(databaseUrl, { requireDirectLock, env });
+      const err = validateInteractiveDatabaseUrl(databaseUrl, { requireDirectLock, env, envVarName });
       if (err) {
-        clack.log.warn(`⚠️ Invalid DATABASE_URL from ${dbSource}: ${secrets.scrub(err)}`, {
+        clack.log.warn(`⚠️ Invalid ${envVarName} from ${dbSource}: ${secrets.scrub(err)}`, {
           ...session.common,
           spacing: 1,
         });

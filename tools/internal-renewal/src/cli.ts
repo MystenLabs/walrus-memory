@@ -89,8 +89,8 @@ export function registerFatalSecrets(databaseUrl?: string): void {
 
 export function scrubFatalText(text: string, env: NodeJS.ProcessEnv = process.env): string {
   const tokens = new Set<string>(extraFatalSecrets);
-  for (const token of extractDatabaseSecretTokens(env.DATABASE_URL)) {
-    tokens.add(token);
+  for (const url of [env.TOOLS_RENEWAL_DATABASE_URL, env.DATABASE_URL]) {
+    for (const token of extractDatabaseSecretTokens(url)) tokens.add(token);
   }
   if (env.MEMWAL_PRIVATE_KEY) tokens.add(env.MEMWAL_PRIVATE_KEY);
   if (env.MEMWAL_OWNER_BEARER_TOKEN) tokens.add(env.MEMWAL_OWNER_BEARER_TOKEN);
@@ -379,8 +379,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
       if (!extraSecrets.includes(token)) extraSecrets.push(token);
     }
   };
-  registerDbSecrets(opts.databaseUrlOverride);
-  registerDbSecrets(process.env.DATABASE_URL);
+  for (const url of [opts.databaseUrlOverride, process.env.TOOLS_RENEWAL_DATABASE_URL, process.env.DATABASE_URL]) registerDbSecrets(url);
   const scrub = (text: string) => scrubCredentials(text, extraSecrets);
   const ui = new RenewalUi({ format: 'auto', scrub });
   const emit = (event: string, data: Record<string, unknown> = {}) => ui.emitEvent(event, data);
@@ -391,7 +390,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
       noEnvFiles: opts.noEnvFiles,
       network: opts.network,
     });
-    registerDbSecrets(process.env.DATABASE_URL);
+    registerDbSecrets(process.env.TOOLS_RENEWAL_DATABASE_URL);
     opts.stateDir = resolveStateDir(opts.stateDirOverride);
 
     if (opts.command === 'status') {
@@ -464,8 +463,8 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
       throw new Error('--skip-provenance-check is not allowed on mainnet');
     }
 
-    const databaseUrl = opts.databaseUrlOverride?.trim() || process.env.DATABASE_URL?.trim();
-    if (!databaseUrl) throw new Error('DATABASE_URL environment variable is required');
+    const databaseUrl = opts.databaseUrlOverride?.trim() || process.env.TOOLS_RENEWAL_DATABASE_URL?.trim();
+    if (!databaseUrl) throw new Error('TOOLS_RENEWAL_DATABASE_URL environment variable is required');
     registerDbSecrets(databaseUrl);
 
     const networkConfig = resolveNetworkConfig(opts.network, resolveNetworkOverridesFromEnv(opts));
@@ -477,7 +476,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
     const dbIdentity = formatDatabaseIdentity(databaseUrl);
 
     // Fail closed before connecting to Postgres or Sui RPC when resuming/verifying a saved run
-    // whose stored database identity does not match the current DATABASE_URL.
+    // whose stored database identity does not match the current TOOLS_RENEWAL_DATABASE_URL.
     if (opts.command === 'verify' || (opts.command === 'run' && !opts.newRun)) {
       const precheckStore = new RenewalStore(opts.stateDir, { readOnly: true });
       try {
@@ -488,7 +487,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
             : null;
         if (candidateRun?.dbIdentity && candidateRun.dbIdentity !== dbIdentity) {
           throw new Error(
-            `Saved run ${candidateRun.runId} is bound to database ${candidateRun.dbIdentity}, cannot ${opts.command} against ${dbIdentity}; set DATABASE_URL to the original database before retrying`,
+            `Saved run ${candidateRun.runId} is bound to database ${candidateRun.dbIdentity}, cannot ${opts.command} against ${dbIdentity}; set TOOLS_RENEWAL_DATABASE_URL to the original database before retrying`,
           );
         }
       } finally {
@@ -1029,7 +1028,7 @@ async function executeRenewalCommand(opts: CliOptions): Promise<void> {
         if (ui.activeLogPath) interruptHints.push(`Full log: ${ui.activeLogPath}`);
         if (opts.databaseUrlOverride?.trim()) {
           interruptHints.push(
-            `Target DB: ${dbIdentity} (ensure DATABASE_URL points to this database before running the resume command)`,
+            `Target DB: ${dbIdentity} (ensure TOOLS_RENEWAL_DATABASE_URL points to this database before running the resume command)`,
           );
         }
         ui.renderInterruptBanner({

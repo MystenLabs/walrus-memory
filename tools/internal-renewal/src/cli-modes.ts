@@ -97,7 +97,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
       '--mode blob caps at --count unique blobs; --mode account caps at --count eligible accounts. Each blob is priced against live Walrus storage cost to estimate WAL, SUI, skips, and ETA without mutating SQLite or Postgres.',
     usage: `${RENEWAL_BIN_PREFIX} -- plan [options]`,
     envNotes: [
-      'DATABASE_URL              Direct Postgres URL (required; never written to disk)',
+      'TOOLS_RENEWAL_DATABASE_URL              Direct Postgres URL (required; never written to disk)',
       'MEMWAL_RENEWAL_STATE_DIR  Local SQLite directory (default: .local/renewal/state)',
       'Logs: .local/renewal/plan-<id>.log (or <state-dir>/plan-<id>.log for custom --state-dir)',
       'MEMWAL_SERVER_URL, SUI_GRPC_URL, SUI_GRAPHQL_URL, WALRUS_AGGREGATOR_URL, WALRUS_RELAY_URL',
@@ -119,7 +119,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
           { name: 'state-dir', type: 'string', valueHint: '<dir>', description: 'Local SQLite directory read for prior-renewal dedup (default: .local/renewal/state)' },
           { name: 'env-file', type: 'string', multiple: true, valueHint: '<path>', description: 'Load explicit .env file(s) before resolving env vars (fails closed if missing)' },
           { name: 'no-env-files', type: 'boolean', default: false, description: 'Disable implicit testnet repo .env auto-loading' },
-          { name: 'allow-production', type: 'boolean', default: false, description: 'Required for any non-localhost DATABASE_URL host' },
+          { name: 'allow-production', type: 'boolean', default: false, description: 'Required for any non-localhost TOOLS_RENEWAL_DATABASE_URL host' },
           { name: 'skip-provenance-check', type: 'boolean', default: false, description: 'Skip relayer/GraphQL provenance check (testnet only)' },
         ],
       },
@@ -138,7 +138,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
       'Memories migrate blob-by-blob (--mode blob) or account-by-account (--mode account), journaling every checkpoint to SQLite and monotonically advancing vector_entries.end_epoch and expires_at, then automatically auditing Postgres and Sui and writing report.json. Safe to interrupt anytime with Ctrl-C and resume.',
     usage: `${RENEWAL_BIN_PREFIX} -- run [options] --execute`,
     envNotes: [
-      'DATABASE_URL              Direct (non-pooler) Postgres URL (required; never written to disk)',
+      'TOOLS_RENEWAL_DATABASE_URL              Direct (non-pooler) Postgres URL (required; never written to disk)',
       'MEMWAL_RENEWAL_STATE_DIR  Local SQLite & scratch directory (default: .local/renewal/state)',
       'Logs: .local/renewal/run-<runId>.log (or <state-dir>/run-<runId>.log for custom --state-dir)',
       'MEMWAL_SERVER_URL, SUI_GRPC_URL, SUI_GRAPHQL_URL, WALRUS_AGGREGATOR_URL, WALRUS_RELAY_URL',
@@ -151,7 +151,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
           { name: 'execute', type: 'boolean', default: false, description: 'Required to submit Sui transactions or mutate vector_entries' },
           { name: 'run-id', type: 'string', valueHint: '<id>', description: 'Resume an exact run ID (cannot be combined with --new-run)' },
           { name: 'new-run', type: 'boolean', default: false, description: 'Start a fresh run ID instead of resuming the latest incomplete run' },
-          { name: 'allow-production', type: 'boolean', default: false, description: 'Required for any non-localhost DATABASE_URL host' },
+          { name: 'allow-production', type: 'boolean', default: false, description: 'Required for any non-localhost TOOLS_RENEWAL_DATABASE_URL host' },
           { name: 'no-advisory-lock', type: 'boolean', default: false, description: 'Disable Postgres session advisory lock (default: enabled)' },
           { name: 'skip-provenance-check', type: 'boolean', default: false, description: 'Skip relayer/GraphQL provenance check (testnet only)' },
         ],
@@ -191,7 +191,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
       'It confirms owner and blob_id stayed intact and end_epoch and expires_at updated monotonically in Postgres, batch-audits each minted Walrus Blob object and its metadata attributes on chain, writes refreshed report.json and skips.json, and exits non-zero on failure.',
     usage: `${RENEWAL_BIN_PREFIX} -- verify --run-id <RUN_ID> [options]`,
     envNotes: [
-      'DATABASE_URL              Direct Postgres URL (required)',
+      'TOOLS_RENEWAL_DATABASE_URL              Direct Postgres URL (required)',
       'MEMWAL_RENEWAL_STATE_DIR  Local SQLite directory (default: .local/renewal/state)',
       'Logs: .local/renewal/verify-<runId>.log (or <state-dir>/verify-<runId>.log for custom --state-dir)',
     ],
@@ -214,7 +214,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
       {
         title: 'Environment & Safety',
         options: [
-          { name: 'allow-production', type: 'boolean', default: false, description: 'Required for any non-localhost DATABASE_URL host' },
+          { name: 'allow-production', type: 'boolean', default: false, description: 'Required for any non-localhost TOOLS_RENEWAL_DATABASE_URL host' },
           { name: 'env-file', type: 'string', multiple: true, valueHint: '<path>', description: 'Load explicit .env file(s) before resolving env vars (fails closed if missing)' },
           { name: 'no-env-files', type: 'boolean', default: false, description: 'Disable implicit testnet repo .env auto-loading' },
         ],
@@ -263,7 +263,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
     usage: `${RENEWAL_BIN_PREFIX} -- e2e [options]`,
     envNotes: [
       'Required env (auto-loaded from .env / .local/renewal/e2e-account.env when present):',
-      '  DATABASE_URL, MEMWAL_PRIVATE_KEY, MEMWAL_ACCOUNT_ID',
+      '  TOOLS_RENEWAL_DATABASE_URL, MEMWAL_PRIVATE_KEY, MEMWAL_ACCOUNT_ID',
       'Optional env: E2E_OWNER_ADDRESSES (max 2, comma-separated), MEMWAL_SERVER_URL, MEMWAL_OWNER_BEARER_TOKEN',
       'State & logs: .local/renewal/state/e2e/<runTag> and .local/renewal/e2e-<runTag>.log',
     ],
@@ -316,7 +316,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
     usage: `${RENEWAL_BIN_PREFIX} -- e2e-cleanup [options]`,
     envNotes: [
       'Required env (auto-loaded from .env / .local/renewal/e2e-account.env when present):',
-      '  DATABASE_URL, MEMWAL_PRIVATE_KEY, MEMWAL_ACCOUNT_ID',
+      '  TOOLS_RENEWAL_DATABASE_URL, MEMWAL_PRIVATE_KEY, MEMWAL_ACCOUNT_ID',
       'Optional env: E2E_OWNER_ADDRESSES (max 2, comma-separated), MEMWAL_SERVER_URL, MEMWAL_OWNER_BEARER_TOKEN',
       'Logs: .local/renewal/e2e-cleanup-<id>.log',
     ],
@@ -358,7 +358,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
       'It samples production-like payload sizes (256B-768KiB) with skewed owners, registers and certifies deletable Walrus Blobs from writer address balances, and upserts vector_entries. Checkpoints save to seed.sqlite so you can interrupt anytime and resume; use --dry-run for shape only.',
     usage: `${RENEWAL_BIN_PREFIX} -- rehearsal-seed [options]`,
     envNotes: [
-      'DATABASE_URL      Dedicated rehearsal-only testnet Postgres URL (required unless --dry-run)',
+      'TOOLS_RENEWAL_DATABASE_URL      Dedicated rehearsal-only testnet Postgres URL (required unless --dry-run)',
       'SUI_GRPC_URL      Optional testnet Sui gRPC fullnode override',
       'WALRUS_RELAY_URL  Optional testnet Walrus upload relay override',
       'Logs: .local/renewal/rehearsal-seed-<seedTag>.log (or <state-dir>/rehearsal-seed-<seedTag>.log)',
@@ -388,7 +388,7 @@ export const CLI_MODE_SPECS: Readonly<Record<CliMode, CliModeSpec>> = {
         title: 'State, Safety & Environment',
         options: [
           { name: 'state-dir', type: 'string', valueHint: '<dir>', description: 'Local resumable SQLite directory (default: .local/renewal/state/rehearsal-seed)' },
-          { name: 'allow-rehearsal-db', type: 'boolean', default: false, description: 'Required for non-localhost DATABASE_URL (still rejects non-rehearsal DBs)' },
+          { name: 'allow-rehearsal-db', type: 'boolean', default: false, description: 'Required for non-localhost TOOLS_RENEWAL_DATABASE_URL (still rejects non-rehearsal DBs)' },
           { name: 'truncate-existing', type: 'boolean', default: false, description: 'Delete existing ^rehearsal-<seed-tag>-[0-9]+$ rows before seeding' },
           { name: 'env-file', type: 'string', multiple: true, valueHint: '<path>', description: 'Load explicit .env file(s) before resolving env vars (fails closed if missing)' },
           { name: 'no-env-files', type: 'boolean', default: false, description: 'Disable implicit testnet repo .env auto-loading' },

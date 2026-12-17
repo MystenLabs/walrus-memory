@@ -2531,13 +2531,13 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
   it('parses E2E_OWNER_ADDRESSES, defaults --phase to preflight, rejects removed flags, and writes e2e-<runTag>.log even on errors', async () => {
     const parsed = parseEnvFileContent(`
       # comment line
-      DATABASE_URL="postgres://u:p@localhost:5432/db"
+      TOOLS_RENEWAL_DATABASE_URL="postgres://u:p@localhost:5432/db"
       export MEMWAL_ACCOUNT_ID='0x1234'
       EMPTY_VAL=
       MEMWAL_PRIVATE_KEY=suiprivkey1abc
     `);
     assert.deepEqual(parsed, {
-      DATABASE_URL: 'postgres://u:p@localhost:5432/db',
+      TOOLS_RENEWAL_DATABASE_URL: 'postgres://u:p@localhost:5432/db',
       MEMWAL_ACCOUNT_ID: '0x1234',
       EMPTY_VAL: '',
       MEMWAL_PRIVATE_KEY: 'suiprivkey1abc',
@@ -2610,7 +2610,7 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
       const writersPath = path.join(legacyLocalE2e, 'writers.testnet.json');
       await writeFile(
         dotEnvPath,
-        'DATABASE_URL=postgres://dev:pass@ep-dev.aws.neon.tech/memwal\nMEMWAL_SERVER_URL=https://relayer.dev.memwal.ai\n',
+        'TOOLS_RENEWAL_DATABASE_URL=postgres://dev:pass@ep-dev.aws.neon.tech/memwal\nMEMWAL_SERVER_URL=https://relayer.dev.memwal.ai\n',
       );
       await writeFile(
         acctEnvPath,
@@ -2687,7 +2687,7 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
       assert.equal(promptOutput.includes('Owner address(es'), false, 'Preloaded .env owners must not be prompted upfront');
       assert.equal(promptOutput.includes('Public writers file'), false, 'Auto-discovered writers file must not be prompted upfront');
       assert.equal(promptOutput.includes('MemWal server URL'), false, 'Preloaded .env server URL must not be prompted upfront');
-      assert.equal(promptOutput.includes('Enter direct testnet Postgres DATABASE_URL'), false, 'Preloaded .env DB URL must not be prompted upfront');
+      assert.equal(promptOutput.includes('Enter direct testnet Postgres TOOLS_RENEWAL_DATABASE_URL'), false, 'Preloaded .env DB URL must not be prompted upfront');
       assert.equal(promptOutput.includes('MemWal Account ID'), false, 'Preloaded account ID must not be prompted upfront');
       assert.equal(promptOutput.includes('Enter MEMWAL_PRIVATE_KEY'), false, 'Preloaded private key must not be prompted upfront');
       assert.equal(promptOutput.includes('suiprivkey1test'), false, 'Interactive UI must never echo private key');
@@ -2707,9 +2707,9 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
             ['\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\r'],
             input,
           );
-          // 4) enter replacement Postgres DATABASE_URL
+          // 4) enter replacement Postgres TOOLS_RENEWAL_DATABASE_URL
           await waiter.sendAfter(
-            /Enter direct testnet Postgres DATABASE_URL/,
+            /Enter direct testnet Postgres TOOLS_RENEWAL_DATABASE_URL/,
             ['postgres://override:supersecret99@ep-override.aws.neon.tech/memwal', '\r'],
             input,
           );
@@ -2866,7 +2866,7 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
         const innerRepo = path.join(outerHost, 'repo');
         const innerPkg = path.join(innerRepo, 'tools', 'renewal');
         await mkdir(innerPkg, { recursive: true });
-        await writeFile(path.join(outerHost, '.env'), 'DATABASE_URL=postgres://leaked:ancestor@bad/db\n');
+        await writeFile(path.join(outerHost, '.env'), 'TOOLS_RENEWAL_DATABASE_URL=postgres://leaked:ancestor@bad/db\n');
         await writeFile(path.join(innerRepo, 'pnpm-workspace.yaml'), 'packages:\n  - tools/*\n');
         const anchors = findWorkspaceAnchors([innerPkg]);
         assert.equal(anchors.repoRoot, innerRepo);
@@ -2877,7 +2877,7 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
 
       await writeFile(
         dotEnvPath,
-        'DATABASE_URL=postgres://dev:pass@ep-dev.aws.neon.tech/memwal\nMEMWAL_SERVER_URL=https://relayer.dev.memwal.ai\nMEMWAL_PRIVATE_KEY=suiprivkey1shouldnotload\nMEMWAL_OWNER_BEARER_TOKEN=tok-secret\nMEMWAL_DELEGATE_KEY=del-secret\n',
+        'TOOLS_RENEWAL_DATABASE_URL=postgres://dev:pass@ep-dev.aws.neon.tech/memwal\nMEMWAL_SERVER_URL=https://relayer.dev.memwal.ai\nMEMWAL_PRIVATE_KEY=suiprivkey1shouldnotload\nMEMWAL_OWNER_BEARER_TOKEN=tok-secret\nMEMWAL_DELEGATE_KEY=del-secret\n',
       );
       const cliEnv: NodeJS.ProcessEnv = { MEMWAL_ACCOUNT_ID: '0xfrom-shell' };
       const cliTestnet = resolveCliEnvDefaults({
@@ -2886,7 +2886,7 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
         explicitEnvFiles: [extraEnvPath],
         network: 'testnet',
       });
-      assert.equal(cliEnv.DATABASE_URL, 'postgres://dev:pass@ep-dev.aws.neon.tech/memwal');
+      assert.equal(cliEnv.TOOLS_RENEWAL_DATABASE_URL, 'postgres://dev:pass@ep-dev.aws.neon.tech/memwal');
       assert.equal(cliEnv.MEMWAL_SERVER_URL, 'https://explicit-file.dev.memwal.ai');
       assert.equal(cliEnv.MEMWAL_ACCOUNT_ID, '0xfrom-shell');
       assert.equal(cliEnv.MEMWAL_PRIVATE_KEY, undefined, 'Implicit CLI .env loading must never load E2E client secrets');
@@ -2907,7 +2907,7 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
         network: 'testnet',
         noEnvFiles: true,
       });
-      assert.equal(cliNoEnv.DATABASE_URL, undefined, '--no-env-files must skip implicit testnet .env auto-loading');
+      assert.equal(cliNoEnv.TOOLS_RENEWAL_DATABASE_URL, undefined, '--no-env-files must skip implicit testnet .env auto-loading');
       assert.equal(cliDisabled.defaultTestnetWritersFile, undefined);
 
       const cliMainnetEnv: NodeJS.ProcessEnv = {};
@@ -2916,7 +2916,7 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
         startDirs: [worktreeSub],
         network: 'mainnet',
       });
-      assert.equal(cliMainnetEnv.DATABASE_URL, undefined, 'Mainnet must never auto-load implicit workspace .env');
+      assert.equal(cliMainnetEnv.TOOLS_RENEWAL_DATABASE_URL, undefined, 'Mainnet must never auto-load implicit workspace .env');
       assert.deepEqual(cliMainnet.loadedEnvFiles, []);
       assert.equal(cliMainnet.defaultTestnetWritersFile, undefined);
 
@@ -2934,7 +2934,7 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
       // Direct applyEnvFiles handles optional missing files gracefully.
       const applied = applyEnvFiles({ env: {}, filePaths: [path.join(root, 'missing.env'), dotEnvPath] });
       assert.deepEqual(applied.loadedFiles, [dotEnvPath]);
-      assert.equal(applied.keySources.DATABASE_URL, dotEnvPath);
+      assert.equal(applied.keySources.TOOLS_RENEWAL_DATABASE_URL, dotEnvPath);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -2961,8 +2961,8 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
       await mkdir(ownedNestedWtMeta, { recursive: true });
       await mkdir(ownedNestedWtPkg, { recursive: true });
 
-      await writeFile(path.join(outer, '.env'), 'DATABASE_URL=postgres://leaked:outer@bad/db\n');
-      await writeFile(path.join(realRepo, '.env'), 'DATABASE_URL=postgres://owned:inner@good/db\n');
+      await writeFile(path.join(outer, '.env'), 'TOOLS_RENEWAL_DATABASE_URL=postgres://leaked:outer@bad/db\n');
+      await writeFile(path.join(realRepo, '.env'), 'TOOLS_RENEWAL_DATABASE_URL=postgres://owned:inner@good/db\n');
       await writeFile(path.join(siblingWt, '.git'), 'gitdir: ../real-repo/.git/worktrees/sibling-wt\n');
       await writeFile(path.join(ownedNestedWt, '.git'), 'gitdir: ../.git/worktrees/nested-wt\n');
 
@@ -2982,7 +2982,7 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
     }
   });
 
-  it('applies MEMWAL_RENEWAL_STATE_DIR and DATABASE_URL scrubbing from --env-file and testnet .env in CLI status', async () => {
+  it('applies MEMWAL_RENEWAL_STATE_DIR and TOOLS_RENEWAL_DATABASE_URL scrubbing from --env-file and testnet .env in CLI status', async () => {
     const execFileAsync = promisify(execFile);
     const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
     const cliEntry = path.join(packageRoot, 'src', 'cli.ts');
@@ -3030,7 +3030,7 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
       const mainnetEnvFile = path.join(root, 'mainnet.env');
       await writeFile(
         mainnetEnvFile,
-        `MEMWAL_RENEWAL_STATE_DIR=${mainnetStateDir}\nDATABASE_URL=postgresql://admin:${mainnetSecret}@db.example.com/memwal\n`,
+        `MEMWAL_RENEWAL_STATE_DIR=${mainnetStateDir}\nTOOLS_RENEWAL_DATABASE_URL=postgresql://admin:${mainnetSecret}@db.example.com/memwal\n`,
       );
       await writeFile(
         path.join(repoDir, '.env'),
@@ -3039,7 +3039,7 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
 
       const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
       delete cleanEnv.MEMWAL_RENEWAL_STATE_DIR;
-      delete cleanEnv.DATABASE_URL;
+      delete cleanEnv.TOOLS_RENEWAL_DATABASE_URL;
 
       const runCli = (args: string[], cwd = repoDir) =>
         execFileAsync(
@@ -3051,7 +3051,7 @@ describe('env file auto-loading, repeatable owners, and E2E pretty UI + e2e-<run
           },
         );
 
-      // 1. status --network mainnet --env-file loads MEMWAL_RENEWAL_STATE_DIR and scrubs DATABASE_URL password in lastError.
+      // 1. status --network mainnet --env-file loads MEMWAL_RENEWAL_STATE_DIR and scrubs TOOLS_RENEWAL_DATABASE_URL password in lastError.
       const mainnetRes = await runCli(['status', '--network', 'mainnet', '--env-file', mainnetEnvFile]);
       const mainnetJson = JSON.parse(mainnetRes.stdout.trim());
       assert.equal(mainnetJson.runId, 'mainnet-env-run-1');
@@ -3299,7 +3299,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
     );
     assert.equal(statusOut.includes('Output format'), false, 'Status wizard must not prompt for Output format');
     assert.equal(statusOut.includes('--writers-file'), false, 'Status wizard must not ask for writers file');
-    assert.equal(statusOut.includes('DATABASE_URL'), false, 'Status wizard must not ask for DATABASE_URL');
+    assert.equal(statusOut.includes('TOOLS_RENEWAL_DATABASE_URL'), false, 'Status wizard must not ask for TOOLS_RENEWAL_DATABASE_URL');
 
     // 3. Rehearsal-seed dry-run interactive wizard only prompts cohort shape args and skips DB/writers.
     const seedInitial = parseSeedArgs([]);
@@ -3330,15 +3330,15 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
     assert.match(seedOut, /About Rehearsal Seed/);
     assert.match(seedOut, /synthetic testnet cohort/i);
     assert.match(seedOut, /Review REHEARSAL-SEED Configuration/);
-    assert.equal(seedOut.includes('DATABASE_URL'), false, 'Dry-run rehearsal-seed must not ask for DATABASE_URL');
+    assert.equal(seedOut.includes('TOOLS_RENEWAL_DATABASE_URL'), false, 'Dry-run rehearsal-seed must not ask for TOOLS_RENEWAL_DATABASE_URL');
 
-    // 4. Verify wizard skips stateDir + .env DATABASE_URL upfront and lets the user override them when selecting No at Review.
+    // 4. Verify wizard skips stateDir + .env TOOLS_RENEWAL_DATABASE_URL upfront and lets the user override them when selecting No at Review.
     const verifyWs = await mkdtemp(path.join(os.tmpdir(), 'renewal-verify-wiz-'));
     try {
       await writeFile(path.join(verifyWs, 'pnpm-workspace.yaml'), 'packages:\n  - tools/*\n');
       await writeFile(
         path.join(verifyWs, '.env'),
-        'DATABASE_URL=postgres://dev:pass@localhost:5432/memwal\n',
+        'TOOLS_RENEWAL_DATABASE_URL=postgres://dev:pass@localhost:5432/memwal\n',
       );
       const verifyInitial = parseCliArgs(['verify', '--run-id', 'renew-test-42']);
       const expectedEditedStateDir = path.resolve(`${verifyInitial.stateDir}-edited`);
@@ -3363,7 +3363,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
           await waiter.sendAfter(/Which parameter would you like to edit\?/, ['\r'], input);
           // 6: Enter new localhost DB URL
           await waiter.sendAfter(
-            /Enter direct testnet Postgres DATABASE_URL/,
+            /Enter direct testnet Postgres TOOLS_RENEWAL_DATABASE_URL/,
             ['postgres://dev:newpass@127.0.0.1:5433/memwal_alt', '\r'],
             input,
           );
@@ -3387,7 +3387,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       assert.match(verifyOut, /Review VERIFY Configuration/);
       assert.match(verifyOut, /Database Host\s+│\s+127\.0\.0\.1\s+│\s+interactive input/);
       assert.equal(verifyOut.includes('Output format'), false, 'Verify wizard must not prompt for Output format');
-      assert.equal(verifyOut.includes('Use Postgres host'), false, '.env DATABASE_URL must be skipped upfront');
+      assert.equal(verifyOut.includes('Use Postgres host'), false, '.env TOOLS_RENEWAL_DATABASE_URL must be skipped upfront');
       assert.equal(verifyOut.includes('newpass'), false, 'Edited DB password must never be echoed');
     } finally {
       await rm(verifyWs, { recursive: true, force: true });
@@ -3400,7 +3400,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       await writeFile(path.join(planWs, 'pnpm-workspace.yaml'), 'packages:\n  - tools/*\n');
       await writeFile(
         path.join(planWs, '.env'),
-        'DATABASE_URL=postgres://dev:pass@localhost:5432/memwal\n',
+        'TOOLS_RENEWAL_DATABASE_URL=postgres://dev:pass@localhost:5432/memwal\n',
       );
       await writeFile(path.join(planWs, '.local', 'e2e-renewal', 'writers.testnet.json'), '[]\n');
 
@@ -3462,7 +3462,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       await writeFile(path.join(localRenewal, 'run-renew-ignored.log'), 'run log\n');
       await writeFile(
         path.join(tmpWs, '.env'),
-        'DATABASE_URL=postgres://dev:secretpw@ep-dev.aws.neon.tech/memwal\nMEMWAL_SERVER_URL=https://relayer.dev.memwal.ai\n',
+        'TOOLS_RENEWAL_DATABASE_URL=postgres://dev:secretpw@ep-dev.aws.neon.tech/memwal\nMEMWAL_SERVER_URL=https://relayer.dev.memwal.ai\n',
       );
       await writeFile(
         path.join(localRenewal, 'e2e-account.env'),
@@ -3568,7 +3568,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       assert.match(outText, /Discovered E2E Sessions \(2\)/);
       assert.match(outText, /Select one or more E2E sessions to clean up/);
       assert.match(outText, /Review E2E Cleanup Configuration/);
-      assert.equal(outText.includes('Enter direct testnet Postgres DATABASE_URL'), false, '.env DB URL must be skipped upfront');
+      assert.equal(outText.includes('Enter direct testnet Postgres TOOLS_RENEWAL_DATABASE_URL'), false, '.env DB URL must be skipped upfront');
       assert.equal(outText.includes('suiprivkey1cleanuptest'), false, 'Private key must never be echoed');
       assert.equal(outText.includes('secretpw'), false, 'DB password must never be echoed');
 
@@ -4438,7 +4438,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       const writersFile = path.join(emptyWs, 'writers.json');
       await writeFile(writersFile, '[]');
       const baseEnv: NodeJS.ProcessEnv = {
-        DATABASE_URL: 'postgresql://user:pass@ep-dev.aws.neon.tech/memwal',
+        TOOLS_RENEWAL_DATABASE_URL: 'postgresql://user:pass@ep-dev.aws.neon.tech/memwal',
         MEMWAL_PRIVATE_KEY: 'suiprivkey1test',
         MEMWAL_ACCOUNT_ID: '0xacct',
         E2E_OWNER_ADDRESSES: 'not-a-valid-owner',
@@ -4757,14 +4757,14 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       assert.match(capText, /⚠️ Warnings \(25\)/);
       assert.match(capText, /5 more warning\(s\) omitted/);
 
-      // 4. Interactive e2e-cleanup catches DB discovery error (e.g. pooled .env DATABASE_URL), scrubs secret, and lets user fix it.
+      // 4. Interactive e2e-cleanup catches DB discovery error (e.g. pooled .env TOOLS_RENEWAL_DATABASE_URL), scrubs secret, and lets user fix it.
       const ws = path.join(tmpDir, 'cleanup-recover');
       await mkdir(path.join(ws, '.local', 'renewal'), { recursive: true });
       await writeFile(path.join(ws, 'pnpm-workspace.yaml'), 'packages:\n  - tools/*\n');
       const leakedPw = 'PooledDbSecretPw99';
       await writeFile(
         path.join(ws, '.env'),
-        `DATABASE_URL=postgresql://user:${leakedPw}@ep-foo-pooler.aws.neon.tech/memwal\nMEMWAL_SERVER_URL=https://relayer.dev.memwal.ai\n`,
+        `TOOLS_RENEWAL_DATABASE_URL=postgresql://user:${leakedPw}@ep-foo-pooler.aws.neon.tech/memwal\nMEMWAL_SERVER_URL=https://relayer.dev.memwal.ai\n`,
       );
       await writeFile(
         path.join(ws, '.local', 'renewal', 'e2e-account.env'),
@@ -4802,9 +4802,9 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
           await waiter.sendAfter(/Database discovery failed/, ['\r'], input);
           // Confirm existing owner
           await waiter.sendAfter(/Owner address\(es/, ['\r'], input);
-          // Enter direct testnet Postgres DATABASE_URL
+          // Enter direct testnet Postgres TOOLS_RENEWAL_DATABASE_URL
           await waiter.sendAfter(
-            /Enter direct testnet Postgres DATABASE_URL/,
+            /Enter direct testnet Postgres TOOLS_RENEWAL_DATABASE_URL/,
             ['postgresql://user:DirectSecretPw99@ep-direct.aws.neon.tech/memwal', '\r'],
             input,
           );
@@ -4860,7 +4860,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
             interceptStderr: false,
             skipIntro: true,
             env: {
-              DATABASE_URL: `postgresql://ops:${mainnetRemotePw}@db-prod-1.example.com/memwal`,
+              TOOLS_RENEWAL_DATABASE_URL: `postgresql://ops:${mainnetRemotePw}@db-prod-1.example.com/memwal`,
             },
             startDirs: [ws],
           }),
@@ -4872,12 +4872,12 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
           await waiter.sendAfter(/Renewal epochs \(--renewal-epochs/, ['\r'], input);
           await waiter.sendAfter(/Max end epoch cap/, ['\r'], input);
           await waiter.sendAfter(/Target owner address/, ['\r'], input);
-          // --allow-production defaults to false on mainnet -> press Enter (No) -> select "Enter a different DATABASE_URL"
+          // --allow-production defaults to false on mainnet -> press Enter (No) -> select "Enter a different TOOLS_RENEWAL_DATABASE_URL"
           await waiter.sendAfter(/--allow-production\?/, ['\r'], input);
           await waiter.sendAfter(/What next\?/, ['\r'], input);
           // Enter second remote DB -> re-prompts --allow-production (default false) -> toggle Left to Yes + Enter
           await waiter.sendAfter(
-            /Enter direct mainnet Postgres DATABASE_URL/,
+            /Enter direct mainnet Postgres TOOLS_RENEWAL_DATABASE_URL/,
             [`postgresql://ops:${mainnetRemote2Pw}@db-prod-2.example.com/memwal`, '\r'],
             input,
           );
@@ -4889,7 +4889,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
           await waiter.sendAfter(/LIVE MAINNET RUN/, ['\r'], input);
           await waiter.sendAfter(/Which parameter would you like to edit\?/, ['\r'], input);
           await waiter.sendAfter(
-            /Enter direct mainnet Postgres DATABASE_URL/,
+            /Enter direct mainnet Postgres TOOLS_RENEWAL_DATABASE_URL/,
             ['postgresql://ops:localpass@127.0.0.1:5432/memwal', '\r'],
             input,
           );
@@ -4911,7 +4911,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       assert.equal(mainnetOut.includes(mainnetRemotePw), false);
       assert.equal(mainnetOut.includes(mainnetRemote2Pw), false);
 
-      // 2. Pooled `.env` DATABASE_URL on `run` (advisory lock enabled) is caught upfront with scrubbed warning & re-prompted.
+      // 2. Pooled `.env` TOOLS_RENEWAL_DATABASE_URL on `run` (advisory lock enabled) is caught upfront with scrubbed warning & re-prompted.
       const pooledPw = 'PooledRunSecret77';
       const runPooledInitial = parseCliArgs(['run', '--writers-file', writersFile]);
       const { result: pooledRunRes, chunks: pooledRunChunks } = await runDrivenPrompt(
@@ -4922,7 +4922,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
             interceptStderr: false,
             skipIntro: true,
             env: {
-              DATABASE_URL: `postgresql://dev:${pooledPw}@ep-bad-pooler.aws.neon.tech/memwal`,
+              TOOLS_RENEWAL_DATABASE_URL: `postgresql://dev:${pooledPw}@ep-bad-pooler.aws.neon.tech/memwal`,
             },
             startDirs: [ws],
           }),
@@ -4935,7 +4935,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
           await waiter.sendAfter(/Target owner address/, ['\r'], input);
           // Invalid -pooler env DB triggers upfront re-prompt; enter localhost direct DB
           await waiter.sendAfter(
-            /Enter direct testnet Postgres DATABASE_URL/,
+            /Enter direct testnet Postgres TOOLS_RENEWAL_DATABASE_URL/,
             ['postgresql://dev:directpw@127.0.0.1:5432/memwal', '\r'],
             input,
           );
@@ -4948,7 +4948,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       assert.ok(pooledRunRes);
       assert.equal(pooledRunRes.databaseUrl, 'postgresql://dev:directpw@127.0.0.1:5432/memwal');
       const pooledOut = stripVTControlCharacters(pooledRunChunks.join(''));
-      assert.match(pooledOut, /Invalid DATABASE_URL/);
+      assert.match(pooledOut, /Invalid TOOLS_RENEWAL_DATABASE_URL/);
       assert.match(pooledOut, /connection pooler/);
       assert.equal(pooledOut.includes(pooledPw), false, 'Invalid DB warning must never leak password');
 
@@ -5004,7 +5004,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
                 output,
                 interceptStderr: false,
                 skipIntro: true,
-                env: { DATABASE_URL: 'postgresql://dev:pw@127.0.0.1:5432/memwal' },
+                env: { TOOLS_RENEWAL_DATABASE_URL: 'postgresql://dev:pw@127.0.0.1:5432/memwal' },
                 startDirs: [ws],
               }),
             async (waiter, input) => {
@@ -5030,7 +5030,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
             output,
             interceptStderr: false,
             skipIntro: true,
-            env: { DATABASE_URL: 'postgresql://dev:pw@127.0.0.1:5432/memwal' },
+            env: { TOOLS_RENEWAL_DATABASE_URL: 'postgresql://dev:pw@127.0.0.1:5432/memwal' },
             startDirs: [ws],
           }),
         async (waiter, input) => {
@@ -5064,7 +5064,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
             output,
             interceptStderr: false,
             skipIntro: true,
-            env: { DATABASE_URL: 'postgresql://dev:pw@127.0.0.1:5432/memwal' },
+            env: { TOOLS_RENEWAL_DATABASE_URL: 'postgresql://dev:pw@127.0.0.1:5432/memwal' },
             startDirs: [ws],
           }),
         async (waiter, input) => {
@@ -5103,7 +5103,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
             output,
             interceptStderr: false,
             skipIntro: true,
-            env: { DATABASE_URL: 'postgresql://dev:pw@127.0.0.1:5432/memwal' },
+            env: { TOOLS_RENEWAL_DATABASE_URL: 'postgresql://dev:pw@127.0.0.1:5432/memwal' },
             startDirs: [ws],
           }),
         async (waiter, input) => {
@@ -5146,7 +5146,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
             interceptStderr: false,
             skipIntro: true,
             env: {
-              DATABASE_URL: `postgresql://seed:${liveSeedPw}@rehearsal-db.example.com/memwal`,
+              TOOLS_RENEWAL_DATABASE_URL: `postgresql://seed:${liveSeedPw}@rehearsal-db.example.com/memwal`,
             },
             startDirs: [ws],
           }),
@@ -5174,7 +5174,7 @@ describe('unified CLI modes, grouped options, mode-first interactive wizard, and
       assert.match(liveSeedOut, /Allow Rehearsal DB\s+│\s+YES \(--allow-rehearsal-db\)/);
       assert.equal(liveSeedOut.includes(liveSeedPw), false);
 
-      // 5. Top-level fatal scrubber scrubs interactively registered DB passwords even when not in process.env.DATABASE_URL.
+      // 5. Top-level fatal scrubber scrubs interactively registered DB passwords even when not in process.env.TOOLS_RENEWAL_DATABASE_URL.
       const interactiveOnlyPw = 'InteractiveFatalSecret9182';
       registerFatalSecrets(`postgresql://u:${interactiveOnlyPw}@ep-custom.example.com/memwal`);
       const scrubbedFatal = scrubFatalText(`Crash outside URI containing ${interactiveOnlyPw}`, {});
@@ -5826,7 +5826,7 @@ describe('resume opt-out enforcement and database identity binding', () => {
         store.close();
       }
 
-      // Generated resume command must never include credentials or DATABASE_URL.
+      // Generated resume command must never include credentials or TOOLS_RENEWAL_DATABASE_URL.
       const resumeCmd = buildRenewalResumeCommand({
         network: 'testnet',
         mode: 'blob',
@@ -5844,16 +5844,16 @@ describe('resume opt-out enforcement and database identity binding', () => {
         skipProvenanceCheck: false,
       });
       assert.ok(!resumeCmd.includes('BetaSuperSecret88'));
-      assert.ok(!resumeCmd.includes('DATABASE_URL'));
+      assert.ok(!resumeCmd.includes('TOOLS_RENEWAL_DATABASE_URL'));
 
       const cliPath = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
       const execFileAsync = promisify(execFile);
       const childEnv: NodeJS.ProcessEnv = {
         ...process.env,
-        DATABASE_URL: dbUrlAlpha,
+        TOOLS_RENEWAL_DATABASE_URL: dbUrlAlpha,
       };
 
-      // Running resume with DATABASE_URL=alpha against a run bound to beta must fail closed before RPC/DB.
+      // Running resume with TOOLS_RENEWAL_DATABASE_URL=alpha against a run bound to beta must fail closed before RPC/DB.
       let runErr: any = null;
       try {
         await execFileAsync(
@@ -5962,6 +5962,24 @@ describe('resume opt-out enforcement and database identity binding', () => {
       assert.match(verifyOut, /bound to database postgresql:\/\/127\.0\.0\.1:5432\/beta/);
       assert.match(verifyOut, /cannot verify against postgresql:\/\/127\.0\.0\.1:5432\/alpha/);
       assert.ok(!verifyOut.includes('AlphaSuperSecret99'));
+
+      // Setting DATABASE_URL alone without TOOLS_RENEWAL_DATABASE_URL must fail closed (no fallback).
+      const strictEnv: NodeJS.ProcessEnv = { ...process.env, DATABASE_URL: dbUrlAlpha };
+      delete strictEnv.TOOLS_RENEWAL_DATABASE_URL;
+      let strictErr: any = null;
+      try {
+        await execFileAsync(
+          process.execPath,
+          ['--import', 'tsx', cliPath, 'verify', '--ci', '--network', 'testnet', '--state-dir', stateDir, '--no-env-files', '--run-id', runId],
+          { env: strictEnv, timeout: 15_000 },
+        );
+      } catch (err) {
+        strictErr = err;
+      }
+      assert.ok(strictErr, 'Expected verify without TOOLS_RENEWAL_DATABASE_URL to fail closed');
+      const strictOut = `${strictErr.stdout ?? ''}\n${strictErr.stderr ?? ''}`;
+      assert.match(strictOut, /TOOLS_RENEWAL_DATABASE_URL environment variable is required/);
+      assert.ok(!strictOut.includes('AlphaSuperSecret99'));
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

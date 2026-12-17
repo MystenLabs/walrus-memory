@@ -546,7 +546,7 @@ test('child env stripping, AbortSignal teardown, DB password scrubbing, and leak
   const dir = await mkdtemp(path.join(tmpdir(), 'memwal-e2e-sec-'));
   try {
     const childEnv = buildSanitizedChildEnv(undefined, {
-      DATABASE_URL: 'postgresql://u:p@localhost:5432/memwal',
+      TOOLS_RENEWAL_DATABASE_URL: 'postgresql://u:p@localhost:5432/memwal',
       MEMWAL_SERVER_URL: 'https://relayer.dev.memwal.ai',
       MEMWAL_PRIVATE_KEY: 'super-secret-delegate-key',
       MEMWAL_OWNER_BEARER_TOKEN: 'super-secret-owner-bearer',
@@ -555,7 +555,7 @@ test('child env stripping, AbortSignal teardown, DB password scrubbing, and leak
     assert.equal(childEnv.MEMWAL_PRIVATE_KEY, undefined);
     assert.equal(childEnv.MEMWAL_OWNER_BEARER_TOKEN, undefined);
     assert.equal(childEnv.MEMWAL_DELEGATE_KEY, undefined);
-    assert.equal(childEnv.DATABASE_URL, 'postgresql://u:p@localhost:5432/memwal');
+    assert.equal(childEnv.TOOLS_RENEWAL_DATABASE_URL, 'postgresql://u:p@localhost:5432/memwal');
     assert.equal(childEnv.MEMWAL_SERVER_URL, 'https://relayer.dev.memwal.ai');
 
     const abort = new AbortController();

@@ -48,11 +48,11 @@ function parseHostPortEntry(entry: string): { host: string; port?: string } {
 function splitHostEntries(raw: string): Array<{ host: string; port?: string }> {
   const entries = raw.split(',').map((part) => parseHostPortEntry(part));
   if (entries.length === 0 || entries.some((e) => !e.host)) {
-    throw new Error('DATABASE_URL contains an empty host entry');
+    throw new Error('Database URL contains an empty host entry');
   }
   for (const e of entries) {
     if (/[@\x00-\x1f\x7f\s]/.test(e.host)) {
-      throw new Error('DATABASE_URL host contains invalid characters');
+      throw new Error('Database URL host contains invalid characters');
     }
     if (e.port !== undefined) validatePortRaw(e.port);
   }
@@ -62,7 +62,7 @@ function splitHostEntries(raw: string): Array<{ host: string; port?: string }> {
 function validatePortRaw(portRaw: string): number {
   const portNum = Number(portRaw);
   if (!/^\d+$/.test(portRaw) || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-    throw new Error('DATABASE_URL port (or PGPORT) must be a valid TCP port (1-65535)');
+    throw new Error('Database URL port (or PGPORT) must be a valid TCP port (1-65535)');
   }
   return portNum;
 }
@@ -74,11 +74,11 @@ function extractRawAuthorityHosts(databaseUrl: string): {
 } {
   const trimmed = databaseUrl.trim();
   if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
-    throw new Error('DATABASE_URL must be a valid postgres:// or postgresql:// URL');
+    throw new Error('Database URL must be a valid postgres:// or postgresql:// URL');
   }
   const schemeMatch = /^postgres(?:ql)?:\/\//i.exec(trimmed);
   if (!schemeMatch) {
-    throw new Error('DATABASE_URL must use postgres:// or postgresql:// scheme');
+    throw new Error('Database URL must use postgres:// or postgresql:// scheme');
   }
   const rest = trimmed.slice(schemeMatch[0].length);
   const pathIdx = rest.search(/[/?#]/);
@@ -90,7 +90,7 @@ function extractRawAuthorityHosts(databaseUrl: string): {
     try {
       decodedHostPort = decodeURIComponent(decodedHostPort);
     } catch {
-      throw new Error('DATABASE_URL contains an invalid percent-encoded host');
+      throw new Error('Database URL contains an invalid percent-encoded host');
     }
   }
   const multihost = decodedHostPort.includes(',');
@@ -113,10 +113,10 @@ export function parseDatabaseUrl(databaseUrl: string): URL {
   try {
     parsed = new URL(sanitizedForUrl);
   } catch {
-    throw new Error('DATABASE_URL must be a valid postgres:// or postgresql:// URL');
+    throw new Error('Database URL must be a valid postgres:// or postgresql:// URL');
   }
   if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
-    throw new Error('DATABASE_URL must use postgres:// or postgresql:// scheme');
+    throw new Error('Database URL must use postgres:// or postgresql:// scheme');
   }
   return parsed;
 }
@@ -134,7 +134,7 @@ export function resolveEffectiveDatabaseHosts(
   const parsed = parseDatabaseUrl(sanitizedForUrl);
   if (parsed.searchParams.has('host')) {
     throw new Error(
-      'DATABASE_URL must not specify a ?host= query parameter; put the host explicitly in the URL authority',
+      'Database URL must not specify a ?host= query parameter; put the host explicitly in the URL authority',
     );
   }
   const urlHostEmpty = rawHost.length === 0;
@@ -157,7 +157,7 @@ export function resolveDatabaseConnectionTarget(
   const parsed = parseDatabaseUrl(sanitizedForUrl);
   if (parsed.searchParams.has('host')) {
     throw new Error(
-      'DATABASE_URL must not specify a ?host= query parameter; put the host explicitly in the URL authority',
+      'Database URL must not specify a ?host= query parameter; put the host explicitly in the URL authority',
     );
   }
   const urlHostEmpty = rawHost.length === 0;
@@ -181,7 +181,7 @@ export function resolveDatabaseConnectionTarget(
   const strippedPath = parsed.pathname.startsWith('/') ? parsed.pathname.slice(1) : parsed.pathname;
   if (/[/@\x00-\x1f\x7f]/.test(strippedPath)) {
     throw new Error(
-      'DATABASE_URL must specify a valid single-segment database name without "/" or "@" (percent-encode special characters in passwords)',
+      'Database URL must specify a valid single-segment database name without "/" or "@" (percent-encode special characters in passwords)',
     );
   }
   let urlDbName = strippedPath;
@@ -189,19 +189,19 @@ export function resolveDatabaseConnectionTarget(
     try {
       urlDbName = decodeURIComponent(urlDbName);
     } catch {
-      throw new Error('DATABASE_URL contains an invalid percent-encoded database name');
+      throw new Error('Database URL contains an invalid percent-encoded database name');
     }
   }
   const urlDatabaseEmpty = urlDbName.trim().length === 0;
   const database = urlDbName.trim() || env.PGDATABASE?.trim() || '';
   if (!database) {
     throw new Error(
-      'DATABASE_URL must specify an explicit database name (or set PGDATABASE) so resumed runs bind unambiguously to one database',
+      'Database URL must specify an explicit database name (or set PGDATABASE) so resumed runs bind unambiguously to one database',
     );
   }
   if (/[/@\x00-\x1f\x7f]/.test(database)) {
     throw new Error(
-      'DATABASE_URL must specify a valid single-segment database name without "/" or "@" (percent-encode special characters in passwords)',
+      'Database URL must specify a valid single-segment database name without "/" or "@" (percent-encode special characters in passwords)',
     );
   }
 

@@ -107,7 +107,7 @@ Complete all items before running `plan` or `run`:
    - Choose a persistent local state directory with at least **10 GB free disk** per `25,000`-memory batch (stores `renewal.sqlite`, staged ciphertext scratch, `runs/<run-id>/report.json`, `runs/<run-id>/skips.json`, and scrubbed `0600` mode logs `plan-<id>.log`, `run-<run-id>.log`, and `verify-<run-id>.log`) and create it upfront with mode `0700`. (When `--state-dir` / `MEMWAL_RENEWAL_STATE_DIR` is omitted, state defaults to `.local/renewal/state` and logs write under `.local/renewal/`.)
    - Export secrets and optional overrides strictly via environment variables (mainnet never auto-loads implicit `.env` files; explicit `--env-file <path>` fails closed if the file does not exist, and never write credentials to files inside the repo):
      ```sh
-     export DATABASE_URL='postgresql://<user>:<pass>@<direct-host>/<db>?sslmode=require'
+     export TOOLS_RENEWAL_DATABASE_URL='postgresql://<user>:<pass>@<direct-host>/<db>?sslmode=require'
      export MEMWAL_RENEWAL_STATE_DIR="$HOME/memwal-renewal-mainnet"
      mkdir -p -m 700 "$MEMWAL_RENEWAL_STATE_DIR"
 
@@ -331,7 +331,7 @@ For each writer alias (`renewal-writer-1` .. `renewal-writer-8`):
 ## Guardrails and troubleshooting
 
 - **`Renewal writer address(es) not registered in relayer trustedBlobUploaderAddresses (TRUSTED_BLOB_UPLOADER_ADDRESSES):`**: Add the missing writer address(es) to `TRUSTED_BLOB_UPLOADER_ADDRESSES` on the relayer and redeploy before retrying. `--skip-provenance-check` is forbidden on mainnet.
-- **`Database host "..." looks like a connection pooler (-pooler); Postgres session advisory locks require a direct connection URL`**: Switch `DATABASE_URL` to the direct (non-`-pooler`) endpoint.
+- **`Database host "..." looks like a connection pooler (-pooler); Postgres session advisory locks require a direct connection URL`**: Switch `TOOLS_RENEWAL_DATABASE_URL` to the direct (non-`-pooler`) endpoint.
 - **`Insufficient settled ... address balance`**: Top up the specific writer's settled address balance (not coin objects) and re-run the exact same command.
 - **Slow `prepare` phase**: Cold reads through a public Walrus aggregator cap around `~70–80 blobs/min`. Point `WALRUS_AGGREGATOR_URL` at a dedicated or higher-capacity mainnet aggregator if available, and size batches at `10,000–25,000` memories so `migrate` starts quickly and reports land incrementally.
 - **Rate limits (`RESOURCE_EXHAUSTED` / `429`)**: Lower `--chain-concurrency` (e.g. `12` -> `8`) and `--workers` (e.g. `32` -> `24`), or supply a dedicated `SUI_GRPC_URL`.
@@ -344,7 +344,7 @@ In addition to the four campaign modes (`plan`, `run`, `status`, `verify`), `too
 
 ### `e2e` and `e2e-cleanup` (live dev/testnet validation)
 
-`e2e` runs the full renewal lifecycle against a live dev/testnet MemWal relayer, Postgres database, and Sui/Walrus testnet before mainnet execution. Upfront guards verify that `sui client active-env` and archival GraphQL chain identity match testnet, relayer `GET /config` reports testnet with every writer in `trustedBlobUploaderAddresses`, and `DATABASE_URL` / `MEMWAL_SERVER_URL` target non-production hosts. It also fails fast if stale `renew-e2e-*` rows from earlier run tags exist for `--owner`, printing the exact `e2e-cleanup` command so old sessions cannot consume `--count` slots.
+`e2e` runs the full renewal lifecycle against a live dev/testnet MemWal relayer, Postgres database, and Sui/Walrus testnet before mainnet execution. Upfront guards verify that `sui client active-env` and archival GraphQL chain identity match testnet, relayer `GET /config` reports testnet with every writer in `trustedBlobUploaderAddresses`, and `TOOLS_RENEWAL_DATABASE_URL` / `MEMWAL_SERVER_URL` target non-production hosts. It also fails fast if stale `renew-e2e-*` rows from earlier run tags exist for `--owner`, printing the exact `e2e-cleanup` command so old sessions cannot consume `--count` slots.
 
 **Phases (`--phase`):**
 - `preflight` (default): checks relayer `/health` (`write_ready: true`), Postgres advisory lock availability, stale E2E sessions, relayer provenance, and writer balances.
@@ -354,7 +354,7 @@ In addition to the four campaign modes (`plan`, `run`, `status`, `verify`), `too
 - `all`: runs `preflight` -> `seed` -> `stop-resume` -> `concurrency` in sequence.
 - `expiry-verify`: run ~25 hours later (after 1 Walrus testnet epoch) with the same `--run-tag <tag>` (and optional `--delete-old-blob`) to wait up to `--expiry-sweep-timeout-sec` (default `420`) for the 5-minute relayer expiry sweep and verify renewed memories survive and decrypt cleanly.
 
-**Env, state, and logs:** Reads `DATABASE_URL`, `MEMWAL_PRIVATE_KEY`, and `MEMWAL_ACCOUNT_ID` (plus optional `E2E_OWNER_ADDRESSES` up to 2 comma-separated addresses, `MEMWAL_SERVER_URL`, and `MEMWAL_OWNER_BEARER_TOKEN`), auto-loading repo `.env` and `.local/renewal/e2e-account.env` when present. Defaults to an interactive wizard on a TTY (`--ci` for non-interactive runs), stores state in `.local/renewal/state/e2e/<runTag>`, and writes a scrubbed log to `.local/renewal/e2e-<runTag>.log`.
+**Env, state, and logs:** Reads `TOOLS_RENEWAL_DATABASE_URL`, `MEMWAL_PRIVATE_KEY`, and `MEMWAL_ACCOUNT_ID` (plus optional `E2E_OWNER_ADDRESSES` up to 2 comma-separated addresses, `MEMWAL_SERVER_URL`, and `MEMWAL_OWNER_BEARER_TOKEN`), auto-loading repo `.env` and `.local/renewal/e2e-account.env` when present. Defaults to an interactive wizard on a TTY (`--ci` for non-interactive runs), stores state in `.local/renewal/state/e2e/<runTag>`, and writes a scrubbed log to `.local/renewal/e2e-<runTag>.log`.
 
 ```sh
 # Interactive wizard (defaults to --phase preflight)
@@ -386,7 +386,7 @@ pnpm --filter @memwal/internal-renewal start -- e2e-cleanup --ci --all --remove-
 `rehearsal-seed` generates a reproducible synthetic testnet cohort (up to `100,000` memories across `5,000` owners; defaults: `--count 10000`, `--owner-count 100`, `--seed-epochs 2`, `--seed-tag rehearsal`) to benchmark renewal throughput, concurrency, WAL/SUI spend, and `SIGKILL` crash recovery without touching real user data.
 
 - **Cohort shape:** Deterministic PRNG sampling an 8-bucket production-like ciphertext size distribution (`256 B–768 KiB`) across a skewed owner distribution (1 heavy owner ~20% of blobs, a small medium tier ~20%, and a long tail ~60%). Mints deletable Walrus `Blob` objects using >= 2 testnet writers' settled address balances and upserts `rehearsal-<seed-tag>-<seq>` rows into `vector_entries`.
-- **Fail-closed safety guards:** Locked to Sui/Walrus testnet (`sui client active-env` must print `testnet`; cross-network URLs are blocked). Non-localhost `DATABASE_URL` requires `--allow-rehearsal-db`; startup verifies `watermarks.chain_id` matches testnet when present and refuses any database containing non-`rehearsal-%` rows in `vector_entries` or `memory_tombstones`.
+- **Fail-closed safety guards:** Locked to Sui/Walrus testnet (`sui client active-env` must print `testnet`; cross-network URLs are blocked). Non-localhost `TOOLS_RENEWAL_DATABASE_URL` requires `--allow-rehearsal-db`; startup verifies `watermarks.chain_id` matches testnet when present and refuses any database containing non-`rehearsal-%` rows in `vector_entries` or `memory_tombstones`.
 - **Resumable checkpoints & dry-run:** Saves checkpoints in `.local/renewal/state/rehearsal-seed/seed.sqlite` (overridable via `--state-dir`) so `Ctrl-C` interrupts resume cleanly by re-running with the same `--seed-tag` without `--truncate-existing`. Writes a scrubbed log to `.local/renewal/rehearsal-seed-<seed-tag>.log` (or `<state-dir>/rehearsal-seed-<seed-tag>.log`). Pass `--dry-run` to print cohort shape and size percentiles without touching Sui or Postgres, or `--truncate-existing` to delete prior `^rehearsal-<seed-tag>-[0-9]+$` rows before re-seeding.
 
 ```sh

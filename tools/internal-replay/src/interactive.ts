@@ -83,7 +83,7 @@ export async function promptInteractiveReplayOptions(
       env: envCopy,
       startDirs: io.startDirs,
     });
-    const envDbUrl = initial.interactiveDatabaseUrl || envCopy.DATABASE_URL || '';
+    const envDbUrl = initial.interactiveDatabaseUrl || envCopy.TOOLS_REPLAY_DATABASE_URL || '';
     if (envDbUrl) secrets.addDatabaseUrl(envDbUrl);
 
     if (mode === 'run') {
@@ -113,10 +113,11 @@ export async function promptInteractiveReplayOptions(
         requireDirectLock: mode === 'run' && execute,
         defaultConfirmValue: false,
         env: envCopy,
+        envVarName: 'TOOLS_REPLAY_DATABASE_URL',
       });
     let dbControls = makeDbControls(
       envDbUrl,
-      initial.interactiveDatabaseUrl ? 'interactive input' : (envRes.keySources.DATABASE_URL ?? 'unset'),
+      initial.interactiveDatabaseUrl ? 'interactive input' : (envRes.keySources.TOOLS_REPLAY_DATABASE_URL ?? 'unset'),
       initial.allowProduction,
     );
     if (!(await dbControls.ensureValidAndConfirmed())) return null;
@@ -143,7 +144,7 @@ export async function promptInteractiveReplayOptions(
           : `Run ${mode}?`,
       confirmInitialValue: () => !(mode === 'run' && execute),
       getEditOptions: () => [
-        { value: 'db', label: 'DATABASE_URL', hint: maskDatabaseUrl(dbControls.databaseUrl) },
+        { value: 'db', label: 'TOOLS_REPLAY_DATABASE_URL', hint: maskDatabaseUrl(dbControls.databaseUrl) },
         ...(mode === 'run'
           ? [
               { value: 'execute' as const, label: 'Dry-run vs --execute', hint: execute ? 'execute' : 'dry-run' },

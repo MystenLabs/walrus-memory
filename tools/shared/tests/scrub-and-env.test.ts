@@ -59,11 +59,12 @@ describe('scrub primitives', () => {
 
     const tracker = createSecretTracker({
       DATABASE_URL: `postgresql://u:${secret}@db.example.com/memwal`,
+      TOOLS_REPLAY_DATABASE_URL: 'postgresql://replay:ReplayRolePass99!@db.example.com/memwal',
       SUI_GRAPHQL_URL: 'https://gql.example.com/graphql?api_key=GqlApiSecret99!',
       MEMWAL_PRIVATE_KEY: 'suiprivkey1qqqqqqqqqqqq',
       CUSTOM_API_SECRET: 'CustomTokenVal88',
     }, ['CUSTOM_API_SECRET']);
-    assert.equal(tracker.scrub(`leak ${secret} CustomTokenVal88`), 'leak [REDACTED] [REDACTED]');
+    assert.equal(tracker.scrub(`leak ${secret} ReplayRolePass99! CustomTokenVal88`), 'leak [REDACTED] [REDACTED] [REDACTED]');
     assert.equal(hasUrlCredentials('https://gql.example.com/graphql?api_key=GqlApiSecret99!'), true);
     assert.equal(hasUrlCredentials('https://user:pass@gql.example.com/graphql'), true);
     assert.equal(hasUrlCredentials('https://graphql.mainnet.sui.io/graphql'), false);

@@ -68,7 +68,7 @@ While running on an interactive TTY, each mode displays a **Safe to Interrupt An
 Secrets are read strictly from environment variables and are never written to disk (mainnet never auto-loads implicit `.env` files):
 
 ```sh
-export DATABASE_URL='postgresql://user:pass@db-direct.example.com/app?sslmode=require'
+export TOOLS_RENEWAL_DATABASE_URL='postgresql://user:pass@db-direct.example.com/app?sslmode=require'
 # Optional endpoint overrides (also available as CLI flags):
 # export MEMWAL_SERVER_URL='https://relayer.memory.walrus.xyz'
 # export SUI_GRPC_URL='https://fullnode.mainnet.sui.io:443'
@@ -152,12 +152,12 @@ pnpm --filter @memwal/internal-renewal start -- rehearsal-seed --dry-run
 
 ## Live E2E Orchestrator (`e2e` mode, dev/testnet)
 
-Runs the full stop/resume (100-memory intentional `SIGINT` interrupt and resume) and live concurrency (SDK recall/remember/forget/restore, Streamable HTTP MCP, Console incremental Read API, and post-expiry survival) flow against a non-production dev/testnet relayer. Every phase checks up front that the relayer (`GET /config` with `trustedBlobUploaderAddresses`), Sui GraphQL chain identity, and `DATABASE_URL` target testnet/non-production before mutating anything.
+Runs the full stop/resume (100-memory intentional `SIGINT` interrupt and resume) and live concurrency (SDK recall/remember/forget/restore, Streamable HTTP MCP, Console incremental Read API, and post-expiry survival) flow against a non-production dev/testnet relayer. Every phase checks up front that the relayer (`GET /config` with `trustedBlobUploaderAddresses`), Sui GraphQL chain identity, and `TOOLS_RENEWAL_DATABASE_URL` target testnet/non-production before mutating anything.
 
 `e2e` and `e2e-cleanup` launch an interactive wizard on TTY by default; pass `--ci` for non-interactive runs. Full scrubbed logs are saved automatically under `.local/renewal/e2e-<runTag>.log` and `.local/renewal/e2e-cleanup-<id>.log`:
 
 ```sh
-export DATABASE_URL='postgresql://user:pass@ep-direct-host.aws.neon.tech/memwal?sslmode=require'
+export TOOLS_RENEWAL_DATABASE_URL='postgresql://user:pass@ep-direct-host.aws.neon.tech/memwal?sslmode=require'
 export MEMWAL_SERVER_URL='https://relayer.dev.memwal.ai'
 export MEMWAL_PRIVATE_KEY='...'
 export MEMWAL_ACCOUNT_ID='0x...'
@@ -169,7 +169,7 @@ pnpm --filter @memwal/internal-renewal start -- e2e --ci \
   --writers-file ./writers.testnet.json
 ```
 
-When repo `.env` (`DATABASE_URL`) and `.local/renewal/` (`e2e-account.env` with `MEMWAL_PRIVATE_KEY`, `MEMWAL_ACCOUNT_ID`, `E2E_OWNER_ADDRESSES` comma-separated up to 2 addresses, plus `writers.testnet.json`; legacy `.local/e2e-renewal/` config is also discovered automatically) are present, `pnpm --filter @memwal/internal-renewal start -- e2e` auto-loads env defaults, defaults `--phase` to `preflight`, uses `.local/renewal/state/e2e/<runTag>` for state, renders pretty `@clack/prompts` terminal progress with spinners, a mode overview, an interrupt/retry banner, and a final summary, and always writes a scrubbed log (including errors/crashes) to `.local/renewal/e2e-<runTag>.log`:
+When repo `.env` (`TOOLS_RENEWAL_DATABASE_URL`) and `.local/renewal/` (`e2e-account.env` with `MEMWAL_PRIVATE_KEY`, `MEMWAL_ACCOUNT_ID`, `E2E_OWNER_ADDRESSES` comma-separated up to 2 addresses, plus `writers.testnet.json`; legacy `.local/e2e-renewal/` config is also discovered automatically) are present, `pnpm --filter @memwal/internal-renewal start -- e2e` auto-loads env defaults, defaults `--phase` to `preflight`, uses `.local/renewal/state/e2e/<runTag>` for state, renders pretty `@clack/prompts` terminal progress with spinners, a mode overview, an interrupt/retry banner, and a final summary, and always writes a scrubbed log (including errors/crashes) to `.local/renewal/e2e-<runTag>.log`:
 
 ```sh
 # Interactive mode (default): shows mode overview, skips params already loaded from .env, and lets you select No at the review table to edit any value

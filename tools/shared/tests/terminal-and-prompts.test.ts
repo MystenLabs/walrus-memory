@@ -147,6 +147,10 @@ describe('terminal UI, stderr interceptor, and scrubbed file logger', () => {
 describe('interactive prompt session, DB wizard, and review-edit loop', () => {
   it('validates interactive DB URLs and renders wrapped mode notes', () => {
     assert.equal(validateInteractiveDatabaseUrl('', { requireDirectLock: true }), 'DATABASE_URL is required');
+    assert.equal(
+      validateInteractiveDatabaseUrl('', { requireDirectLock: true, envVarName: 'TOOLS_REPLAY_DATABASE_URL' }),
+      'TOOLS_REPLAY_DATABASE_URL is required',
+    );
     assert.match(
       validateInteractiveDatabaseUrl('postgresql://u:p@ep-x-pooler.neon.tech/db', { requireDirectLock: true }) ?? '',
       /pooler/,

@@ -338,7 +338,7 @@ describe('opt-out loader, read-only SQLite, and aggregator retry behavior', () =
     assert.throws(
       () => formatDatabaseIdentity('not-a-url-with-SuperSecretPassword', emptyEnv),
       (err: any) =>
-        /DATABASE_URL must be a valid/.test(String(err?.message)) &&
+        /Database URL must be a valid/.test(String(err?.message)) &&
         !String(err?.message).includes('SuperSecretPassword'),
     );
   });

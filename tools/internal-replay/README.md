@@ -5,7 +5,8 @@ Bounded, idempotent operational CLI (`@memwal/internal-replay`) for auditing, re
 ## Prerequisites
 
 - **Node.js `>=22.13.0`** (`.nvmrc`) and `pnpm@9.12.3`.
-- **Direct Postgres URL** via `DATABASE_URL` env var (inject via secret manager CLI such as `op run` / `doppler run` or masked interactive prompt; never passed in CLI argv). Non-localhost hosts require `--allow-production`. Live `--execute` runs always acquire a Postgres session advisory lock and reject `-pooler` hosts.
+- **Direct Postgres URL** via `TOOLS_REPLAY_DATABASE_URL` env var (strict — never falls back to `DATABASE_URL`, so a dedicated least-privilege role can coexist in the same secret manager environment; inject via `op run` / `doppler run` or masked interactive prompt; never passed in CLI argv). Non-localhost hosts require `--allow-production`. Live `--execute` runs always acquire a Postgres session advisory lock and reject `-pooler` hosts.
+- **Minimal Postgres role privileges:** `USAGE` on `public, apalis`; `SELECT` on `remember_jobs, vector_entries, memory_tombstones, storage_reservations, account_owner_deactivations, deletion_batches, delete_blobs_tracking, watermarks, apalis.jobs`; `UPDATE (status, error_msg, upload_wallet_index, upload_wallet_address, upload_execution_identity, upload_resume_step, upload_register_transaction, prepare_claimed_at, updated_at)` on `public.remember_jobs`; `INSERT` on `apalis.jobs`.
 - **Sui GraphQL access** (`SUI_GRAPHQL_URL`, defaults to `https://graphql.mainnet.sui.io/graphql` on mainnet and `https://graphql.testnet.sui.io/graphql` on testnet).
 
 ## Usage

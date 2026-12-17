@@ -59,7 +59,7 @@ test('Round 2 #2: live --execute --canary suppresses runnable canary resume and 
       ['run', '--execute', '--canary', '1', '--poll-interval-secs', '1', '--state-dir', dir],
       {
         stdout: out.stream,
-        env: { DATABASE_URL: 'postgresql://u:p@localhost:5432/memwal' },
+        env: { TOOLS_REPLAY_DATABASE_URL: 'postgresql://u:p@localhost:5432/memwal' },
         createDb: () => stub.db,
         createLock: () => ({ isLost: false, async acquire() {}, async release() {} }),
         fetchImpl: makeSealFetch('0'),
@@ -116,7 +116,7 @@ test('Round 2 #3: live resume pins --expected-db-identity, suppresses interactiv
     ['audit', '--network', 'mainnet', '--expected-db-identity', 'postgresql://other-host:5432/memwal'],
     {
       stdout: out.stream,
-      env: { DATABASE_URL: 'postgresql://u:p@localhost:5432/memwal' },
+      env: { TOOLS_REPLAY_DATABASE_URL: 'postgresql://u:p@localhost:5432/memwal' },
       createDb: () => makeStubDb().db,
       registerSignals: false,
     },
@@ -194,7 +194,7 @@ test('Round 2 #5: blocks credential-bearing --sui-graphql-url in argv, suppresse
     const code = await runReplayCli(['audit', '--network', 'mainnet', '--state-dir', dir], {
       stdout: out.stream,
       env: {
-        DATABASE_URL: 'postgresql://u:p@localhost:5432/memwal',
+        TOOLS_REPLAY_DATABASE_URL: 'postgresql://u:p@localhost:5432/memwal',
         SUI_GRAPHQL_URL: `https://gql.example.com/graphql?api_key=${secretKey}`,
       },
       createDb: () => makeStubDb().db,
@@ -224,4 +224,18 @@ test('Round 2 #6: rejects empty --error-substring and uses literal strpos matchi
   assert.doesNotMatch(auditSql, /error_msg.*LIKE/i);
   assert.match(verifySql, /strpos\(COALESCE\(wj\.error_msg, ''\), 'NO_SIDE_EFFECT'\) = 0/);
   assert.doesNotMatch(verifySql, /error_msg.*LIKE/i);
+});
+
+test('Dedicated DB env var: requires TOOLS_REPLAY_DATABASE_URL strictly without falling back to DATABASE_URL', async () => {
+  const out = makeBufferStream(false);
+  const code = await runReplayCli(['audit', '--network', 'mainnet', '--no-env-files'], {
+    stdout: out.stream,
+    env: { DATABASE_URL: 'postgresql://app:AppSecret99!@localhost:5432/memwal' },
+    registerSignals: false,
+  });
+  assert.equal(code, 1);
+  assert.ok(!out.output().includes('AppSecret99!'));
+  const parsed = JSON.parse(out.output().trim()) as { event: string; error: string };
+  assert.equal(parsed.event, 'fatal');
+  assert.match(parsed.error, /TOOLS_REPLAY_DATABASE_URL is required/);
 });

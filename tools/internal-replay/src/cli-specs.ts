@@ -79,7 +79,7 @@ export const REPLAY_MODE_SPECS: Readonly<Record<ReplayCliMode, CliModeSpec<Repla
       'Runs read-only SQL checks on the failed remember_jobs window, verifies owner storage quotas, and queries Sui GraphQL multiGetObjects to fence rotated/inactive/quarantined SEAL accounts.',
     usage: 'audit [options]',
     envNotes: [
-      'DATABASE_URL (inject via secret manager CLI such as op run / doppler run, or masked interactive prompt)',
+      'TOOLS_REPLAY_DATABASE_URL (inject via secret manager CLI such as op run / doppler run, or masked interactive prompt)',
       'SUI_GRAPHQL_URL (optional override)',
     ],
     interruptNote: 'Read-only; safe to Ctrl-C at any time with zero database writes.',
@@ -98,7 +98,7 @@ export const REPLAY_MODE_SPECS: Readonly<Record<ReplayCliMode, CliModeSpec<Repla
       'Runs preflight audit + on-chain SEAL check, then replays eligible jobs in paced batches across the relayer wallet pool. Defaults to dry-run preview; pass --execute to mutate Postgres under a session advisory lock.',
     usage: 'run [options]',
     envNotes: [
-      'DATABASE_URL (direct non-pooler URL required for --execute; inject via secret manager CLI or masked prompt)',
+      'TOOLS_REPLAY_DATABASE_URL (direct non-pooler URL required for --execute; inject via secret manager CLI or masked prompt)',
       'SUI_GRAPHQL_URL (optional)',
     ],
     interruptNote: 'Ctrl-C stops new batch enqueues, finishes the current poll check, and releases the advisory lock.',
@@ -124,7 +124,7 @@ export const REPLAY_MODE_SPECS: Readonly<Record<ReplayCliMode, CliModeSpec<Repla
     description:
       'Runs read-only verification across the full outage window (and optional explicit --ids batch) checking vector_entries parity, zero duplicate vectors, zero leaked storage_reservations, and untouched pre-replay done rows.',
     usage: 'verify [options]',
-    envNotes: ['DATABASE_URL (inject via secret manager CLI such as op run / doppler run, or masked prompt)'],
+    envNotes: ['TOOLS_REPLAY_DATABASE_URL (inject via secret manager CLI such as op run / doppler run, or masked prompt)'],
     interruptNote: 'Read-only; safe to Ctrl-C at any time.',
     optionGroups: [
       {
@@ -148,7 +148,7 @@ export const REPLAY_MODE_SPECS: Readonly<Record<ReplayCliMode, CliModeSpec<Repla
     description:
       'Generates deterministic, safety-fenced SQL statements offline for runbooks and manual inspection without opening any database or network connection.',
     usage: 'emit-sql --kind <audit|seal-inputs|eligible|batch|verify|window-summary> [options]',
-    envNotes: ['Offline mode; no DATABASE_URL or network credentials required.'],
+    envNotes: ['Offline mode; no TOOLS_REPLAY_DATABASE_URL or network credentials required.'],
     interruptNote: 'Offline pure stdout emitter.',
     optionGroups: [
       {

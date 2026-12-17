@@ -124,7 +124,7 @@ export async function runReplayCli(
       env,
       startDirs: deps.startDirs,
     });
-    const envDatabaseUrl = env.DATABASE_URL ?? '';
+    const envDatabaseUrl = env.TOOLS_REPLAY_DATABASE_URL ?? '';
     const hasInteractiveDbOverride = Boolean(
       args.interactiveDatabaseUrl && args.interactiveDatabaseUrl !== envDatabaseUrl,
     );

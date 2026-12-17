@@ -159,8 +159,8 @@ export async function promptInteractivePlanOrRun(
       noEnvFiles: initial.noEnvFiles,
       network,
     });
-    const dbFromShell = Boolean(env.DATABASE_URL?.trim());
-    const initialDbUrl = envCopy.DATABASE_URL?.trim() || '';
+    const dbFromShell = Boolean(env.TOOLS_RENEWAL_DATABASE_URL?.trim());
+    const initialDbUrl = envCopy.TOOLS_RENEWAL_DATABASE_URL?.trim() || '';
     secrets.addDatabaseUrl(initialDbUrl);
     const dbSourceInitial = dbFromShell
       ? 'shell env'
@@ -540,7 +540,7 @@ export async function promptInteractivePlanOrRun(
       flagName: '--allow-production',
       hostLabel: 'Database host',
       networkLabel: network,
-      requireDirectLock: mode === 'run' && initial.useAdvisoryLock,
+      envVarName: 'TOOLS_RENEWAL_DATABASE_URL', requireDirectLock: mode === 'run' && initial.useAdvisoryLock,
       defaultConfirmValue: network !== 'mainnet',
     });
     if (!(await dbWizard.ensureValidAndConfirmed())) return null;
@@ -774,8 +774,8 @@ export async function promptInteractiveVerify(
       noEnvFiles: initial.noEnvFiles,
       network,
     });
-    const dbFromShell = Boolean(env.DATABASE_URL?.trim());
-    const initialDbUrl = envCopy.DATABASE_URL?.trim() || '';
+    const dbFromShell = Boolean(env.TOOLS_RENEWAL_DATABASE_URL?.trim());
+    const initialDbUrl = envCopy.TOOLS_RENEWAL_DATABASE_URL?.trim() || '';
     secrets.addDatabaseUrl(initialDbUrl);
     const dbSourceInitial = dbFromShell
       ? 'shell env'
@@ -884,7 +884,7 @@ export async function promptInteractiveVerify(
 
     if (!(await promptRunId())) return null;
 
-    // Skip asking DATABASE_URL upfront if valid from .env / shell env; editable via Review -> No.
+    // Skip asking TOOLS_RENEWAL_DATABASE_URL upfront if valid from .env / shell env; editable via Review -> No.
     const dbWizard = createDatabaseWizardControls({
       session,
       secrets,
@@ -894,7 +894,7 @@ export async function promptInteractiveVerify(
       flagName: '--allow-production',
       hostLabel: 'Database host',
       networkLabel: network,
-      requireDirectLock: false,
+      envVarName: 'TOOLS_RENEWAL_DATABASE_URL', requireDirectLock: false,
       defaultConfirmValue: network !== 'mainnet',
     });
     if (!(await dbWizard.ensureValidAndConfirmed())) return null;
@@ -1054,8 +1054,8 @@ export async function promptInteractiveRehearsalSeed(
     noEnvFiles: initial.noEnvFiles,
     network: 'testnet',
   });
-  const initialDbUrl = initial.databaseUrlOverride?.trim() || envCopy.DATABASE_URL?.trim() || '';
-  const dbSourceInitial = env.DATABASE_URL?.trim()
+  const initialDbUrl = initial.databaseUrlOverride?.trim() || envCopy.TOOLS_RENEWAL_DATABASE_URL?.trim() || '';
+  const dbSourceInitial = env.TOOLS_RENEWAL_DATABASE_URL?.trim()
     ? 'shell env'
     : envDefaults.loadedEnvFiles.length > 0 && initialDbUrl
       ? path.basename(envDefaults.loadedEnvFiles[0])
@@ -1101,7 +1101,7 @@ export async function promptInteractiveRehearsalSeed(
       flagName: '--allow-rehearsal-db',
       hostLabel: 'Rehearsal DB host',
       networkLabel: 'rehearsal testnet',
-      requireDirectLock: false,
+      envVarName: 'TOOLS_RENEWAL_DATABASE_URL', requireDirectLock: false,
       defaultConfirmValue: true,
     });
 
@@ -1294,7 +1294,7 @@ export async function promptInteractiveRehearsalSeed(
       return dbWizard.ensureValidAndConfirmed();
     };
 
-    // Initial pass: ask cohort shape; skip .env DATABASE_URL & auto-discovered writersFile upfront.
+    // Initial pass: ask cohort shape; skip .env TOOLS_RENEWAL_DATABASE_URL & auto-discovered writersFile upfront.
     if (!(await promptDryRun())) return null;
     if (!(await promptSeedTag())) return null;
     if (!(await promptCount())) return null;

@@ -53,7 +53,7 @@ function appendCommonScopeFlags(
  * whenever:
  * - `--sui-graphql-url` embeds credentials,
  * - a live `--execute` run uses `--canary` (would pick a second canary on resume),
- * - a live `--execute` run overrode `DATABASE_URL` interactively, or
+ * - a live `--execute` run overrode `TOOLS_REPLAY_DATABASE_URL` interactively, or
  * - an explicit target list (>5 inline IDs) has no backing `--ids-file`.
  */
 export function buildReplayResumeCommand(

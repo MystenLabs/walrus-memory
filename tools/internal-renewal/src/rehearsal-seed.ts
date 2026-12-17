@@ -519,8 +519,8 @@ export async function executeRehearsalSeed(opts: SeedCliOptions): Promise<void> 
     return;
   }
 
-  const databaseUrl = opts.databaseUrlOverride?.trim() || process.env.DATABASE_URL?.trim();
-  if (!databaseUrl) throw new Error('DATABASE_URL environment variable is required');
+  const databaseUrl = opts.databaseUrlOverride?.trim() || process.env.TOOLS_RENEWAL_DATABASE_URL?.trim();
+  if (!databaseUrl) throw new Error('TOOLS_RENEWAL_DATABASE_URL environment variable is required');
   const resolvedWritersFile = opts.writersFile ?? envDefaults.defaultTestnetWritersFile;
   if (!resolvedWritersFile) throw new Error('--writers-file <path> is required');
 

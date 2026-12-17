@@ -251,6 +251,11 @@ export function createSecretTracker(
     if (trimmed) tokens.add(trimmed);
   };
   addDatabaseUrl(env.DATABASE_URL);
+  for (const [key, val] of Object.entries(env)) {
+    if (key.endsWith('_DATABASE_URL')) {
+      addDatabaseUrl(val);
+    }
+  }
   for (const key of DEFAULT_ENDPOINT_ENV_KEYS) {
     addEndpointUrl(env[key]);
   }
