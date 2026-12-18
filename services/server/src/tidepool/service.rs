@@ -1,0 +1,1475 @@
+//! High-level async service wrapping `TidepoolStorePool`, `BridgeEncoder`,
+//! schema compilation, stateless recall, and Walrus blob pruning.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use tidepool_compiler::context::WriteContext;
+use tidepool_memory::assertion::{Channel, Principal};
+use tidepool_memory::graph::Liveness;
+use tidepool_memory::id::NodeId;
+use tidepool_memory::lattice::{Class, Tier};
+use tidepool_memory::node::{BlobKind, Node, NodeKind};
+use tidepool_memory::reader::Reader;
+use tidepool_memory::render;
+use tidepool_memory::store::OpError;
+use tidepool_query::recall::{Content, Query};
+use tidepool_schema::Schema;
+
+use super::encoder::{pre_embed_texts, BridgeEncoder};
+use super::extractor::{
+    collect_candidate_texts, extract_graph_schema_llm, schema_from_flat_facts,
+};
+use super::pool::{peek_cached_encoder_id, TidepoolStorePool};
+use super::{
+    chrono_to_jiff, EncoderKind, StoreKey, TidepoolConfig, TidepoolIngestSummary,
+    TidepoolRecallHit, TidepoolStoreStats,
+};
+use crate::services::embedder::{Embedder, EMBEDDING_DIMS, EMBEDDING_MODEL};
+use crate::types::{AppError, Config};
+
+/// Async facade over per-tenant embedded Tidepool stores.
+pub struct TidepoolService {
+    config: TidepoolConfig,
+    pool: TidepoolStorePool,
+    embedder: Option<Arc<dyn Embedder>>,
+    http_client: reqwest::Client,
+    server_config: Option<Arc<Config>>,
+    encoder_model_id: String,
+    cached_dims: AtomicUsize,
+}
+
+impl TidepoolService {
+    pub fn new(
+        config: TidepoolConfig,
+        embedder: Option<Arc<dyn Embedder>>,
+        http_client: reqwest::Client,
+        server_config: Option<Arc<Config>>,
+    ) -> Self {
+        let pool = TidepoolStorePool::new(config.data_dir.clone(), config.max_open_stores);
+        Self {
+            config,
+            pool,
+            embedder,
+            http_client,
+            server_config,
+            encoder_model_id: EMBEDDING_MODEL.to_string(),
+            cached_dims: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn config(&self) -> &TidepoolConfig {
+        &self.config
+    }
+
+    /// Build an encoder populated with async pre-embeddings for `texts` when in
+    /// `CachedOpenAi` mode, or `HashedTrigrams` otherwise.
+    async fn build_encoder_for_texts(
+        &self,
+        store_dir: &Path,
+        texts: &[String],
+    ) -> Result<BridgeEncoder, AppError> {
+        match self.config.encoder {
+            EncoderKind::HashedTrigrams => Ok(BridgeEncoder::trigrams()),
+            EncoderKind::CachedOpenAi => {
+                let embedder = self.embedder.as_deref().ok_or_else(|| {
+                    AppError::Internal(
+                        "Tidepool CachedOpenAi encoder configured without an Embedder".into(),
+                    )
+                })?;
+                let vectors = pre_embed_texts(embedder, texts).await?;
+                let dims = if let Some(first) = vectors.values().next() {
+                    let d = first.len().max(1);
+                    self.cached_dims.store(d, Ordering::Relaxed);
+                    d
+                } else {
+                    self.infer_dims(store_dir)
+                };
+                Ok(BridgeEncoder::cached(
+                    self.encoder_model_id.clone(),
+                    dims,
+                    vectors,
+                ))
+            }
+        }
+    }
+
+    /// Build a zero-I/O encoder matching any existing cached `graph.json` encoder ID,
+    /// used when opening a store without embedding new texts (`stats`, `forget`, graph peek).
+    fn build_open_encoder(&self, store_dir: &Path) -> BridgeEncoder {
+        match self.config.encoder {
+            EncoderKind::HashedTrigrams => BridgeEncoder::trigrams(),
+            EncoderKind::CachedOpenAi => {
+                if let Some(stamp) = peek_cached_encoder_id(store_dir) {
+                    if let Some((model, dims_str)) = stamp.rsplit_once('/') {
+                        if let Ok(dims) = dims_str.parse::<usize>() {
+                            if dims > 0 {
+                                self.cached_dims.store(dims, Ordering::Relaxed);
+                                return BridgeEncoder::cached(
+                                    model.to_owned(),
+                                    dims,
+                                    HashMap::new(),
+                                );
+                            }
+                        }
+                    }
+                }
+                BridgeEncoder::cached(
+                    self.encoder_model_id.clone(),
+                    self.infer_dims(store_dir),
+                    HashMap::new(),
+                )
+            }
+        }
+    }
+
+    fn infer_dims(&self, store_dir: &Path) -> usize {
+        let recorded = self.cached_dims.load(Ordering::Relaxed);
+        if recorded > 0 {
+            return recorded;
+        }
+        if let Some(stamp) = peek_cached_encoder_id(store_dir) {
+            if let Some((_, dims_str)) = stamp.rsplit_once('/') {
+                if let Ok(dims) = dims_str.parse::<usize>() {
+                    if dims > 0 {
+                        self.cached_dims.store(dims, Ordering::Relaxed);
+                        return dims;
+                    }
+                }
+            }
+        }
+        EMBEDDING_DIMS
+    }
+
+    /// Record raw text as a `BlobKind::TranscriptSpan` on `Channel::Operator`
+    /// under `Principal::new(owner, Tier::Trusted)`.
+    pub async fn record_text(
+        &self,
+        key: &StoreKey,
+        owner: &str,
+        text: &str,
+        walrus_blob_id: Option<&str>,
+        occurred_at: Option<DateTime<Utc>>,
+    ) -> Result<TidepoolIngestSummary, AppError> {
+        let at = occurred_at
+            .map(chrono_to_jiff)
+            .transpose()?
+            .unwrap_or_else(jiff::Timestamp::now);
+        let dir = self.pool.store_dir(key);
+        let rendered = format!("{}: {text}", BlobKind::TranscriptSpan);
+        let encoder = self.build_encoder_for_texts(&dir, &[rendered]).await?;
+
+        let entry_arc = self.pool.get_or_open(key, &encoder).await?;
+        let mut entry = entry_arc.lock().await;
+
+        let ctx = WriteContext::new(Principal::new(owner, Tier::Trusted), "memwal", at)
+            .on_channel(Channel::Operator)
+            .at_clearance(Class::Private);
+
+        let outcome =
+            tidepool_compiler::record(&mut entry.store, ctx, BlobKind::TranscriptSpan, text, &encoder)
+                .map_err(|e| AppError::Internal(format!("tidepool record failed: {e}")))?;
+
+        entry
+            .store
+            .flush()
+            .map_err(|e| AppError::Internal(format!("tidepool flush after record failed: {e}")))?;
+
+        let source_node = outcome
+            .delta
+            .new_nodes
+            .first()
+            .or_else(|| outcome.delta.reasserted.first())
+            .copied();
+
+        if let (Some(node_id), Some(blob_id)) = (source_node, walrus_blob_id) {
+            entry.record_walrus_ref(&node_id.to_string(), blob_id)?;
+        }
+
+        let asserted_node_ids = outcome
+            .delta
+            .new_nodes
+            .iter()
+            .chain(outcome.delta.reasserted.iter())
+            .map(ToString::to_string)
+            .collect();
+
+        Ok(TidepoolIngestSummary {
+            source_node_id: source_node.map(|id| id.to_string()),
+            asserted_node_ids,
+            diagnostics: outcome.diagnostics.iter().map(ToString::to_string).collect(),
+            used_fallback: false,
+            encoder_cache_misses: encoder.cache_misses(),
+        })
+    }
+
+    /// Lower-level helper to compile and commit an explicit Tidepool L0 `Schema`.
+    ///
+    /// When `writer_tier == Tier::Trusted`, binds `Channel::Operator` so the
+    /// asserted nodes carry `Tier::Trusted` integrity even without citing a prior
+    /// span; non-Trusted writers remain model/agent assertions whose integrity is
+    /// bounded by `meet(writer_tier, citations)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ingest_schema(
+        &self,
+        key: &StoreKey,
+        writer_id: &str,
+        writer_tier: Tier,
+        schema: Schema,
+        shown_ids: Vec<NodeId>,
+        walrus_blob_id: Option<&str>,
+        at: Option<DateTime<Utc>>,
+    ) -> Result<TidepoolIngestSummary, AppError> {
+        let ts = at
+            .map(chrono_to_jiff)
+            .transpose()?
+            .unwrap_or_else(jiff::Timestamp::now);
+        let dir = self.pool.store_dir(key);
+
+        // Collect candidate texts against the existing graph without holding the
+        // store lock across async embedding calls.
+        let candidate_texts = {
+            let open_encoder = self.build_open_encoder(&dir);
+            let entry_arc = self.pool.get_or_open(key, &open_encoder).await?;
+            let entry = entry_arc.lock().await;
+            collect_candidate_texts(&schema, entry.store.graph())
+        };
+
+        let encoder = self.build_encoder_for_texts(&dir, &candidate_texts).await?;
+        let entry_arc = self.pool.get_or_open(key, &encoder).await?;
+        let mut entry = entry_arc.lock().await;
+
+        let mut ctx = WriteContext::new(Principal::new(writer_id, writer_tier), "memwal", ts)
+            .at_clearance(Class::Private)
+            .shown(Class::Private, shown_ids);
+        if writer_tier == Tier::Trusted {
+            ctx = ctx.on_channel(Channel::Operator);
+        }
+
+        let outcome = tidepool_compiler::commit(&mut entry.store, ctx, schema, &encoder)
+            .map_err(|e| AppError::Internal(format!("tidepool commit failed: {e}")))?;
+
+        entry
+            .store
+            .flush()
+            .map_err(|e| AppError::Internal(format!("tidepool flush after commit failed: {e}")))?;
+
+        let all_asserted: Vec<NodeId> = outcome
+            .delta
+            .new_nodes
+            .iter()
+            .chain(outcome.delta.reasserted.iter())
+            .copied()
+            .collect();
+
+        if let Some(blob_id) = walrus_blob_id {
+            // Link Fact and Blob nodes (not shared Entities, so forgetting one blob
+            // never retires a shared subject/predicate entity used by other facts).
+            let linkable: Vec<NodeId> = all_asserted
+                .iter()
+                .copied()
+                .filter(|id| {
+                    entry.store.graph().record(*id).is_some_and(|rec| {
+                        matches!(rec.node.kind(), NodeKind::Fact | NodeKind::Blob)
+                    })
+                })
+                .collect();
+            let to_link = if linkable.is_empty() {
+                &all_asserted
+            } else {
+                &linkable
+            };
+            for id in to_link {
+                entry.record_walrus_ref(&id.to_string(), blob_id)?;
+            }
+        }
+
+        Ok(TidepoolIngestSummary {
+            source_node_id: None,
+            asserted_node_ids: all_asserted.iter().map(ToString::to_string).collect(),
+            diagnostics: outcome.diagnostics.iter().map(ToString::to_string).collect(),
+            used_fallback: false,
+            encoder_cache_misses: encoder.cache_misses(),
+        })
+    }
+
+    /// Dual-write an analyzed MemWal turn into Tidepool:
+    /// 1. Records `raw_text` as a `TranscriptSpan` under `owner` (`Tier::Trusted`).
+    /// 2. Extracts a Tidepool `Schema` via LLM (when `config.llm_extract` is true
+    ///    and an API key is configured, falling back to `flat_facts` on failure)
+    ///    or deterministically from `flat_facts` (`&[(fact_text, walrus_blob_id)]`).
+    /// 3. Commits the schema under `Principal::new(delegate_pk, Tier::Agent)` with
+    ///    `shown_ids` containing the source blob and any recalled prior facts.
+    /// 4. Persists `walrus_blob_id` links for the asserted nodes.
+    pub async fn ingest_analyzed(
+        &self,
+        key: &StoreKey,
+        owner: &str,
+        delegate_pk: &str,
+        raw_text: &str,
+        flat_facts: &[(String, String)],
+        occurred_at: Option<DateTime<Utc>>,
+    ) -> Result<TidepoolIngestSummary, AppError> {
+        let distinct_blobs: HashSet<&str> = flat_facts
+            .iter()
+            .map(|(_, blob_id)| blob_id.as_str())
+            .filter(|b| !b.trim().is_empty())
+            .collect();
+        // If all flat facts share one Walrus blob ID, link the source TranscriptSpan
+        // to it as well so forgetting that blob hides both the fact and its span.
+        let shared_source_blob = if distinct_blobs.len() == 1 {
+            distinct_blobs.iter().next().copied()
+        } else {
+            None
+        };
+
+        let record_summary = self
+            .record_text(key, owner, raw_text, shared_source_blob, occurred_at)
+            .await?;
+        let source_node_hex = record_summary.source_node_id.clone();
+        let mut shown_ids: Vec<NodeId> = Vec::new();
+        if let Some(hex) = &source_node_hex {
+            if let Ok(id) = hex.parse::<NodeId>() {
+                shown_ids.push(id);
+            }
+        }
+
+        let fact_texts: Vec<String> = flat_facts.iter().map(|(text, _)| text.clone()).collect();
+        let mut used_fallback = false;
+        let mut used_llm = false;
+
+        let llm_server_cfg = if self.config.llm_extract {
+            self.server_config
+                .as_deref()
+                .filter(|cfg| cfg.openai_api_key.as_deref().is_some_and(|k| !k.is_empty()))
+        } else {
+            None
+        };
+
+        let schema = if let Some(server_cfg) = llm_server_cfg {
+            let prior_hits = self
+                .recall(key, owner, raw_text, 10, None)
+                .await
+                .unwrap_or_default();
+            let mut prior_facts = Vec::with_capacity(prior_hits.len());
+            for hit in prior_hits {
+                if let Ok(id) = hit.node_id.parse::<NodeId>() {
+                    shown_ids.push(id);
+                }
+                prior_facts.push((hit.node_id, hit.text));
+            }
+            match extract_graph_schema_llm(
+                &self.http_client,
+                server_cfg,
+                raw_text,
+                &prior_facts,
+                source_node_hex.as_deref(),
+                occurred_at,
+            )
+            .await
+            {
+                Ok(schema) if !schema.ops.is_empty() => {
+                    used_llm = true;
+                    schema
+                }
+                Ok(_) => {
+                    tracing::warn!("Tidepool LLM extractor returned empty ops; falling back to flat facts");
+                    used_fallback = true;
+                    schema_from_flat_facts(
+                        owner,
+                        &fact_texts,
+                        source_node_hex.as_deref(),
+                        occurred_at,
+                    )?
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Tidepool LLM extraction failed; falling back to flat facts"
+                    );
+                    used_fallback = true;
+                    schema_from_flat_facts(
+                        owner,
+                        &fact_texts,
+                        source_node_hex.as_deref(),
+                        occurred_at,
+                    )?
+                }
+            }
+        } else {
+            schema_from_flat_facts(
+                owner,
+                &fact_texts,
+                source_node_hex.as_deref(),
+                occurred_at,
+            )?
+        };
+
+        let ts = occurred_at
+            .map(chrono_to_jiff)
+            .transpose()?
+            .unwrap_or_else(jiff::Timestamp::now);
+        let dir = self.pool.store_dir(key);
+
+        let candidate_texts = {
+            let open_encoder = self.build_open_encoder(&dir);
+            let entry_arc = self.pool.get_or_open(key, &open_encoder).await?;
+            let entry = entry_arc.lock().await;
+            collect_candidate_texts(&schema, entry.store.graph())
+        };
+
+        let encoder = self.build_encoder_for_texts(&dir, &candidate_texts).await?;
+        let entry_arc = self.pool.get_or_open(key, &encoder).await?;
+        let mut entry = entry_arc.lock().await;
+
+        let ctx = WriteContext::new(Principal::new(delegate_pk, Tier::Agent), "memwal", ts)
+            .at_clearance(Class::Private)
+            .shown(Class::Private, shown_ids);
+
+        let outcome = tidepool_compiler::commit(&mut entry.store, ctx, schema, &encoder)
+            .map_err(|e| AppError::Internal(format!("tidepool ingest commit failed: {e}")))?;
+
+        entry
+            .store
+            .flush()
+            .map_err(|e| AppError::Internal(format!("tidepool flush after ingest failed: {e}")))?;
+
+        if used_llm {
+            if let Some(primary_blob) = flat_facts
+                .first()
+                .map(|(_, b)| b.as_str())
+                .filter(|b| !b.trim().is_empty())
+            {
+                for id in outcome
+                    .delta
+                    .new_nodes
+                    .iter()
+                    .chain(outcome.delta.reasserted.iter())
+                {
+                    let is_fact_or_blob = entry.store.graph().record(*id).is_some_and(|rec| {
+                        matches!(rec.node.kind(), NodeKind::Fact | NodeKind::Blob)
+                    });
+                    if is_fact_or_blob {
+                        entry.record_walrus_ref(&id.to_string(), primary_blob)?;
+                    }
+                }
+            }
+        } else {
+            for (idx, (fact_text, blob_id)) in flat_facts.iter().enumerate() {
+                if fact_text.trim().is_empty() || blob_id.trim().is_empty() {
+                    continue;
+                }
+                let label = format!("f{idx}");
+                if let Some(node_id) = outcome.delta.labelled.get(&label) {
+                    entry.record_walrus_ref(&node_id.to_string(), blob_id)?;
+                }
+            }
+        }
+
+        let mut asserted_node_ids = record_summary.asserted_node_ids;
+        for id in outcome
+            .delta
+            .new_nodes
+            .iter()
+            .chain(outcome.delta.reasserted.iter())
+        {
+            let hex = id.to_string();
+            if !asserted_node_ids.contains(&hex) {
+                asserted_node_ids.push(hex);
+            }
+        }
+
+        let mut diagnostics = record_summary.diagnostics;
+        diagnostics.extend(outcome.diagnostics.iter().map(ToString::to_string));
+
+        Ok(TidepoolIngestSummary {
+            source_node_id: source_node_hex,
+            asserted_node_ids,
+            diagnostics,
+            used_fallback,
+            encoder_cache_misses: record_summary.encoder_cache_misses + encoder.cache_misses(),
+        })
+    }
+
+    /// Stateless recall over a `(owner, namespace)` store.
+    ///
+    /// Does NOT call `Store::deliver`, so repeated identical queries return
+    /// matching results rather than an empty page-table delta.
+    pub async fn recall(
+        &self,
+        key: &StoreKey,
+        owner: &str,
+        query: &str,
+        limit: usize,
+        as_of: Option<DateTime<Utc>>,
+    ) -> Result<Vec<TidepoolRecallHit>, AppError> {
+        if limit == 0 || query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let dir = self.pool.store_dir(key);
+        let encoder = self
+            .build_encoder_for_texts(&dir, &[query.to_owned()])
+            .await?;
+
+        let entry_arc = self.pool.get_or_open(key, &encoder).await?;
+        let entry = entry_arc.lock().await;
+        let graph = entry.store.graph();
+
+        let mut reader = Reader::new(owner, Class::Private);
+        if let Some(dt) = as_of {
+            reader = reader.as_of(chrono_to_jiff(dt)?);
+        }
+
+        let mut q = Query::text(query, self.config.default_budget);
+        q.depth = self.config.default_depth;
+
+        let view = tidepool_query::recall::with_ranking(
+            graph,
+            &reader,
+            &encoder,
+            &q,
+            self.config.ranking.to_tidepool(),
+        )
+        .map_err(|e| AppError::Internal(format!("tidepool recall failed: {e}")))?;
+
+        let names = |id: NodeId| match graph.record(id).map(|r| &r.node) {
+            Some(Node::Entity { name }) => Some(name.to_string()),
+            _ => None,
+        };
+
+        let mut primary_hits: Vec<(u8, TidepoolRecallHit)> = Vec::new();
+        let mut entity_hits: Vec<TidepoolRecallHit> = Vec::new();
+
+        for returned in view.nodes {
+            if returned.content != Content::Full {
+                continue;
+            }
+            let Some(record) = graph.record(returned.id) else {
+                continue;
+            };
+            let node_id = returned.id.to_string();
+            let blob_id = entry
+                .blob_id_for(&node_id)
+                .map(str::to_owned)
+                .unwrap_or_else(|| node_id.clone());
+            let text = render::full(&record.node, &names);
+            let distance = (1.0 - f64::from(returned.relevance)).clamp(0.0, 1.0);
+            let hit = TidepoolRecallHit {
+                node_id,
+                blob_id,
+                text,
+                relevance: returned.relevance,
+                distance,
+                node_kind: returned.kind.to_string(),
+                cost: returned.cost,
+            };
+
+            match returned.kind {
+                NodeKind::Fact => primary_hits.push((0, hit)),
+                NodeKind::Blob => primary_hits.push((1, hit)),
+                NodeKind::Entity => {
+                    if !graph.is_vocabulary_for(returned.id, &reader) {
+                        entity_hits.push(hit);
+                    }
+                }
+            }
+        }
+
+        let mut results: Vec<TidepoolRecallHit> = if !primary_hits.is_empty() {
+            primary_hits.sort_by(|(rank_a, a), (rank_b, b)| {
+                rank_a
+                    .cmp(rank_b)
+                    .then_with(|| b.relevance.total_cmp(&a.relevance))
+                    .then_with(|| a.cost.cmp(&b.cost))
+                    .then_with(|| a.node_id.cmp(&b.node_id))
+            });
+            primary_hits.into_iter().map(|(_, hit)| hit).collect()
+        } else {
+            entity_hits.sort_by(|a, b| {
+                b.relevance
+                    .total_cmp(&a.relevance)
+                    .then_with(|| a.cost.cmp(&b.cost))
+                    .then_with(|| a.node_id.cmp(&b.node_id))
+            });
+            entity_hits
+        };
+
+        results.truncate(limit);
+        Ok(results)
+    }
+
+    /// Prune every node linked to `blob_id` under `Principal::new(owner, Tier::Trusted)`.
+    ///
+    /// Returns the number of newly retired nodes (already-retired nodes are skipped).
+    pub async fn forget_by_blob_id(
+        &self,
+        key: &StoreKey,
+        owner: &str,
+        blob_id: &str,
+        reason: &str,
+    ) -> Result<usize, AppError> {
+        let dir = self.pool.store_dir(key);
+        let encoder = self.build_open_encoder(&dir);
+        let entry_arc = self.pool.get_or_open(key, &encoder).await?;
+        let mut entry = entry_arc.lock().await;
+
+        let node_ids = entry.nodes_for_blob(blob_id);
+        let by = Principal::new(owner, Tier::Trusted);
+        let mut pruned = 0usize;
+
+        for node_id in node_ids {
+            match entry.store.prune(&by, node_id, reason) {
+                Ok(_) => pruned += 1,
+                Err(OpError::LivenessUnchanged(_)) => {}
+                Err(e) => {
+                    return Err(AppError::Internal(format!(
+                        "tidepool prune failed for {node_id}: {e}"
+                    )));
+                }
+            }
+        }
+
+        if pruned > 0 {
+            entry.store.flush().map_err(|e| {
+                AppError::Internal(format!("tidepool flush after prune failed: {e}"))
+            })?;
+        }
+
+        Ok(pruned)
+    }
+
+    /// Evict and delete the on-disk Tidepool store for `key`.
+    pub async fn reset_namespace(&self, key: &StoreKey) -> Result<(), AppError> {
+        self.pool.reset(key).await
+    }
+
+    /// Read store statistics for `key`.
+    pub async fn stats(&self, key: &StoreKey) -> Result<TidepoolStoreStats, AppError> {
+        let dir = self.pool.store_dir(key);
+        let encoder = self.build_open_encoder(&dir);
+        let entry_arc = self.pool.get_or_open(key, &encoder).await?;
+        let entry = entry_arc.lock().await;
+        let graph = entry.store.graph();
+
+        let mut total_nodes = 0usize;
+        let mut live_nodes = 0usize;
+        for id in graph.node_ids() {
+            total_nodes += 1;
+            if graph
+                .record(id)
+                .is_some_and(|rec| rec.liveness == Liveness::Live)
+            {
+                live_nodes += 1;
+            }
+        }
+
+        Ok(TidepoolStoreStats {
+            total_nodes,
+            live_nodes,
+            journal_len: entry.store.journal().len() as u64,
+            walrus_ref_count: entry.refs_by_node.len(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tidepool::RankingKind;
+    use async_trait::async_trait;
+    use serde_json::json;
+    use std::path::PathBuf;
+    use tidepool_memory::encoder::{Encoder, HashedTrigrams};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("memwal-tidepool-{label}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn make_service(dir: &Path, encoder: EncoderKind, ranking: RankingKind) -> TidepoolService {
+        let cfg = TidepoolConfig {
+            enabled: true,
+            data_dir: dir.to_path_buf(),
+            encoder,
+            ranking,
+            ..TidepoolConfig::default()
+        };
+        TidepoolService::new(cfg, None, reqwest::Client::new(), None)
+    }
+
+    fn utc(rfc3339: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(rfc3339)
+            .expect("valid timestamp")
+            .with_timezone(&Utc)
+    }
+
+    #[tokio::test]
+    async fn multi_tenant_isolation() {
+        let tmp = TempDir::new("isolation");
+        let svc = make_service(&tmp.path, EncoderKind::HashedTrigrams, RankingKind::Hybrid);
+
+        let alice_default = StoreKey::new("0xalice", "default");
+        let alice_work = StoreKey::new("0xalice", "work");
+        let bob_default = StoreKey::new("0xbob", "default");
+
+        svc.ingest_analyzed(
+            &alice_default,
+            "0xalice",
+            "delegate-alice",
+            "My secret hobby is astrophotography.",
+            &[(
+                "Alice loves astrophotography".to_string(),
+                "blob-alice-default".to_string(),
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+
+        svc.ingest_analyzed(
+            &alice_work,
+            "0xalice",
+            "delegate-alice",
+            "We deploy Rust microservices on Kubernetes.",
+            &[(
+                "Alice deploys Rust microservices".to_string(),
+                "blob-alice-work".to_string(),
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+
+        svc.ingest_analyzed(
+            &bob_default,
+            "0xbob",
+            "delegate-bob",
+            "Bob enjoys scuba diving in Okinawa.",
+            &[(
+                "Bob enjoys scuba diving".to_string(),
+                "blob-bob-default".to_string(),
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let hits_alice = svc
+            .recall(&alice_default, "0xalice", "astrophotography", 10, None)
+            .await
+            .unwrap();
+        assert!(hits_alice.iter().any(|h| h.text.contains("astrophotography")));
+        assert!(!hits_alice.iter().any(|h| h.text.contains("scuba")));
+        assert!(!hits_alice.iter().any(|h| h.text.contains("Kubernetes")));
+
+        let hits_alice_work_for_astro = svc
+            .recall(&alice_work, "0xalice", "astrophotography", 10, None)
+            .await
+            .unwrap();
+        assert!(!hits_alice_work_for_astro
+            .iter()
+            .any(|h| h.text.contains("astrophotography")));
+
+        let hits_bob_for_astro = svc
+            .recall(&bob_default, "0xbob", "astrophotography", 10, None)
+            .await
+            .unwrap();
+        assert!(!hits_bob_for_astro
+            .iter()
+            .any(|h| h.text.contains("astrophotography")));
+
+        let hits_bob = svc
+            .recall(&bob_default, "0xbob", "scuba diving", 10, None)
+            .await
+            .unwrap();
+        assert!(hits_bob.iter().any(|h| h.text.contains("scuba diving")));
+    }
+
+    #[tokio::test]
+    async fn multi_hop_qualifies_edge_recall() {
+        let tmp = TempDir::new("qualifies");
+        let cfg = TidepoolConfig {
+            enabled: true,
+            data_dir: tmp.path.clone(),
+            encoder: EncoderKind::HashedTrigrams,
+            ranking: RankingKind::Hybrid,
+            default_depth: 4,
+            ..TidepoolConfig::default()
+        };
+        let svc = TidepoolService::new(cfg, None, reqwest::Client::new(), None);
+        let key = StoreKey::new("cameron", "default");
+
+        let span1 = svc
+            .record_text(
+                &key,
+                "cameron",
+                "My favourite restaurant is Peter Luger steakhouse.",
+                Some("blob-span-1"),
+                Some(utc("2026-03-01T10:00:00Z")),
+            )
+            .await
+            .unwrap();
+        let span1_hex = span1.source_node_id.unwrap();
+        let span1_id: NodeId = span1_hex.parse().unwrap();
+
+        let schema1: Schema = serde_json::from_value(json!({
+            "ops": [
+                {"op": "entity", "as": "cam", "name": "Cameron", "cites": [span1_hex]},
+                {"op": "entity", "as": "pl", "name": "Peter Luger", "cites": [span1_hex]},
+                {"op": "fact", "as": "pref", "subject": {"ref": "cam"}, "predicate": "favorite_restaurant", "object": {"ref": "pl"}, "cites": [span1_hex]},
+                {"op": "edge", "kind": "about", "from": {"ref": "pref"}, "to": {"ref": "pl"}, "cites": [span1_hex]},
+                {"op": "edge", "kind": "isa", "from": {"ref": "pl"}, "to": "steakhouse", "cites": [span1_hex]},
+                {"op": "edge", "kind": "isa", "from": "steakhouse", "to": "restaurant", "cites": [span1_hex]}
+            ]
+        }))
+        .unwrap();
+
+        let commit1 = svc
+            .ingest_schema(
+                &key,
+                "delegate-1",
+                Tier::Agent,
+                schema1,
+                vec![span1_id],
+                Some("blob-pref"),
+                Some(utc("2026-03-01T11:00:00Z")),
+            )
+            .await
+            .unwrap();
+        assert!(commit1.diagnostics.is_empty(), "{:?}", commit1.diagnostics);
+
+        let initial_hits = svc.recall(&key, "cameron", "Peter Luger", 10, None).await.unwrap();
+        let pref_hit = initial_hits
+            .iter()
+            .find(|h| h.text.contains("favorite_restaurant") && h.text.contains("Peter Luger"))
+            .expect("favorite_restaurant fact should be recallable");
+        let pref_id: NodeId = pref_hit.node_id.parse().unwrap();
+
+        let span2 = svc
+            .record_text(
+                &key,
+                "cameron",
+                "I went vegetarian in January, by the way.",
+                Some("blob-span-2"),
+                Some(utc("2026-03-20T09:00:00Z")),
+            )
+            .await
+            .unwrap();
+        let span2_hex = span2.source_node_id.unwrap();
+        let span2_id: NodeId = span2_hex.parse().unwrap();
+
+        let schema2: Schema = serde_json::from_value(json!({
+            "ops": [
+                {"op": "fact", "as": "diet", "subject": "Cameron", "predicate": "diet", "object": {"name": "vegetarian"}, "cites": [span2_hex], "valid": {"from": "2026-01-01T00:00:00Z"}},
+                {"op": "edge", "kind": "qualifies", "from": {"ref": "diet"}, "to": {"id": pref_hit.node_id}, "cites": [span2_hex]}
+            ]
+        }))
+        .unwrap();
+
+        let commit2 = svc
+            .ingest_schema(
+                &key,
+                "delegate-1",
+                Tier::Agent,
+                schema2,
+                vec![span2_id, pref_id],
+                Some("blob-diet"),
+                Some(utc("2026-03-20T10:00:00Z")),
+            )
+            .await
+            .unwrap();
+        assert!(commit2.diagnostics.is_empty(), "{:?}", commit2.diagnostics);
+
+        let hits = svc
+            .recall(&key, "cameron", "restaurant", 10, None)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter()
+                .any(|h| h.text.contains("favorite_restaurant") && h.text.contains("Peter Luger")),
+            "expected favorite_restaurant fact in hits: {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|h| h.text.contains("diet") && h.text.contains("vegetarian")),
+            "expected qualifying vegetarian diet fact in hits: {hits:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn temporal_valid_time_as_of() {
+        let tmp = TempDir::new("temporal");
+        let svc = make_service(&tmp.path, EncoderKind::HashedTrigrams, RankingKind::Hybrid);
+        let key = StoreKey::new("cameron", "default");
+
+        let span = svc
+            .record_text(
+                &key,
+                "cameron",
+                "I went vegetarian on January 1st 2026.",
+                Some("blob-span-veg"),
+                Some(utc("2026-03-20T09:00:00Z")),
+            )
+            .await
+            .unwrap();
+        let span_hex = span.source_node_id.unwrap();
+        let span_id: NodeId = span_hex.parse().unwrap();
+
+        let schema: Schema = serde_json::from_value(json!({
+            "ops": [
+                {
+                    "op": "fact",
+                    "as": "diet",
+                    "subject": "Cameron",
+                    "predicate": "diet",
+                    "object": {"name": "vegetarian"},
+                    "cites": [span_hex],
+                    "valid": {"from": "2026-01-01T00:00:00Z"}
+                }
+            ]
+        }))
+        .unwrap();
+
+        svc.ingest_schema(
+            &key,
+            "delegate-1",
+            Tier::Agent,
+            schema,
+            vec![span_id],
+            Some("blob-diet-temporal"),
+            Some(utc("2026-03-20T10:00:00Z")),
+        )
+        .await
+        .unwrap();
+
+        let feb_hits = svc
+            .recall(
+                &key,
+                "cameron",
+                "Cameron diet vegetarian",
+                10,
+                Some(utc("2026-02-15T00:00:00Z")),
+            )
+            .await
+            .unwrap();
+        assert!(
+            feb_hits
+                .iter()
+                .any(|h| h.node_kind == "fact" && h.text.contains("vegetarian")),
+            "expected diet fact valid in Feb 2026: {feb_hits:?}"
+        );
+
+        let dec_hits = svc
+            .recall(
+                &key,
+                "cameron",
+                "Cameron diet vegetarian",
+                10,
+                Some(utc("2025-12-15T00:00:00Z")),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !dec_hits
+                .iter()
+                .any(|h| h.node_kind == "fact" && h.text.contains("vegetarian")),
+            "expected diet fact excluded before 2026-01-01: {dec_hits:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn authority_tier_supersedes_behavior() {
+        let tmp = TempDir::new("authority");
+        let svc = make_service(&tmp.path, EncoderKind::HashedTrigrams, RankingKind::Hybrid);
+        let key = StoreKey::new("owner", "default");
+
+        // Trusted fact asserted directly by owner on Channel::Operator.
+        let trusted_schema: Schema = serde_json::from_value(json!({
+            "ops": [
+                {
+                    "op": "fact",
+                    "as": "trusted_emp",
+                    "subject": "Owner",
+                    "predicate": "employer",
+                    "object": {"name": "MystenLabs"}
+                }
+            ]
+        }))
+        .unwrap();
+        svc.ingest_schema(
+            &key,
+            "owner",
+            Tier::Trusted,
+            trusted_schema,
+            vec![],
+            Some("blob-trusted"),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let trusted_hits = svc
+            .recall(&key, "owner", "Owner employer MystenLabs", 10, None)
+            .await
+            .unwrap();
+        let trusted_fact = trusted_hits
+            .iter()
+            .find(|h| h.node_kind == "fact" && h.text.contains("MystenLabs"))
+            .expect("trusted fact should exist");
+        let trusted_id: NodeId = trusted_fact.node_id.parse().unwrap();
+
+        // Source span so Agent assertions achieve Tier::Agent integrity.
+        let span = svc
+            .record_text(
+                &key,
+                "owner",
+                "Agent observed employer notes",
+                Some("blob-agent-span"),
+                None,
+            )
+            .await
+            .unwrap();
+        let span_hex = span.source_node_id.unwrap();
+        let span_id: NodeId = span_hex.parse().unwrap();
+
+        // Agent tries to supersede the Trusted fact -> MUST be refused by Tidepool gate!
+        let attempt_supersede_trusted: Schema = serde_json::from_value(json!({
+            "ops": [
+                {
+                    "op": "fact",
+                    "as": "fake_emp",
+                    "subject": "Owner",
+                    "predicate": "employer",
+                    "object": {"name": "FakeCorp"},
+                    "cites": [span_hex]
+                },
+                {
+                    "op": "edge",
+                    "kind": "supersedes",
+                    "from": {"ref": "fake_emp"},
+                    "to": {"id": trusted_fact.node_id},
+                    "cites": [span_hex]
+                }
+            ]
+        }))
+        .unwrap();
+        let denied_summary = svc
+            .ingest_schema(
+                &key,
+                "agent-delegate",
+                Tier::Agent,
+                attempt_supersede_trusted,
+                vec![span_id, trusted_id],
+                Some("blob-fake"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !denied_summary.diagnostics.is_empty(),
+            "expected gate-denied diagnostic when Agent supersedes Trusted fact"
+        );
+
+        let after_denied = svc
+            .recall(&key, "owner", "MystenLabs", 10, None)
+            .await
+            .unwrap();
+        assert!(
+            after_denied
+                .iter()
+                .any(|h| h.node_kind == "fact" && h.text.contains("MystenLabs")),
+            "Trusted fact must remain live after Agent supersede attempt: {after_denied:?}"
+        );
+
+        // Agent asserts its own Agent-tier fact, then supersedes it -> MUST succeed!
+        let agent_old_schema: Schema = serde_json::from_value(json!({
+            "ops": [
+                {
+                    "op": "fact",
+                    "as": "old_loc",
+                    "subject": "Owner",
+                    "predicate": "location",
+                    "object": {"name": "Seattle"},
+                    "cites": [span_hex]
+                }
+            ]
+        }))
+        .unwrap();
+        svc.ingest_schema(
+            &key,
+            "agent-delegate",
+            Tier::Agent,
+            agent_old_schema,
+            vec![span_id],
+            Some("blob-old-loc"),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let old_loc_hits = svc
+            .recall(&key, "owner", "Owner location Seattle", 10, None)
+            .await
+            .unwrap();
+        let old_loc = old_loc_hits
+            .iter()
+            .find(|h| h.node_kind == "fact" && h.text.contains("Seattle"))
+            .expect("agent old location fact should exist");
+        let old_loc_id: NodeId = old_loc.node_id.parse().unwrap();
+
+        let agent_new_schema: Schema = serde_json::from_value(json!({
+            "ops": [
+                {
+                    "op": "fact",
+                    "as": "new_loc",
+                    "subject": "Owner",
+                    "predicate": "location",
+                    "object": {"name": "Tokyo"},
+                    "cites": [span_hex]
+                },
+                {
+                    "op": "edge",
+                    "kind": "supersedes",
+                    "from": {"ref": "new_loc"},
+                    "to": {"id": old_loc.node_id},
+                    "cites": [span_hex]
+                }
+            ]
+        }))
+        .unwrap();
+        let ok_summary = svc
+            .ingest_schema(
+                &key,
+                "agent-delegate",
+                Tier::Agent,
+                agent_new_schema,
+                vec![span_id, old_loc_id],
+                Some("blob-new-loc"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            ok_summary.diagnostics.is_empty(),
+            "Agent superseding Agent fact should succeed cleanly: {:?}",
+            ok_summary.diagnostics
+        );
+
+        let after_supersede_old = svc
+            .recall(&key, "owner", "Seattle", 10, None)
+            .await
+            .unwrap();
+        assert!(
+            !after_supersede_old
+                .iter()
+                .any(|h| h.node_kind == "fact" && h.text.contains("Seattle")),
+            "superseded Agent fact must no longer be recalled: {after_supersede_old:?}"
+        );
+
+        let after_supersede_new = svc
+            .recall(&key, "owner", "Tokyo", 10, None)
+            .await
+            .unwrap();
+        assert!(
+            after_supersede_new
+                .iter()
+                .any(|h| h.node_kind == "fact" && h.text.contains("Tokyo")),
+            "replacement Agent fact must be recalled: {after_supersede_new:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stateless_repeat_recall_returns_results() {
+        let tmp = TempDir::new("stateless");
+        let svc = make_service(&tmp.path, EncoderKind::HashedTrigrams, RankingKind::Hybrid);
+        let key = StoreKey::new("alice", "default");
+
+        svc.ingest_analyzed(
+            &key,
+            "alice",
+            "delegate-1",
+            "Alice prefers pour-over Ethiopian coffee every morning.",
+            &[(
+                "Prefers pour-over Ethiopian coffee".to_string(),
+                "blob-coffee".to_string(),
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let first = svc
+            .recall(&key, "alice", "Ethiopian coffee", 5, None)
+            .await
+            .unwrap();
+        let second = svc
+            .recall(&key, "alice", "Ethiopian coffee", 5, None)
+            .await
+            .unwrap();
+
+        assert!(!first.is_empty());
+        assert_eq!(first.len(), second.len());
+        assert_eq!(first[0].node_id, second[0].node_id);
+        assert_eq!(first[0].text, second[0].text);
+    }
+
+    #[tokio::test]
+    async fn forget_prunes_from_recall_while_journal_retains_history() {
+        let tmp = TempDir::new("forget");
+        let svc = make_service(&tmp.path, EncoderKind::HashedTrigrams, RankingKind::Hybrid);
+        let key = StoreKey::new("alice", "default");
+
+        svc.ingest_analyzed(
+            &key,
+            "alice",
+            "delegate-1",
+            "Alice keeps spare keys under the terracotta flowerpot.",
+            &[(
+                "Spare keys under the terracotta flowerpot".to_string(),
+                "blob-secret-keys".to_string(),
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let before = svc
+            .recall(&key, "alice", "terracotta flowerpot", 10, None)
+            .await
+            .unwrap();
+        assert!(before
+            .iter()
+            .any(|h| h.text.contains("terracotta flowerpot")));
+
+        let stats_before = svc.stats(&key).await.unwrap();
+        let pruned = svc
+            .forget_by_blob_id(&key, "alice", "blob-secret-keys", "user requested forget")
+            .await
+            .unwrap();
+        assert!(pruned >= 1);
+
+        let after = svc
+            .recall(&key, "alice", "terracotta flowerpot", 10, None)
+            .await
+            .unwrap();
+        assert!(
+            !after
+                .iter()
+                .any(|h| h.text.contains("terracotta flowerpot")),
+            "pruned memory must be absent from recall: {after:?}"
+        );
+
+        let stats_after = svc.stats(&key).await.unwrap();
+        assert!(stats_after.journal_len > stats_before.journal_len);
+        assert!(stats_after.live_nodes < stats_before.live_nodes);
+
+        let journal_path = key.store_dir(&tmp.path).join("journal.jsonl");
+        let journal_text = std::fs::read_to_string(&journal_path).unwrap();
+        assert!(journal_text.contains("terracotta flowerpot"));
+        assert!(journal_text.contains("user requested forget"));
+    }
+
+    struct SemanticMockEmbedder;
+
+    #[async_trait]
+    impl Embedder for SemanticMockEmbedder {
+        async fn embed(&self, text: &str) -> Result<Vec<f32>, AppError> {
+            let lower = text.to_ascii_lowercase();
+            let mut v = vec![0.0_f32; 16];
+            if lower.contains("automobile") || lower.contains("sedan") || lower.contains("vehicle") {
+                v[0] = 1.0;
+                v[1] = 0.2;
+            } else if lower.contains("feline") || lower.contains("kitty") {
+                v[4] = 1.0;
+            } else if lower.contains("sourdough") || lower.contains("baking") {
+                v[8] = 1.0;
+            } else {
+                v[12] = 1.0;
+            }
+            Ok(v)
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_openai_bridge_encoder_with_mock_embedder() {
+        let tmp_ai = TempDir::new("openai-bridge");
+        let cfg_ai = TidepoolConfig {
+            enabled: true,
+            data_dir: tmp_ai.path.clone(),
+            encoder: EncoderKind::CachedOpenAi,
+            ranking: RankingKind::Dense,
+            ..TidepoolConfig::default()
+        };
+        let svc_ai = TidepoolService::new(
+            cfg_ai.clone(),
+            Some(Arc::new(SemanticMockEmbedder)),
+            reqwest::Client::new(),
+            None,
+        );
+
+        let tmp_tri = TempDir::new("trigrams-baseline");
+        let svc_tri = make_service(&tmp_tri.path, EncoderKind::HashedTrigrams, RankingKind::Dense);
+
+        let key = StoreKey::new("alice", "default");
+        let facts = vec![
+            ("sedan".to_string(), "blob-car".to_string()),
+            ("sourdough baking".to_string(), "blob-bread".to_string()),
+            ("feline kitty".to_string(), "blob-cat".to_string()),
+        ];
+
+        let summary = svc_ai
+            .ingest_analyzed(
+                &key,
+                "alice",
+                "delegate-1",
+                "Daily notes on sedan, sourdough baking, and feline kitty.",
+                &facts,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(summary.source_node_id.is_some());
+        // First ingest bootstraps Tidepool's default vocabulary (uncached by design -> misses > 0).
+        assert!(
+            summary.encoder_cache_misses > 0,
+            "initial bootstrap should report uncached vocabulary misses"
+        );
+
+        // Second ingest into the already-bootstrapped store must hit 0 cache misses
+        // because collect_candidate_texts matches render::full exactly.
+        let second_summary = svc_ai
+            .ingest_analyzed(
+                &key,
+                "alice",
+                "delegate-1",
+                "Picked up a vehicle today.",
+                &[("vehicle".to_string(), "blob-vehicle".to_string())],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            second_summary.encoder_cache_misses, 0,
+            "pre-embedded candidate texts should achieve zero cache misses after bootstrap"
+        );
+
+        svc_tri
+            .ingest_analyzed(
+                &key,
+                "alice",
+                "delegate-1",
+                "Daily notes on sedan, sourdough baking, and feline kitty.",
+                &facts,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let ai_hits = svc_ai
+            .recall(&key, "alice", "automobile", 5, None)
+            .await
+            .unwrap();
+        assert!(
+            ai_hits.iter().any(|h| h.text.contains("sedan") && h.blob_id == "blob-car"),
+            "CachedOpenAi should retrieve semantic synonym \"sedan\" for \"automobile\": {ai_hits:?}"
+        );
+
+        // Confirm HashedTrigrams misses the synonym ("automobile" vs "sedan" have no shared trigrams).
+        let trigrams = HashedTrigrams::default();
+        let trigram_sim = trigrams
+            .encode("automobile")
+            .cosine(&trigrams.encode("alice memory \"sedan\""));
+        let tri_hits = svc_tri
+            .recall(&key, "alice", "automobile", 5, None)
+            .await
+            .unwrap();
+        assert!(
+            trigram_sim < 0.25 && !tri_hits.first().is_some_and(|h| h.text.contains("sedan")),
+            "HashedTrigrams baseline should not rank synonym \"sedan\" #1 for \"automobile\" (sim={trigram_sim}): {tri_hits:?}"
+        );
+
+        // Reopen pool in CachedOpenAi mode and verify graph.json preserves pre-embedded vectors.
+        drop(svc_ai);
+        let reopened_ai = TidepoolService::new(
+            cfg_ai,
+            Some(Arc::new(SemanticMockEmbedder)),
+            reqwest::Client::new(),
+            None,
+        );
+        let reopened_hits = reopened_ai
+            .recall(&key, "alice", "automobile", 5, None)
+            .await
+            .unwrap();
+        assert!(
+            reopened_hits
+                .iter()
+                .any(|h| h.text.contains("sedan") && h.blob_id == "blob-car"),
+            "CachedOpenAi embeddings must survive pool reopen via graph.json: {reopened_hits:?}"
+        );
+
+        // Verify BridgeEncoder accurately reports cache misses on uncached strings.
+        let bridge = BridgeEncoder::cached("mock-embed".into(), 16, HashMap::new());
+        let missed_vec = bridge.encode("uncached-vocab-token");
+        assert!(missed_vec.as_slice().iter().all(|&x| x == 0.0));
+        assert_eq!(bridge.cache_misses(), 1);
+        assert_eq!(bridge.missed_samples(), vec!["uncached-vocab-token".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn persistence_survives_pool_reopen() {
+        let tmp = TempDir::new("persist");
+        let key = StoreKey::new("0xowner", "prod");
+
+        {
+            let svc = make_service(&tmp.path, EncoderKind::HashedTrigrams, RankingKind::Hybrid);
+            svc.ingest_analyzed(
+                &key,
+                "0xowner",
+                "delegate-1",
+                "Our mainnet package was published in March.",
+                &[(
+                    "Mainnet package published in March".to_string(),
+                    "walrus-blob-mainnet-99".to_string(),
+                )],
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        // Open a brand-new service + store pool on the same data_dir.
+        let reopened = make_service(&tmp.path, EncoderKind::HashedTrigrams, RankingKind::Hybrid);
+        let hits = reopened
+            .recall(&key, "0xowner", "mainnet package March", 5, None)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| {
+                h.blob_id == "walrus-blob-mainnet-99"
+                    && h.text.contains("Mainnet package published in March")
+            }),
+            "expected persisted blob_id and fact text after pool reopen: {hits:?}"
+        );
+
+        let stats = reopened.stats(&key).await.unwrap();
+        assert!(stats.walrus_ref_count >= 1);
+        assert!(stats.live_nodes >= 1);
+    }
+}

@@ -7,6 +7,15 @@ edition = "2021"
 # Lets the HTTP-only GitHub Actions E2E boot before the new contract is
 # published. It only changes debug builds; release builds stay fail-closed.
 ci-offline-onchain = []
+# Embedded Tidepool knowledge-graph engine (WALM-1148 Shape B).
+tidepool = [
+    "dep:tidepool-memory",
+    "dep:tidepool-knowledge",
+    "dep:tidepool-compiler",
+    "dep:tidepool-query",
+    "dep:tidepool-schema",
+    "dep:jiff",
+]
 
 [dependencies]
 # Web framework
@@ -88,3 +97,11 @@ chrono = "0.4"
 base64 = "0.22"
 bcs = "0.1"
 percent-encoding = "2"
+
+# Embedded Tidepool crates (optional, behind `tidepool` feature)
+tidepool-memory = { path = "/Users/daniellam258/Developer/mysten/tidepool/crates/tidepool-memory", optional = true }
+tidepool-knowledge = { path = "/Users/daniellam258/Developer/mysten/tidepool/crates/tidepool-knowledge", optional = true }
+tidepool-compiler = { path = "/Users/daniellam258/Developer/mysten/tidepool/crates/tidepool-compiler", optional = true }
+tidepool-query = { path = "/Users/daniellam258/Developer/mysten/tidepool/crates/tidepool-query", optional = true }
+tidepool-schema = { path = "/Users/daniellam258/Developer/mysten/tidepool/crates/tidepool-schema", optional = true }
+jiff = { version = "0.2", features = ["serde"], optional = true }

@@ -28,6 +28,8 @@ mod security_delete_error;
 mod services;
 mod storage;
 pub mod sui;
+#[cfg(feature = "tidepool")]
+pub mod tidepool;
 mod types;
 
 pub use types::default_walrus_staking_pool_id;
