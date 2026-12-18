@@ -3,7 +3,7 @@
  * and max-end-epoch storage lease reduction.
  *
  * Zero external runtime dependencies so both `services/server/scripts` (Docker
- * build context = `services/server/`) and `tools/renewal` import this single
+ * build context = `services/server/`) and `tools/internal-renewal` import this single
  * source of truth directly without duplicated chain/provenance logic.
  */
 

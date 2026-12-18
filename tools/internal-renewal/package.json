@@ -1,0 +1,32 @@
+{
+  "name": "@memwal/internal-renewal",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "tsx --no-deprecation -- src/cli.ts",
+    "check:types": "tsc -b",
+    "typecheck": "tsc -b",
+    "test": "node --test --import tsx 'tests/*.test.ts'"
+  },
+  "dependencies": {
+    "@clack/prompts": "1.9.0",
+    "@memwal/tools-shared": "workspace:*",
+    "@mysten/sui": "2.17.0",
+    "@mysten/walrus": "1.1.7",
+    "@mysten/walrus-wasm": "0.2.2",
+    "memwal-server-scripts": "link:../../services/server/scripts",
+    "postgres": "3.4.8",
+    "tsx": "4.21.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.32.1",
+    "@mysten-incubation/memwal": "0.1.15",
+    "@mysten/seal": "1.1.0",
+    "@types/node": "^22.15.30",
+    "typescript": "^5.9.0"
+  }
+}
