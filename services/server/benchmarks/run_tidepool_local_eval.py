@@ -184,16 +184,25 @@ def parse_tidepool_log_metrics(log_path: Path) -> dict:
     raw = log_path.read_text(errors="ignore")
     text = re.sub(r"\x1b\[[0-9;]*m", "", raw)
     ingests = []
+    seen_ns: set[str] = set()
+    post_bootstrap_misses = 0
     for line in text.splitlines():
         if "tidepool ingest_analyzed" not in line:
             continue
         m_fb = re.search(r"used_fallback=(true|false)", line)
         m_cm = re.search(r"encoder_cache_misses=(\d+)", line)
         m_dg = re.search(r"diagnostics=(\[.*\])", line)
+        m_ns = re.search(r"namespace=(\S+)", line)
         if m_fb:
+            cm = int(m_cm.group(1)) if m_cm else 0
+            ns_key = m_ns.group(1) if m_ns else ""
+            if ns_key in seen_ns:
+                post_bootstrap_misses += cm
+            else:
+                seen_ns.add(ns_key)
             ingests.append((
                 m_fb.group(1),
-                int(m_cm.group(1)) if m_cm else 0,
+                cm,
                 m_dg.group(1) if m_dg else "[]",
             ))
     fallback_reasons = [
@@ -213,7 +222,7 @@ def parse_tidepool_log_metrics(log_path: Path) -> dict:
         "sample_diagnostics": non_empty_diags[:5],
         "sample_fallback_reasons": fallback_reasons[:5],
         "total_encoder_cache_misses": sum(misses),
-        "post_first_turn_cache_misses": sum(misses[1:]) if len(misses) > 1 else 0,
+        "post_first_turn_cache_misses": post_bootstrap_misses,
     }
 
 
@@ -242,7 +251,8 @@ def eval_mode(benchmark_name: str, mode_name: str, mode_env: dict, port: int, ar
         api_base=f"{args.proxy_url}/v1",
     )
 
-    run_tag = f"{benchmark_name}-{mode_name}-{int(time.time())}"
+    mode_tag = {"baseline_pgvector": "pg", "tidepool_trigrams": "tri", "tidepool_openai_graph": "grp"}.get(mode_name, mode_name[:6])
+    run_tag = f"{benchmark_name[:4]}-{mode_tag}-{int(time.time()) % 100000}"
     ns_by_conv: dict[str, str] = {}
     session_to_memories: dict[str, list[str]] = defaultdict(list)
     ingest_ms: list[float] = []
@@ -257,7 +267,8 @@ def eval_mode(benchmark_name: str, mode_name: str, mode_env: dict, port: int, ar
     try:
         t_ingest_start = time.time()
         for conv in convs:
-            ns = f"lbench-{run_tag}-{conv.conversation_id}"[:60]
+            # Keep full conversation_id intact (never truncate suffix like _abs)
+            ns = f"lb-{run_tag}-{conv.conversation_id}"
             ns_by_conv[conv.conversation_id] = ns
             triples = adapter.build_ingest_text(conv)
             prefix = f"{conv.conversation_id}/"
