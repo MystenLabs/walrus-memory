@@ -136,6 +136,24 @@ Executed with `services/server/scripts/tidepool-local-e2e.mjs` against the relea
 10. `POST /api/ask` returned an answer grounded in 5 Tidepool memories.
 11. `POST /api/forget` wiped PostgreSQL rows, deleted `<dir>/journal.jsonl` on disk, and dropped subsequent recall to `total: 0`.
 
+### Benchmark taxonomy: what was run vs what remains
+
+Keep three distinct benchmarks separate when interpreting results:
+
+1. **Local synthetic E2E and latency micro-benchmark (run today, `services/server/scripts/tidepool-local-e2e.mjs`).**
+   - **No real neural embedding model or LLM was called yet** (`OPENAI_API_KEY` was unset locally). `tidepool_trigrams` used Tidepool's built-in CPU `HashedTrigrams`; `baseline_pgvector` and `tidepool_openai_graph` called a deterministic local OpenAI stub (`deterministicEmbedding`, 1536-dim vectors built from 8 orthogonal concept groups + lexical tie-breakers) and deterministic flat/graph extractors. This exercises the real `OpenAiEmbedder` HTTP client and `BridgeEncoder` pre-embedding path with zero API cost or network jitter, without measuring real neural embedding or GPT-4o-mini extraction accuracy.
+   - **Where the 8 turns and 4 queries come from.** Hand-authored inside `services/server/scripts/tidepool-local-e2e.mjs` (not rows from LoCoMo or LongMemEval), adapted from Tidepool's own Peter Luger + vegetarian `qualifies` demo (`demo/sessions/food.json`) plus the four core retrieval failure modes:
+     - `single_hop_lexical`: exact-term recall (`"favorite coffee roaster"` -> `"Blue Bottle"`).
+     - `semantic_synonym`: meaning match with zero trigram overlap (`"backend services in Rust"` vs `"systems programming language ... server code"`).
+     - `multi_hop_qualifies`: restaurant query (`"restaurant to eat at in Manhattan"`) must return both `"Peter Luger"` and the qualifying `"vegetarian"` diet fact.
+     - `supersedes_update`: knowledge-update contradiction test. Turn 5 states `"Cameron currently lives in Austin"` (Feb 2026); Turn 6 states `"Update: Cameron relocated to Denver permanently"` (Apr 2026). Query `"Where does Cameron live now?"` (`limit = 3`) passes only when `"Denver"` is returned, `"Austin"` is retired (absent), and `"Denver"` ranks first.
+   - **Meaning of "overall pass".** Each mode runs the 4 queries across 5 interleaved trials (`4 × 5 = 20` query checks). `15/20 (75%)` means 3 categories passed 5/5 and `supersedes_update` failed 0/5; `18/20 (90%)` means `single_hop`, `semantic_synonym`, and `multi_hop_qualifies` passed 5/5 while `supersedes_update` retired `Austin` 5/5 and ranked `Denver` #1 on 3/5 (the 2 misses exposed TP-11).
+2. **Walrus Memory AI retrieval-quality benchmarks (not yet run with Tidepool, `services/server/benchmarks/`).**
+   - **LoCoMo** (`benchmarks/locomo.py`): 10 multi-session conversations (~32–40 sessions and ~200 QA pairs each, 5,882 turns total), scored 0–100 by GPT-4o LLM-as-Judge across `single_hop`, `temporal`, `multi_hop`, `open_domain`, and `adversarial` (~$3–9, ~60–90 min).
+   - **LongMemEval** (`benchmarks/longmemeval.py`): 500 QA pairs and 10,960 turns testing `single-session-user`, `single-session-assistant`, `single-session-preference`, `multi-session`, `temporal-reasoning`, and `knowledge-update` (~$2–4, ~2–2.5 hr).
+   - Because Shape B preserved `POST /api/analyze`, `POST /api/recall`, `POST /api/stats`, and `POST /api/forget` unchanged, `services/server/benchmarks/run.py` can run both benchmarks against `memwal-server` with `BENCHMARK_MODE=true` and `TIDEPOOL_ENABLED=true` once an OpenAI or OpenRouter API key is provided.
+3. **Walrus Memory storage latency scripts (`services/server/scripts/bench-*.ts`).** Measure Walrus upload/download throughput and Seal decryption concurrency rather than retrieval quality; relevant once tested against a live Walrus + Seal deployment or `devstack`.
+
 ### 3-mode interleaved benchmark (5 alternating runs per mode, release build)
 
 Environment: Apple Silicon 18 cores (`sysctl -n hw.ncpu = 18`), host load average `2.35 2.62 2.53`, 0 HTTP errors across all 180 benchmark requests, deterministic local OpenAI stub (1536-dim semantic concept vectors + deterministic flat/graph extractors).
@@ -145,6 +163,23 @@ Environment: Apple Silicon 18 cores (`sysctl -n hw.ncpu = 18`), host load averag
 | `baseline_pgvector` | 15/20 (75.0%) | 5/5 | 5/5 | 5/5* | 0/5 | 14.87 ms (10.28–27.06 ms) | 3.91 ms (2.50–6.04 ms) | 0 B (in PG) |
 | `tidepool_trigrams` | 15/20 (75.0%) | 5/5 | 5/5* | 5/5* | 0/5 | 44.29 ms (36.82–68.04 ms) | 3.00 ms (1.86–5.31 ms) | 121.9 KB |
 | `tidepool_openai_graph` | 18/20 (90.0%) | 5/5 | 5/5 | 5/5 | 3/5** | 50.26 ms (38.02–83.99 ms) | 3.38 ms (1.96–5.28 ms) | 460.7 KB |
+
+### Response size, egress, storage, and upstream LLM cost profile
+
+Derived from the exact recalled payloads in run 1 of the 5-run benchmark (`task-328.log`) and the per-route call paths (`tidepool-local-e2e.mjs` now also records live `egress_bytes` on subsequent runs):
+
+| Mode | Recall text across 4 queries | Approx LLM prompt tokens (4 queries) | Est. avg `/api/recall` JSON egress | Ingest LLM chat calls / turn | Ingest embed calls / turn | Local disk / 8 turns |
+| --- | --- | --- | --- | --- | --- | --- |
+| `baseline_pgvector` | 645 chars | ~162 tokens | ~590 B (853 B at `limit=5`) | 1 (`LlmExtractor`) | ~2 (dedup + fact) | 0 B (stored in PG) |
+| `tidepool_trigrams` | 1,425 chars (**+121%**) | ~357 tokens (**2.2×**) | ~761 B (**+29%**) | 1 (`LlmExtractor`) | ~2 (PG only; trigrams CPU) | 121.9 KB |
+| `tidepool_openai_graph` | 479 chars (**-26%**) | ~120 tokens (**-26%**) | ~459 B (**-22%**; 508 B vs 853 B on `multi_hop`, **-40%**) | 2 (`LlmExtractor` + `TidepoolExtractor` in dual-write) | ~6–8 (PG + prior recall + source blob + entities/predicate/fact) | 460.7 KB (~57.6 KB/turn) |
+
+**Cost drivers and quick wins:**
+
+- **Recall egress and downstream prompt tokens shrink with structured Tidepool graphs (-22% JSON egress, -26% prompt tokens, -40% on `multi_hop_qualifies`)** because Tidepool returns compact triples (`"Cameron diet vegetarian"`) and returns only graph-reached hits instead of padding out to `limit = 5` with unrelated memories. With stateful sessions (page-table deltas), repeat-turn recall egress would drop further toward zero.
+- **Flat-fact fallback (`tidepool_trigrams`) bloats egress (+29%) and prompt tokens (2.2×)** because `schema_from_flat_facts` uses the 66-character `0x...` Sui owner address as the rendered entity subject (`"0x5ad4... memory \"...\""`), adding ~76 wasted bytes per hit. Using a short subject alias (such as `"user"`) immediately removes that bloat.
+- **Dual-write ingest amplifies upstream LLM and embedding costs (2× chat calls, 3–4× embed calls)** because the prototype runs both Walrus Memory's `LlmExtractor` and `TidepoolSchemaExtractor` per `/api/analyze` turn, and embeds each entity, predicate, fact, and blob individually. Making Tidepool extraction primary (1× chat call) and batching node texts into a single `/v1/embeddings` array request eliminates most of that amplification.
+- **On-disk vector storage scales poorly in `graph.json` (`460.7 KB` for 8 turns = ~57.6 KB/turn)** because 1536-dim `f32` vectors are serialized as decimal JSON arrays (~16 KB/vector vs 6.1 KB binary `f32`). At 1,000 turns per namespace, JSON vector storage would grow to tens of megabytes per store unless Tidepool switches to binary vector storage (TP-3).
 
 **Verdict and limiters:**
 

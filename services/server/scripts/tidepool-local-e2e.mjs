@@ -449,7 +449,8 @@ async function signedRequest(baseUrl, account, method, pathAndQuery, bodyObj) {
   } catch {
     // non-json error body
   }
-  return { status: resp.status, json, text, elapsedMs };
+  const respBytes = Buffer.byteLength(text, "utf8");
+  return { status: resp.status, json, text, elapsedMs, reqBytes: bodyBytes.length, respBytes };
 }
 
 // ---------------------------------------------------------------------------
@@ -826,6 +827,10 @@ async function runBenchmarkSuite(opts, stack, stubPort, tmpRoot) {
       errors: 0,
       ingestLatenciesMs: [],
       recallLatenciesMs: [],
+      ingestReqBytes: [],
+      ingestRespBytes: [],
+      recallRespBytes: [],
+      recallTextChars: [],
       categoryPasses: Object.fromEntries(EVAL_QUERIES.map((q) => [q.name, 0])),
       totalQueries: 0,
       passedQueries: 0,
@@ -854,6 +859,8 @@ async function runBenchmarkSuite(opts, stack, stubPort, tmpRoot) {
             st.errors += 1;
           } else {
             st.ingestLatenciesMs.push(r.elapsedMs);
+            st.ingestReqBytes.push(r.reqBytes);
+            st.ingestRespBytes.push(r.respBytes);
           }
         }
 
@@ -881,7 +888,9 @@ async function runBenchmarkSuite(opts, stack, stubPort, tmpRoot) {
             continue;
           }
           st.recallLatenciesMs.push(r.elapsedMs);
+          st.recallRespBytes.push(r.respBytes);
           const texts = r.json.results.map((x) => x.text);
+          st.recallTextChars.push(texts.reduce((s, t) => s + t.length, 0));
           if (runIdx === 0) st.sampleOutputs[q.name] = texts;
           if (q.check(texts)) {
             st.categoryPasses[q.name] += 1;
@@ -920,6 +929,12 @@ async function runBenchmarkSuite(opts, stack, stubPort, tmpRoot) {
           min: Number(recallMin.toFixed(2)),
           max: Number(recallMax.toFixed(2)),
           samples: st.recallLatenciesMs.length,
+        },
+        egress_bytes: {
+          ingest_resp_median: Number(median(st.ingestRespBytes).toFixed(0)),
+          recall_resp_median: Number(median(st.recallRespBytes).toFixed(0)),
+          recall_resp_total: st.recallRespBytes.reduce((a, b) => a + b, 0),
+          recall_text_chars_median: Number(median(st.recallTextChars).toFixed(0)),
         },
         store_disk_bytes: st.diskBytes,
         sample_outputs: st.sampleOutputs,
