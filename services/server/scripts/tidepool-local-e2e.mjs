@@ -381,7 +381,7 @@ function startOpenAiStub(port) {
       if (sys.includes("You extract structured memory updates for a knowledge graph")) {
         counters.tidepoolExtractions += 1;
         content = JSON.stringify(buildTidepoolOps(sys, usr));
-      } else if (sys.includes("fact") || sys.includes("BUCKET") || sys.includes("Extract")) {
+      } else if (sys.includes("vital") && sys.includes("standard") && sys.includes("trivial")) {
         counters.flatExtractions += 1;
         content = buildFlatFacts(usr);
       } else {
