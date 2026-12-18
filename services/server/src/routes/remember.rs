@@ -529,6 +529,32 @@ fn spawn_prepare_remember_job(
                 )
                 .await?;
 
+                #[cfg(feature = "tidepool")]
+                if let Some(ref tp) = state.tidepool {
+                    let key = crate::tidepool::StoreKey::new(&owner, &namespace);
+                    match tp.record_text(&key, &owner, &text, Some(&job_id), None).await {
+                        Ok(summary) => {
+                            tracing::info!(
+                                job_id = %job_id,
+                                owner = %owner,
+                                namespace = %namespace,
+                                source_node_id = ?summary.source_node_id,
+                                encoder_cache_misses = summary.encoder_cache_misses,
+                                "tidepool record_text (remember) complete"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                job_id = %job_id,
+                                owner = %owner,
+                                namespace = %namespace,
+                                error = %err,
+                                "tidepool record_text (remember) failed after WalletJob enqueue"
+                            );
+                        }
+                    }
+                }
+
                 tracing::info!(
                     "remember prepared: job_id={} owner={} ns={} encrypted_bytes={} wallet={}",
                     job_id,
@@ -602,6 +628,22 @@ fn spawn_prepare_bulk_remember_job(
                 })
                 .collect();
             let result: Result<(), AppError> = async {
+                #[cfg(feature = "tidepool")]
+                let tidepool_texts: std::collections::HashMap<String, (String, String)> =
+                    if state.tidepool.is_some() {
+                        pending_items
+                            .iter()
+                            .map(|item| {
+                                (
+                                    item.job_id.clone(),
+                                    (item.namespace.clone(), item.text.clone()),
+                                )
+                            })
+                            .collect()
+                    } else {
+                        std::collections::HashMap::new()
+                    };
+
                 let prep_tasks: Vec<_> = pending_items
                     .into_iter()
                     .map(|item| {
@@ -744,6 +786,9 @@ fn spawn_prepare_bulk_remember_job(
                 }
 
                 let enqueued_items = bulk_items.len();
+                #[cfg(feature = "tidepool")]
+                let enqueued_job_ids: Vec<String> =
+                    bulk_items.iter().map(|item| item.job_id.clone()).collect();
                 let mut storage = state.bulk_job_storage.clone();
                 storage
                     .push_request(crate::jobs::bulk_remember_job_request(
@@ -760,6 +805,34 @@ fn spawn_prepare_bulk_remember_job(
                     .map_err(|e| {
                         AppError::Internal(format!("Failed to enqueue bulk remember job: {}", e))
                     })?;
+
+                #[cfg(feature = "tidepool")]
+                if let Some(ref tp) = state.tidepool {
+                    let mut recorded = 0usize;
+                    for jid in &enqueued_job_ids {
+                        if let Some((ns, text)) = tidepool_texts.get(jid) {
+                            let key = crate::tidepool::StoreKey::new(&owner, ns);
+                            match tp.record_text(&key, &owner, text, Some(jid), None).await {
+                                Ok(_) => recorded += 1,
+                                Err(err) => {
+                                    tracing::error!(
+                                        job_id = %jid,
+                                        owner = %owner,
+                                        namespace = %ns,
+                                        error = %err,
+                                        "tidepool record_text (remember_bulk) failed after enqueue"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    tracing::info!(
+                        owner = %owner,
+                        recorded,
+                        total = enqueued_job_ids.len(),
+                        "tidepool record_text (remember_bulk) complete"
+                    );
+                }
 
                 tracing::info!(
                     "remember_bulk prepared: {}/{} items owner={} total_encrypted_bytes={}",

@@ -253,14 +253,41 @@ async fn recall_pipeline(
     let owner = &auth.owner;
     let namespace = &body.namespace;
 
+    // Cap limit to prevent unbounded DB scans / memory use.
+    // Without this, an attacker could send limit=999999 to scan the entire DB.
+    let limit = body.limit.min(100);
+
+    #[cfg(feature = "tidepool")]
+    if let Some(ref tp) = state.tidepool {
+        stage::enter(RecallStage::VectorSearch);
+        let t0 = std::time::Instant::now();
+        let key = crate::tidepool::StoreKey::new(owner, namespace);
+        let hits = tp.recall(&key, owner, &body.query, limit, None).await?;
+        let results: Vec<RecallResult> = hits
+            .into_iter()
+            .map(|hit| RecallResult {
+                blob_id: hit.blob_id,
+                text: hit.text,
+                distance: hit.distance,
+                score: Some(f64::from(hit.relevance)),
+                created_at: None,
+            })
+            .collect();
+        tracing::info!(
+            "tidepool recall complete: {} results for owner={} ns={} total={}ms",
+            results.len(),
+            owner,
+            namespace,
+            t0.elapsed().as_millis()
+        );
+        return Ok(build_recall_response(results, 0));
+    }
+
     stage::enter(RecallStage::Embed);
     let t0 = std::time::Instant::now();
     let query_vector = generate_recall_embedding_cached(state, &body.query).await?;
     let embed_ms = t0.elapsed().as_millis();
 
-    // Cap limit to prevent unbounded DB scans / memory use.
-    // Without this, an attacker could send limit=999999 to scan the entire DB.
-    let limit = body.limit.min(100);
     // `sort=recent` pulls a wider candidate set than it returns — the newest
     // row is frequently a mediocre semantic match and would otherwise fall
     // outside the cosine top-`limit` entirely. `Relevance` fetches exactly

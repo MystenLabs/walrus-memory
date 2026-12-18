@@ -271,6 +271,11 @@ pub struct AppState {
     pub blob_cache_max_bytes: usize,
     /// Redis TTL for recall query embedding cache entries.
     pub embedding_cache_ttl: std::time::Duration,
+    /// Optional embedded Tidepool knowledge-graph engine (WALM-1148 Shape B).
+    /// Compiled in only behind `--features tidepool` and enabled via
+    /// `TIDEPOOL_ENABLED=true`.
+    #[cfg(feature = "tidepool")]
+    pub tidepool: Option<Arc<crate::tidepool::TidepoolService>>,
 }
 
 // ============================================================

@@ -712,6 +712,35 @@ pub async fn analyze(
             stored_facts.push(r?);
         }
 
+        #[cfg(feature = "tidepool")]
+        if let Some(ref tp) = state.tidepool {
+            let flat_pairs: Vec<(String, String)> = stored_facts
+                .iter()
+                .map(|f| (f.text.clone(), f.id.clone()))
+                .collect();
+            let key = crate::tidepool::StoreKey::new(owner, namespace);
+            let summary = tp
+                .ingest_analyzed(
+                    &key,
+                    owner,
+                    &auth.public_key,
+                    &body.text,
+                    &flat_pairs,
+                    body.occurred_at,
+                )
+                .await?;
+            tracing::info!(
+                owner = %owner,
+                namespace = %namespace,
+                source_node_id = ?summary.source_node_id,
+                asserted_count = summary.asserted_node_ids.len(),
+                used_fallback = summary.used_fallback,
+                encoder_cache_misses = summary.encoder_cache_misses,
+                diagnostics = ?summary.diagnostics,
+                "tidepool ingest_analyzed (benchmark mode) complete"
+            );
+        }
+
         let fact_count = stored_facts.len();
         let job_ids: Vec<String> = stored_facts.iter().map(|f| f.id.clone()).collect();
         tracing::info!(
@@ -1293,6 +1322,52 @@ pub async fn analyze(
     }
 
     let fact_count = job_ids.len();
+
+    #[cfg(feature = "tidepool")]
+    if let Some(ref tp) = state.tidepool {
+        // Dual-write into Tidepool AFTER WalletJobs are durably enqueued.
+        // Errors here are logged rather than returned as 500 because the paid
+        // Walrus upload jobs are already in flight and `charge_tracker` has
+        // transferred their rate-limit slices to `jobs.rs`.
+        let flat_pairs: Vec<(String, String)> = accepted_facts
+            .iter()
+            .map(|f| (f.text.clone(), f.job_id.clone()))
+            .collect();
+        let key = crate::tidepool::StoreKey::new(owner, namespace);
+        match tp
+            .ingest_analyzed(
+                &key,
+                owner,
+                &auth.public_key,
+                &body.text,
+                &flat_pairs,
+                body.occurred_at,
+            )
+            .await
+        {
+            Ok(summary) => {
+                tracing::info!(
+                    owner = %owner,
+                    namespace = %namespace,
+                    source_node_id = ?summary.source_node_id,
+                    asserted_count = summary.asserted_node_ids.len(),
+                    used_fallback = summary.used_fallback,
+                    encoder_cache_misses = summary.encoder_cache_misses,
+                    diagnostics = ?summary.diagnostics,
+                    "tidepool ingest_analyzed (async path) complete"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    owner = %owner,
+                    namespace = %namespace,
+                    error = %err,
+                    "tidepool ingest_analyzed failed after WalletJob enqueue; returning 202 to preserve queued Walrus jobs"
+                );
+            }
+        }
+    }
+
     tracing::info!(
         "analyze accepted: {} facts enqueued owner={} ns={}",
         fact_count,

@@ -99,10 +99,97 @@ impl Default for TidepoolConfig {
             ranking: RankingKind::Hybrid,
             max_open_stores: 64,
             default_budget: 512,
-            default_depth: 3,
+            default_depth: 4,
             llm_extract: false,
         }
     }
+}
+
+impl TidepoolConfig {
+    /// Parse Tidepool configuration from process environment variables.
+    pub fn from_env() -> Result<Self, AppError> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Pure configuration parser parameterized by an env lookup closure so
+    /// tests can exercise every variable without mutating process state.
+    pub fn from_lookup<F>(lookup: F) -> Result<Self, AppError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut cfg = Self::default();
+
+        if let Some(raw) = lookup("TIDEPOOL_ENABLED") {
+            cfg.enabled = parse_bool_env(&raw);
+        }
+        if let Some(raw) = lookup("TIDEPOOL_DATA_DIR") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                cfg.data_dir = PathBuf::from(trimmed);
+            }
+        }
+        if let Some(raw) = lookup("TIDEPOOL_ENCODER") {
+            if !raw.trim().is_empty() {
+                cfg.encoder = EncoderKind::parse_env(&raw)?;
+            }
+        }
+        if let Some(raw) = lookup("TIDEPOOL_RANKING") {
+            if !raw.trim().is_empty() {
+                cfg.ranking = RankingKind::parse_env(&raw)?;
+            }
+        }
+        if let Some(raw) = lookup("TIDEPOOL_LLM_EXTRACT") {
+            cfg.llm_extract = parse_bool_env(&raw);
+        }
+        if let Some(raw) = lookup("TIDEPOOL_MAX_OPEN_STORES") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let parsed = trimmed.parse::<usize>().map_err(|_| {
+                    AppError::BadRequest(format!(
+                        "invalid TIDEPOOL_MAX_OPEN_STORES {trimmed:?}; expected positive integer"
+                    ))
+                })?;
+                if parsed == 0 {
+                    return Err(AppError::BadRequest(
+                        "invalid TIDEPOOL_MAX_OPEN_STORES \"0\"; expected >= 1".into(),
+                    ));
+                }
+                cfg.max_open_stores = parsed;
+            }
+        }
+        if let Some(raw) = lookup("TIDEPOOL_DEFAULT_BUDGET") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let parsed = trimmed.parse::<u32>().map_err(|_| {
+                    AppError::BadRequest(format!(
+                        "invalid TIDEPOOL_DEFAULT_BUDGET {trimmed:?}; expected positive integer"
+                    ))
+                })?;
+                if parsed == 0 {
+                    return Err(AppError::BadRequest(
+                        "invalid TIDEPOOL_DEFAULT_BUDGET \"0\"; expected >= 1".into(),
+                    ));
+                }
+                cfg.default_budget = parsed;
+            }
+        }
+        if let Some(raw) = lookup("TIDEPOOL_DEFAULT_DEPTH") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                cfg.default_depth = trimmed.parse::<usize>().map_err(|_| {
+                    AppError::BadRequest(format!(
+                        "invalid TIDEPOOL_DEFAULT_DEPTH {trimmed:?}; expected non-negative integer"
+                    ))
+                })?;
+            }
+        }
+
+        Ok(cfg)
+    }
+}
+
+fn parse_bool_env(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "true" | "1")
 }
 
 /// Multi-tenant isolation key for a per-(owner, namespace) Tidepool store.
@@ -222,5 +309,73 @@ mod tests {
         let j = chrono_to_jiff(dt).unwrap();
         let back = jiff_to_chrono(j).unwrap();
         assert_eq!(dt, back);
+    }
+
+    #[test]
+    fn tidepool_config_from_lookup_uses_defaults_when_unset() {
+        let cfg = TidepoolConfig::from_lookup(|_| None).unwrap();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.data_dir, PathBuf::from("./data/tidepool"));
+        assert_eq!(cfg.encoder, EncoderKind::HashedTrigrams);
+        assert_eq!(cfg.ranking, RankingKind::Hybrid);
+        assert!(!cfg.llm_extract);
+        assert_eq!(cfg.max_open_stores, 64);
+        assert_eq!(cfg.default_budget, 512);
+        assert_eq!(cfg.default_depth, 4);
+    }
+
+    #[test]
+    fn tidepool_config_from_lookup_parses_all_env_vars() {
+        let vars: std::collections::HashMap<&str, &str> = [
+            ("TIDEPOOL_ENABLED", "true"),
+            ("TIDEPOOL_DATA_DIR", "/var/lib/memwal/tidepool"),
+            ("TIDEPOOL_ENCODER", "openai"),
+            ("TIDEPOOL_RANKING", "dense"),
+            ("TIDEPOOL_LLM_EXTRACT", "1"),
+            ("TIDEPOOL_MAX_OPEN_STORES", "128"),
+            ("TIDEPOOL_DEFAULT_BUDGET", "1024"),
+            ("TIDEPOOL_DEFAULT_DEPTH", "6"),
+        ]
+        .into_iter()
+        .collect();
+
+        let cfg =
+            TidepoolConfig::from_lookup(|k| vars.get(k).map(|v| (*v).to_string())).unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.data_dir, PathBuf::from("/var/lib/memwal/tidepool"));
+        assert_eq!(cfg.encoder, EncoderKind::CachedOpenAi);
+        assert_eq!(cfg.ranking, RankingKind::Dense);
+        assert!(cfg.llm_extract);
+        assert_eq!(cfg.max_open_stores, 128);
+        assert_eq!(cfg.default_budget, 1024);
+        assert_eq!(cfg.default_depth, 6);
+    }
+
+    #[test]
+    fn tidepool_config_from_lookup_rejects_invalid_values() {
+        let bad_encoder = TidepoolConfig::from_lookup(|k| {
+            (k == "TIDEPOOL_ENCODER").then(|| "invalid".to_string())
+        });
+        assert!(bad_encoder.is_err());
+
+        let bad_ranking = TidepoolConfig::from_lookup(|k| {
+            (k == "TIDEPOOL_RANKING").then(|| "bm25".to_string())
+        });
+        assert!(bad_ranking.is_err());
+
+        let zero_stores = TidepoolConfig::from_lookup(|k| {
+            (k == "TIDEPOOL_MAX_OPEN_STORES").then(|| "0".to_string())
+        });
+        assert!(zero_stores.is_err());
+
+        let bad_budget = TidepoolConfig::from_lookup(|k| {
+            (k == "TIDEPOOL_DEFAULT_BUDGET").then(|| "not-a-number".to_string())
+        });
+        assert!(bad_budget.is_err());
+
+        let bad_depth = TidepoolConfig::from_lookup(|k| {
+            (k == "TIDEPOOL_DEFAULT_DEPTH").then(|| "-1".to_string())
+        });
+        assert!(bad_depth.is_err());
     }
 }

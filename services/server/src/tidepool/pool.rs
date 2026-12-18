@@ -203,7 +203,7 @@ impl TidepoolStorePool {
     pub async fn get_or_open(
         &self,
         key: &StoreKey,
-        encoder: &dyn Encoder,
+        encoder: &(dyn Encoder + Sync),
     ) -> Result<Arc<Mutex<StoreEntry>>, AppError> {
         let mut guard = self.inner.lock().await;
         if let Some(existing) = guard.entries.get(key).cloned() {
