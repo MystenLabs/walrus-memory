@@ -22,7 +22,7 @@ import {
   formatReplayMainUsage,
   formatReplayModeUsage,
 } from './cli-specs.js';
-import { assertErrorSubstring, assertJobId, assertSafeTag } from './sql-validate.js';
+import { assertErrorSubstring, assertJobId, assertSafeTag, assertSuiAddr } from './sql-validate.js';
 import {
   DEFAULT_CREATED_FROM,
   DEFAULT_CREATED_TO,
@@ -259,9 +259,13 @@ export function parseReplayArgs(rawArgv: readonly string[]): ParsedReplayArgs {
     killedFrom: String(v['killed-from'] ?? DEFAULT_KILLED_FROM),
     killedTo: String(v['killed-to'] ?? DEFAULT_KILLED_TO),
     errorSubstring,
-    excludeIds: splitCsvValues(v['exclude-ids'] as string[] | undefined),
-    excludeOwners: splitCsvValues(v['exclude-owners'] as string[] | undefined),
-    excludeAccounts: splitCsvValues(v['exclude-accounts'] as string[] | undefined),
+    excludeIds: [...new Set(splitCsvValues(v['exclude-ids'] as string[] | undefined).map((id) => assertJobId(id)))],
+    excludeOwners: [
+      ...new Set(splitCsvValues(v['exclude-owners'] as string[] | undefined).map((addr) => assertSuiAddr(addr, '--exclude-owners'))),
+    ],
+    excludeAccounts: [
+      ...new Set(splitCsvValues(v['exclude-accounts'] as string[] | undefined).map((addr) => assertSuiAddr(addr, '--exclude-accounts'))),
+    ],
     tag,
     ids,
     idsFile: rawIdsFile || undefined,

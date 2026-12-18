@@ -6,6 +6,7 @@ import {
   deterministicReplayUlid,
   finalizeRowsSelect,
   sqlLiteral,
+  sqlNormalizeSuiAddr,
   sqlTextArray,
   validateWindow,
 } from './sql-audit.js';
@@ -59,17 +60,17 @@ export function buildWindowOutcomeSummarySql(opts: ReplayWindowOptions): string 
   const excludeIdsArr = sqlTextArray(opts.excludeIds, (v) => assertJobId(v), 'excludeIds');
   if (excludeIdsArr) exclusionReasons.push(`wj.id = ANY(${excludeIdsArr})`);
   const excludeOwnersArr = sqlTextArray(opts.excludeOwners, assertSuiAddr, 'excludeOwners');
-  if (excludeOwnersArr) exclusionReasons.push(`lower(wj.owner) = ANY(${excludeOwnersArr})`);
+  if (excludeOwnersArr) exclusionReasons.push(`(${sqlNormalizeSuiAddr('wj.owner')}) = ANY(${excludeOwnersArr})`);
   const excludeAccountsArr = sqlTextArray(opts.excludeAccounts, assertSuiAddr, 'excludeAccounts');
   if (excludeAccountsArr) {
     exclusionReasons.push(`(
-                lower(COALESCE(wj.preparation_account_id, '')) = ANY(${excludeAccountsArr})
+                (${sqlNormalizeSuiAddr('wj.preparation_account_id')}) = ANY(${excludeAccountsArr})
                 OR EXISTS (
                     SELECT 1 FROM apalis.jobs aj
                     WHERE aj.job_type = 'wallet_jobs'
                       AND aj.job->'operation'->>'op' = 'upload_and_transfer'
                       AND aj.job->'operation'->>'remember_job_id' = wj.id
-                      AND lower(aj.job->'operation'->>'account_id') = ANY(${excludeAccountsArr})
+                      AND (${sqlNormalizeSuiAddr("aj.job->'operation'->>'account_id'")}) = ANY(${excludeAccountsArr})
                 )
             )`);
   }

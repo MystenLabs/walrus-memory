@@ -189,8 +189,11 @@ export async function runReplayCli(
         : controller.signal;
 
       const logDir = path.dirname(logPath);
+      const isLiveExecute = mode === 'run' && args.execute;
       const persistedIdsFile =
-        args.ids.length > 5 && !(args.idsFile && !args.hasInlineIds)
+        args.ids.length > 0 &&
+        ((isLiveExecute && Boolean(args.idsFile)) ||
+          (args.ids.length > 5 && !(args.idsFile && !args.hasInlineIds)))
           ? persistTargetIdsFile(logDir, `${mode}-${logId}-target-ids.json`, args.ids)
           : undefined;
       let resumeCmd = buildReplayResumeCommand(args, {

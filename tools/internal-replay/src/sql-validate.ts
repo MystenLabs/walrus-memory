@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { normalizeSuiAddressStrict } from '@memwal/tools-shared/network';
 import type { ReplayWindowOptions, ValidatedWindow } from './types.js';
 
 const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -6,7 +7,6 @@ const ISO_TS_RE =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
 const JOB_ID_RE = /^[0-9a-fA-F-]{8,64}$/;
 const APALIS_ID_RE = /^[0-9A-Za-z._:-]{1,128}$/;
-const SUI_ADDR_RE = /^0x[0-9a-fA-F]{1,64}$/;
 const SAFE_TAG_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
 
 export function sqlLiteral(value: string | number | null | undefined): string {
@@ -57,10 +57,22 @@ export function assertPositiveInt(value: unknown, label: string): number {
 }
 
 export function assertSuiAddr(value: unknown, label: string): string {
-  if (typeof value !== 'string' || !SUI_ADDR_RE.test(value)) {
+  if (typeof value !== 'string') {
     throw new Error(`Invalid Sui address for ${label}: ${String(value)}`);
   }
-  return value.toLowerCase();
+  try {
+    return normalizeSuiAddressStrict(value);
+  } catch {
+    throw new Error(`Invalid Sui address for ${label}: ${value}`);
+  }
+}
+
+/**
+ * Canonicalize a PostgreSQL text expression holding a Sui address to the same
+ * 66-char lowercase zero-padded `0x...` form produced by `normalizeSuiAddressStrict`.
+ */
+export function sqlNormalizeSuiAddr(expr: string): string {
+  return `CASE WHEN (${expr}) ~ '^0x[0-9a-fA-F]{1,64}$' THEN '0x' || lpad(lower(substring((${expr}) FROM 3)), 64, '0') ELSE lower(COALESCE(${expr}, '')) END`;
 }
 
 export function sqlTextArray(
@@ -69,7 +81,7 @@ export function sqlTextArray(
   label: string,
 ): string | null {
   if (!values || values.length === 0) return null;
-  const cleaned = values.map((v) => validator(v, label));
+  const cleaned = [...new Set(values.map((v) => validator(v, label)))];
   return `ARRAY[${cleaned.map(sqlLiteral).join(', ')}]::text[]`;
 }
 

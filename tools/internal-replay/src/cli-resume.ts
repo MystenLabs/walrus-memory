@@ -53,8 +53,9 @@ function appendCommonScopeFlags(
  * whenever:
  * - `--sui-graphql-url` embeds credentials,
  * - a live `--execute` run uses `--canary` (would pick a second canary on resume),
- * - a live `--execute` run overrode `TOOLS_REPLAY_DATABASE_URL` interactively, or
- * - an explicit target list (>5 inline IDs) has no backing `--ids-file`.
+ * - a live `--execute` run overrode `TOOLS_REPLAY_DATABASE_URL` interactively,
+ * - a live `--execute` run loaded IDs from a mutable `--ids-file` without a pinned snapshot, or
+ * - an explicit target list (>5 inline IDs) has no backing snapshot file.
  */
 export function buildReplayResumeCommand(
   args: ParsedReplayArgs,
@@ -98,12 +99,13 @@ export function buildReplayResumeCommand(
   }
   appendCommonScopeFlags(parts, args, mode !== 'verify');
 
+  const isLiveExecute = mode === 'run' && args.execute;
   if (args.ids.length > 0) {
     if (options.persistedIdsFile) {
       parts.push('--ids-file', shellQuote(options.persistedIdsFile));
-    } else if (args.idsFile && !args.hasInlineIds) {
+    } else if (!isLiveExecute && args.idsFile && !args.hasInlineIds) {
       parts.push('--ids-file', shellQuote(args.idsFile));
-    } else if (args.ids.length <= 5) {
+    } else if (!(isLiveExecute && args.idsFile) && args.ids.length <= 5) {
       parts.push('--ids', shellQuote(args.ids.join(',')));
     } else {
       return undefined;

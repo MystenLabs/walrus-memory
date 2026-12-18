@@ -8,6 +8,7 @@ import {
   assertSuiAddr,
   deterministicReplayUlid,
   sqlLiteral,
+  sqlNormalizeSuiAddr,
   sqlTextArray,
   validateWindow,
 } from './sql-validate.js';
@@ -29,6 +30,7 @@ export {
   assertSuiAddr,
   deterministicReplayUlid,
   sqlLiteral,
+  sqlNormalizeSuiAddr,
   sqlTextArray,
   validateWindow,
 };
@@ -100,10 +102,10 @@ export function buildEligibilityPredicates(
   const excludeIdsArr = sqlTextArray(opts.excludeIds, (v) => assertJobId(v), 'excludeIds');
   if (excludeIdsArr) clauses.push(`NOT (r.id = ANY(${excludeIdsArr}))`);
   const excludeOwnersArr = sqlTextArray(opts.excludeOwners, assertSuiAddr, 'excludeOwners');
-  if (excludeOwnersArr) clauses.push(`NOT (lower(r.owner) = ANY(${excludeOwnersArr}))`);
+  if (excludeOwnersArr) clauses.push(`NOT ((${sqlNormalizeSuiAddr('r.owner')}) = ANY(${excludeOwnersArr}))`);
   const excludeAccountsArr = sqlTextArray(opts.excludeAccounts, assertSuiAddr, 'excludeAccounts');
   if (excludeAccountsArr) {
-    clauses.push(`NOT (lower(aj.job->'operation'->>'account_id') = ANY(${excludeAccountsArr}))`);
+    clauses.push(`NOT ((${sqlNormalizeSuiAddr("aj.job->'operation'->>'account_id'")}) = ANY(${excludeAccountsArr}))`);
   }
   return clauses.concat(extraClauses);
 }
