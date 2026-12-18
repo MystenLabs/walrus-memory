@@ -9,7 +9,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use tidepool_compiler::context::WriteContext;
 use tidepool_memory::assertion::{Channel, Principal};
-use tidepool_memory::graph::Liveness;
+use tidepool_memory::graph::{Graph, Liveness, Visibility};
 use tidepool_memory::id::NodeId;
 use tidepool_memory::lattice::{Class, Tier};
 use tidepool_memory::node::{BlobKind, Node, NodeKind};
@@ -354,12 +354,39 @@ impl TidepoolService {
                 .recall(key, owner, raw_text, 10, None)
                 .await
                 .unwrap_or_default();
-            let mut prior_facts = Vec::with_capacity(prior_hits.len());
+            let mut prior_facts = Vec::with_capacity(prior_hits.len() + 15);
+            let mut seen_prior: HashSet<NodeId> = HashSet::new();
             for hit in prior_hits {
-                if let Ok(id) = hit.node_id.parse::<NodeId>() {
-                    shown_ids.push(id);
+                if hit.node_kind != "fact" {
+                    continue;
                 }
-                prior_facts.push((hit.node_id, hit.text));
+                if let Ok(id) = hit.node_id.parse::<NodeId>() {
+                    if seen_prior.insert(id) {
+                        shown_ids.push(id);
+                        prior_facts.push((hit.node_id, hit.text));
+                    }
+                }
+            }
+            // Supplement similarity-recalled priors with the most recent live
+            // visible Fact nodes in this namespace. Under stateless HTTP
+            // `/api/analyze`, qualifying or superseding turns ("I went
+            // vegetarian" -> "favorite_restaurant Peter Luger") often have low
+            // cosine similarity to the target fact; without including recent
+            // live facts in `prior_facts` and `shown_ids`, Tidepool's I10 check
+            // prevents any edge targeting them.
+            let recent_facts = {
+                let dir = self.pool.store_dir(key);
+                let open_encoder = self.build_open_encoder(&dir);
+                let entry_arc = self.pool.get_or_open(key, &open_encoder).await?;
+                let entry = entry_arc.lock().await;
+                let reader = Reader::new(owner, Class::Private);
+                collect_recent_live_facts(entry.store.graph(), &reader, 15)
+            };
+            for (id, text) in recent_facts {
+                if seen_prior.insert(id) {
+                    shown_ids.push(id);
+                    prior_facts.push((id.to_string(), text));
+                }
             }
             match extract_graph_schema_llm(
                 &self.http_client,
@@ -550,6 +577,13 @@ impl TidepoolService {
             let Some(record) = graph.record(returned.id) else {
                 continue;
             };
+            // Workaround for Tidepool TP-10 (`tidepool-query/src/recall.rs:167-177`):
+            // `from_spans` expands live TranscriptSpan seeds to citing dependents
+            // without checking `record.liveness == Liveness::Live`, resurrecting
+            // superseded/retired facts at distance 0.
+            if record.liveness != Liveness::Live {
+                continue;
+            }
             let node_id = returned.id.to_string();
             let blob_id = entry
                 .blob_id_for(&node_id)
@@ -673,6 +707,47 @@ impl TidepoolService {
             walrus_ref_count: entry.refs_by_node.len(),
         })
     }
+}
+
+/// Return up to `limit` most recent live, non-vocabulary `Fact` nodes visible
+/// in full to `reader`, ordered by latest visible assertion journal position.
+fn collect_recent_live_facts(
+    graph: &Graph,
+    reader: &Reader,
+    limit: usize,
+) -> Vec<(NodeId, String)> {
+    let names = |id: NodeId| match graph.record(id).map(|r| &r.node) {
+        Some(Node::Entity { name }) => Some(name.to_string()),
+        _ => None,
+    };
+    let mut items: Vec<(u64, NodeId, String)> = Vec::new();
+    for id in graph.node_ids() {
+        let Some(rec) = graph.record(id) else {
+            continue;
+        };
+        if rec.liveness != Liveness::Live || rec.node.kind() != NodeKind::Fact {
+            continue;
+        }
+        if graph.is_vocabulary_for(id, reader)
+            || graph.effective_visibility(id, reader) != Some(Visibility::Full)
+        {
+            continue;
+        }
+        let latest_pos = graph
+            .visible_assertions(id, reader)
+            .into_iter()
+            .map(|s| s.at.0)
+            .max()
+            .unwrap_or(0);
+        let rendered = render::full(&rec.node, &names);
+        items.push((latest_pos, id, rendered));
+    }
+    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    items
+        .into_iter()
+        .take(limit)
+        .map(|(_, id, text)| (id, text))
+        .collect()
 }
 
 #[cfg(test)]

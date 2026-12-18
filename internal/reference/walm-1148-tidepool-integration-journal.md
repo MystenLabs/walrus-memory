@@ -1,112 +1,215 @@
 # WALM-1148: Tidepool integration journal for Walrus Memory
 
-Status: active prototype on branch `daniellam/walm-1148-spike-assess-tidepool-readiness-for`.
-Tested revisions: Walrus Memory `8fd616fa`, Tidepool `d8c45b9` at `/Users/daniellam258/Developer/mysten/tidepool`.
+Status: local end-to-end prototype working on branch `daniellam/walm-1148-spike-assess-tidepool-readiness-for`.
+Revisions tested: Walrus Memory base `8fd616fa`, Tidepool `d8c45b9` at `/Users/daniellam258/Developer/mysten/tidepool` (zero changes to Tidepool crates).
+Verdict for relayer integration: **ready with conditions** for local and `BENCHMARK_MODE` evaluation, **blocked for multi-tenant production rollout** until Tidepool addresses persistence (TP-3), async encoding (TP-1), hard deletion (TP-4), and the retired-fact recall bug (TP-10).
 
 ## 1. What this integration is about
 
-This spike tests whether Tidepool can act as the graph memory and retrieval layer inside the Walrus Memory relayer (`services/server`) without changing client SDKs, breaking existing HTTP endpoints, or modifying Tidepool core crates up front.
+This prototype embeds Tidepool inside the Walrus Memory relayer (`services/server`) behind an optional `tidepool` Cargo feature and `TIDEPOOL_ENABLED=true` runtime flag. Client SDKs, MCP connectors, and HTTP wire contracts stay unchanged.
 
-Walrus Memory provides wallet-linked ownership, onchain delegate verification, Seal encryption, and Walrus blob durability. Today its relayer stores flat text facts in PostgreSQL with `pgvector` cosine search, an ADD-only fact extractor (`services/server/src/services/extractor.rs`), a three-signal reranker (`services/server/src/services/ranker.rs`), and an empty consolidation placeholder (`services/server/src/services/consolidator.rs`).
+Walrus Memory owns Sui wallet ownership, Ed25519 delegate authentication, Seal encryption, and Walrus blob durability. Today the relayer indexes flat text facts in PostgreSQL with `pgvector` cosine search, an ADD-only fact extractor (`services/server/src/services/extractor.rs`), a three-signal reranker (`services/server/src/services/ranker.rs`), and an empty consolidator placeholder (`services/server/src/services/consolidator.rs`).
 
-Tidepool provides a structured claim graph (`Entity`, `Fact`, `Blob`), explicit provenance assertions, typed relationships (`about`, `isa`, `qualifies`, `grounds`, `supersedes`), valid-time intervals, session overlays, and bounded reader views. The goal is to wire Tidepool behind the existing relayer endpoints (`POST /api/remember`, `POST /api/analyze`, `POST /api/recall`, `POST /api/ask`, `POST /api/forget`, `POST /api/restore`), run the integration locally end to end, benchmark retrieval behavior, and record every gap and required change in Tidepool.
+Tidepool adds a claim graph (`Entity`, `Fact`, `Blob`), provenance citations, typed edges (`about`, `isa`, `qualifies`, `grounds`, `supersedes`), valid-time intervals, and bounded reader views. This integration wires Tidepool into `POST /api/analyze`, `POST /api/remember`, `POST /api/remember/bulk`, `POST /api/recall`, `POST /api/ask`, `POST /api/forget`, and `POST /api/restore` with zero modifications to Tidepool core crates.
 
 ## 2. Mental-model alignment
 
-| Walrus Memory concept | Tidepool mapping | Status | Notes |
+| Walrus Memory concept | Tidepool mapping | Fit | Key gap or constraint |
 | --- | --- | --- | --- |
-| `owner` + `namespace` | One Tidepool `Store` directory at `<TIDEPOOL_DATA_DIR>/<sha256(owner)>/<sha256(namespace)>` | Mapped with isolation wrapper | `Class::Private` is a clearance level, not an owner ACL. Sharing one store across owners leaks private records. |
-| `AuthInfo.owner` (Sui address) | `Trusted` operator `Principal` | Direct fit | Ed25519 signature and onchain delegate checks stay in `services/server/src/auth.rs`. |
-| `AuthInfo.public_key` (delegate key) | `Agent` writer `Principal` for extracted claims, `Trusted` operator for commit and `forget` | Partial mismatch | Walrus delegates have full write and delete authority across all account namespaces. Tidepool `Agent` cannot supersede or prune a `Trusted` assertion. |
-| Stateless `/api/recall` | Fresh `Reader` with empty page table per HTTP request | Partial mismatch | `RecallRequest` has no session ID. Reusing one Tidepool session makes repeated identical recalls return zero new items via the page table. |
-| Flat `RecallResult` (`blob_id`, `text`, `distance`, `score`, `created_at`) | Full `Fact` and `Blob` nodes from Tidepool `View` | Lossy projection | `distance = (1.0 - relevance).clamp(0.0, 1.0)`. Deferred stubs, redacted counts, and edge metadata flatten to text. |
-| `AnalyzeRequest.occurred_at` | Assertion `at` and `valid.from` | Direct win | Maps optional RFC-3339 timestamps into Tidepool world valid time with no API change. |
-| `/api/forget` and security delete | `Store::prune` with `Trusted` authority | Hard mismatch | Tidepool `prune` appends a retirement event and retains history in `journal.jsonl`. Hard deletion requires store rebuild or journal compaction. |
-| Walrus + Seal persistence and `/api/restore` | Existing `MemoryEngine` plus local `journal.jsonl` | Split persistence | `MemoryEngine` keeps persisting Seal blobs to Walrus. Restoring Tidepool after local disk loss requires replaying restored blobs or storing encrypted journal snapshots on Walrus. |
-| Async `OpenAiEmbedder` | Synchronous infallible `Encoder` trait | Workaround needed | `Encoder::encode(&self, text: &str) -> Embedding` cannot `await` or fail. Prototype pre-embeds asynchronously into a request cache before invoking Tidepool. |
+| `owner` and `namespace` | Dedicated Tidepool `Store` at `<TIDEPOOL_DATA_DIR>/<sha256(owner)>/<sha256(namespace)>` | Mapped at boundary | `Class::Private` is a clearance level, not an owner ACL. Sharing one store across owners leaks private claims. |
+| `AuthInfo.owner` (Sui address) | `Trusted` operator `Principal` on `Channel::Operator` | Direct fit | Ed25519 and onchain delegate verification remain in `services/server/src/auth.rs`. |
+| `AuthInfo.public_key` (delegate key) | `Agent` writer `Principal` for extracted schemas; `owner` governs `forget` | Partial mismatch | Walrus delegates hold full write and delete rights across all namespaces, while a Tidepool `Agent` cannot supersede or prune a `Trusted` assertion. |
+| Stateless `/api/recall` | Fresh `Reader::new(owner, Class::Private)` per HTTP request | Partial mismatch | `RecallRequest` has no session ID. Reusing a session makes even the first recall after `record` return `delivered: []` via the page table (verified live against `tidepool serve`). |
+| Flat `RecallResult` (`blob_id`, `text`, `distance`, `score`, `created_at`) | Full live `Fact` and `Blob` nodes from Tidepool `View` | Lossy projection | `distance = (1.0 - relevance).clamp(0.0, 1.0)`. Deferred stubs, redacted counts, edge types, and `created_at` do not map onto the unchanged response schema. |
+| `AnalyzeRequest.occurred_at` | Assertion observation `at` and `valid.from` | Direct win | Maps optional RFC-3339 timestamps into Tidepool world valid time without changing the request schema. |
+| `POST /api/forget` (namespace wipe) | `TidepoolService::reset_namespace` (evict and delete `<dir>`) | Direct fit | `routes/admin.rs:63-88` deletes the whole namespace, so deleting the store directory hard-deletes `journal.jsonl` and `graph.json`. |
+| Per-memory deletion (`security_delete.rs`) | `Store::prune` under `Tier::Trusted` | Hard mismatch | `Store::prune` appends a retirement event and retains historical bytes in `journal.jsonl`. |
+| Walrus plus Seal persistence and `/api/restore` | Existing `MemoryEngine` plus local `journal.jsonl` and `walrus_refs.jsonl` | Split persistence | `MemoryEngine` keeps persisting blobs. Rebuilding Tidepool after disk loss requires re-ingesting restored blobs or checkpointing encrypted journals to Walrus. |
+| Async `OpenAiEmbedder` | Sync infallible `Encoder` trait | Workaround | Pre-embed rendered node texts asynchronously into `BridgeEncoder` before invoking Tidepool. |
 
 ## 3. Changes made in Walrus Memory
 
-This section updates as each verifiable unit lands.
+Default builds (`cargo check --manifest-path services/server/Cargo.toml`) compile without Tidepool and stay behaviorally identical.
 
-- Completed Unit 1 (`services/server/Cargo.toml`, `services/server/Cargo.lock`, `services/server/src/lib.rs`, `services/server/src/tidepool/`): Added optional `tidepool` Cargo feature referencing local Tidepool crates (`edition = "2024"`, `resolver = "3"`) inside `memwal-server` (`edition = "2021"`). Added `mod.rs` (`TidepoolConfig`, `EncoderKind`, `RankingKind`, `StoreKey`, `chrono`/`jiff` helpers), `encoder.rs` (`BridgeEncoder`, `pre_embed_texts`), `pool.rs` (`TidepoolStorePool`, `<dir>/walrus_refs.jsonl`, bootstrap + `"memory"` floor, `peek_cached_encoder_id`), `extractor.rs` (`schema_from_flat_facts`, `extract_graph_schema_llm`, `collect_candidate_texts`), and `service.rs` (`TidepoolService` + 13 unit tests). Default build without `--features tidepool` stays unchanged.
-- Next Unit 2: Add `TIDEPOOL_ENABLED`, `TIDEPOOL_DATA_DIR`, `TIDEPOOL_ENCODER`, `TIDEPOOL_RANKING`, and `TIDEPOOL_LLM_EXTRACT` config fields in `services/server/src/types.rs` and `services/server/src/main.rs`, and hook `TidepoolService` into `routes/analyze.rs`, `routes/remember.rs`, `routes/recall.rs`, and `routes/admin.rs` without changing any HTTP request or response schema.
-- Next Unit 3: Local end-to-end verification script against a live running relayer with Docker Postgres and Redis (plus optional local Sui/Walrus devstack) and benchmark comparison between flat recall, Tidepool `HashedTrigrams`, and Tidepool `CachedOpenAi`.
+| File | Change |
+| --- | --- |
+| `services/server/Cargo.toml`, `services/server/Cargo.lock` | Added optional `tidepool` feature depending on local Tidepool path crates (`edition = "2024"`, `resolver = "3"`) and `jiff 0.2`. |
+| `services/server/src/lib.rs`, `services/server/src/main.rs` | Exported `tidepool` module behind `#[cfg(feature = "tidepool")]`, initialized `TidepoolService` from `TidepoolConfig::from_env()` at startup, and added HTTP router tests (`tidepool_http_tests`). |
+| `services/server/src/types.rs` | Added `#[cfg(feature = "tidepool")] pub tidepool: Option<Arc<TidepoolService>>` to `AppState`. Left `Config` untouched to avoid editing 30+ test struct literals. |
+| `services/server/src/tidepool/mod.rs` | Domain types (`TidepoolConfig`, `EncoderKind`, `RankingKind`, `StoreKey`, `TidepoolRecallHit`, `TidepoolIngestSummary`, `TidepoolStoreStats`), `from_env()` / `from_lookup()`, and `chrono` to `jiff` timestamp conversions. |
+| `services/server/src/tidepool/encoder.rs` | `BridgeEncoder` implementing `Encoder` in `HashedTrigrams` or `CachedOpenAi` mode with cache-miss counters, plus concurrent async `pre_embed_texts`. |
+| `services/server/src/tidepool/pool.rs` | LRU-bounded `TidepoolStorePool` (`Arc<tokio::sync::Mutex<StoreEntry>>` per `StoreKey`), `<dir>/walrus_refs.jsonl` sidecar persistence, automatic `vocab::bootstrap` plus `"memory"` `Class::Private` floor declaration, and `peek_cached_encoder_id`. |
+| `services/server/src/tidepool/extractor.rs` | Deterministic `schema_from_flat_facts`, LLM-backed `extract_graph_schema_llm` using `tidepool_schema::FORMAT_HELP`, and `collect_candidate_texts` mirroring `tidepool_memory::render::full`. |
+| `services/server/src/tidepool/service.rs` | `TidepoolService` (`record_text`, `ingest_analyzed`, `ingest_schema`, stateless `recall`, `forget_by_blob_id`, `reset_namespace`, `stats`), recent live `Fact` prior context (`collect_recent_live_facts`), and TP-10 liveness guard. |
+| `services/server/src/routes/analyze.rs` | Dual-writes analyzed turns to `TidepoolService::ingest_analyzed` synchronously in `BENCHMARK_MODE` (propagating errors) and post-enqueue in production async mode (logging errors to preserve queued Walrus jobs). |
+| `services/server/src/routes/remember.rs` | Records plaintext in `spawn_prepare_remember_job` and `spawn_prepare_bulk_remember_job` after job enqueue. |
+| `services/server/src/routes/recall.rs` | Routes `recall_pipeline` to `TidepoolService::recall` when `state.tidepool` is `Some`, returning unchanged `RecallResponse` JSON. |
+| `services/server/src/routes/admin.rs` | Routes `ask` retrieval through Tidepool, resets the Tidepool namespace directory in `forget`, and replays restored `(blob_id, text)` records into Tidepool in `restore_unbounded`. |
+| `services/server/scripts/tidepool-local-e2e.mjs` | Self-contained Node 24 live E2E suite (11 checks) and 5-run interleaved 3-mode benchmark against real Postgres, Redis, local Sui, and release `memwal-server`. |
 
 ## 4. Architecture decision records
 
-### ADR-001: Embed Tidepool Rust crates inside `services/server` instead of spawning `tidepool serve` daemons
+### ADR-001: Embed Tidepool Rust crates behind an optional Cargo feature
 
-- Status: Accepted.
-- Context: We need zero client changes, zero breaking relayer API changes, and zero core Tidepool edits up front, plus the ability to benchmark real semantic embeddings alongside Tidepool's default `HashedTrigrams`.
-- Alternatives considered:
-  - Out-of-process `tidepool serve` Unix socket pool per `(owner, namespace)`. Zero Cargo coupling, but `crates/tidepool/src/main.rs` hardcodes `HashedTrigrams::default()` and spawns one OS process per active namespace.
-  - Client-side Tidepool adapter using `MemWalManual`. Keeps relayer blind to plaintext, but requires client changes and excludes most current relayer users.
-- Decision: Embed `tidepool-memory`, `tidepool-knowledge`, `tidepool-compiler`, `tidepool-query`, and `tidepool-schema` behind an optional Cargo feature `tidepool` and runtime flag `TIDEPOOL_ENABLED`.
-- Consequences: Default `memwal-server` builds stay unchanged. A single process manages per-namespace stores in an LRU pool and can inject `text-embedding-3-small` via `Encoder` without editing Tidepool core.
+- **Decision:** Embed `tidepool-memory`, `tidepool-knowledge`, `tidepool-compiler`, `tidepool-query`, and `tidepool-schema` in `services/server` behind `--features tidepool` and `TIDEPOOL_ENABLED=true`.
+- **Rejected alternatives:** Spawning `tidepool serve` per namespace hardcodes `HashedTrigrams` (`crates/tidepool/src/main.rs:267`) and creates one OS process per active namespace. Client-side integration via `MemWalManual` requires SDK changes and excludes most current relayer users.
+- **Result:** Verified that Tidepool's Rust `edition = "2024"` / `resolver = "3"` crates compile cleanly inside `memwal-server` (`edition = "2021"`) under `rustc 1.98.0` with zero edits to Tidepool.
 
-### ADR-002: One Tidepool `Store` per `(owner, namespace)`
+### ADR-002: Isolate one Tidepool `Store` per `(owner, namespace)`
 
-- Status: Accepted.
-- Context: Tidepool exposes three confidentiality classes (`Public`, `Private`, `Secret`) with no owner ACL or compartment isolation in revision `d8c45b9`. Any `Private` reader in a store sees all `Private` assertions in that store.
-- Decision: Partition stores by `sha256(owner) / sha256(namespace)` on disk and guard each open store with its own `Arc<tokio::sync::Mutex<Store>>`.
-- Consequences: Eliminates cross-tenant leakage and cross-tenant write lock contention without modifying Tidepool. Creates operational overhead for store count, file descriptors, and cold-open replay latency in multi-tenant deployments.
+- **Decision:** Hash `owner` and `namespace` separately into `<TIDEPOOL_DATA_DIR>/<sha256(owner)>/<sha256(namespace)>`, bounded by an LRU `TidepoolStorePool` with per-store `tokio::sync::Mutex`.
+- **Rationale:** Tidepool has no owner ACL or compartment model inside a single store. Separate stores eliminate cross-tenant private leakage and cross-tenant write lock contention without editing Tidepool.
 
-### ADR-003: Keep Walrus `MemoryEngine` as the durable blob store and run Tidepool as the graph index layer
+### ADR-003: Keep `MemoryEngine` as the durable blob store
 
-- Status: Accepted.
-- Context: Existing Walrus Memory contracts (`blob_id` identity, Walrus durability, Seal encryption, storage quotas, and async upload jobs) depend on `MemoryEngine`.
-- Decision: Keep existing `MemoryEngine` persistence intact on write paths and record each stored `blob_id` alongside Tidepool nodes so `RecallResult.blob_id` returns real Walrus or benchmark IDs when available.
-- Consequences: Preserves API compatibility and Walrus durability. Introduces dual-write consistency and `restore` synchronization requirements documented in Section 5.
+- **Decision:** Preserve existing `WalrusSealEngine` / `PlaintextEngine` writes and link Tidepool `Fact` and `Blob` nodes (never shared `Entity` nodes) to Walrus `blob_id` or `job_id` in `<dir>/walrus_refs.jsonl`.
+- **Rationale:** Protects Walrus durability, storage quotas, and existing wire contracts. Avoiding `Entity` links ensures pruning one memory never retires a shared subject or predicate entity used by other live facts.
 
-### ADR-004: Bridge async `Embedder` into Tidepool's sync `Encoder` via pre-embedding cache
+### ADR-004: Bridge async `Embedder` to sync `Encoder` via `BridgeEncoder`
 
-- Status: Accepted for prototype.
-- Context: Tidepool's `Encoder::encode(&self, text: &str) -> Embedding` is synchronous and infallible. Walrus Memory's `Embedder::embed` is async HTTP and returns `Result<Vec<f32>, AppError>`.
-- Decision: Implement `BridgeEncoder` with two modes: `HashedTrigrams` (default Tidepool) and `CachedOpenAi` (pre-embeds known inputs and rendered candidate strings asynchronously before compiling or querying, with explicit cache-miss metrics).
-- Consequences: Requires zero Tidepool core edits to benchmark semantic retrieval. Fragile for production because Tidepool computes embeddings over internally rendered node strings (`tidepool_memory::render::full`) that callers cannot always predict before `compile`.
+- **Decision:** Support `TIDEPOOL_ENCODER=trigrams` (unmodified baseline) and `TIDEPOOL_ENCODER=openai` (`CachedOpenAi`), where `TidepoolService` pre-embeds rendered node texts asynchronously before entering Tidepool's sync compiler or query path.
+- **Rationale:** Enables real semantic embedding benchmarks with zero Tidepool core edits while instrumenting exact `encoder_cache_misses` (measured: 33 misses during first-open vocabulary bootstrap, 0 misses across all subsequent ingests).
 
-### ADR-005: Stateless `Reader` per `/api/recall` request
+### ADR-005: Use a fresh stateless `Reader` per `/api/recall`
 
-- Status: Accepted for API compatibility.
-- Context: `RecallRequest` has no session identifier. Tidepool's page table suppresses previously delivered nodes within a session.
-- Decision: Construct a fresh `Reader` with an empty page table for every `/api/recall` call and use `tidepool_query::recall::with_ranking` (configurable `Dense` or `Hybrid`).
-- Consequences: Matches existing stateless recall expectations for SDKs and benchmarks. Leaves Tidepool's cross-turn token-budget savings unused until an optional `session_id` parameter is introduced.
+- **Decision:** Run `tidepool_query::recall::with_ranking` with a fresh `Reader` and never call `Store::deliver` on stateless HTTP recall.
+- **Rationale:** Verified live against `tidepool serve` that recording a turn inside a session puts that span into the session window immediately (`delivered: []` even on the first recall). Stateless readers preserve existing Walrus Memory `remember` / `analyze` / `recall` semantics at the cost of not using Tidepool's cross-turn page-table deduplication until an optional `session_id` field is added.
+
+### ADR-006: Pass recent live `Fact` nodes alongside similarity recall to LLM extraction
+
+- **Decision:** In `TidepoolService::ingest_analyzed`, pass both similarity-recalled `Fact` nodes (excluding `Blob` nodes) and the 15 most recent live visible `Fact` nodes in `prior_facts` and `WriteContext.shown_ids`.
+- **Rationale:** Caught during live E2E. Under stateless HTTP `/api/analyze`, qualifying turns such as `"I went vegetarian"` have low cosine similarity to `"favorite_restaurant Peter Luger"`, so similarity-only pre-recall hid the target from both the extractor and Tidepool's I10 `shown_ids` check. Excluding `TranscriptSpan` `Blob` nodes also prevented `Agent`-tier `supersedes` edges from targeting `Trusted` source blobs and getting refused by Tidepool's integrity gate.
 
 ## 5. Gotchas and security or privacy boundary changes
 
-- **Plaintext at rest on the relayer (major privacy shift).** Today the managed relayer sees plaintext transiently in transit while Postgres stores only vectors and metadata. Tidepool does not encrypt `journal.jsonl` or `graph.json` (`<store>/key` only keys BLAKE3 content addresses). Running Tidepool inside the relayer puts plaintext entities, facts, edges, and source blobs on relayer disk and in RAM. Production use requires either self-hosting or a Nautilus TEE enclave with encrypted persistence on Walrus and verified client attestation.
-- **Hard delete vs append-only `prune` (`forget` and `security_delete`).** Tidepool `prune` appends a retirement event to `journal.jsonl` so `undo` and historical `at` queries keep working. That conflicts with Walrus Memory's `forget` and `security_delete` guarantees, where deleted content must disappear from indexed storage.
-- **Tier authority conflict on updates (`supersedes`).** Recording raw user text on `Channel::Operator` binds it at `Tier::Trusted`. If an `Agent`-tier extraction later emits a `supersedes` edge targeting a `Trusted` fact or blob, Tidepool refuses retirement. Extracted facts must either sit at `Agent` tier while citing `Trusted` source blobs, or superseding updates must carry `operator` authority.
-- **Dual-write drift between `MemoryEngine` and Tidepool.** If Walrus upload or Postgres write succeeds and Tidepool commit fails (or the reverse), index state diverges until reconciled.
-- **Process crash or stateless container restarts.** Local `TIDEPOOL_DATA_DIR` files are ephemeral on stateless relayer pods unless backed by durable volumes or Seal-encrypted Walrus journal checkpoints.
-- **Entity name case sensitivity and aliasing.** Tidepool's `Name::new` collapses whitespace and preserves case (`"cam"` and `"Cam"` get different `NodeId`s unless linked with `same_as`), which affects graph walk connectivity when an LLM varies capitalization across turns.
-- **Undeclared predicates silently default to `Class::Secret` (`fold.rs:205`).** Any fact whose predicate is not declared via `declare_floor` inherits `WriteContext.clearance`, which defaults to `Class::TOP` (`Class::Secret`). Without explicitly declaring `"memory"` at `Class::Private` on store bootstrap and calling `.at_clearance(Class::Private)` on `WriteContext`, flat facts and open-vocabulary LLM facts are silently invisible to `Private` readers.
-- **Trusted writes require an explicit `Channel` (`fold.rs:152`).** Even a `Principal::new(owner, Tier::Trusted)` writer folds uncited assertions down to `Tier::Untrusted` unless `.on_channel(Channel::Operator)` or `Channel::Rule` is attached.
-- **Exact `render::full` string coupling for external embedders (`render.rs:26,45`).** Tidepool's L7 embedding pass calls `Encoder::encode` on `"{subject} {predicate} {text:?}"` (with Rust debug quotes on text literals) for facts and `"{kind}: {text}"` for blobs. Any async pre-embedding cache must mirror Tidepool's internal formatter byte for byte to avoid cache misses.
-- **`Store::open` cache stamp invalidation and `flush_every` (`persist.rs:68,266`).** Tidepool flushes `graph.json` only every 64 events by default and discards the cache whenever `cache.encoder != encoder.id()` or the stamp lags, triggering a full journal replay. With a pre-embedded `CachedOpenAi` encoder, replaying from disk without pre-embedded vectors would zero out prior embeddings; the relayer must call `store.flush()` after every write/prune and match the cached encoder stamp when reopening for read or admin calls.
-- **Shared entity pruning hazard on `forget_by_blob_id`.** Linking `walrus_blob_id` to shared `Entity` nodes (such as subject `"Alice"` or predicate `"memory"`) causes pruning one blob to retire entities needed by other live facts. External blob links must attach to `Fact` and `Blob` nodes only.
-- **Walk depth doc vs default mismatch (`recall.rs:38-55`).** `Query::text` documents depth 4 for a 2-level taxonomy plus qualifying constraint (`restaurant -> steakhouse -> Peter Luger -> favorite_restaurant -> diet`), while its constructor sets `depth: 3`.
+- **Plaintext at rest on the relayer (major privacy shift).** Today the managed relayer holds plaintext only transiently in memory while Postgres stores vectors and metadata. Tidepool stores `journal.jsonl` and `graph.json` in plaintext (`<store>/key` only keys BLAKE3 content addresses). Production use inside a relayer requires self-hosting or a Nautilus TEE enclave with verified client attestation and encrypted journal persistence on Walrus.
+- **`POST /api/remember/manual` cannot populate Tidepool.** Manual clients send Seal ciphertext and a precomputed vector with no plaintext, so Tidepool cannot compile entities, facts, or edges for manual writes.
+- **Async `job_id` vs `blob_id` timing mismatch.** On production async `/api/analyze`, `/api/remember`, and `/api/remember/bulk`, the Walrus `blob_id` is not minted until `jobs.rs` finishes uploading, so Tidepool initially links nodes to `job_id`. Supporting per-blob deletion (`forget_by_blob_id`) against production Walrus `blob_id`s requires a post-certification link update in `jobs.rs`.
+- **Dual-write error semantics.** On production async routes, Tidepool ingest runs after `WalletJob` enqueue so a Tidepool write error logs at `error!` instead of returning 500 over an already-queued paid upload. That can leave Postgres/Walrus ahead of Tidepool until reconciled.
+- **Recall contract gaps when Tidepool is active.** `POST /api/recall` with Tidepool ignores `sort=recent` and `scoring_weights`, leaves `RecallResult.created_at` as `None`, and passes `as_of: None`. `POST /api/analyze` also returns early when Walrus Memory's existing `LlmExtractor` returns 0 facts, skipping `TidepoolExtractor` for turns where only the graph extractor would emit updates.
+- **Subtle Tidepool defaults discovered during implementation.**
+  - Undeclared predicates default to `WriteContext.clearance` (`Class::TOP` / `Secret` in `fold.rs:205`), silently hiding open-vocabulary facts from `Private` readers unless `.at_clearance(Class::Private)` is set and `"memory"` is declared at `Class::Private`.
+  - Even a `Tier::Trusted` principal folds uncited assertions to `Tier::Untrusted` unless `.on_channel(Channel::Operator)` or `Channel::Rule` is set (`fold.rs:152`).
+  - `Query::text` documents walk depth 4 (`recall.rs:38`) but initializes `depth: 3` (`recall.rs:55`); `TidepoolConfig::default()` overrides `default_depth` to `4`.
+  - `POST /api/remember` does not have a `BENCHMARK_MODE` plaintext bypass (unlike `/api/analyze`), so it still requires the Seal sidecar in local benchmark runs.
 
 ## 6. Gaps and required changes in Tidepool
 
-Each gap includes why Walrus Memory needs it and whether changing Tidepool core makes sense.
+Every item below was observed directly in Tidepool `d8c45b9` source or live execution.
 
-| ID | Gap in Tidepool (`d8c45b9`) | Why Walrus Memory needs it | Workaround in prototype | Assessment: should Tidepool change? |
+| ID | Gap or bug in Tidepool (`d8c45b9`) | Why Walrus Memory needs it | Prototype workaround | Should Tidepool change? |
 | --- | --- | --- | --- | --- |
-| TP-1 | `Encoder::encode` is sync and infallible (`crates/tidepool-memory/src/encoder.rs:41-51`) | Production relayers call async fallible embedding APIs (OpenAI, OpenRouter, local gRPC) and Tidepool internally renders node text before calling `encode`. | Pre-embed asynchronously into `BridgeEncoder` cache, fallback to deterministic hash or blocking call on cache miss. | **Yes, high priority.** Make `Encoder` fallible (`Result<Embedding, E>`) and support async or batched pre-encoding in the compiler and query passes. |
-| TP-2 | No tenant or compartment isolation inside one `Store` (`Class::Private` is global within a store) | Multi-tenant relayer serves thousands of `(owner, namespace)` spaces. | One `Store` directory and file lock per `(owner, namespace)` in an LRU pool. | **Depends on product direction.** Keep per-tenant stores if each user owns an independent portable journal, or add compartments if one shared team graph needs fine-grained ACLs. |
-| TP-3 | Local-filesystem-only `Persist` with exclusive file lock (`crates/tidepool-memory/src/persist.rs`) | Stateless relayer pods and Nautilus TEE enclaves cannot keep plaintext `journal.jsonl` on local host disk and need Seal-encrypted Walrus or Postgres persistence. | Local `TIDEPOOL_DATA_DIR` directory per namespace for local E2E and `BENCHMARK_MODE`. | **Yes, high priority for Walrus Memory.** Extract a pluggable `JournalStorage` trait (load/append/snapshot bytes) so Tidepool can run purely in enclave RAM backed by encrypted Walrus blobs or Postgres. |
-| TP-4 | No hard-delete / redaction-compaction path for `journal.jsonl` | Walrus Memory `forget` and `security_delete` must remove sensitive plaintext from server storage rather than only marking nodes retired. | Call `Store::prune` and document that `journal.jsonl` still retains historical bytes until store deletion. | **Yes, required for production compliance.** Add journal compaction or cryptographic erasure for pruned blobs and assertions while keeping auditability where allowed. |
-| TP-5 | `tidepool serve` hardcodes `HashedTrigrams::default()` (`crates/tidepool/src/main.rs:267`) | External daemon integrators cannot get semantic recall without embedding Rust crates. | Bypass daemon by embedding crates in `services/server` (ADR-001). | **Yes, medium priority.** Expose pluggable encoder configuration in `tidepool serve`. |
-| TP-6 | No built-in structured extractor in Rust crates for general prose to `Schema` ops (including edges) | Walrus Memory `/api/analyze` accepts raw conversation text and expects automatic extraction of facts, entities, valid time, and `qualifies`/`supersedes` edges. | Custom `TidepoolExtractor` prompt in `services/server/src/tidepool/extractor.rs` using `tidepool_schema::FORMAT_HELP`. | **Optional for Tidepool core.** Extraction prompts are model- and domain-specific, so owning extraction in Walrus Memory makes sense, though shipping a reference extractor contract with edge support in Tidepool helps adoption. |
-| TP-7 | External reference linking (`blob_id` provenance) is not first-class on `Node::Blob` or `Assertion` | Walrus Memory needs every recalled memory to map cleanly back to its Walrus `blob_id` (and Postgres `id`) without polluting rendered fact text. | Store Walrus `blob_id` in `<dir>/walrus_refs.jsonl` attached only to `Fact` and `Blob` nodes (never shared `Entity` nodes). | **Nice to have.** An optional opaque `external_ref` metadata field on `Blob` or `Assertion` avoids extra sidecar files. |
-| TP-8 | Undeclared predicates default to `WriteContext.clearance` (`Class::TOP` / `Secret`) with no loud warning on `Private` reads (`fold.rs:205`) | Open-vocabulary LLM extraction produces new predicates on the fly; silently hiding them from `Private` readers causes empty recalls that look like retrieval bugs. | Declare `"memory"` at `Class::Private` on bootstrap and bind `WriteContext::at_clearance(Class::Private)`. | **Yes, DX improvement.** Default `WriteContext::new` clearance to an explicit parameter or document/surface undeclared-predicate visibility drops clearly in diagnostics. |
-| TP-9 | `Store::open` replays full journal on stale `graph.json` or encoder mismatch without async/batched re-encoding (`persist.rs:68,266`) | Any external embedding provider fails or zeroes vectors during cold-open replay after a crash or process eviction. | Force `store.flush()` after every commit/prune and preserve cached encoder ID via `peek_cached_encoder_id` on read/admin opens. | **Yes, part of TP-1 and TP-3.** Persist embeddings alongside journal or support batched async re-encoding on open. |
+| TP-1 | `Encoder::encode` is synchronous and infallible (`crates/tidepool-memory/src/encoder.rs:41-51`) | Relayer embeddings are async fallible HTTP calls, and `l7_embedding` encodes internally rendered strings (`render::full` with Rust debug quotes on literals). | `BridgeEncoder::cached` + `collect_candidate_texts` mirroring `render::full`. | **Yes, high priority.** Support fallible, batched or async encoding so callers do not replicate `render::full` internals. |
+| TP-2 | No tenant or compartment isolation inside one `Store` | Multi-tenant relayer serves many `(owner, namespace)` boundaries. | One `Store` directory and lock per `(owner, namespace)` in an LRU pool. | **Depends on product model.** Per-owner stores align with portable personal journals; compartments are needed only for shared team graphs with overlapping ACLs. |
+| TP-3 | Local-filesystem-only `Persist` with full `graph.json` rewrite (`crates/tidepool-memory/src/persist.rs`) | Stateless relayer pods and Nautilus TEE enclaves cannot keep plaintext on local disk, and JSON vector serialization grew `graph.json` to **460 KB for just 8 turns** with 1536-dim vectors. | Local `TIDEPOOL_DATA_DIR` with explicit `store.flush()` per write. | **Yes, high priority.** Add a pluggable byte-level `JournalStorage` trait and binary/incremental vector cache so TEE and Walrus-backed persistence scale. |
+| TP-4 | No hard-delete or journal compaction for `Store::prune` | `security_delete.rs` requires irreversible removal of deleted plaintext from server storage. | Namespace-wide `/api/forget` deletes the directory; per-blob `forget_by_blob_id` uses `prune` and leaves history in `journal.jsonl`. | **Yes, required for production compliance.** Add cryptographic erasure or journal compaction for pruned payloads. |
+| TP-5 | `tidepool serve` hardcodes `HashedTrigrams::default()` (`crates/tidepool/src/main.rs:267`) | Daemon-based integrators cannot use semantic embeddings without embedding Rust crates. | Embedded Rust crates directly (ADR-001). | **Yes, medium priority.** Make daemon encoder configurable. |
+| TP-6 | No general prose-to-`Schema` extractor with edges in Rust crates | `/api/analyze` takes raw text and needs entities, facts, valid time, and `qualifies`/`supersedes` edges. | Custom `TidepoolSchemaExtractor` in `src/tidepool/extractor.rs`. | **Optional for Tidepool core.** Prompts belong in the host app, though a reference edge-capable contract helps adoption. |
+| TP-7 | No first-class opaque `external_ref` on `Node::Blob` or `Assertion` | Mapping recalled nodes back to Walrus `blob_id` requires tracking external IDs without altering rendered text. | Append-only `<dir>/walrus_refs.jsonl` sidecar linked to `Fact` and `Blob` nodes. | **Nice to have.** Optional metadata field removes sidecar bookkeeping. |
+| TP-8 | Undeclared predicates silently inherit `Class::TOP` (`Secret`) (`fold.rs:205`) | Open-vocabulary LLM extraction produces invisible facts under `Private` readers with no obvious error. | Declare `"memory"` at `Private` on bootstrap and pass `.at_clearance(Class::Private)`. | **Yes, DX fix.** Require explicit clearance on `WriteContext` or emit a clear diagnostic when a predicate elevates to `Secret`. |
+| TP-9 | `Store::open` replays the full journal on stale `graph.json` (`flush_every = 64`) or encoder-ID mismatch (`persist.rs:68,266`) | Cold reopen under an external embedder zeroes vectors if replay runs without pre-embedded texts; forcing `flush()` on every write tripled ingest latency (14.87 ms to 44.29–50.26 ms). | Call `store.flush()` after every commit/prune and match cached encoder stamp via `peek_cached_encoder_id`. | **Yes, high priority (paired with TP-1/TP-3).** Append vector index deltas or support batched re-encoding on open. |
+| TP-10 | **Bug:** `recall::from_spans` resurrects retired/superseded facts (`crates/tidepool-query/src/recall.rs:167-177`) | When a live `TranscriptSpan` seeds a recall, `from_spans` appends every citing `dependent` without checking `record.liveness == Liveness::Live`, returning superseded facts at distance 0 (`relevance = 1.0`). | Filter `record.liveness != Liveness::Live` in `TidepoolService::recall`. | **Yes, correctness bug.** Add `graph.record(dependent).is_some_and(\|r\| r.liveness == Liveness::Live)` inside `from_spans`. |
+| TP-11 | `recall::select` discards dense/hybrid similarity scores among entry points (`crates/tidepool-query/src/recall.rs:302`) | All distance-0 entry points receive `relevance = 1.0` and break ties by token cost and random per-store BLAKE3 `NodeId`, causing non-deterministic top-1 ordering (`supersedes_update` top-1 passed 3/5 runs even though `Austin` was retired on 5/5 runs). | Documented; not patched in Tidepool core. | **Yes, high priority for retrieval quality.** Combine entry similarity score with walk distance instead of collapsing every seed to `1.0`. |
+| TP-12 | `Encoder` trait lacks a `: Sync` supertrait (`crates/tidepool-memory/src/encoder.rs:41`) | Holding `&dyn Encoder` across `.await` breaks `Send` on Axum handlers and `tokio::spawn`. | Bounded `&(dyn Encoder + Sync)` in `TidepoolStorePool::get_or_open`. | **Yes, small Rust ergonomics fix.** Add `Send + Sync` or `Sync` supertrait (or provide async-friendly API). |
 
-## 7. Journey log and observations
+## 7. Verification and benchmark results
 
-Entries are appended chronologically as we build, test, and benchmark. Full append-only decision trail is in `decisions.tsv`.
+### Automated Rust test suites (verified in main workspace)
 
-- **2026-12-18 (Setup):** Confirmed `rustc 1.98.0` and prebuilt `tidepool` binary exist locally. Confirmed OrbStack is installed for local Postgres and Redis (`services/server/docker-compose.yml`), and `sui` plus `walrus` binaries are installed at `~/.local/bin/`. Confirmed `internal/reference/` is the correct non-published location because `docs.wal.app` imports everything under `docs/`.
-- **2026-12-18 (Unit 1):** Built `services/server/src/tidepool/` behind optional `tidepool` Cargo feature with zero edits to Tidepool crates. Verified Rust `edition = "2024"` / `resolver = "3"` Tidepool path crates compile cleanly inside `memwal-server` (`edition = "2021"`). Discovered and resolved 6 subtle Tidepool integration behaviors: undeclared-predicate `Secret` floor (`fold.rs:205`), `Channel` requirement for `Trusted` writes (`fold.rs:152`), exact `render::full` debug-quote formatting (`render.rs:26,45`), `graph.json` `flush_every = 64` + encoder-stamp replay (`persist.rs:68,266`), shared-entity safety on `forget_by_blob_id`, and `Query::text` doc-vs-code walk depth (4 vs 3). Also verified in `routes/admin.rs:63-88` that `POST /api/forget` deletes an entire `(owner, namespace)` (mapping cleanly to `TidepoolService::reset_namespace`, which hard-deletes `<dir>`), whereas per-memory deletion lives in `security_delete.rs` (hitting TP-4 `prune` journal retention).
+- `cargo check --manifest-path services/server/Cargo.toml`: exit 0 (default build without `tidepool` unaffected).
+- `cargo test --manifest-path services/server/Cargo.toml --features tidepool tidepool`: exit 0 (`16 passed` in `src/lib.rs`, `19 passed` in `src/main.rs`, including HTTP router wire-contract, multi-tenant isolation, and stateless repeat recall tests).
+- `cargo build --release --manifest-path services/server/Cargo.toml --features tidepool --bin memwal-server`: exit 0.
+
+### Live local end-to-end verification (11/11 passed, 0 errors)
+
+Executed with `services/server/scripts/tidepool-local-e2e.mjs` against the release `memwal-server` binary (with full boot-time onchain SEAL policy and `AccountRegistry` type-origin verification active), Docker PostgreSQL 17 + `pgvector`, Docker Redis 7, and an isolated local Sui 1.80.1 node publishing `services/contract` with two real onchain `MemWalAccount`s and Ed25519 delegate keys:
+
+1. `GET /health` returned HTTP 200 with unchanged schema (`mode: "benchmark"`).
+2. Unsigned `POST /api/recall` rejected with HTTP 401.
+3. Unregistered Ed25519 delegate key rejected with HTTP 401 by real Sui onchain lookup.
+4. `POST /api/analyze` ingested 8 turns carrying `occurred_at` (`encoder_cache_misses=0`, `diagnostics=[]` on all turns after first-open vocabulary bootstrap).
+5. `POST /api/recall` for `"restaurant to eat at in Manhattan"` returned both `Cameron favorite_restaurant Peter Luger` and `Cameron diet vegetarian` via the `qualifies` edge in unchanged `RecallResponse` JSON.
+6. Repeated identical `POST /api/recall` returned identical non-empty results (ADR-005).
+7. `POST /api/recall` for `"Where does Cameron live now?"` returned `Cameron location Denver` and omitted superseded `Cameron location Austin` (with TP-10 workaround active).
+8. Owner B calling `POST /api/recall` on the identical namespace received `total: 0` (ADR-002).
+9. Owner A calling `POST /api/recall` on a different namespace received `total: 0`.
+10. `POST /api/ask` returned an answer grounded in 5 Tidepool memories.
+11. `POST /api/forget` wiped PostgreSQL rows, deleted `<dir>/journal.jsonl` on disk, and dropped subsequent recall to `total: 0`.
+
+### 3-mode interleaved benchmark (5 alternating runs per mode, release build)
+
+Environment: Apple Silicon 18 cores (`sysctl -n hw.ncpu = 18`), host load average `2.35 2.62 2.53`, 0 HTTP errors across all 180 benchmark requests, deterministic local OpenAI stub (1536-dim semantic concept vectors + deterministic flat/graph extractors).
+
+| Mode | Overall pass | `single_hop` | `semantic_synonym` | `multi_hop_qualifies` | `supersedes_update` | Ingest median (range) | Recall median (range) | Store disk (8 turns) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `baseline_pgvector` | 15/20 (75.0%) | 5/5 | 5/5 | 5/5* | 0/5 | 14.87 ms (10.28–27.06 ms) | 3.91 ms (2.50–6.04 ms) | 0 B (in PG) |
+| `tidepool_trigrams` | 15/20 (75.0%) | 5/5 | 5/5* | 5/5* | 0/5 | 44.29 ms (36.82–68.04 ms) | 3.00 ms (1.86–5.31 ms) | 121.9 KB |
+| `tidepool_openai_graph` | 18/20 (90.0%) | 5/5 | 5/5 | 5/5 | 3/5** | 50.26 ms (38.02–83.99 ms) | 3.38 ms (1.96–5.28 ms) | 460.7 KB |
+
+**Verdict and limiters:**
+
+- **Ingest latency is 3.0x to 3.4x slower with Tidepool enabled** (`14.87 ms` baseline vs `44.29 ms` trigrams and `50.26 ms` OpenAI graph, median of 40 samples/mode). The primary limiter is dual-writing Postgres plus synchronously flushing `graph.json` on every commit (TP-9 workaround), where 8 turns of 1536-dim JSON float arrays already write `460.7 KB` per commit.
+- **Recall latency shows no measurable difference vs baseline** on small warm namespaces (`3.91 ms` baseline vs `3.38 ms` OpenAI graph, overlapping ranges `2.50–6.04 ms` vs `1.96–5.28 ms`, 20 samples/mode). In production, upstream embedding HTTP RTT will dominate both paths.
+- **Superseding updates work only in `tidepool_openai_graph`**, which retired `Austin` on 5/5 runs while `baseline_pgvector` and `tidepool_trigrams` returned `Austin` at rank #1 on 5/5 runs. The `3/5` strict top-1 pass rate (`**`) directly exposed TP-11: Tidepool collapsed all distance-0 seeds to `relevance = 1.0` and broke ties by token cost and per-store random BLAKE3 `NodeId`.
+- **Scope caveats (`*`):** On an 8-turn namespace with `limit = 5`, `baseline_pgvector` passed `multi_hop_qualifies` by returning 5 of 8 rows (low precision), whereas `tidepool_openai_graph` returned only the 2 graph-linked facts plus source span. Likewise `tidepool_trigrams` matched `"Cameron"` on `semantic_synonym`; true zero-overlap synonym failure of `HashedTrigrams` is pinned separately in `tidepool::service::tests::cached_openai_bridge_encoder_with_mock_embedder`. Full-scale retrieval quality must still be measured on LoCoMo and LongMemEval (`services/server/benchmarks`) with a live LLM key.
+
+## 8. Local end-to-end reproduction guide
+
+### Prerequisites
+
+- Rust toolchain (`rustc 1.98.0` tested), Node.js 24+, Docker (OrbStack or Docker Desktop), and `sui` CLI (`1.80.1` tested) or `@mysten-incubation/devstack`.
+- Local Tidepool checkout at `/Users/daniellam258/Developer/mysten/tidepool` (revision `d8c45b9`).
+
+### Steps
+
+1. Start local PostgreSQL 17 (`pgvector`) and Redis 7:
+
+	```bash
+	docker compose -f services/server/docker-compose.yml up -d
+	```
+
+2. Build the release relayer binary with Tidepool enabled:
+
+	```bash
+	cargo build --release --manifest-path services/server/Cargo.toml --features tidepool --bin memwal-server
+	```
+
+3. Boot an isolated local Sui network (or a `devstack` instance) and publish `services/contract`:
+
+	```bash
+	sui genesis -f --working-dir /tmp/memwal-sui-local
+	sui start --network.config /tmp/memwal-sui-local
+	```
+
+	Publish a temporary copy of `services/contract` with `sui client test-publish --build-env testnet --pubfile-path /tmp/memwal-sui-local/pubfile.toml`, call `pin_allowlist_root` (0 expected imports) and `finalize_migration`, then call `create_account` and `add_delegate_key` for two owners and save `{ suiRpcUrl, packageId, registryId, ownerA, ownerB }` to `/tmp/memwal-sui-local/stack.json`. (For full local Walrus and Seal sidecar testing beyond `BENCHMARK_MODE`, boot a local Sui + Walrus + Seal stack via `@mysten-incubation/devstack`.)
+
+4. Run the live E2E verification and 5-run 3-mode benchmark:
+
+	```bash
+	node services/server/scripts/tidepool-local-e2e.mjs \
+		--stack /tmp/memwal-sui-local/stack.json \
+		--bin services/server/target/release/memwal-server \
+		--runs 5
+	```
+
+5. Run the Rust unit and HTTP handler tests directly:
+
+	```bash
+	cargo test --manifest-path services/server/Cargo.toml --features tidepool tidepool
+	```
+
+### What remains unverified
+
+- Live LoCoMo (5,882 turns) and LongMemEval (10,960 turns) scoring with a real OpenAI or OpenRouter API key (`OPENAI_API_KEY` was unset locally).
+- Production `WalrusSealEngine` + Seal sidecar `POST /api/remember` and `POST /api/restore` against a live local `devstack` Walrus/Seal deployment (the `BENCHMARK_MODE` path bypassed Seal/Walrus).
+- Large-namespace scaling (1,000+ turns per namespace) where TP-3 / TP-9 `graph.json` flush size will become a bottleneck.
+
+## 9. Journey log
+
+Full append-only decision trail with evidence pointers is kept in `decisions.tsv`.
+
+- **2026-12-18 (Architecture):** Selected Shape B (embedded Tidepool crates behind optional `tidepool` Cargo feature) to preserve client SDKs and relayer APIs with zero Tidepool core edits. Confirmed `internal/reference/` avoids Mintlify public docs import.
+- **2026-12-18 (Unit 1, `852f319f`):** Built `services/server/src/tidepool/` (`13/13` tests green). Uncovered undeclared-predicate `Secret` floor (TP-8), `Channel` requirement for `Trusted` writes, `render::full` debug-quote formatting (TP-1), `flush_every = 64` cache replay hazard (TP-9), shared-entity safety on `forget_by_blob_id`, and `Query::text` depth 3 vs documented 4.
+- **2026-12-18 (Daemon DX smoke check):** Verified live `tidepool serve` marks newly recorded spans `already` in the session window (`delivered: []` on the first recall), confirming ADR-005.
+- **2026-12-18 (Unit 2, `ed163bb3`):** Wired `analyze`, `remember`, `remember_bulk`, `recall`, `ask`, `forget`, and `restore` (`16 lib + 19 bin` tests green). Uncovered missing `Encoder: Sync` supertrait (TP-12), async `job_id` vs `blob_id` timing, and `POST /api/remember/manual` plaintext absence.
+- **2026-12-18 (Unit 3, live E2E + benchmark):** Booted isolated local Sui 1.80.1 with published `services/contract` and two onchain `MemWalAccount`s. Caught and fixed stateless `prior_facts` missing recent live `Fact` nodes (ADR-006), discovered real Tidepool core bug TP-10 (`from_spans` resurrecting retired facts in `recall.rs:167-177`), caught our own OpenAI stub `find` vs `findLast` bug via `benchmark-checklist` output inspection, and measured TP-11 (`relevance = 1.0` seed tie-breaking) plus TP-3/TP-9 `460.7 KB` `graph.json` flush overhead across 5 interleaved runs (`11/11` E2E passed, `0` errors).
