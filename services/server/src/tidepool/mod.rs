@@ -87,7 +87,10 @@ pub struct TidepoolConfig {
     pub max_open_stores: usize,
     pub default_budget: u32,
     pub default_depth: usize,
+    pub default_seeds: usize,
     pub llm_extract: bool,
+    pub unified_extract: bool,
+    pub extract_model: String,
 }
 
 impl Default for TidepoolConfig {
@@ -100,7 +103,10 @@ impl Default for TidepoolConfig {
             max_open_stores: 64,
             default_budget: 512,
             default_depth: 4,
+            default_seeds: 3,
             llm_extract: false,
+            unified_extract: false,
+            extract_model: "openai/gpt-4o-mini".to_string(),
         }
     }
 }
@@ -181,6 +187,31 @@ impl TidepoolConfig {
                         "invalid TIDEPOOL_DEFAULT_DEPTH {trimmed:?}; expected non-negative integer"
                     ))
                 })?;
+            }
+        }
+        if let Some(raw) = lookup("TIDEPOOL_DEFAULT_SEEDS") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let parsed = trimmed.parse::<usize>().map_err(|_| {
+                    AppError::BadRequest(format!(
+                        "invalid TIDEPOOL_DEFAULT_SEEDS {trimmed:?}; expected positive integer"
+                    ))
+                })?;
+                if parsed == 0 {
+                    return Err(AppError::BadRequest(
+                        "invalid TIDEPOOL_DEFAULT_SEEDS \"0\"; expected >= 1".into(),
+                    ));
+                }
+                cfg.default_seeds = parsed;
+            }
+        }
+        if let Some(raw) = lookup("TIDEPOOL_UNIFIED_EXTRACT") {
+            cfg.unified_extract = parse_bool_env(&raw);
+        }
+        if let Some(raw) = lookup("TIDEPOOL_EXTRACT_MODEL") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                cfg.extract_model = trimmed.to_owned();
             }
         }
 

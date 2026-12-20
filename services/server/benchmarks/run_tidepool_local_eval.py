@@ -213,6 +213,7 @@ def parse_tidepool_log_metrics(log_path: Path) -> dict:
         line.strip()[-240:]
         for line in text.splitlines()
         if "tidepool llm extraction failed" in line.lower()
+        or "tidepool unified extraction failed" in line.lower()
     ]
     total = len(ingests)
     fallbacks = sum(1 for fb, _, _ in ingests if fb == "true")

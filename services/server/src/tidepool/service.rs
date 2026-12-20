@@ -22,7 +22,9 @@ use tidepool_schema::Schema;
 
 use super::encoder::{pre_embed_texts, BridgeEncoder};
 use super::extractor::{
-    collect_candidate_texts, extract_graph_schema_llm, schema_from_flat_facts,
+    collect_candidate_texts, compile_unified_to_schema, extract_graph_schema_llm,
+    extract_unified_llm, infer_speaker_subject, schema_from_flat_facts, unified_to_extracted_facts,
+    UnifiedFact,
 };
 use super::pool::{peek_cached_encoder_id, TidepoolStorePool};
 use super::{
@@ -30,7 +32,18 @@ use super::{
     TidepoolRecallHit, TidepoolStoreStats,
 };
 use crate::services::embedder::{Embedder, EMBEDDING_DIMS, EMBEDDING_MODEL};
+use crate::services::extractor::ExtractedFact;
 use crate::types::{AppError, Config};
+
+/// Result of a single-pass unified LLM extraction before committing to
+/// `MemoryEngine` and Tidepool.
+#[derive(Debug, Clone)]
+pub struct UnifiedPreparedTurn {
+    pub extracted_facts: Vec<ExtractedFact>,
+    pub unified_facts: Vec<UnifiedFact>,
+    pub prior_ids: Vec<String>,
+    pub shown_ids: Vec<NodeId>,
+}
 
 /// Async facade over per-tenant embedded Tidepool stores.
 pub struct TidepoolService {
@@ -523,6 +536,178 @@ impl TidepoolService {
         })
     }
 
+    /// Stage 1 of unified single-pass extraction: gather prior live Tidepool
+    /// `Fact` nodes (similarity + top-15 recent) and invoke `extract_unified_llm`
+    /// once to produce both Walrus Memory `ExtractedFact` rows and typed
+    /// `UnifiedFact` records for deterministic L0 compilation.
+    pub async fn extract_unified(
+        &self,
+        key: &StoreKey,
+        owner: &str,
+        raw_text: &str,
+        occurred_at: Option<DateTime<Utc>>,
+    ) -> Result<UnifiedPreparedTurn, AppError> {
+        let server_cfg = self.server_config.as_deref().ok_or_else(|| {
+            AppError::Internal("server config not wired for unified Tidepool extraction".into())
+        })?;
+
+        let mut shown_ids: Vec<NodeId> = Vec::new();
+        let mut seen_prior: HashSet<NodeId> = HashSet::new();
+        let mut prior_facts: Vec<(String, String)> = Vec::new();
+
+        if let Ok(prior_hits) = self.recall(key, owner, raw_text, 8, occurred_at).await {
+            for hit in prior_hits {
+                if hit.node_kind != "fact" {
+                    continue;
+                }
+                if let Ok(id) = hit.node_id.parse::<NodeId>() {
+                    if seen_prior.insert(id) {
+                        shown_ids.push(id);
+                        prior_facts.push((hit.node_id, hit.text));
+                    }
+                }
+            }
+        }
+
+        let recent_facts = {
+            let dir = self.pool.store_dir(key);
+            let open_encoder = self.build_open_encoder(&dir);
+            let entry_arc = self.pool.get_or_open(key, &open_encoder).await?;
+            let entry = entry_arc.lock().await;
+            let reader = Reader::new(owner, Class::Private);
+            collect_recent_live_facts(entry.store.graph(), &reader, 15)
+        };
+        for (id, text) in recent_facts {
+            if seen_prior.insert(id) {
+                shown_ids.push(id);
+                prior_facts.push((id.to_string(), text));
+            }
+        }
+
+        let extraction = extract_unified_llm(
+            &self.http_client,
+            server_cfg,
+            &self.config.extract_model,
+            raw_text,
+            &prior_facts,
+            occurred_at,
+        )
+        .await?;
+
+        let extracted_facts = unified_to_extracted_facts(&extraction.facts);
+        let prior_ids = prior_facts.into_iter().map(|(id, _)| id).collect();
+
+        Ok(UnifiedPreparedTurn {
+            extracted_facts,
+            unified_facts: extraction.facts,
+            prior_ids,
+            shown_ids,
+        })
+    }
+
+    /// Stage 2 of unified single-pass extraction: record the raw `TranscriptSpan`,
+    /// deterministically compile `prepared.unified_facts` into Tidepool L0 ops,
+    /// commit under `delegate_pk`, and link every `f<idx>` fact to its Walrus ID.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_unified(
+        &self,
+        key: &StoreKey,
+        owner: &str,
+        delegate_pk: &str,
+        raw_text: &str,
+        prepared: &UnifiedPreparedTurn,
+        stored_pairs: &[(String, String)],
+        occurred_at: Option<DateTime<Utc>>,
+    ) -> Result<TidepoolIngestSummary, AppError> {
+        let primary_blob = stored_pairs.first().map(|(_, b)| b.as_str());
+        let record_summary = self
+            .record_text(key, owner, raw_text, primary_blob, occurred_at)
+            .await?;
+
+        let source_node_hex = record_summary.source_node_id.clone();
+        let mut shown_ids = prepared.shown_ids.clone();
+        if let Some(id) = source_node_hex
+            .as_deref()
+            .and_then(|h| h.parse::<NodeId>().ok())
+        {
+            if !shown_ids.contains(&id) {
+                shown_ids.push(id);
+            }
+        }
+
+        let fallback_subject = infer_speaker_subject(raw_text);
+        let schema = compile_unified_to_schema(
+            &prepared.unified_facts,
+            &fallback_subject,
+            &prepared.prior_ids,
+            source_node_hex.as_deref(),
+            occurred_at,
+        );
+
+        let ts = occurred_at
+            .map(chrono_to_jiff)
+            .transpose()?
+            .unwrap_or_else(jiff::Timestamp::now);
+        let dir = self.pool.store_dir(key);
+
+        let candidate_texts = {
+            let open_encoder = self.build_open_encoder(&dir);
+            let entry_arc = self.pool.get_or_open(key, &open_encoder).await?;
+            let entry = entry_arc.lock().await;
+            collect_candidate_texts(&schema, entry.store.graph())
+        };
+
+        let encoder = self.build_encoder_for_texts(&dir, &candidate_texts).await?;
+        let entry_arc = self.pool.get_or_open(key, &encoder).await?;
+        let mut entry = entry_arc.lock().await;
+
+        let ctx = WriteContext::new(Principal::new(delegate_pk, Tier::Agent), "memwal", ts)
+            .at_clearance(Class::Private)
+            .shown(Class::Private, shown_ids);
+
+        let outcome = tidepool_compiler::commit(&mut entry.store, ctx, schema, &encoder)
+            .map_err(|e| AppError::Internal(format!("tidepool unified commit failed: {e}")))?;
+
+        entry
+            .store
+            .flush()
+            .map_err(|e| AppError::Internal(format!("tidepool flush after unified commit failed: {e}")))?;
+
+        for (idx, (_, blob_id)) in stored_pairs.iter().enumerate() {
+            if blob_id.trim().is_empty() {
+                continue;
+            }
+            let label = format!("f{idx}");
+            if let Some(node_id) = outcome.delta.labelled.get(&label) {
+                entry.record_walrus_ref(&node_id.to_string(), blob_id)?;
+            }
+        }
+
+        let mut asserted_node_ids = record_summary.asserted_node_ids;
+        for id in outcome
+            .delta
+            .new_nodes
+            .iter()
+            .chain(outcome.delta.reasserted.iter())
+        {
+            let hex = id.to_string();
+            if !asserted_node_ids.contains(&hex) {
+                asserted_node_ids.push(hex);
+            }
+        }
+
+        let mut diagnostics = record_summary.diagnostics;
+        diagnostics.extend(outcome.diagnostics.iter().map(ToString::to_string));
+
+        Ok(TidepoolIngestSummary {
+            source_node_id: source_node_hex,
+            asserted_node_ids,
+            diagnostics,
+            used_fallback: false,
+            encoder_cache_misses: record_summary.encoder_cache_misses + encoder.cache_misses(),
+        })
+    }
+
     /// Stateless recall over a `(owner, namespace)` store.
     ///
     /// Does NOT call `Store::deliver`, so repeated identical queries return
@@ -554,6 +739,7 @@ impl TidepoolService {
 
         let mut q = Query::text(query, self.config.default_budget);
         q.depth = self.config.default_depth;
+        q.seeds = self.config.default_seeds;
 
         let view = tidepool_query::recall::with_ranking(
             graph,

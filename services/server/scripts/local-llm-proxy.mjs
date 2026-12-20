@@ -163,7 +163,9 @@ const server = http.createServer(async (req, res) => {
     if (req.url === "/v1/chat/completions") {
       const messages = body.messages || [];
       const sys = messages.find((m) => m.role === "system")?.content || "";
-      const isTidepoolExtract = sys.includes("You extract structured memory updates for a knowledge graph");
+      const isTidepoolExtract =
+        sys.includes("You extract structured memory updates for a knowledge graph") ||
+        sys.includes("You extract complete, self-contained memorable facts from a conversation turn");
       const isFlatExtract = !isTidepoolExtract && sys.includes("vital") && sys.includes("standard") && sys.includes("trivial");
 
       if (isTidepoolExtract) stats.chat_calls_tidepool_extract += 1;

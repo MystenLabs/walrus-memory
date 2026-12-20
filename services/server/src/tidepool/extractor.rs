@@ -9,10 +9,41 @@ use tidepool_memory::id::NodeId;
 use tidepool_memory::node::{Name, Node, Num};
 use tidepool_schema::{NodeRef, Object, Op, Schema};
 
+use crate::services::extractor::{
+    ExtractedFact, IMPORTANCE_STANDARD, IMPORTANCE_TRIVIAL, IMPORTANCE_VITAL, MAX_ANALYZE_FACTS,
+};
 use crate::services::llm_chat::{ChatCompletionResponse, ChatMessage};
 use crate::types::{AppError, Config};
 
 const DEFAULT_TIDEPOOL_EXTRACT_MODEL: &str = "openai/gpt-4o-mini";
+
+/// Minimal, model-agnostic domain schema returned by the unified single-pass
+/// LLM extractor. Deterministic Rust compiles this into both Tidepool L0
+/// `Schema` ops (zero compiler quirks across models) and Walrus Memory
+/// `ExtractedFact` rows (eliminating the redundant dual LLM call).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct UnifiedExtraction {
+    #[serde(default)]
+    pub facts: Vec<UnifiedFact>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct UnifiedFact {
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub predicate: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub date: Option<String>,
+    #[serde(default)]
+    pub importance: Option<String>,
+    #[serde(default)]
+    pub updates_prior_index: Option<usize>,
+    #[serde(default)]
+    pub relation: Option<String>,
+}
 
 #[derive(serde::Serialize)]
 struct TidepoolChatRequest {
@@ -195,7 +226,246 @@ pub async fn extract_graph_schema_llm(
         .map_err(|e| AppError::Internal(format!("tidepool schema parse failed: {e}")))
 }
 
-fn infer_speaker_subject(raw_text: &str) -> String {
+/// Single-pass model-agnostic extractor for unified Tidepool + Walrus Memory
+/// ingestion. Uses small integer indices (`0..N-1`) for prior facts instead of
+/// 64-char BLAKE3 hex hashes and never asks the LLM to emit Tidepool L0 IR.
+pub async fn extract_unified_llm(
+    http_client: &reqwest::Client,
+    config: &Config,
+    model_override: &str,
+    raw_text: &str,
+    prior_facts: &[(String, String)],
+    occurred_at: Option<DateTime<Utc>>,
+) -> Result<UnifiedExtraction, AppError> {
+    let api_key = config.openai_api_key.as_deref().ok_or_else(|| {
+        AppError::Internal("OPENAI_API_KEY not configured for unified Tidepool extraction".into())
+    })?;
+
+    let model = if !model_override.trim().is_empty() {
+        model_override.trim().to_owned()
+    } else {
+        std::env::var("TIDEPOOL_EXTRACT_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_TIDEPOOL_EXTRACT_MODEL.to_string())
+    };
+
+    let mut system = String::from(
+        "You extract complete, self-contained memorable facts from a conversation turn.\n\
+         Output ONLY a valid JSON object matching this exact shape:\n\
+         {\"facts\": [{\"subject\": \"<entity or speaker name>\", \"predicate\": \"<short snake_case verb/topic>\", \"text\": \"<complete self-contained sentence>\", \"date\": \"<YYYY-MM-DD or null>\", \"importance\": \"vital|standard|trivial\", \"updates_prior_index\": <integer index or null>, \"relation\": \"supersedes|qualifies|null\"}]}\n\
+         Rules:\n\
+         - Output {\"facts\": []} if the turn is pure small talk or greeting with no memorable information.\n\
+         - Every \"text\" MUST be a complete, self-contained sentence that keeps the speaker's real name, exact numbers, concrete items/lists, entity names, and resolved absolute dates (e.g. \"User caught 7 largemouth bass with Alex at Lake Michigan on 10 July 2023 (2023-07-10)\"). NEVER drop nouns, numbers, or book/item titles.\n\
+         - If a turn lists specific recommendations, steps, counts, or numbered items (e.g., job lists or game details), preserve the key concrete items and counts inside the fact text.\n\
+         - Resolve relative dates (\"yesterday\", \"last Saturday\", \"next month\") into explicit absolute dates inside \"text\" and set \"date\" to \"YYYY-MM-DD\" using the observation timestamp when provided.\n\
+         - Skip facts that are exact duplicates of the numbered prior facts below.\n\
+         - Set \"updates_prior_index\" (integer 0..N-1) and \"relation\": \"supersedes\" ONLY when the new fact directly replaces a mutable current state (current city, job, diet, total count). NEVER supersede a distinct past event (e.g. an earlier trip or earlier meeting).\n\
+         - Set \"updates_prior_index\" and \"relation\": \"qualifies\" when a new fact constrains or adds a caveat to a prior fact (e.g. a dietary restriction qualifying a favorite restaurant).\n\
+         - Keep \"subject\" to a short name (e.g. \"Caroline\", \"Melanie\", \"user\") and \"predicate\" to a short snake_case label (e.g. \"memory\", \"location\", \"diet\", \"hobby\", \"attended\", \"preference\").",
+    );
+    if let Some(dt) = occurred_at {
+        system.push_str(&format!(
+            "\n- Observation timestamp for resolving relative dates: {} (UTC, {}).",
+            dt.to_rfc3339(),
+            dt.format("%A, %d %B %Y")
+        ));
+    }
+
+    let mut user_content = String::new();
+    if !prior_facts.is_empty() {
+        user_content.push_str("Prior known facts (reference by integer index ONLY when superseding or qualifying):\n");
+        for (idx, (_, text)) in prior_facts.iter().enumerate() {
+            user_content.push_str(&format!("[{idx}] {text}\n"));
+        }
+        user_content.push('\n');
+    }
+    user_content.push_str("Conversation turn:\n");
+    user_content.push_str(raw_text);
+
+    let req = TidepoolChatRequest {
+        model,
+        messages: vec![
+            ChatMessage {
+                role: "system".into(),
+                content: system,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: user_content,
+            },
+        ],
+        temperature: 0.1,
+        max_tokens: 2048,
+        response_format: json!({ "type": "json_object" }),
+    };
+
+    let url = format!("{}/chat/completions", config.openai_api_base.trim_end_matches('/'));
+    let resp = http_client
+        .post(&url)
+        .bearer_auth(api_key)
+        .json(&req)
+        .send()
+        .await
+        .map_err(|e| AppError::UpstreamUnavailable(format!("tidepool unified extract request failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::UpstreamUnavailable(format!(
+            "tidepool unified extract HTTP {status}: {body}"
+        )));
+    }
+
+    let parsed: ChatCompletionResponse = resp.json().await.map_err(|e| {
+        AppError::Internal(format!("tidepool unified extract response parse failed: {e}"))
+    })?;
+
+    let raw_content = parsed
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|c| c.message.content)
+        .unwrap_or_default();
+    let cleaned = strip_code_fences(&raw_content);
+    let mut extraction: UnifiedExtraction = serde_json::from_str(cleaned).map_err(|e| {
+        AppError::Internal(format!("tidepool unified extract JSON parse failed: {e}"))
+    })?;
+    extraction.facts.retain(|f| !f.text.trim().is_empty());
+    extraction.facts.truncate(MAX_ANALYZE_FACTS);
+    Ok(extraction)
+}
+
+/// Convert unified facts into Walrus Memory's `ExtractedFact` rows so `MemoryEngine`
+/// persists the exact same complete sentences with zero extra LLM calls.
+pub fn unified_to_extracted_facts(facts: &[UnifiedFact]) -> Vec<ExtractedFact> {
+    facts
+        .iter()
+        .filter_map(|f| {
+            let trimmed = f.text.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let importance = match f
+                .importance
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("vital") => IMPORTANCE_VITAL,
+                Some("trivial") => IMPORTANCE_TRIVIAL,
+                _ => IMPORTANCE_STANDARD,
+            };
+            Some(ExtractedFact {
+                text: trimmed.to_owned(),
+                importance,
+            })
+        })
+        .collect()
+}
+
+fn sanitize_entity_name(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && !is_hex_address(trimmed) && !looks_like_hex_node_id(trimmed) {
+        if let Ok(name) = Name::new(trimmed) {
+            return name.as_str().to_owned();
+        }
+    }
+    Name::new(fallback)
+        .map(|n| n.as_str().to_owned())
+        .unwrap_or_else(|_| "user".to_owned())
+}
+
+fn sanitize_predicate_name(raw: &str) -> String {
+    let normalized: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let collapsed = normalized.trim_matches('_');
+    if !collapsed.is_empty() && collapsed.len() <= 40 {
+        if let Ok(name) = Name::new(collapsed) {
+            return name.as_str().to_owned();
+        }
+    }
+    "memory".to_owned()
+}
+
+/// Deterministically compile model-agnostic `UnifiedFact` records into valid
+/// Tidepool L0 `Schema` ops. Guaranteed free of unknown top-level keys,
+/// duplicate `"as"` labels, invalid `class` enums, self-edges, or truncated IDs.
+pub fn compile_unified_to_schema(
+    facts: &[UnifiedFact],
+    fallback_subject: &str,
+    prior_ids: &[String],
+    source_node_hex: Option<&str>,
+    occurred_at: Option<DateTime<Utc>>,
+) -> Schema {
+    let cites: Vec<Value> = source_node_hex
+        .filter(|s| !s.trim().is_empty())
+        .map(|hex| vec![Value::String(hex.to_owned())])
+        .unwrap_or_default();
+
+    let default_valid = occurred_at.map(|dt| json!({ "from": dt.to_rfc3339() }));
+    let mut ops = Vec::with_capacity(facts.len() * 2);
+
+    for (idx, fact) in facts.iter().enumerate() {
+        let trimmed = fact.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let label = format!("f{idx}");
+        let subject = sanitize_entity_name(&fact.subject, fallback_subject);
+        let predicate = sanitize_predicate_name(&fact.predicate);
+
+        let valid_obj = fact
+            .date
+            .as_deref()
+            .and_then(|d| {
+                let d = d.trim();
+                let valid = d.parse::<jiff::Timestamp>().is_ok()
+                    || d.parse::<jiff::civil::Date>().is_ok();
+                valid.then(|| json!({ "from": d }))
+            })
+            .or_else(|| default_valid.clone());
+
+        let mut op = Map::new();
+        op.insert("op".into(), Value::String("fact".into()));
+        op.insert("as".into(), Value::String(label.clone()));
+        op.insert("subject".into(), Value::String(subject));
+        op.insert("predicate".into(), Value::String(predicate));
+        op.insert("object".into(), json!({ "text": trimmed }));
+        if !cites.is_empty() {
+            op.insert("cites".into(), Value::Array(cites.clone()));
+        }
+        if let Some(valid) = valid_obj {
+            op.insert("valid".into(), valid);
+        }
+        ops.push(Value::Object(op));
+
+        if let (Some(prior_idx), Some(rel_raw)) = (fact.updates_prior_index, fact.relation.as_deref()) {
+            let rel = rel_raw.trim().to_ascii_lowercase();
+            if matches!(rel.as_str(), "supersedes" | "qualifies") {
+                if let Some(prior_hex) = prior_ids.get(prior_idx).filter(|s| s.len() == 64) {
+                    let mut edge = Map::new();
+                    edge.insert("op".into(), Value::String("edge".into()));
+                    edge.insert("kind".into(), Value::String(rel));
+                    edge.insert("from".into(), json!({ "ref": label }));
+                    edge.insert("to".into(), json!({ "id": prior_hex }));
+                    if !cites.is_empty() {
+                        edge.insert("cites".into(), Value::Array(cites.clone()));
+                    }
+                    ops.push(Value::Object(edge));
+                }
+            }
+        }
+    }
+
+    Schema { ops }
+}
+
+pub(crate) fn infer_speaker_subject(raw_text: &str) -> String {
     if let Some((prefix, _)) = raw_text.split_once(": ") {
         let p = prefix.trim();
         if !p.is_empty()
@@ -502,5 +772,66 @@ mod tests {
         assert_eq!(parsed.ops[1].get("as").and_then(Value::as_str), Some("Caroline_1"));
         assert_eq!(infer_speaker_subject("Caroline: Hey Mel!"), "Caroline");
         assert_eq!(infer_speaker_subject("Hello without speaker"), "user");
+    }
+
+    #[test]
+    fn compile_unified_to_schema_emits_valid_l0_facts_and_edges_across_messy_inputs() {
+        let prior_hex = "a".repeat(64);
+        let source_hex = "b".repeat(64);
+        let facts = vec![
+            UnifiedFact {
+                subject: "3aad9d5371493b5829705f1ee9ff47b4eb29b1cf1a".into(),
+                predicate: "Favorite Restaurant!!".into(),
+                text: "Caroline loves Peter Luger steakhouse in Manhattan".into(),
+                date: Some("2026-03-01".into()),
+                importance: Some("vital".into()),
+                updates_prior_index: None,
+                relation: None,
+            },
+            UnifiedFact {
+                subject: "Caroline".into(),
+                predicate: "diet".into(),
+                text: "Caroline became vegetarian in January 2026".into(),
+                date: Some("not-a-date".into()),
+                importance: Some("standard".into()),
+                updates_prior_index: Some(0),
+                relation: Some("qualifies".into()),
+            },
+            UnifiedFact {
+                subject: "".into(),
+                predicate: "".into(),
+                text: "Out of bounds prior index is safely ignored".into(),
+                date: None,
+                importance: Some("trivial".into()),
+                updates_prior_index: Some(99),
+                relation: Some("supersedes".into()),
+            },
+        ];
+
+        let schema = compile_unified_to_schema(
+            &facts,
+            "Caroline",
+            &[prior_hex.clone()],
+            Some(&source_hex),
+            None,
+        );
+        // 3 facts + 1 valid qualifies edge (out-of-bounds index 99 safely skipped)
+        assert_eq!(schema.ops.len(), 4);
+        let serialized = serde_json::to_string(&json!({ "ops": schema.ops })).unwrap();
+        let reparsed = tidepool_schema::parse_str(&serialized).expect("compiled L0 must parse");
+        assert_eq!(reparsed.ops.len(), 4);
+        assert_eq!(reparsed.ops[0]["subject"], "Caroline");
+        assert_eq!(reparsed.ops[0]["predicate"], "favorite_restaurant");
+        assert_eq!(reparsed.ops[0]["as"], "f0");
+        assert_eq!(reparsed.ops[2]["op"], "edge");
+        assert_eq!(reparsed.ops[2]["kind"], "qualifies");
+        assert_eq!(reparsed.ops[2]["from"]["ref"], "f1");
+        assert_eq!(reparsed.ops[2]["to"]["id"], prior_hex);
+
+        let extracted = unified_to_extracted_facts(&facts);
+        assert_eq!(extracted.len(), 3);
+        assert!((extracted[0].importance - IMPORTANCE_VITAL).abs() < 1e-6);
+        assert!((extracted[1].importance - IMPORTANCE_STANDARD).abs() < 1e-6);
+        assert!((extracted[2].importance - IMPORTANCE_TRIVIAL).abs() < 1e-6);
     }
 }
