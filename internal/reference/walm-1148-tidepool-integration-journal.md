@@ -36,18 +36,20 @@ Default builds (`cargo check --manifest-path services/server/Cargo.toml`) compil
 | `services/server/Cargo.toml`, `services/server/Cargo.lock` | Added optional `tidepool` feature depending on local Tidepool path crates (`edition = "2024"`, `resolver = "3"`) and `jiff 0.2`. |
 | `services/server/src/lib.rs`, `services/server/src/main.rs` | Exported `tidepool` module behind `#[cfg(feature = "tidepool")]`, initialized `TidepoolService` from `TidepoolConfig::from_env()` at startup, and added HTTP router tests (`tidepool_http_tests`). |
 | `services/server/src/types.rs` | Added `#[cfg(feature = "tidepool")] pub tidepool: Option<Arc<TidepoolService>>` to `AppState`. Left `Config` untouched to avoid editing 30+ test struct literals. |
-| `services/server/src/tidepool/mod.rs` | Domain types (`TidepoolConfig`, `EncoderKind`, `RankingKind`, `StoreKey`, `TidepoolRecallHit`, `TidepoolIngestSummary`, `TidepoolStoreStats`), `from_env()` / `from_lookup()`, and `chrono` to `jiff` timestamp conversions. |
+| `services/server/src/tidepool/mod.rs` | Domain types (`TidepoolConfig`, `EncoderKind`, `RankingKind`, `ExtractMode` [`unified`, `rich_graph`, `raw_l0`], `StoreKey`, `TidepoolRecallHit`, `TidepoolIngestSummary`, `TidepoolStoreStats`), env parsing (`TIDEPOOL_DEFAULT_SEEDS`, `TIDEPOOL_UNIFIED_EXTRACT`, `TIDEPOOL_EXTRACT_MODE`, `TIDEPOOL_EXTRACT_MODEL`, `TIDEPOOL_ALLOW_FALLBACK`, `TIDEPOOL_EXTRACT_RETRIES`), and `chrono` to `jiff` timestamp conversions. |
 | `services/server/src/tidepool/encoder.rs` | `BridgeEncoder` implementing `Encoder` in `HashedTrigrams` or `CachedOpenAi` mode with cache-miss counters, plus concurrent async `pre_embed_texts`. |
 | `services/server/src/tidepool/pool.rs` | LRU-bounded `TidepoolStorePool` (`Arc<tokio::sync::Mutex<StoreEntry>>` per `StoreKey`), `<dir>/walrus_refs.jsonl` sidecar persistence, automatic `vocab::bootstrap` plus `"memory"` `Class::Private` floor declaration, and `peek_cached_encoder_id`. |
-| `services/server/src/tidepool/extractor.rs` | Deterministic `schema_from_flat_facts`, LLM-backed `extract_graph_schema_llm` using `tidepool_schema::FORMAT_HELP`, and `collect_candidate_texts` mirroring `tidepool_memory::render::full`. |
-| `services/server/src/tidepool/service.rs` | `TidepoolService` (`record_text`, `ingest_analyzed`, `ingest_schema`, stateless `recall`, `forget_by_blob_id`, `reset_namespace`, `stats`), recent live `Fact` prior context (`collect_recent_live_facts`), and TP-10 liveness guard. |
-| `services/server/src/routes/analyze.rs` | Dual-writes analyzed turns to `TidepoolService::ingest_analyzed` synchronously in `BENCHMARK_MODE` (propagating errors) and post-enqueue in production async mode (logging errors to preserve queued Walrus jobs). |
+| `services/server/src/tidepool/extractor.rs` | Deterministic `schema_from_flat_facts` (`"user"` alias for `0x...` addresses), hardened balanced-`{...}` JSON extraction + `"null"` serde tolerance, bounded diagnostic retry (`call_chat_with_diagnostic_retry`), 1-pass `extract_unified_llm`, full-graph `extract_rich_graph_llm` + `compile_rich_graph_to_schema` (12 non-destructive Tidepool edge kinds + guarded `supersedes`), direct `extract_raw_l0_llm` + `validate_and_filter_raw_l0` (Pi-partial dangerous-op guard blocking `declare_kind`/`declare_floor`/`blob`/`same_as`), and `collect_candidate_texts`. |
+| `services/server/src/tidepool/service.rs` | `TidepoolService` (`record_text`, `ingest_analyzed`, `extract_unified`, `commit_unified`, `ingest_schema`, stateless `recall` with `TP-10` liveness guard, `TP-11` cosine tie-break, and `TP-13` `[YYYY-MM-DD]` date prefixing, `forget_by_blob_id`, `reset_namespace`, `stats`), plus `collect_recent_live_facts`. |
+| `services/server/src/routes/analyze.rs` | Supports both dual-write flat/graph mode and 1-pass unified/rich_graph/raw_l0 mode (skipping redundant `LlmExtractor` and pre-extract PG embedding), enforces `TIDEPOOL_ALLOW_FALLBACK=false` zero-fallback semantics, and logs per-turn `retries_used`, `edge_count`, and `edge_kinds`. |
 | `services/server/src/routes/remember.rs` | Records plaintext in `spawn_prepare_remember_job` and `spawn_prepare_bulk_remember_job` after job enqueue. |
 | `services/server/src/routes/recall.rs` | Routes `recall_pipeline` to `TidepoolService::recall` when `state.tidepool` is `Some`, returning unchanged `RecallResponse` JSON. |
 | `services/server/src/routes/admin.rs` | Routes `ask` retrieval through Tidepool, resets the Tidepool namespace directory in `forget`, and replays restored `(blob_id, text)` records into Tidepool in `restore_unbounded`. |
 | `services/server/scripts/tidepool-local-e2e.mjs` | Self-contained Node 24 live E2E suite (11 checks) and 5-run interleaved 3-mode synthetic micro-benchmark against real Postgres, Redis, local Sui, and release `memwal-server`. |
-| `services/server/scripts/local-llm-proxy.mjs` | OpenAI-compatible local gateway bridging `memwal-server` to LM Studio embeddings (`nomic-embed`, 768-dim L2-normalized and zero-padded to 1536) and Ollama chat (`qwen2.5:7b`), with optional flat-extract caching and per-phase call/token telemetry (`/_stats`). |
-| `services/server/benchmarks/run_tidepool_local_eval.py` | Real-dataset 3-mode runner driving official `services/server/benchmarks` LoCoMo and LongMemEval adapters, `MemWalClient`, `LLMJudge`, and IR metrics (`Recall@10`, `MRR`, `NDCG@10`, token F1, J-score) plus live HTTP egress, disk, and Tidepool fallback telemetry. |
+| `services/server/scripts/local-llm-proxy.mjs` | OpenAI-compatible gateway bridging `memwal-server` to local LM Studio/Ollama or OpenRouter, tracking exact per-model prompt/completion/embed tokens and live OpenRouter `usage.cost` in USD (`/_stats`). |
+| `services/server/benchmarks/run_tidepool_local_eval.py` | Real-dataset 3-mode runner driving official LoCoMo and LongMemEval adapters, `MemWalClient`, `LLMJudge`, and IR metrics (`Recall@10`, `MRR`, `NDCG@10`, token F1, J-score) plus egress, disk, and fallback telemetry. |
+| `services/server/benchmarks/run_tidepool_matrix.py` | Parallel 7-combo OpenRouter runner isolating 4-stage pipeline tuning (`seeds`/`depth`/`budget`/`ranking`), Cell 4 (`openai` + flat), unified 1-pass extraction, and 3 model families (`C1`–`C7`). |
+| `services/server/benchmarks/run_tidepool_slate_v2.py` | Fresh-slate parallel 14-combo × 4-competitor-benchmark runner (LoCoMo, LongMemEval, `Salesforce/ConvoMem`, `HotpotQA` multi-hop) with `--resume`, zero-fallback retry telemetry, edge-kind histograms, full ranking/extraction/response config logging, and live OpenRouter USD cost accounting (`S01`–`S14`). |
 
 ## 4. Architecture decision records
 
@@ -62,10 +64,14 @@ Default builds (`cargo check --manifest-path services/server/Cargo.toml`) compil
 - **Decision:** Hash `owner` and `namespace` separately into `<TIDEPOOL_DATA_DIR>/<sha256(owner)>/<sha256(namespace)>`, bounded by an LRU `TidepoolStorePool` with per-store `tokio::sync::Mutex`.
 - **Rationale:** Tidepool has no owner ACL or compartment model inside a single store. Separate stores eliminate cross-tenant private leakage and cross-tenant write lock contention without editing Tidepool.
 
-### ADR-003: Keep `MemoryEngine` as the durable blob store
+### ADR-003: Keep `MemoryEngine` (Walrus + Seal) as the durable blob store
 
 - **Decision:** Preserve existing `WalrusSealEngine` / `PlaintextEngine` writes and link Tidepool `Fact` and `Blob` nodes (never shared `Entity` nodes) to Walrus `blob_id` or `job_id` in `<dir>/walrus_refs.jsonl`.
 - **Rationale:** Protects Walrus durability, storage quotas, and existing wire contracts. Avoiding `Entity` links ensures pruning one memory never retires a shared subject or predicate entity used by other live facts.
+- **How Walrus is currently utilized (and what it does NOT store yet):**
+  - **Production path (`WalrusSealEngine`):** Walrus remains the **durable, Seal-encrypted blob storage layer** (paired with Sui onchain ownership, delegate-key authorization, and storage quotas). On `POST /api/analyze`, `/api/remember`, and `/api/remember/bulk`, each extracted fact or raw memory is still Seal-encrypted and uploaded to Walrus via `WalletJob` (`jobs.rs`), and Tidepool's `<dir>/walrus_refs.jsonl` links Tidepool nodes back to those Walrus IDs so `RecallResponse.results[].blob_id` keeps returning Walrus blob references and `POST /api/restore` can replay decrypted Walrus blobs back into Tidepool.
+  - **What is NOT on Walrus today:** Tidepool's own graph and vector index (`journal.jsonl`, `graph.json`, `walrus_refs.jsonl`, `key`) live on **local relayer disk (`TIDEPOOL_DATA_DIR`) in plaintext**, NOT on Walrus. Moving Tidepool's journal onto Walrus (e.g., Seal-encrypted journal checkpoints / deltas) requires Tidepool's pluggable `JournalStorage` trait (`TP-3`) plus either client-side decryption or a Nautilus TEE enclave.
+  - **`BENCHMARK_MODE=true` path:** Used in all local E2E and AI-quality benchmarks; `PlaintextEngine` bypasses Walrus and Seal completely (writing facts to Postgres `plaintext` + Tidepool local disk) so benchmark runs do not burn Walrus testnet blobs.
 
 ### ADR-004: Bridge async `Embedder` to sync `Encoder` via `BridgeEncoder`
 
@@ -505,7 +511,17 @@ To evaluate Tidepool without silent flat-extractor fallback masking graph behavi
 		--benchmarks longmemeval --lme-per-cat 2 --out services/server/benchmarks/results/tidepool-longmemeval.json
 	```
 
-6. Run the Rust unit and HTTP handler tests directly:
+6. Run the Fresh-Slate V2 14-combo × 4-competitor-benchmark matrix on OpenRouter (LoCoMo, LongMemEval, ConvoMem, HotpotQA):
+
+	```bash
+	OPENROUTER_API_KEY="$OPENROUTER_API_KEY" \
+	services/server/benchmarks/.venv/bin/python -u services/server/benchmarks/run_tidepool_slate_v2.py \
+		--benchmarks locomo,longmemeval,convomem,hotpotqa \
+		--parallel-combos 5 --conv-workers 4 --query-workers 4 --resume \
+		--out services/server/benchmarks/results/tidepool-slate-v2-openrouter.json
+	```
+
+7. Run the Rust unit and HTTP handler tests directly:
 
 	```bash
 	cargo test --manifest-path services/server/Cargo.toml --features tidepool tidepool
@@ -513,10 +529,11 @@ To evaluate Tidepool without silent flat-extractor fallback masking graph behavi
 
 ### What remains unverified
 
-- Full-scale LoCoMo (5,882 turns / 1,986 queries) and LongMemEval (10,960 turns / 500 queries) with a frontier structured-output model (`gpt-4o-mini` / `gpt-4o` judge) to separate 7B schema-extraction failures (`61.5%` fallback) from Tidepool graph retrieval ceilings.
-- Production `WalrusSealEngine` + Seal sidecar `POST /api/remember` and `POST /api/restore` against a live local `devstack` Walrus/Seal deployment (the `BENCHMARK_MODE` path bypassed Seal/Walrus).
-- Large-namespace scaling (1,000+ turns per namespace), where `TP-3` `TIDEPOOL_DATA_DIR` growth (`144.2 KB/turn` observed on LongMemEval) projects to `~144 MB` per namespace.
-- Re-running the LongMemEval `multi_session` slice (`2311e44b` and `2311e44b_abs`) after the `[:60]` namespace-truncation fix in `run_tidepool_local_eval.py`.
+- Full-scale dataset sweeps (full LoCoMo `5,882` turns / `1,986` queries, full LongMemEval `10,960` turns / `500` queries, full ConvoMem, full HotpotQA validation) beyond our 447-turn / 56-QA stratified slices.
+- Production `WalrusSealEngine` + Seal sidecar `POST /api/remember`, async `POST /api/analyze`, `jobs.rs` `job_id -> blob_id` reconciliation, and `POST /api/restore` against a live local `devstack` Walrus/Seal deployment (`BENCHMARK_MODE` bypassed Seal/Walrus).
+- Large-namespace scaling (`1,000+` turns per namespace), where `TP-3` `TIDEPOOL_DATA_DIR` growth (`130` to `336 KB/turn` observed in Slate V2 across `unified`/`flat`/`rich_graph`) projects to `130` to `336 MB` per namespace.
+- Re-testing slower OpenRouter models (`qwen3-235b`, `deepseek-v3.2`) after raising `TidepoolService`'s `30 s` `reqwest` client timeout to `90 s`, and capping `about`-edge walk fanout so `rich_graph` stops crowding LongMemEval's `limit = 10` recall window.
+- Replacing local `/Users/daniellam258/Developer/mysten/tidepool` path dependencies in `services/server/Cargo.toml` with a git/registry dependency before merging to shared CI.
 
 ## 9. Model-specific Tidepool L0 schema quirks & follow-up checklist
 
