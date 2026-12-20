@@ -9,6 +9,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use tidepool_compiler::context::WriteContext;
 use tidepool_memory::assertion::{Channel, Principal};
+use tidepool_memory::encoder::Encoder;
 use tidepool_memory::graph::{Graph, Liveness, Visibility};
 use tidepool_memory::id::NodeId;
 use tidepool_memory::lattice::{Class, Tier};
@@ -392,6 +393,7 @@ impl TidepoolService {
                 &self.http_client,
                 server_cfg,
                 raw_text,
+                &fact_texts,
                 &prior_facts,
                 source_node_hex.as_deref(),
                 occurred_at,
@@ -567,8 +569,12 @@ impl TidepoolService {
             _ => None,
         };
 
-        let mut primary_hits: Vec<(u8, TidepoolRecallHit)> = Vec::new();
-        let mut entity_hits: Vec<TidepoolRecallHit> = Vec::new();
+        // Precompute query vector once so we can break Tidepool's distance-0
+        // relevance=1.0 ties deterministically by cosine similarity (TP-11 wrapper fix).
+        let query_embedding = encoder.encode(query);
+
+        let mut primary_hits: Vec<(u8, f32, TidepoolRecallHit)> = Vec::new();
+        let mut entity_hits: Vec<(f32, TidepoolRecallHit)> = Vec::new();
 
         for returned in view.nodes {
             if returned.content != Content::Full {
@@ -589,8 +595,25 @@ impl TidepoolService {
                 .blob_id_for(&node_id)
                 .map(str::to_owned)
                 .unwrap_or_else(|| node_id.clone());
-            let text = render::full(&record.node, &names);
-            let distance = (1.0 - f64::from(returned.relevance)).clamp(0.0, 1.0);
+            let mut text = render::full(&record.node, &names);
+            // Wrapper fix for TP-13: `render::full` omits assertion `valid.from`,
+            // so temporal facts lose their resolved date unless we surface it.
+            if returned.kind == NodeKind::Fact {
+                if let Some(date_prefix) = latest_valid_from_date(graph, returned.id, &reader) {
+                    if !text.contains(&date_prefix) {
+                        text = format!("[{date_prefix}] {text}");
+                    }
+                }
+            }
+            let cosine_sim = graph
+                .embedding(returned.id)
+                .map(|emb| query_embedding.cosine(emb).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            let distance = if cosine_sim > 0.0 {
+                (1.0 - f64::from(cosine_sim)).clamp(0.0, 1.0)
+            } else {
+                (1.0 - f64::from(returned.relevance)).clamp(0.0, 1.0)
+            };
             let hit = TidepoolRecallHit {
                 node_id,
                 blob_id,
@@ -602,33 +625,35 @@ impl TidepoolService {
             };
 
             match returned.kind {
-                NodeKind::Fact => primary_hits.push((0, hit)),
-                NodeKind::Blob => primary_hits.push((1, hit)),
+                NodeKind::Fact => primary_hits.push((0, cosine_sim, hit)),
+                NodeKind::Blob => primary_hits.push((1, cosine_sim, hit)),
                 NodeKind::Entity => {
                     if !graph.is_vocabulary_for(returned.id, &reader) {
-                        entity_hits.push(hit);
+                        entity_hits.push((cosine_sim, hit));
                     }
                 }
             }
         }
 
         let mut results: Vec<TidepoolRecallHit> = if !primary_hits.is_empty() {
-            primary_hits.sort_by(|(rank_a, a), (rank_b, b)| {
+            primary_hits.sort_by(|(rank_a, sim_a, a), (rank_b, sim_b, b)| {
                 rank_a
                     .cmp(rank_b)
                     .then_with(|| b.relevance.total_cmp(&a.relevance))
+                    .then_with(|| sim_b.total_cmp(sim_a))
                     .then_with(|| a.cost.cmp(&b.cost))
                     .then_with(|| a.node_id.cmp(&b.node_id))
             });
-            primary_hits.into_iter().map(|(_, hit)| hit).collect()
+            primary_hits.into_iter().map(|(_, _, hit)| hit).collect()
         } else {
-            entity_hits.sort_by(|a, b| {
+            entity_hits.sort_by(|(sim_a, a), (sim_b, b)| {
                 b.relevance
                     .total_cmp(&a.relevance)
+                    .then_with(|| sim_b.total_cmp(sim_a))
                     .then_with(|| a.cost.cmp(&b.cost))
                     .then_with(|| a.node_id.cmp(&b.node_id))
             });
-            entity_hits
+            entity_hits.into_iter().map(|(_, hit)| hit).collect()
         };
 
         results.truncate(limit);
@@ -748,6 +773,17 @@ fn collect_recent_live_facts(
         .take(limit)
         .map(|(_, id, text)| (id, text))
         .collect()
+}
+
+/// Extract the most recent visible `valid.from` YYYY-MM-DD date for `id`, if present.
+fn latest_valid_from_date(graph: &Graph, id: NodeId, reader: &Reader) -> Option<String> {
+    let ts = graph
+        .visible_assertions(id, reader)
+        .into_iter()
+        .filter_map(|stored| stored.assertion.valid.as_ref().and_then(|v| v.from))
+        .max()?;
+    let iso = ts.to_string();
+    (iso.len() >= 10).then(|| iso[..10].to_owned())
 }
 
 #[cfg(test)]
@@ -1546,5 +1582,48 @@ mod tests {
         let stats = reopened.stats(&key).await.unwrap();
         assert!(stats.walrus_ref_count >= 1);
         assert!(stats.live_nodes >= 1);
+    }
+
+    #[tokio::test]
+    async fn recall_prepends_valid_from_date_and_reranks_by_cosine_similarity() {
+        let tmp = TempDir::new("rerank-date");
+        let key = StoreKey::new("0x5ad4f60b123fa1c7f791b30c5bc08e915f59f612015c54e011139d7a0943c672", "default");
+        let svc = make_service(&tmp.path, EncoderKind::HashedTrigrams, RankingKind::Hybrid);
+
+        let dt = DateTime::parse_from_rfc3339("2023-05-07T14:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        svc.ingest_analyzed(
+            &key,
+            "0x5ad4f60b123fa1c7f791b30c5bc08e915f59f612015c54e011139d7a0943c672",
+            "delegate-1",
+            "Caroline went to the LGBTQ support group yesterday.",
+            &[
+                ("Caroline attended the LGBTQ support group".to_string(), "blob-lgbtq".to_string()),
+                ("Caroline likes hiking in the mountains".to_string(), "blob-hike".to_string()),
+            ],
+            Some(dt),
+        )
+        .await
+        .unwrap();
+
+        let hits = svc
+            .recall(
+                &key,
+                "0x5ad4f60b123fa1c7f791b30c5bc08e915f59f612015c54e011139d7a0943c672",
+                "LGBTQ support group",
+                5,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!hits.is_empty());
+        assert!(
+            hits[0].text.starts_with("[2023-05-07] user memory"),
+            "expected short user alias + valid.from prefix at rank #1, got: {:?}",
+            hits[0].text
+        );
+        assert!(hits[0].text.contains("LGBTQ support group"));
+        assert!(!hits[0].text.contains("0x5ad4"));
     }
 }

@@ -50,6 +50,7 @@ DATASETS_DIR = ROOT / "datasets"
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Run real LoCoMo and LongMemEval slices across 3 MemWal modes.")
     p.add_argument("--benchmarks", default="locomo,longmemeval", help="Comma-separated: locomo,longmemeval")
+    p.add_argument("--modes", default="baseline_pgvector,tidepool_trigrams,tidepool_openai_graph", help="Comma-separated modes to run")
     p.add_argument("--stack", default="/tmp/memwal-sui-local/stack.json")
     p.add_argument("--bin", default=str(ROOT.parent / "target/release/memwal-server"))
     p.add_argument("--proxy-url", default="http://127.0.0.1:18080")
@@ -59,6 +60,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lme-per-cat", type=int, default=2, help="Instances per category (6 cats) for LongMemEval slice")
     p.add_argument("--recall-limit", type=int, default=10)
     p.add_argument("--base-port", type=int, default=18200)
+    p.add_argument("--judge-model", default="qwen2.5:7b")
+    p.add_argument("--answer-model", default="qwen2.5:7b")
+    p.add_argument("--embed-label", default="LM Studio text-embedding-nomic-embed-text-v1.5 (768->1536 zero-padded)")
     p.add_argument("--out", default=str(ROOT / "results" / "tidepool-local-eval.json"))
     return p.parse_args()
 
@@ -245,9 +249,9 @@ def eval_mode(benchmark_name: str, mode_name: str, mode_env: dict, port: int, ar
         timeout=180.0,
     )
     judge = LLMJudge(
-        judge_model="qwen2.5:7b",
-        answer_model="qwen2.5:7b",
-        api_key="local-ollama-lmstudio",
+        judge_model=args.judge_model,
+        answer_model=args.answer_model,
+        api_key="local-proxy-token",
         api_base=f"{args.proxy_url}/v1",
     )
 
@@ -479,10 +483,14 @@ def main():
         ),
     ]
 
+    selected_modes = {m.strip() for m in args.modes.split(",") if m.strip()}
+    modes = [(name, env) for name, env in modes if name in selected_modes]
+
     all_results = {
         "meta": {
-            "embed_model": "LM Studio text-embedding-nomic-embed-text-v1.5 (768->1536 zero-padded)",
-            "llm_model": "Ollama qwen2.5:7b",
+            "embed_model": args.embed_label,
+            "answer_model": args.answer_model,
+            "judge_model": args.judge_model,
             "locomo_sessions": args.locomo_sessions,
             "lme_per_cat": args.lme_per_cat,
             "recall_limit": args.recall_limit,

@@ -9,10 +9,28 @@ use tidepool_memory::id::NodeId;
 use tidepool_memory::node::{Name, Node, Num};
 use tidepool_schema::{NodeRef, Object, Op, Schema};
 
-use crate::services::llm_chat::{ChatCompletionRequest, ChatCompletionResponse, ChatMessage};
+use crate::services::llm_chat::{ChatCompletionResponse, ChatMessage};
 use crate::types::{AppError, Config};
 
-const TIDEPOOL_EXTRACT_MODEL: &str = "openai/gpt-4o-mini";
+const DEFAULT_TIDEPOOL_EXTRACT_MODEL: &str = "openai/gpt-4o-mini";
+
+#[derive(serde::Serialize)]
+struct TidepoolChatRequest {
+    model: String,
+    messages: Vec<ChatMessage>,
+    temperature: f32,
+    max_tokens: u32,
+    response_format: Value,
+}
+
+fn is_hex_address(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.len() >= 16
+        && trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
 
 /// Deterministically convert flat fact strings into a valid Tidepool L0 `Schema`.
 ///
@@ -27,9 +45,13 @@ pub fn schema_from_flat_facts(
     source_node_hex: Option<&str>,
     occurred_at: Option<DateTime<Utc>>,
 ) -> Result<Schema, AppError> {
-    let subject = Name::new(owner_label)
-        .map(|n| n.as_str().to_owned())
-        .unwrap_or_else(|_| "user".to_owned());
+    let subject = if is_hex_address(owner_label) {
+        "user".to_owned()
+    } else {
+        Name::new(owner_label)
+            .map(|n| n.as_str().to_owned())
+            .unwrap_or_else(|_| "user".to_owned())
+    };
 
     let cites: Vec<Value> = source_node_hex
         .filter(|s| !s.trim().is_empty())
@@ -69,6 +91,7 @@ pub async fn extract_graph_schema_llm(
     http_client: &reqwest::Client,
     config: &Config,
     raw_text: &str,
+    extracted_facts: &[String],
     prior_facts: &[(String, String)],
     source_node_hex: Option<&str>,
     occurred_at: Option<DateTime<Utc>>,
@@ -77,19 +100,26 @@ pub async fn extract_graph_schema_llm(
         AppError::Internal("OPENAI_API_KEY not configured for Tidepool LLM extraction".into())
     })?;
 
+    let model = std::env::var("TIDEPOOL_EXTRACT_MODEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_TIDEPOOL_EXTRACT_MODEL.to_string());
+
     let mut system = format!(
         "You extract structured memory updates for a knowledge graph.\n\
          {format_help}\n\
          Rules:\n\
-         - Output ONLY a single valid JSON object {{\"ops\": [...]}} with no markdown fences or prose.\n\
+         - Output ONLY a single valid JSON object {{\"ops\": [...]}} with NO other top-level keys, markdown fences, or prose.\n\
+         - On every \"fact\" op, \"subject\" MUST be a plain entity name string (e.g. \"Caroline\", \"Melanie\", \"user\") or local \"as\" label, NEVER {{\"id\": \"...\"}} or a hex node id. Only use {{\"id\": \"<prior_node_id>\"}} on \"edge\" ops (\"from\" / \"to\").\n\
+         - Preserve every concrete fact, entity name, and resolved absolute date from the extracted facts below inside concise fact text objects so no detail or date is lost.\n\
          - Use declared predicates when fitting (name, favorite_restaurant, diet, employer, location, email, memory) or concise snake_case predicates.\n\
          - When a new fact constrains or updates a prior fact, emit an edge of kind \"qualifies\" or \"supersedes\" targeting {{\"id\": \"<prior_node_id>\"}}.\n\
-         - Include \"valid\": {{\"from\": \"<RFC3339 or YYYY-MM-DD>\"}} when the text states when a fact became true.",
+         - Include \"valid\": {{\"from\": \"<YYYY-MM-DD or RFC3339>\"}} on each fact op whenever the text or observation timestamp indicates when the fact happened or became true.",
         format_help = tidepool_schema::FORMAT_HELP,
     );
     if let Some(hex) = source_node_hex.filter(|s| !s.trim().is_empty()) {
         system.push_str(&format!(
-            "\n- Include \"cites\": [\"{hex}\"] on every emitted entity, fact, and edge."
+            "\n- Include \"cites\": [\"{hex}\"] on every emitted entity, fact, and edge op (inside each op, never at the top level)."
         ));
     }
     if let Some(dt) = occurred_at {
@@ -98,17 +128,24 @@ pub async fn extract_graph_schema_llm(
 
     let mut user_content = String::new();
     if !prior_facts.is_empty() {
-        user_content.push_str("Prior known facts (id: text):\n");
+        user_content.push_str("Prior known facts (use these ids ONLY in edge from/to, NEVER as a fact subject):\n");
         for (id, text) in prior_facts {
             user_content.push_str(&format!("- {id}: {text}\n"));
+        }
+        user_content.push('\n');
+    }
+    if !extracted_facts.is_empty() {
+        user_content.push_str("Extracted facts (preserve all details, speaker names, and resolved dates):\n");
+        for f in extracted_facts {
+            user_content.push_str(&format!("- {f}\n"));
         }
         user_content.push('\n');
     }
     user_content.push_str("New message to extract:\n");
     user_content.push_str(raw_text);
 
-    let req = ChatCompletionRequest {
-        model: TIDEPOOL_EXTRACT_MODEL.to_string(),
+    let req = TidepoolChatRequest {
+        model,
         messages: vec![
             ChatMessage {
                 role: "system".into(),
@@ -120,7 +157,8 @@ pub async fn extract_graph_schema_llm(
             },
         ],
         temperature: 0.1,
-        max_tokens: 1500,
+        max_tokens: 2048,
+        response_format: json!({ "type": "json_object" }),
     };
 
     let url = format!("{}/chat/completions", config.openai_api_base.trim_end_matches('/'));
@@ -151,8 +189,85 @@ pub async fn extract_graph_schema_llm(
         .and_then(|c| c.message.content)
         .unwrap_or_default();
     let cleaned = strip_code_fences(&raw_content);
-    tidepool_schema::parse_str(cleaned)
+    let fallback_subject = infer_speaker_subject(raw_text);
+    let sanitized = sanitize_schema_json(cleaned, &fallback_subject);
+    tidepool_schema::parse_str(&sanitized)
         .map_err(|e| AppError::Internal(format!("tidepool schema parse failed: {e}")))
+}
+
+fn infer_speaker_subject(raw_text: &str) -> String {
+    if let Some((prefix, _)) = raw_text.split_once(": ") {
+        let p = prefix.trim();
+        if !p.is_empty()
+            && p.len() <= 30
+            && !p.contains('\n')
+            && !p.contains('.')
+            && Name::new(p).is_ok()
+        {
+            return p.to_owned();
+        }
+    }
+    "user".to_owned()
+}
+
+fn looks_like_hex_node_id(s: &str) -> bool {
+    s.len() >= 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Normalize minor LLM JSON quirks before passing to `tidepool_schema::parse_str`:
+/// - Drop stray top-level keys (e.g., `valid` or `cites` placed beside `ops`) that
+///   would otherwise fail `Schema`'s `deny_unknown_fields`.
+/// - Strip invalid `class` enum strings inside ops (anything other than
+///   `public` / `private` / `secret`) so the compiler defaults clearance cleanly.
+/// - Replace accidental `{"id": "<prior_node_id>"}` or raw hex node IDs used as
+///   a `"fact"` op's `"subject"` with `fallback_subject` so rendered facts keep a
+///   readable entity name instead of an 8-char hex prefix (e.g. `3aad9d53`).
+/// - Deduplicate repeated `"as"` labels across ops (which otherwise trigger
+///   `error [admit]: duplicate label` and silently drop later facts in a turn)
+///   and drop self-referential edges (`from == to`).
+fn sanitize_schema_json(raw: &str, fallback_subject: &str) -> String {
+    let Ok(Value::Object(mut root)) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_owned();
+    };
+    let Some(Value::Array(ops)) = root.remove("ops") else {
+        return raw.to_owned();
+    };
+    let mut seen_labels: HashSet<String> = HashSet::new();
+    let mut cleaned_ops = Vec::with_capacity(ops.len());
+    for (idx, mut op) in ops.into_iter().enumerate() {
+        if let Value::Object(ref mut map) = op {
+            let invalid_class = map.get("class").is_some_and(|v| {
+                !matches!(v.as_str(), Some("public" | "private" | "secret"))
+            });
+            if invalid_class {
+                map.remove("class");
+            }
+            if let Some(label) = map.get("as").and_then(Value::as_str).map(str::to_owned) {
+                if !seen_labels.insert(label.clone()) {
+                    let unique = format!("{label}_{idx}");
+                    seen_labels.insert(unique.clone());
+                    map.insert("as".into(), Value::String(unique));
+                }
+            }
+            if map.get("op").and_then(Value::as_str) == Some("fact") {
+                let bad_subject = match map.get("subject") {
+                    Some(Value::Object(obj)) => obj.contains_key("id"),
+                    Some(Value::String(s)) => looks_like_hex_node_id(s),
+                    _ => false,
+                };
+                if bad_subject {
+                    map.insert("subject".into(), Value::String(fallback_subject.to_owned()));
+                }
+            }
+            if map.get("op").and_then(Value::as_str) == Some("edge") {
+                if map.get("from").is_some() && map.get("from") == map.get("to") {
+                    continue;
+                }
+            }
+        }
+        cleaned_ops.push(op);
+    }
+    serde_json::to_string(&json!({ "ops": cleaned_ops })).unwrap_or_else(|_| raw.to_owned())
 }
 
 fn strip_code_fences(raw: &str) -> &str {
@@ -349,5 +464,43 @@ mod tests {
         assert!(candidates.contains(&"Alice".to_string()));
         assert!(candidates.contains(&"memory".to_string()));
         assert!(candidates.contains(&"Alice memory \"Likes dark chocolate\"".to_string()));
+    }
+
+    #[test]
+    fn flat_facts_maps_sui_hex_address_to_short_user_subject() {
+        let sui_owner = "0x5ad4f60b123fa1c7f791b30c5bc08e915f59f612015c54e011139d7a0943c672";
+        let schema = schema_from_flat_facts(
+            sui_owner,
+            &["Likes pour-over coffee".to_string()],
+            None,
+            None,
+        )
+        .unwrap();
+        let graph = Graph::new(AddressKey::for_tests(), GraphConfig::default());
+        let candidates = collect_candidate_texts(&schema, &graph);
+        assert!(candidates.contains(&"user memory \"Likes pour-over coffee\"".to_string()));
+        assert!(!candidates.iter().any(|c| c.contains("0x5ad4")));
+    }
+
+    #[test]
+    fn sanitize_schema_json_drops_unknown_top_level_keys_and_bad_class() {
+        let dirty = r#"{
+            "ops": [
+                {"op": "fact", "as": "Caroline", "subject": {"id": "3aad9d5371493b5829705f1ee9ff47b4eb29b1cf1a"}, "predicate": "diet", "object": {"text": "vegan"}, "class": "action"},
+                {"op": "fact", "as": "Caroline", "subject": "Caroline", "predicate": "hobby", "object": {"text": "hiking"}},
+                {"op": "edge", "kind": "qualifies", "from": {"ref": "Caroline"}, "to": {"ref": "Caroline"}}
+            ],
+            "valid": {"from": "2026-01-01"},
+            "cites": ["deadbeef"]
+        }"#;
+        let sanitized = sanitize_schema_json(dirty, "Caroline");
+        let parsed = tidepool_schema::parse_str(&sanitized).expect("sanitized schema must parse");
+        assert_eq!(parsed.ops.len(), 2);
+        assert!(parsed.ops[0].get("class").is_none());
+        assert_eq!(parsed.ops[0].get("subject").and_then(Value::as_str), Some("Caroline"));
+        assert_eq!(parsed.ops[0].get("as").and_then(Value::as_str), Some("Caroline"));
+        assert_eq!(parsed.ops[1].get("as").and_then(Value::as_str), Some("Caroline_1"));
+        assert_eq!(infer_speaker_subject("Caroline: Hey Mel!"), "Caroline");
+        assert_eq!(infer_speaker_subject("Hello without speaker"), "user");
     }
 }
