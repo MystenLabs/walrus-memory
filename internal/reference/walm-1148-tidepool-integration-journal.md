@@ -258,25 +258,48 @@ After the local 7B run, we applied four production wrapper improvements in `serv
 - **`tidepool_openai_graph` jumped from `18/20 (90.0%)` to `20/20 (100.0%)`** (`single_hop: 5/5`, `semantic_synonym: 5/5`, `multi_hop_qualifies: 5/5`, `supersedes_update: 5/5`), cutting total recall egress `29.6%` below baseline (`9,170 B` vs `13,023 B`, median `487 B` vs `557 B`).
 - **`tidepool_trigrams` median recall egress dropped from `~761 B` to `556 B`** (`11,990 B` total vs `13,023 B` baseline, `-7.9%`) after removing the `0x...` owner prefix.
 
+#### OpenRouter benchmark configuration (exact runtime parameters)
+
+| Mode | `TIDEPOOL_ENABLED` | `TIDEPOOL_ENCODER` | `TIDEPOOL_RANKING` | `TIDEPOOL_LLM_EXTRACT` | `depth` / `budget` / `seeds` / `SEED_CUTOFF` | `recall_limit` | Models (embed / extract / answer / judge) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `baseline_pgvector` | `false` | n/a | pgvector cosine | n/a (`extract.v7`) | n/a | 10 | `openai/text-embedding-3-small` / `openai/gpt-4o-mini` / `openai/gpt-4o-mini` / `openai/gpt-4o` |
+| `tidepool_trigrams` | `true` | `trigrams` | `hybrid` (BM25+RRF) | `false` (uses `extract.v7` facts) | `4` / `512 tok` / `3` / `0.5` | 10 | PG dual-write `text-embedding-3-small` (recall: CPU trigrams) / `gpt-4o-mini` / `gpt-4o-mini` / `gpt-4o` |
+| `tidepool_openai_graph` | `true` | `openai` (1536-dim) | `hybrid` (BM25+RRF) | `true` (dual-write after `extract.v7`) | `4` / `512 tok` / `3` / `0.5` | 10 | `openai/text-embedding-3-small` / `gpt-4o-mini` (×2 in dual-write) / `gpt-4o-mini` / `gpt-4o` |
+
 #### OpenRouter LoCoMo (`conv-26` sessions 1–3: 58 turns, 20 QA pairs, `0` errors)
 
-Model stack matches `services/server/benchmarks/config.example.yaml`: `openai/text-embedding-3-small` (native 1536-dim), `openai/gpt-4o-mini` (extraction & answer generation), and `openai/gpt-4o` (LLM-as-Judge).
-
-| Mode (OpenRouter cloud) | J-score (judged) | Token F1 | Recall@10 | MRR | NDCG@10 | `temporal` | `open_domain` | `multi_hop` | `single_hop` | Recall p50 | Median egress | `TIDEPOOL_DATA_DIR` disk | Embed calls (ingest) | Tidepool graph LLM tokens |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `baseline_pgvector` | **80.00** (20/20) | 0.3013 | **0.1897** | **0.9500** | 0.6750 | 82.14 | 76.11 | **90.0** | **83.33** | 750.54 ms | 2,013 B (40.9 KB tot) | 0 B | 150 | 0 |
-| `tidepool_trigrams` | 64.25 (20/20) | 0.2488 | 0.1673 | 0.7833 | 0.5097 | 83.57 | 51.11 | **90.0** | 50.00 | **3.91 ms** | 2,062 B (40.9 KB tot) | 519 KB | 140 (PG only) | 0 |
-| `tidepool_openai_graph` v1 (pre subject-ID fix) | 60.50 (20/20) | 0.1857 | 0.0870 | 0.5687 | 0.3447 | 75.71 | 63.89 | 25.0 | 26.67 | 745.18 ms | 2,281 B | 1.67 MB | 316 | 57,661 (43 calls, `0%` fb) |
-| `tidepool_openai_graph` v2 (subject fix, pre dup-`"as"` fix) | 59.75 (20/20) | 0.1662 | 0.1844 | 0.8931 | 0.6073 | 62.86 | 65.56 | **90.0** | 25.00 | 758.78 ms | 2,113 B | 3.02 MB | 459 | 81,466 (43 calls, `0%` fb) |
-| `tidepool_openai_graph` v3 (subject + dup-`"as"` fix) | **79.50** (20/20) | **0.3043** | 0.1890 | 0.9250 | **0.6755** | **90.71** | **78.89** | **90.0** | 51.67 | 747.07 ms | **1,998 B** (39.7 KB tot) | **3.99 MB** (`68.8 KB/turn`) | **443** (`2.95×`) | **84,593** (43 calls, `0%` fb, `0` post-boot misses) |
+| Mode (OpenRouter cloud) | J-score (judged) | Token F1 | Recall@10 | MRR | NDCG@10 | `temporal` | `open_domain` | `multi_hop` | `single_hop` | Recall p50 | Median egress | `TIDEPOOL_DATA_DIR` disk | Embed calls (ingest) | Tidepool graph LLM tokens | Fallback % |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `baseline_pgvector` | **80.00** (20/20) | 0.3013 | **0.1897** | **0.9500** | 0.6750 | 82.14 | 76.11 | **90.0** | **83.33** | 750.54 ms | 2,013 B (40.9 KB tot) | 0 B | 150 | 0 | n/a |
+| `tidepool_trigrams` | 64.25 (20/20) | 0.2488 | 0.1673 | 0.7833 | 0.5097 | 83.57 | 51.11 | **90.0** | 50.00 | **3.91 ms** | 2,062 B (40.9 KB tot) | 519 KB | 140 (PG only) | 0 | 0.0% (0/42) |
+| `tidepool_openai_graph` v1 (pre subject-ID fix) | 60.50 (20/20) | 0.1857 | 0.0870 | 0.5687 | 0.3447 | 75.71 | 63.89 | 25.0 | 26.67 | 745.18 ms | 2,281 B | 1.67 MB | 316 | 57,661 (43 calls) | 0.0% (0/43) |
+| `tidepool_openai_graph` v2 (subject fix, pre dup-`"as"` fix) | 59.75 (20/20) | 0.1662 | 0.1844 | 0.8931 | 0.6073 | 62.86 | 65.56 | **90.0** | 25.00 | 758.78 ms | 2,113 B | 3.02 MB | 459 | 81,466 (43 calls) | 0.0% (0/43) |
+| `tidepool_openai_graph` v3 (subject + dup-`"as"` fix) | **79.50** (20/20) | **0.3043** | 0.1890 | 0.9250 | **0.6755** | **90.71** | **78.89** | **90.0** | 51.67 | 747.07 ms | **1,998 B** (39.7 KB tot) | **3.99 MB** (`68.8 KB/turn`) | **443** (`2.95×`) | **84,593** (43 calls, `0` post-boot misses) | **0.0%** (0/43) |
 
 #### OpenRouter LongMemEval (12 conversations across all 6 categories, 2/cat: 144 turns, 12 QA pairs, `0` errors, zero namespace collisions)
 
-| Mode (OpenRouter cloud) | J-score (judged) | Token F1 | Recall@10 | MRR | NDCG@10 | `knowledge_update` | `multi_session` | `preference` | `single_sess_asst` | `single_sess_user` | `temporal` | Recall p50 | Median egress | `TIDEPOOL_DATA_DIR` disk | Embed calls (ingest) | Tidepool graph LLM tokens |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `baseline_pgvector` | 75.83 (12/12) | 0.2037 | **0.3057** | **1.0000** | 1.0000 | **100.0** | **100.0** | **92.5** | 35.0 | **100.0** | 27.5 | 777.08 ms | 2,231 B (24.5 KB tot) | 0 B | 781 | 0 |
-| `tidepool_trigrams` | **81.25** (12/12) | **0.2282** | 0.2799 | **1.0000** | 1.0473‡ | 85.0 | **100.0** | 82.5 | **100.0** | **100.0** | 20.0 | **3.47 ms** | 2,169 B (26.6 KB tot) | 4.23 MB (`29.4 KB/turn`) | 739 (PG only) | 0 |
-| `tidepool_openai_graph` v3 | 57.92 (12/12) | 0.2029 | 0.2291 | **1.0000** | 0.9887 | 65.0 | 25.0 | 60.0 | 67.5 | **100.0** | **30.0** | 742.76 ms | **1,785 B** (**-20% med** / -7.8% tot, 22.6 KB tot) | **30.25 MB** (`210.1 KB/turn`) | **2,363** (`3.03×`) | **327,301** (134 calls, `3.0%` fb, `0` post-boot misses) |
+| Mode (OpenRouter cloud) | J-score (judged) | Token F1 | Recall@10 | MRR | NDCG@10 | `knowledge_update` | `multi_session` | `preference` | `single_sess_asst` | `single_sess_user` | `temporal` | Recall p50 | Median egress | `TIDEPOOL_DATA_DIR` disk | Embed calls (ingest) | Tidepool graph LLM tokens | Fallback % |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `baseline_pgvector` | 75.83 (12/12) | 0.2037 | **0.3057** | **1.0000** | 1.0000 | **100.0** | **100.0** | **92.5** | 35.0 | **100.0** | 27.5 | 777.08 ms | 2,231 B (24.5 KB tot) | 0 B | 781 | 0 | n/a |
+| `tidepool_trigrams` | **81.25** (12/12) | **0.2282** | 0.2799 | **1.0000** | 1.0473‡ | 85.0 | **100.0** | 82.5 | **100.0** | **100.0** | 20.0 | **3.47 ms** | 2,169 B (26.6 KB tot) | 4.23 MB (`29.4 KB/turn`) | 739 (PG only) | 0 | 0.0% (0/135) |
+| `tidepool_openai_graph` v3 | 57.92 (12/12) | 0.2029 | 0.2291 | **1.0000** | 0.9887 | 65.0 | 25.0 | 60.0 | 67.5 | **100.0** | **30.0** | 742.76 ms | **1,785 B** (**-20% med** / -7.8% tot, 22.6 KB tot) | **30.25 MB** (`210.1 KB/turn`) | **2,363** (`3.03×`) | **327,301** (134 calls, `0` post-boot misses) | **3.0%** (4/134) |
+
+#### Multi-factor decision scorecard (OpenRouter cloud runs + 4-stage pipeline diagnosis)
+
+| Factor | `baseline_pgvector` | `tidepool_trigrams` (`llm_extract=false`) | `tidepool_openai_graph` v3 (`llm_extract=true`) | Missing 4th cell (`tidepool_openai_flat`, untested) |
+| --- | --- | --- | --- | --- |
+| Accuracy (LoCoMo / LongMemEval J) | **80.00** / 75.83 | 64.25 / **81.25** | 79.50 / 57.92 | Expected ~80+ / ~80+ (dense vectors + complete facts + spans) |
+| Recall speed (p50, cloud) | 751–777 ms (embed RTT) | **3.47–3.91 ms** (local CPU) | 743–747 ms (embed RTT) | ~745 ms (local embed or OpenAI RTT) |
+| Ingest LLM calls / turn | 1 (`extract.v7`) | 1 (`extract.v7`) | **2** (redundant dual-write: `extract.v7` + L0 graph) | 1 (unified extractor) |
+| Ingest embed calls (LME 144t) | 781 | 739 (PG only) | **2,363** (`3.03×`) | ~900–1,000 (facts + spans only) |
+| Recall egress (LME med / tot) | 2,231 B / 24.5 KB | 2,169 B / 26.6 KB | **1,785 B** (-20%) / **22.6 KB** (-7.8%) | ~2,000–2,100 B |
+| Local disk (LME 144t) | 0 B (in PG) | 4.23 MB (`29 KB/turn`) | **30.25 MB** (`210 KB/turn`) | ~12–15 MB (until TP-3 binary vectors) |
+| Schema fallback % (7B / 4o-mini) | n/a | 0.0% / 0.0% | 61.5% (LME) / 0.0% (LoCoMo) & 3.0% (LME) | 0.0% |
+
+**Why the current 4-stage pipeline config hurt `tidepool_openai_graph` on LongMemEval (`57.92` vs `trigrams` `81.25`):**
+
+- **`query.seeds = 3` (`recall.rs:57`) vs `limit = 10`, combined with `depth = 4` and `default_budget = 512` tokens (`tidepool/mod.rs:101-102`).** Tidepool only picks `3` semantic entry points (`SEED_CUTOFF = 0.5`) and lets the 4-hop graph walk fill the remaining 7 slots. In `tidepool_openai_graph`, `User` is a super-hub entity connected to 50+ fragmented triples, so walking `depth = 4` from `User` fills the tiny `512`-token budget with unrelated `User` triples instead of semantic matches #4–#10.
+- **Information loss at write time:** `tidepool_trigrams` stored complete, self-contained `extract.v7` sentences (`"User caught 7 largemouth bass with Alex on 10 July 2023"`), whereas LLM L0 extraction broke turns into tiny lossy triples (`User caught 7`, detached `440 pages`, `User improved "the bike's performance"`). Raising `seeds` (e.g., `8–10`), raising `budget` (e.g., `2,048–4,096` tokens), and tightening walk `depth` (e.g., `1–2` along `qualifies`/`grounds` rather than unconstrained `depth = 4` across super-hubs) is expected to materially improve graph precision on LongMemEval.
 
 `‡` `tidepool_trigrams` `ndcg_at_10_mean = 1.0473` exceeds `1.0` because Tidepool links both a `Fact` node and its `TranscriptSpan` `Blob` to the same `walrus_blob_id`, and `core/metrics.py::compute_ndcg` iterates over `retrieved[:k]` without deduplicating repeated IDs (`compute_recall_at_k` deduplicates via `set(...)`).
 
@@ -372,7 +395,9 @@ Asking an LLM to directly author Tidepool's low-level compiler IR (`Schema` L0: 
 
 ### Follow-up checklist (post-spike hardening)
 
-- [ ] **Decouple LLM extraction from Tidepool L0 IR (permanent fix for `TP-6` model fragility):** Replace direct L0 `Schema` prompting with a minimal, strict `json_schema` domain contract (`facts: [{ subject, predicate, text, date, prior_index, edge_kind }]` using small integer indices `0..14` for prior facts instead of 64-char BLAKE3 hex hashes, with zero `"as"`, `"cites"`, or `"class"` fields), and compile that simple JSON deterministically in Rust into valid Tidepool L0 `Schema` ops.
+- [ ] **Unify extraction when Tidepool is active (eliminate redundant dual LLM call):** In `routes/analyze.rs`, skip Walrus Memory's separate `LlmExtractor` when `TIDEPOOL_ENABLED=true && TIDEPOOL_LLM_EXTRACT=true` (keep `LlmExtractor` for `baseline_pgvector` and `TIDEPOOL_LLM_EXTRACT=false`). Run **one** LLM call using the minimal strict JSON Schema below, then deterministically generate BOTH Tidepool L0 ops and Walrus `MemoryEngine` flat fact strings + importance from that single pass (cutting ingest LLM cost & latency in half and fixing the 0-fact early-return skip).
+- [ ] **Decouple LLM extraction from Tidepool L0 IR (permanent fix for `TP-6` model fragility):** Replace direct L0 `Schema` prompting with a minimal, strict `json_schema` domain contract (`facts: [{ subject, predicate, text, date, importance, prior_index, edge_kind }]` using small integer indices `0..14` for prior facts instead of 64-char BLAKE3 hex hashes, with zero `"as"`, `"cites"`, or `"class"` fields), and compile that simple JSON deterministically in Rust into valid Tidepool L0 `Schema` ops.
+- [ ] **Tune Tidepool recall pipeline & benchmark the missing 4th cell (`tidepool_openai_flat`):** Expose `TIDEPOOL_SEEDS` (raise from Tidepool default `3` to `8–10`), raise `TIDEPOOL_DEFAULT_BUDGET` (from `512` to `2,048–4,096` tokens), test constrained walk `depth = 1–2` vs `4` to avoid `User` super-hub flooding, and benchmark `TIDEPOOL_ENCODER=openai` + `TIDEPOOL_LLM_EXTRACT=false` (`extract.v7` + `TranscriptSpan` + dense vectors) to isolate encoder vs graph-extraction impact cleanly.
 - [ ] **Model-switching regression test:** Add a golden-output unit test suite in `services/server/src/tidepool/extractor.rs` verifying zero `admit`/`link` compiler errors across representative outputs from multiple LLM families (OpenAI, Anthropic, Gemini, local Qwen/Llama) before switching extractor models in production.
 - [ ] **Upstream Tidepool fixes:** File `TP-10` (`from_spans` liveness check), `TP-11` (preserve similarity scores in `recall::select`), `TP-13` (surface `valid` intervals in `render::full` or `View`), `TP-1` (async/batched `Encoder`), `TP-3` (pluggable storage + binary vector cache), and `TP-4` (hard-delete compaction).
 
