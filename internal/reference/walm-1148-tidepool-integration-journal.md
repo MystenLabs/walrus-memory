@@ -195,6 +195,20 @@ Derived from the exact recalled payloads in run 1 of the 5-run benchmark (`task-
 
 Executed against the release `memwal-server` binary (`--features tidepool`), real Postgres 17 + `pgvector`, Redis 7, local Sui 1.80.1 onchain auth, real neural embeddings (`LM Studio nomic-embed`, 768-dim L2-normalized and zero-padded to 1536), and local `Ollama qwen2.5:7b` for extraction, answering, and LLM-as-Judge (`0` HTTP/server errors across all 606 turns and 96 queries; `1` query unjudged on LongMemEval baseline due to a judge JSON key typo).
 
+#### Model configuration & comparison to prior Walrus Memory baselines (`5a92871d`)
+
+| Dimension | Prior Walrus Memory cloud benchmark (`5a92871d`, `extract.v4`) | This local Tidepool spike run |
+| --- | --- | --- |
+| Embedding model | OpenAI `text-embedding-3-small` (native 1536-dim) | LM Studio `text-embedding-nomic-embed-text-v1.5` (`nomic-embed`, 768-dim L2-normalized & zero-padded to 1536) |
+| Fact / graph extractor LLM | OpenAI `gpt-4o-mini` (flat facts only) | Ollama `qwen2.5:7b` (Q4_K_M, 7.6B; used for both flat facts and Tidepool L0 graph schemas) |
+| Answer generation LLM | `openai/gpt-4o-mini` (`config.example.yaml`) | Ollama `qwen2.5:7b` |
+| LLM-as-Judge | `openai/gpt-4o` (`config.example.yaml`) | Ollama `qwen2.5:7b` |
+| Dataset scope | Full LoCoMo (10 convs, 5,882 turns, all 5 categories incl. `adversarial`); full LongMemEval oracle (500 queries, 10,960 turns) | Stratified slices: LoCoMo `conv-26` S1–S3 (58 turns, 20 queries, excl. `adversarial`); LongMemEval 2/category × 6 categories (144 turns, 12 queries) |
+| **LoCoMo J-score** | **68.5** (`single_hop 67.3`, `multi_hop 56.7`, `open_domain 71.5`, `adversarial 82.4`, `temporal 45.8`) | `baseline_pgvector` **46.50** / `tidepool_trigrams` **39.25** / `tidepool_openai_graph` **45.50** |
+| **LongMemEval J-score** | **76.0** (`single_session_user 96.1`, `knowledge_update 86.5`, `multi_session 82.5`, `preference 80.2`, `temporal 59.5`, `single_session_assistant 57.6`) | `baseline_pgvector` **51.36*** (`55.42` adj) / `tidepool_trigrams` **52.08** / `tidepool_openai_graph` **46.67**† |
+
+**Why every local mode scored ~20–25 points lower than `5a92871d`:** Even unmodified `baseline_pgvector` dropped from `68.5 -> 46.5` on LoCoMo and `76.0 -> 51.36/55.42` on LongMemEval. That shift is driven by four local-eval factors rather than a Walrus Memory regression: (1) local 7B extraction, answering, and judging (`qwen2.5:7b`) vs `gpt-4o-mini`/`gpt-4o` (including `"User"`/`"Assistant"` confusion on LoCoMo and `61.5%` schema fallback on LongMemEval); (2) local 768-dim `nomic-embed` vs native 1536-dim `text-embedding-3-small`; (3) excluding `adversarial` on LoCoMo (which previously scored `82.4` and lifted the overall mean); and (4) `LLMJudge.generate_answer` omitting LongMemEval's `question_date` reference date on `temporal` queries (`20–25` locally vs `59.5`). Published references in `reference_scores/{locomo,longmemeval}.yaml` for context: Mem0 v2 LoCoMo `67.1/51.2/55.5/72.9`; LongMemEval Supermemory `85.4`, Zep `63.8`, baseline `49.0`.
+
 #### LoCoMo slice (`conv-26` sessions 1–3: 58 turns, 136 PG facts, 20 QA pairs, `recall_limit = 10`)
 
 | Mode | J-score (judged) | Token F1 | Recall@10 | MRR | NDCG@10 | Recall p50 (p95) | Median HTTP egress | Recalled prompt tokens (20q) | `TIDEPOOL_DATA_DIR` disk | Embed calls (ingest) | Uncached ingest LLM tokens |
