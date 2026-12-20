@@ -63,6 +63,8 @@ function freshStats() {
   return {
     embed_calls: 0,
     embed_inputs: 0,
+    embed_prompt_tokens: 0,
+    embed_cost_usd: 0,
     chat_calls_flat_extract: 0,
     chat_calls_flat_extract_cached: 0,
     chat_calls_tidepool_extract: 0,
@@ -73,10 +75,26 @@ function freshStats() {
     tidepool_completion_tokens: 0,
     flat_prompt_tokens: 0,
     flat_completion_tokens: 0,
+    tidepool_cost_usd: 0,
+    flat_cost_usd: 0,
+    other_cost_usd: 0,
+    total_cost_usd: 0,
+    by_model: {},
     embed_ms_total: 0,
     chat_ms_total: 0,
     errors: 0,
   };
+}
+
+function recordModelUsage(model, pt, ct, costUsd) {
+  if (!stats.by_model[model]) {
+    stats.by_model[model] = { calls: 0, prompt_tokens: 0, completion_tokens: 0, reported_cost_usd: 0 };
+  }
+  const bucket = stats.by_model[model];
+  bucket.calls += 1;
+  bucket.prompt_tokens += pt;
+  bucket.completion_tokens += ct;
+  bucket.reported_cost_usd += costUsd;
 }
 
 let stats = freshStats();
@@ -140,6 +158,12 @@ const server = http.createServer(async (req, res) => {
       }
 
       const parsed = JSON.parse(text);
+      const embTokens = parsed.usage?.prompt_tokens || parsed.usage?.total_tokens || 0;
+      const embCost = Number(parsed.usage?.cost || 0) || 0;
+      stats.embed_prompt_tokens += embTokens;
+      stats.embed_cost_usd += embCost;
+      stats.total_cost_usd += embCost;
+      recordModelUsage(opts.embedModel, embTokens, 0, embCost);
       const data = (parsed.data || []).map((item, idx) => ({
         object: "embedding",
         index: item.index ?? idx,
@@ -165,7 +189,9 @@ const server = http.createServer(async (req, res) => {
       const sys = messages.find((m) => m.role === "system")?.content || "";
       const isTidepoolExtract =
         sys.includes("You extract structured memory updates for a knowledge graph") ||
-        sys.includes("You extract complete, self-contained memorable facts from a conversation turn");
+        sys.includes("You extract complete, self-contained memorable facts from a conversation turn") ||
+        sys.includes("You extract a rich, canonical knowledge-graph update from a conversation or passage") ||
+        sys.includes("You author a structured Tidepool L0 knowledge-graph update directly");
       const isFlatExtract = !isTidepoolExtract && sys.includes("vital") && sys.includes("standard") && sys.includes("trivial");
 
       if (isTidepoolExtract) stats.chat_calls_tidepool_extract += 1;
@@ -218,14 +244,21 @@ const server = http.createServer(async (req, res) => {
         const parsed = JSON.parse(text);
         const pt = parsed.usage?.prompt_tokens || 0;
         const ct = parsed.usage?.completion_tokens || 0;
+        const costUsd = Number(parsed.usage?.cost || 0) || 0;
         stats.prompt_tokens += pt;
         stats.completion_tokens += ct;
+        stats.total_cost_usd += costUsd;
+        recordModelUsage(model, pt, ct, costUsd);
         if (isTidepoolExtract) {
           stats.tidepool_prompt_tokens += pt;
           stats.tidepool_completion_tokens += ct;
+          stats.tidepool_cost_usd += costUsd;
         } else if (isFlatExtract) {
           stats.flat_prompt_tokens += pt;
           stats.flat_completion_tokens += ct;
+          stats.flat_cost_usd += costUsd;
+        } else {
+          stats.other_cost_usd += costUsd;
         }
       } catch {}
 

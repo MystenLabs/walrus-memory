@@ -626,17 +626,29 @@ pub async fn analyze(
                     (count, extracted_facts)
                 }
                 Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        owner = %owner,
-                        namespace = %namespace,
-                        "Tidepool unified extraction failed; falling back to Walrus LlmExtractor"
-                    );
-                    let extracted = state
-                        .extractor
-                        .extract_with_context(&body.text, &related_texts, body.occurred_at)
-                        .await?;
-                    (extracted.raw_count, extracted.facts)
+                    if tp.config().allow_fallback {
+                        tracing::warn!(
+                            error = %err,
+                            owner = %owner,
+                            namespace = %namespace,
+                            extract_mode = tp.config().extract_mode.as_str(),
+                            "Tidepool unified extraction failed; falling back to Walrus LlmExtractor"
+                        );
+                        let extracted = state
+                            .extractor
+                            .extract_with_context(&body.text, &related_texts, body.occurred_at)
+                            .await?;
+                        (extracted.raw_count, extracted.facts)
+                    } else {
+                        tracing::warn!(
+                            error = %err,
+                            owner = %owner,
+                            namespace = %namespace,
+                            extract_mode = tp.config().extract_mode.as_str(),
+                            "Tidepool extraction failed after retries; no fallback (TIDEPOOL_ALLOW_FALLBACK=false)"
+                        );
+                        (0, Vec::new())
+                    }
                 }
             }
         }
@@ -768,34 +780,43 @@ pub async fn analyze(
                 .map(|f| (f.text.clone(), f.id.clone()))
                 .collect();
             let key = crate::tidepool::StoreKey::new(owner, namespace);
-            let mut summary = if let Some(ref prepared) = tidepool_unified_prepared {
-                tp.commit_unified(
-                    &key,
-                    owner,
-                    &auth.public_key,
-                    &body.text,
-                    prepared,
-                    &flat_pairs,
-                    body.occurred_at,
-                )
-                .await?
-            } else {
-                tp.ingest_analyzed(
-                    &key,
-                    owner,
-                    &auth.public_key,
-                    &body.text,
-                    &flat_pairs,
-                    body.occurred_at,
-                )
-                .await?
-            };
+            let (mut summary, retries_used, edge_kinds, extract_mode) =
+                if let Some(ref prepared) = tidepool_unified_prepared {
+                    let (s, ek) = tp
+                        .commit_unified(
+                            &key,
+                            owner,
+                            &auth.public_key,
+                            &body.text,
+                            prepared,
+                            &flat_pairs,
+                            body.occurred_at,
+                        )
+                        .await?;
+                    (s, prepared.retries_used, ek, prepared.extract_mode.as_str())
+                } else {
+                    let s = tp
+                        .ingest_analyzed(
+                            &key,
+                            owner,
+                            &auth.public_key,
+                            &body.text,
+                            &flat_pairs,
+                            body.occurred_at,
+                        )
+                        .await?;
+                    (s, 0usize, Vec::new(), "flat")
+                };
             if use_unified_tidepool && tidepool_unified_prepared.is_none() {
                 summary.used_fallback = true;
             }
             tracing::info!(
                 owner = %owner,
                 namespace = %namespace,
+                extract_mode = %extract_mode,
+                retries_used = retries_used,
+                edge_count = edge_kinds.len(),
+                edge_kinds = ?edge_kinds,
                 source_node_id = ?summary.source_node_id,
                 asserted_count = summary.asserted_node_ids.len(),
                 used_fallback = summary.used_fallback,
@@ -1409,6 +1430,7 @@ pub async fn analyze(
                 body.occurred_at,
             )
             .await
+            .map(|(s, _)| s)
         } else {
             tp.ingest_analyzed(
                 &key,

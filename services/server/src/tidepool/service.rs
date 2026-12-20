@@ -22,27 +22,40 @@ use tidepool_schema::Schema;
 
 use super::encoder::{pre_embed_texts, BridgeEncoder};
 use super::extractor::{
-    collect_candidate_texts, compile_unified_to_schema, extract_graph_schema_llm,
-    extract_unified_llm, infer_speaker_subject, schema_from_flat_facts, unified_to_extracted_facts,
-    UnifiedFact,
+    collect_candidate_texts, compile_rich_graph_to_schema, compile_unified_to_schema,
+    extract_graph_schema_llm, extract_raw_l0_llm, extract_rich_graph_llm, extract_unified_llm,
+    infer_speaker_subject, schema_from_flat_facts, unified_to_extracted_facts,
+    RichGraphExtraction, UnifiedFact,
 };
 use super::pool::{peek_cached_encoder_id, TidepoolStorePool};
 use super::{
-    chrono_to_jiff, EncoderKind, StoreKey, TidepoolConfig, TidepoolIngestSummary,
+    chrono_to_jiff, EncoderKind, ExtractMode, StoreKey, TidepoolConfig, TidepoolIngestSummary,
     TidepoolRecallHit, TidepoolStoreStats,
 };
 use crate::services::embedder::{Embedder, EMBEDDING_DIMS, EMBEDDING_MODEL};
 use crate::services::extractor::ExtractedFact;
 use crate::types::{AppError, Config};
 
+#[derive(Debug, Clone)]
+pub enum PreparedPayload {
+    Unified(Vec<UnifiedFact>),
+    RichGraph(RichGraphExtraction),
+    RawL0 {
+        schema: Schema,
+        edge_kinds: Vec<String>,
+    },
+}
+
 /// Result of a single-pass unified LLM extraction before committing to
 /// `MemoryEngine` and Tidepool.
 #[derive(Debug, Clone)]
 pub struct UnifiedPreparedTurn {
     pub extracted_facts: Vec<ExtractedFact>,
-    pub unified_facts: Vec<UnifiedFact>,
+    pub payload: PreparedPayload,
     pub prior_ids: Vec<String>,
     pub shown_ids: Vec<NodeId>,
+    pub retries_used: usize,
+    pub extract_mode: ExtractMode,
 }
 
 /// Async facade over per-tenant embedded Tidepool stores.
@@ -584,30 +597,68 @@ impl TidepoolService {
             }
         }
 
-        let extraction = extract_unified_llm(
-            &self.http_client,
-            server_cfg,
-            &self.config.extract_model,
-            raw_text,
-            &prior_facts,
-            occurred_at,
-        )
-        .await?;
+        let max_retries = self.config.extract_retries;
+        let extract_mode = self.config.extract_mode;
+        let (extracted_facts, payload, retries_used) = match extract_mode {
+            ExtractMode::Unified => {
+                let (extraction, retries) = extract_unified_llm(
+                    &self.http_client,
+                    server_cfg,
+                    &self.config.extract_model,
+                    raw_text,
+                    &prior_facts,
+                    occurred_at,
+                    max_retries,
+                )
+                .await?;
+                let ef = unified_to_extracted_facts(&extraction.facts);
+                (ef, PreparedPayload::Unified(extraction.facts), retries)
+            }
+            ExtractMode::RichGraph => {
+                let (extraction, retries) = extract_rich_graph_llm(
+                    &self.http_client,
+                    server_cfg,
+                    &self.config.extract_model,
+                    raw_text,
+                    &prior_facts,
+                    occurred_at,
+                    max_retries,
+                )
+                .await?;
+                let ef = unified_to_extracted_facts(&extraction.facts);
+                (ef, PreparedPayload::RichGraph(extraction), retries)
+            }
+            ExtractMode::RawL0 => {
+                let ((schema, ef, edge_kinds), retries) = extract_raw_l0_llm(
+                    &self.http_client,
+                    server_cfg,
+                    &self.config.extract_model,
+                    raw_text,
+                    &prior_facts,
+                    None,
+                    occurred_at,
+                    max_retries,
+                )
+                .await?;
+                (ef, PreparedPayload::RawL0 { schema, edge_kinds }, retries)
+            }
+        };
 
-        let extracted_facts = unified_to_extracted_facts(&extraction.facts);
         let prior_ids = prior_facts.into_iter().map(|(id, _)| id).collect();
 
         Ok(UnifiedPreparedTurn {
             extracted_facts,
-            unified_facts: extraction.facts,
+            payload,
             prior_ids,
             shown_ids,
+            retries_used,
+            extract_mode,
         })
     }
 
     /// Stage 2 of unified single-pass extraction: record the raw `TranscriptSpan`,
-    /// deterministically compile `prepared.unified_facts` into Tidepool L0 ops,
-    /// commit under `delegate_pk`, and link every `f<idx>` fact to its Walrus ID.
+    /// compile `prepared.payload` into Tidepool L0 ops, commit under `delegate_pk`,
+    /// and link every `f<idx>` fact to its Walrus ID. Returns `(summary, edge_kinds)`.
     #[allow(clippy::too_many_arguments)]
     pub async fn commit_unified(
         &self,
@@ -618,7 +669,7 @@ impl TidepoolService {
         prepared: &UnifiedPreparedTurn,
         stored_pairs: &[(String, String)],
         occurred_at: Option<DateTime<Utc>>,
-    ) -> Result<TidepoolIngestSummary, AppError> {
+    ) -> Result<(TidepoolIngestSummary, Vec<String>), AppError> {
         let primary_blob = stored_pairs.first().map(|(_, b)| b.as_str());
         let record_summary = self
             .record_text(key, owner, raw_text, primary_blob, occurred_at)
@@ -636,13 +687,47 @@ impl TidepoolService {
         }
 
         let fallback_subject = infer_speaker_subject(raw_text);
-        let schema = compile_unified_to_schema(
-            &prepared.unified_facts,
-            &fallback_subject,
-            &prepared.prior_ids,
-            source_node_hex.as_deref(),
-            occurred_at,
-        );
+        let (schema, edge_kinds) = match &prepared.payload {
+            PreparedPayload::Unified(facts) => {
+                let s = compile_unified_to_schema(
+                    facts,
+                    &fallback_subject,
+                    &prepared.prior_ids,
+                    source_node_hex.as_deref(),
+                    occurred_at,
+                );
+                let ek: Vec<String> = s
+                    .ops
+                    .iter()
+                    .filter(|o| o.get("op").and_then(|v| v.as_str()) == Some("edge"))
+                    .filter_map(|o| o.get("kind").and_then(|v| v.as_str()).map(str::to_owned))
+                    .collect();
+                (s, ek)
+            }
+            PreparedPayload::RichGraph(rich) => compile_rich_graph_to_schema(
+                rich,
+                &fallback_subject,
+                &prepared.prior_ids,
+                source_node_hex.as_deref(),
+                occurred_at,
+            ),
+            PreparedPayload::RawL0 { schema, edge_kinds } => {
+                let mut cloned = schema.clone();
+                if let Some(hex) = source_node_hex.as_deref().filter(|s| !s.trim().is_empty()) {
+                    for op in &mut cloned.ops {
+                        if let Some(map) = op.as_object_mut() {
+                            map.insert(
+                                "cites".into(),
+                                serde_json::Value::Array(vec![serde_json::Value::String(
+                                    hex.to_owned(),
+                                )]),
+                            );
+                        }
+                    }
+                }
+                (cloned, edge_kinds.clone())
+            }
+        };
 
         let ts = occurred_at
             .map(chrono_to_jiff)
@@ -699,13 +784,16 @@ impl TidepoolService {
         let mut diagnostics = record_summary.diagnostics;
         diagnostics.extend(outcome.diagnostics.iter().map(ToString::to_string));
 
-        Ok(TidepoolIngestSummary {
-            source_node_id: source_node_hex,
-            asserted_node_ids,
-            diagnostics,
-            used_fallback: false,
-            encoder_cache_misses: record_summary.encoder_cache_misses + encoder.cache_misses(),
-        })
+        Ok((
+            TidepoolIngestSummary {
+                source_node_id: source_node_hex,
+                asserted_node_ids,
+                diagnostics,
+                used_fallback: false,
+                encoder_cache_misses: record_summary.encoder_cache_misses + encoder.cache_misses(),
+            },
+            edge_kinds,
+        ))
     }
 
     /// Stateless recall over a `(owner, namespace)` store.

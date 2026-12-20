@@ -156,7 +156,7 @@ def start_relayer(bin_path: str, port: int, stack: dict, db_url: str, redis_url:
     log_f = open(log_path, "w")
     proc = subprocess.Popen([bin_path], env=env, stdout=log_f, stderr=subprocess.STDOUT)
     base_url = f"http://127.0.0.1:{port}"
-    for _ in range(60):
+    for _ in range(180):
         if proc.poll() is not None:
             log_f.close()
             tail = log_path.read_text()[-2000:]

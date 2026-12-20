@@ -77,6 +77,44 @@ impl RankingKind {
     }
 }
 
+/// Extraction schema strategy when Tidepool unified extraction is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtractMode {
+    /// Minimal 1-pass JSON (`facts` with optional `supersedes`/`qualifies`) compiled in Rust.
+    #[default]
+    Unified,
+    /// Full 1-pass LLM-derived graph (`entities`, `facts`, temporal `valid`, and typed `edges`
+    /// across all 12 non-destructive Tidepool kinds + guarded `supersedes` on verified prior facts).
+    /// Blocks host-only `declare_kind`/`declare_floor`, `blob`, and `same_as`.
+    RichGraph,
+    /// Direct LLM-authored Tidepool L0 `{"ops": [...]}` filtered by the Pi-partial dangerous-op
+    /// guard (blocks `declare_kind`, `declare_floor`, `blob`, `same_as`, and unverified `supersedes`).
+    RawL0,
+}
+
+impl ExtractMode {
+    /// Parse from an environment variable (`"unified"`, `"rich_graph"`, or `"raw_l0"`).
+    pub fn parse_env(raw: &str) -> Result<Self, AppError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "unified" => Ok(Self::Unified),
+            "rich_graph" | "rich" | "graph" => Ok(Self::RichGraph),
+            "raw_l0" | "l0" => Ok(Self::RawL0),
+            other => Err(AppError::BadRequest(format!(
+                "invalid Tidepool extract mode {other:?}; expected \"unified\", \"rich_graph\", or \"raw_l0\""
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unified => "unified",
+            Self::RichGraph => "rich_graph",
+            Self::RawL0 => "raw_l0",
+        }
+    }
+}
+
 /// Runtime configuration for the embedded Tidepool engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TidepoolConfig {
@@ -90,7 +128,10 @@ pub struct TidepoolConfig {
     pub default_seeds: usize,
     pub llm_extract: bool,
     pub unified_extract: bool,
+    pub extract_mode: ExtractMode,
     pub extract_model: String,
+    pub allow_fallback: bool,
+    pub extract_retries: usize,
 }
 
 impl Default for TidepoolConfig {
@@ -106,7 +147,10 @@ impl Default for TidepoolConfig {
             default_seeds: 3,
             llm_extract: false,
             unified_extract: false,
+            extract_mode: ExtractMode::Unified,
             extract_model: "openai/gpt-4o-mini".to_string(),
+            allow_fallback: true,
+            extract_retries: 2,
         }
     }
 }
@@ -208,10 +252,30 @@ impl TidepoolConfig {
         if let Some(raw) = lookup("TIDEPOOL_UNIFIED_EXTRACT") {
             cfg.unified_extract = parse_bool_env(&raw);
         }
+        if let Some(raw) = lookup("TIDEPOOL_EXTRACT_MODE") {
+            if !raw.trim().is_empty() {
+                cfg.extract_mode = ExtractMode::parse_env(&raw)?;
+            }
+        }
         if let Some(raw) = lookup("TIDEPOOL_EXTRACT_MODEL") {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 cfg.extract_model = trimmed.to_owned();
+            }
+        }
+        if let Some(raw) = lookup("TIDEPOOL_ALLOW_FALLBACK") {
+            if !raw.trim().is_empty() {
+                cfg.allow_fallback = parse_bool_env(&raw);
+            }
+        }
+        if let Some(raw) = lookup("TIDEPOOL_EXTRACT_RETRIES") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                cfg.extract_retries = trimmed.parse::<usize>().map_err(|_| {
+                    AppError::BadRequest(format!(
+                        "invalid TIDEPOOL_EXTRACT_RETRIES {trimmed:?}; expected non-negative integer"
+                    ))
+                })?;
             }
         }
 
