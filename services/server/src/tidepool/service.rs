@@ -423,6 +423,20 @@ impl TidepoolService {
         let lc = self.pool.lifecycle_lock(key).await;
         let _lc_guard = lc.read().await;
         self.verify_write_epoch_under_lock(key, write_epoch).await?;
+        if self.config.walrus_checkpoint_enabled && !self.pool.has_local_journal(key) {
+            if let Some(registry) = self.walrus_registry.as_ref() {
+                if registry
+                    .get_checkpoint(&key.owner, &key.namespace)
+                    .await?
+                    .is_some()
+                {
+                    return Err(AppError::Conflict(format!(
+                        "namespace {:?} has an existing Walrus checkpoint and no local journal; hydrate before writing",
+                        key.namespace
+                    )));
+                }
+            }
+        }
 
         let entry_arc = self.pool.get_or_open(key, &encoder).await?;
         let mut entry = entry_arc.lock().await;
@@ -1570,11 +1584,10 @@ impl TidepoolService {
                         pending_remapped_nodes: Vec::new(),
                     },
                 )?;
+                self.auto_checkpoint
+                    .consume_dirty_turns(key, pre_snapshot_dirty_turns);
             }
         }
-
-        self.auto_checkpoint
-            .consume_dirty_turns(key, pre_snapshot_dirty_turns);
 
         Ok(summary)
     }

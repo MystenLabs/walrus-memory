@@ -4109,6 +4109,9 @@ async fn main() {
         }
     });
 
+    #[cfg(feature = "tidepool")]
+    let tidepool_shutdown_service = state.tidepool.clone();
+
     // Spawn automatic background Tidepool checkpointing when enabled.
     // Signaled AFTER HTTP drain completes and BEFORE stopping the Walrus/Seal sidecar
     // so pending dirty namespaces are flushed cleanly during graceful shutdown.
@@ -4672,6 +4675,27 @@ async fn main() {
                     timeout_secs = flush_timeout.as_secs(),
                     "tidepool shutdown checkpoint flush timed out; proceeding to stop sidecar"
                 );
+            }
+        }
+    } else if let Some(tp) = tidepool_shutdown_service.as_ref() {
+        if tp.config().walrus_checkpoint_enabled {
+            let flush_timeout = std::time::Duration::from_secs(15);
+            match tokio::time::timeout(flush_timeout, tp.flush_dirty_checkpoints()).await {
+                Ok(summary) if summary.attempted > 0 => {
+                    tracing::info!(
+                        attempted = summary.attempted,
+                        succeeded = summary.succeeded,
+                        failed = summary.failed,
+                        "tidepool shutdown checkpoint flush completed (0/0 trigger mode)"
+                    );
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    tracing::warn!(
+                        timeout_secs = flush_timeout.as_secs(),
+                        "tidepool shutdown checkpoint flush timed out (0/0 trigger mode)"
+                    );
+                }
             }
         }
     }

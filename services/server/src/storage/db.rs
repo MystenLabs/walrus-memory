@@ -4457,28 +4457,25 @@ impl VectorDb {
                 AppError::Internal(format!("Failed to prune expired reservations: {}", e))
             })?;
 
-        let committed: (i64,) = sqlx::query_as(
+        // Single-statement snapshot so a concurrent tx committing a row and
+        // deleting its reservation cannot fall between two READ COMMITTED queries.
+        let (committed, reserved): (i64, i64) = sqlx::query_as(
             "SELECT
-                (SELECT COALESCE(SUM(blob_size_bytes)::BIGINT, 0) FROM vector_entries WHERE owner = $1)
-              + (SELECT COALESCE(SUM(ciphertext_bytes)::BIGINT, 0) FROM tidepool_checkpoints WHERE owner = $1)
-              + (SELECT COALESCE(SUM(GREATEST(ciphertext_bytes, gzip_bytes))::BIGINT, 0) FROM tidepool_provenance_blobs WHERE owner = $1)
-              + (SELECT COALESCE(SUM(ciphertext_bytes)::BIGINT, 0) FROM tidepool_brains WHERE owner = $1)",
+                (
+                    (SELECT COALESCE(SUM(blob_size_bytes)::BIGINT, 0) FROM vector_entries WHERE owner = $1)
+                  + (SELECT COALESCE(SUM(ciphertext_bytes)::BIGINT, 0) FROM tidepool_checkpoints WHERE owner = $1)
+                  + (SELECT COALESCE(SUM(GREATEST(ciphertext_bytes, gzip_bytes))::BIGINT, 0) FROM tidepool_provenance_blobs WHERE owner = $1)
+                  + (SELECT COALESCE(SUM(ciphertext_bytes)::BIGINT, 0) FROM tidepool_brains WHERE owner = $1)
+                ) AS committed_bytes,
+                (SELECT COALESCE(SUM(bytes)::BIGINT, 0) FROM storage_reservations
+                 WHERE owner = $1 AND expires_at > NOW()) AS reserved_bytes",
         )
         .bind(owner)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| AppError::Internal(format!("Failed to get storage used: {}", e)))?;
+        .map_err(|e| AppError::Internal(format!("Failed to get storage usage: {}", e)))?;
 
-        let reserved: (i64,) = sqlx::query_as(
-            "SELECT COALESCE(SUM(bytes)::BIGINT, 0) FROM storage_reservations
-             WHERE owner = $1 AND expires_at > NOW()",
-        )
-        .bind(owner)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to get reserved storage: {}", e)))?;
-
-        let used = committed.0.saturating_add(reserved.0);
+        let used = committed.saturating_add(reserved);
 
         if used.saturating_add(requested) > max_bytes {
             // Rollback releases the advisory lock and writes nothing.

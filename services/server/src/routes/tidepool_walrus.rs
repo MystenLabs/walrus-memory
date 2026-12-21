@@ -122,6 +122,7 @@ pub async fn tidepool_provenance_ingest(
     }
     let tp = require_tidepool(&state)?;
     let key = StoreKey::new(&auth.owner, &req.namespace);
+    let _ = tp.ensure_hydrated_if_missing(&key, &auth).await?;
     let (ingest, offloaded) = tp
         .record_with_provenance_offload(&key, &auth.account_id, &req.text, req.force_offload, None)
         .await?;
@@ -214,6 +215,7 @@ pub async fn tidepool_brain_import(
     reject_if_writes_paused(state.config.writes_paused)?;
     let tp = require_tidepool(&state)?;
     let target_key = StoreKey::new(&auth.owner, &req.namespace);
+    let _ = tp.ensure_hydrated_if_missing(&target_key, &auth).await?;
     let max_class = parse_class(req.max_class.as_deref())?;
     let imported = tp
         .import_brain(

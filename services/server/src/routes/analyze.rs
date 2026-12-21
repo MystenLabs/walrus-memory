@@ -780,6 +780,7 @@ pub async fn analyze(
                 .map(|f| (f.text.clone(), f.id.clone()))
                 .collect();
             let key = crate::tidepool::StoreKey::new(owner, namespace);
+            let _ = tp.ensure_hydrated_if_missing(&key, &auth).await?;
             let (mut summary, retries_used, edge_kinds, extract_mode) =
                 if let Some(ref prepared) = tidepool_unified_prepared {
                     let (s, ek) = tp
@@ -1420,6 +1421,14 @@ pub async fn analyze(
             .map(|f| (f.text.clone(), f.job_id.clone()))
             .collect();
         let key = crate::tidepool::StoreKey::new(owner, namespace);
+        if let Err(err) = tp.ensure_hydrated_if_missing(&key, &auth).await {
+            tracing::error!(
+                owner = %owner,
+                namespace = %namespace,
+                error = %err,
+                "tidepool cold auto-hydration before analyze commit failed"
+            );
+        }
         let commit_res = if let Some(ref prepared) = tidepool_unified_prepared {
             tp.commit_unified(
                 &key,
