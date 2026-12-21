@@ -45,6 +45,7 @@ use super::provenance::{
     upload_prepared_provenance, FetchedProvenance, OffloadedProvenance,
 };
 use super::registry::{PublishedBrainRecord, TidepoolWalrusRegistry};
+use super::scheduler::{self, AutoCheckpointTracker, FlushSummary};
 use super::transport::WalrusBlobTransport;
 use super::{
     chrono_to_jiff, EncoderKind, ExtractMode, StoreKey, TidepoolConfig, TidepoolIngestSummary,
@@ -94,6 +95,8 @@ pub struct TidepoolService {
     walrus_transport: Option<Arc<dyn WalrusBlobTransport>>,
     walrus_registry: Option<TidepoolWalrusRegistry>,
     quota: Option<StorageQuotaEnforcer>,
+    writes_paused_override: Option<bool>,
+    pub(crate) auto_checkpoint: AutoCheckpointTracker,
 }
 
 impl TidepoolService {
@@ -115,6 +118,8 @@ impl TidepoolService {
             walrus_transport: None,
             walrus_registry: None,
             quota: None,
+            writes_paused_override: None,
+            auto_checkpoint: AutoCheckpointTracker::new(),
         }
     }
 
@@ -168,6 +173,69 @@ impl TidepoolService {
 
     pub fn config(&self) -> &TidepoolConfig {
         &self.config
+    }
+
+    /// True when automatic background checkpointing is enabled and configured
+    /// with a Walrus transport and at least one trigger (turn count or idle timer).
+    pub fn auto_checkpoint_enabled(&self) -> bool {
+        self.config.walrus_checkpoint_enabled
+            && self.walrus_transport.is_some()
+            && (self.config.checkpoint_every_turns > 0 || self.config.checkpoint_idle_secs > 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_writes_paused(mut self, paused: bool) -> Self {
+        self.writes_paused_override = Some(paused);
+        self
+    }
+
+    pub(crate) fn is_writes_paused(&self) -> bool {
+        if let Some(paused) = self.writes_paused_override {
+            return paused;
+        }
+        self.server_config
+            .as_deref()
+            .is_some_and(|c| c.writes_paused)
+    }
+
+    /// Mark `key` dirty with `turns` newly written local turns so the background
+    /// checkpointer can upload a Seal-encrypted Walrus checkpoint once the turn
+    /// threshold, idle timeout, or graceful shutdown triggers.
+    ///
+    /// No-op when `TIDEPOOL_WALRUS_CHECKPOINT_ENABLED` is false or no Walrus
+    /// transport is attached.
+    pub fn mark_dirty(&self, key: &StoreKey, account_id: &str, turns: usize) {
+        if !self.config.walrus_checkpoint_enabled || self.walrus_transport.is_none() {
+            return;
+        }
+        self.auto_checkpoint
+            .mark_dirty(key, account_id, turns, self.config.checkpoint_every_turns);
+    }
+
+    /// Spawn the automatic background checkpoint loop when enabled.
+    ///
+    /// Send `true` on the matching `watch::Sender<bool>` after HTTP drain (and
+    /// before stopping the Walrus/Seal sidecar) to flush remaining dirty namespaces.
+    pub fn spawn_background_checkpointer(
+        self: &Arc<Self>,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> Option<tokio::task::JoinHandle<FlushSummary>> {
+        if !self.auto_checkpoint_enabled() {
+            return None;
+        }
+        Some(scheduler::spawn_background_checkpointer(
+            Arc::clone(self),
+            shutdown_rx,
+        ))
+    }
+
+    /// Synchronously flush all currently dirty namespaces (not in error backoff)
+    /// to Walrus.
+    pub async fn flush_dirty_checkpoints(self: &Arc<Self>) -> FlushSummary {
+        if !self.config.walrus_checkpoint_enabled || self.walrus_transport.is_none() {
+            return FlushSummary::default();
+        }
+        scheduler::flush_dirty_checkpoints(self).await
     }
 
     /// Build an encoder populated with async pre-embeddings for `texts` when in
@@ -1231,6 +1299,7 @@ impl TidepoolService {
     pub async fn reset_namespace(&self, key: &StoreKey) -> Result<(), AppError> {
         let lc = self.pool.lifecycle_lock(key).await;
         let _lc_guard = lc.write().await;
+        self.auto_checkpoint.clear_namespace(key);
         self.pool.reset(key).await?;
         if let Some(registry) = self.walrus_registry.as_ref() {
             registry
@@ -1345,6 +1414,10 @@ impl TidepoolService {
         } else {
             (None, 1)
         };
+
+        // Capture dirty turn count BEFORE taking the local store snapshot so any writes
+        // arriving while the archive uploads remain dirty for the next checkpoint.
+        let pre_snapshot_dirty_turns = self.auto_checkpoint.current_dirty_turns(key);
 
         // Snapshot phase: hold shared lifecycle `.read()` + store mutex ONLY while flushing & packing.
         let (state, expected_epoch, new_generation, head_pos, packed, snapshot_address_key) = {
@@ -1499,6 +1572,9 @@ impl TidepoolService {
                 )?;
             }
         }
+
+        self.auto_checkpoint
+            .consume_dirty_turns(key, pre_snapshot_dirty_turns);
 
         Ok(summary)
     }
@@ -1662,6 +1738,7 @@ impl TidepoolService {
         };
         summary.rust_open_ms = t_open.elapsed().as_millis() as u64;
         summary.restored_nodes = restored_nodes;
+        self.auto_checkpoint.clear_namespace(key);
         Ok(summary)
     }
 
@@ -1746,12 +1823,14 @@ impl TidepoolService {
                 .await;
             self.release_walrus_quota(reservation_id).await;
             let (summary, offloaded) = offload_and_commit?;
+            self.mark_dirty(key, account_id, 1);
             return Ok((summary, Some(offloaded)));
         }
 
         let summary = self
             .record_text(key, &key.owner, text, None, occurred_at)
             .await?;
+        self.mark_dirty(key, account_id, 1);
         Ok((summary, None))
     }
 
@@ -1979,7 +2058,12 @@ impl TidepoolService {
         if let Some(ep) = enforced_epoch {
             Self::bind_local_epoch_if_unset(&dir, ep)?;
         }
-        accept_downloaded_brain(&mut entry.store, &encoder, downloaded, max_class)
+        let imported =
+            accept_downloaded_brain(&mut entry.store, &encoder, downloaded, max_class)?;
+        if imported.new_nodes > 0 || imported.new_edges > 0 {
+            self.mark_dirty(target_key, &auth.account_id, 1);
+        }
+        Ok(imported)
     }
 
     /// Use Case 3: List published `tidepool-brain` packs for `owner`.
@@ -2016,6 +2100,7 @@ impl TidepoolService {
         let _pub_guard = pub_lock.lock().await;
         let lock = self.pool.lifecycle_lock(key).await;
         let _guard = lock.write().await;
+        let pre_snapshot_dirty_turns = self.auto_checkpoint.current_dirty_turns(key);
 
         if !self.pool.has_local_journal(key) {
             if let Some(registry) = self.walrus_registry.as_ref() {
@@ -2336,6 +2421,13 @@ impl TidepoolService {
                     )
                     .await?;
             }
+        }
+
+        if new_checkpoint_blob_id.is_some() {
+            self.auto_checkpoint
+                .consume_dirty_turns(key, pre_snapshot_dirty_turns);
+        } else {
+            self.mark_dirty(key, &auth.account_id, 1);
         }
 
         let old_checkpoint_blob_id = old_checkpoint_rec.map(|r| r.checkpoint_blob_id);

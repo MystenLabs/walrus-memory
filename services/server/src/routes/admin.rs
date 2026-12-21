@@ -1520,6 +1520,9 @@ async fn restore_unbounded(
                 }
             }
         }
+        if recorded > 0 {
+            tp.mark_dirty(&key, &auth.account_id, recorded);
+        }
         tracing::info!(
             owner = %owner,
             namespace = %namespace,

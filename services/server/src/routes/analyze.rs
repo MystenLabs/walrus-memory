@@ -810,6 +810,7 @@ pub async fn analyze(
             if use_unified_tidepool && tidepool_unified_prepared.is_none() {
                 summary.used_fallback = true;
             }
+            tp.mark_dirty(&key, &auth.account_id, 1);
             tracing::info!(
                 owner = %owner,
                 namespace = %namespace,
@@ -1447,6 +1448,7 @@ pub async fn analyze(
                 if use_unified_tidepool && tidepool_unified_prepared.is_none() {
                     summary.used_fallback = true;
                 }
+                tp.mark_dirty(&key, &auth.account_id, 1);
                 tracing::info!(
                     owner = %owner,
                     namespace = %namespace,

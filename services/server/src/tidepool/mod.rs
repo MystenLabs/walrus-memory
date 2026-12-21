@@ -12,6 +12,7 @@ pub mod extractor;
 pub mod pool;
 pub mod provenance;
 pub mod registry;
+pub mod scheduler;
 pub mod service;
 pub mod transport;
 
@@ -32,6 +33,7 @@ pub use provenance::{FetchedProvenance, OffloadedProvenance};
 pub use registry::{
     CheckpointRecord, ProvenanceBlobRecord, PublishedBrainRecord, TidepoolWalrusRegistry,
 };
+pub use scheduler::FlushSummary;
 pub use service::TidepoolService;
 pub use transport::{
     DownloadedBlob, InMemoryWalrusTransport, SidecarWalrusTransport, UploadedBlob,
@@ -152,6 +154,7 @@ pub struct TidepoolConfig {
     pub walrus_checkpoint_enabled: bool,
     pub walrus_checkpoint_only: bool,
     pub checkpoint_every_turns: usize,
+    pub checkpoint_idle_secs: u64,
     pub checkpoint_include_f16: bool,
     pub provenance_offload_bytes: usize,
 }
@@ -176,6 +179,7 @@ impl Default for TidepoolConfig {
             walrus_checkpoint_enabled: false,
             walrus_checkpoint_only: false,
             checkpoint_every_turns: 50,
+            checkpoint_idle_secs: 300,
             checkpoint_include_f16: true,
             provenance_offload_bytes: 4096,
         }
@@ -314,17 +318,21 @@ impl TidepoolConfig {
         if let Some(raw) = lookup("TIDEPOOL_CHECKPOINT_EVERY_TURNS") {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
-                let parsed = trimmed.parse::<usize>().map_err(|_| {
+                cfg.checkpoint_every_turns = trimmed.parse::<usize>().map_err(|_| {
                     AppError::BadRequest(format!(
-                        "invalid TIDEPOOL_CHECKPOINT_EVERY_TURNS {trimmed:?}; expected positive integer"
+                        "invalid TIDEPOOL_CHECKPOINT_EVERY_TURNS {trimmed:?}; expected non-negative integer"
                     ))
                 })?;
-                if parsed == 0 {
-                    return Err(AppError::BadRequest(
-                        "invalid TIDEPOOL_CHECKPOINT_EVERY_TURNS \"0\"; expected >= 1".into(),
-                    ));
-                }
-                cfg.checkpoint_every_turns = parsed;
+            }
+        }
+        if let Some(raw) = lookup("TIDEPOOL_CHECKPOINT_IDLE_SECS") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                cfg.checkpoint_idle_secs = trimmed.parse::<u64>().map_err(|_| {
+                    AppError::BadRequest(format!(
+                        "invalid TIDEPOOL_CHECKPOINT_IDLE_SECS {trimmed:?}; expected non-negative integer"
+                    ))
+                })?;
             }
         }
         if let Some(raw) = lookup("TIDEPOOL_CHECKPOINT_INCLUDE_F16") {
@@ -481,6 +489,9 @@ mod tests {
         assert_eq!(cfg.max_open_stores, 64);
         assert_eq!(cfg.default_budget, 512);
         assert_eq!(cfg.default_depth, 4);
+        assert!(!cfg.walrus_checkpoint_enabled);
+        assert_eq!(cfg.checkpoint_every_turns, 50);
+        assert_eq!(cfg.checkpoint_idle_secs, 300);
     }
 
     #[test]
@@ -494,6 +505,9 @@ mod tests {
             ("TIDEPOOL_MAX_OPEN_STORES", "128"),
             ("TIDEPOOL_DEFAULT_BUDGET", "1024"),
             ("TIDEPOOL_DEFAULT_DEPTH", "6"),
+            ("TIDEPOOL_WALRUS_CHECKPOINT_ENABLED", "true"),
+            ("TIDEPOOL_CHECKPOINT_EVERY_TURNS", "25"),
+            ("TIDEPOOL_CHECKPOINT_IDLE_SECS", "120"),
         ]
         .into_iter()
         .collect();
@@ -508,6 +522,18 @@ mod tests {
         assert_eq!(cfg.max_open_stores, 128);
         assert_eq!(cfg.default_budget, 1024);
         assert_eq!(cfg.default_depth, 6);
+        assert!(cfg.walrus_checkpoint_enabled);
+        assert_eq!(cfg.checkpoint_every_turns, 25);
+        assert_eq!(cfg.checkpoint_idle_secs, 120);
+
+        let zero_triggers = TidepoolConfig::from_lookup(|k| match k {
+            "TIDEPOOL_CHECKPOINT_EVERY_TURNS" => Some("0".to_string()),
+            "TIDEPOOL_CHECKPOINT_IDLE_SECS" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(zero_triggers.checkpoint_every_turns, 0);
+        assert_eq!(zero_triggers.checkpoint_idle_secs, 0);
     }
 
     #[test]
@@ -536,5 +562,10 @@ mod tests {
             (k == "TIDEPOOL_DEFAULT_DEPTH").then(|| "-1".to_string())
         });
         assert!(bad_depth.is_err());
+
+        let bad_idle = TidepoolConfig::from_lookup(|k| {
+            (k == "TIDEPOOL_CHECKPOINT_IDLE_SECS").then(|| "-5".to_string())
+        });
+        assert!(bad_idle.is_err());
     }
 }

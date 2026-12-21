@@ -1582,6 +1582,7 @@ pub struct StorageQuotaEnforcer {
     max_storage_bytes: i64,
 }
 
+#[cfg_attr(not(feature = "tidepool"), allow(dead_code))]
 impl StorageQuotaEnforcer {
     pub fn new(db: std::sync::Arc<crate::storage::db::VectorDb>, max_storage_bytes: i64) -> Self {
         Self {

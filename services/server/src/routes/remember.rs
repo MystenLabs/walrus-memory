@@ -534,6 +534,7 @@ fn spawn_prepare_remember_job(
                     let key = crate::tidepool::StoreKey::new(&owner, &namespace);
                     match tp.record_text(&key, &owner, &text, Some(&job_id), None).await {
                         Ok(summary) => {
+                            tp.mark_dirty(&key, &account_id, 1);
                             tracing::info!(
                                 job_id = %job_id,
                                 owner = %owner,
@@ -809,11 +810,16 @@ fn spawn_prepare_bulk_remember_job(
                 #[cfg(feature = "tidepool")]
                 if let Some(ref tp) = state.tidepool {
                     let mut recorded = 0usize;
+                    let mut recorded_per_ns: std::collections::HashMap<String, usize> =
+                        std::collections::HashMap::new();
                     for jid in &enqueued_job_ids {
                         if let Some((ns, text)) = tidepool_texts.get(jid) {
                             let key = crate::tidepool::StoreKey::new(&owner, ns);
                             match tp.record_text(&key, &owner, text, Some(jid), None).await {
-                                Ok(_) => recorded += 1,
+                                Ok(_) => {
+                                    recorded += 1;
+                                    *recorded_per_ns.entry(ns.clone()).or_insert(0) += 1;
+                                }
                                 Err(err) => {
                                     tracing::error!(
                                         job_id = %jid,
@@ -825,6 +831,10 @@ fn spawn_prepare_bulk_remember_job(
                                 }
                             }
                         }
+                    }
+                    for (ns, count) in recorded_per_ns {
+                        let key = crate::tidepool::StoreKey::new(&owner, &ns);
+                        tp.mark_dirty(&key, &account_id, count);
                     }
                     tracing::info!(
                         owner = %owner,

@@ -3326,6 +3326,9 @@ async fn main() {
                 max_open_stores = tp_cfg.max_open_stores,
                 default_budget = tp_cfg.default_budget,
                 default_depth = tp_cfg.default_depth,
+                walrus_checkpoint_enabled = tp_cfg.walrus_checkpoint_enabled,
+                checkpoint_every_turns = tp_cfg.checkpoint_every_turns,
+                checkpoint_idle_secs = tp_cfg.checkpoint_idle_secs,
                 "  tidepool: enabled (embedded knowledge-graph engine)"
             );
             let walrus_transport: Arc<dyn tidepool::WalrusBlobTransport> =
@@ -4106,6 +4109,24 @@ async fn main() {
         }
     });
 
+    // Spawn automatic background Tidepool checkpointing when enabled.
+    // Signaled AFTER HTTP drain completes and BEFORE stopping the Walrus/Seal sidecar
+    // so pending dirty namespaces are flushed cleanly during graceful shutdown.
+    #[cfg(feature = "tidepool")]
+    let tidepool_checkpointer: Option<(
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<tidepool::FlushSummary>,
+    )> = state.tidepool.as_ref().and_then(|tp| {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let handle = tp.spawn_background_checkpointer(rx)?;
+        tracing::info!(
+            checkpoint_every_turns = tp.config().checkpoint_every_turns,
+            checkpoint_idle_secs = tp.config().checkpoint_idle_secs,
+            "  tidepool: background checkpointer spawned"
+        );
+        Some((tx, handle))
+    });
+
     // Spawn background task for proactive wallet balance monitoring
     {
         let balance_monitor_state = state.clone();
@@ -4626,6 +4647,33 @@ async fn main() {
             drain_timeout_secs = drain_timeout.as_secs(),
             "open connections did not drain in time; stopping without them",
         ),
+    }
+
+    // Flush dirty Tidepool checkpoints AFTER HTTP drain finishes and BEFORE stopping the
+    // Walrus/Seal sidecar (which signs/encrypts and uploads the final checkpoint blobs).
+    #[cfg(feature = "tidepool")]
+    if let Some((tx, handle)) = tidepool_checkpointer {
+        let _ = tx.send(true);
+        let flush_timeout = std::time::Duration::from_secs(15);
+        match tokio::time::timeout(flush_timeout, handle).await {
+            Ok(Ok(summary)) => {
+                tracing::info!(
+                    attempted = summary.attempted,
+                    succeeded = summary.succeeded,
+                    failed = summary.failed,
+                    "tidepool shutdown checkpoint flush completed"
+                );
+            }
+            Ok(Err(join_err)) => {
+                tracing::error!(error = %join_err, "tidepool background checkpointer task panicked during shutdown");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    timeout_secs = flush_timeout.as_secs(),
+                    "tidepool shutdown checkpoint flush timed out; proceeding to stop sidecar"
+                );
+            }
+        }
     }
 
     // Cleanup sidecar after shutdown. SIGTERM lets it stop the seal child;
