@@ -74,6 +74,7 @@ pub struct UnifiedPreparedTurn {
     pub shown_ids: Vec<NodeId>,
     pub retries_used: usize,
     pub extract_mode: ExtractMode,
+    pub reset_epoch: Option<i64>,
 }
 
 /// Async facade over per-tenant embedded Tidepool stores.
@@ -248,6 +249,40 @@ impl TidepoolService {
         Ok(())
     }
 
+    /// Must be called WHILE holding `lifecycle_lock.read()` right BEFORE opening/mutating
+    /// a store. Re-verifies Postgres `reset_epoch == expected_epoch` AND verifies any
+    /// existing local store's `reset_epoch` matches `expected_epoch`, rejecting delayed
+    /// pre-forget writes with `409 Conflict` even if a fresh post-forget store already exists.
+    async fn verify_write_epoch_under_lock(
+        &self,
+        key: &StoreKey,
+        expected_epoch: Option<i64>,
+    ) -> Result<(), AppError> {
+        let (Some(registry), Some(expected_ep)) = (self.walrus_registry.as_ref(), expected_epoch)
+        else {
+            return Ok(());
+        };
+        let live_ep = registry.get_namespace_epoch(&key.owner, &key.namespace).await?;
+        if live_ep != expected_ep {
+            return Err(AppError::Conflict(format!(
+                "namespace {:?} was reset during write (epoch {expected_ep} -> {live_ep})",
+                key.namespace
+            )));
+        }
+        if self.pool.has_local_journal(key) {
+            let local_ep = read_checkpoint_state(&self.pool.store_dir(key))
+                .reset_epoch
+                .unwrap_or(1);
+            if local_ep != expected_ep {
+                return Err(AppError::Conflict(format!(
+                    "local store reset_epoch ({local_ep}) does not match write epoch ({expected_ep}) for namespace {:?}",
+                    key.namespace
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Record raw text as a `BlobKind::TranscriptSpan` on `Channel::Operator`
     /// under `Principal::new(owner, Tier::Trusted)`.
     pub async fn record_text(
@@ -276,33 +311,18 @@ impl TidepoolService {
             .transpose()?
             .unwrap_or_else(jiff::Timestamp::now);
         let enforced_epoch = self.enforce_namespace_epoch(key).await?;
+        let write_epoch = pinned_epoch.or(enforced_epoch);
         let dir = self.pool.store_dir(key);
         let rendered = format!("{}: {text}", BlobKind::TranscriptSpan);
         let encoder = self.build_encoder_for_texts(&dir, &[rendered]).await?;
 
         let lc = self.pool.lifecycle_lock(key).await;
         let _lc_guard = lc.read().await;
-
-        // When pinned to a specific pre-upload `reset_epoch`, verify Postgres STILL matches
-        // while holding `lifecycle_lock.read()` BEFORE opening or writing the local store.
-        let bind_epoch = if let Some(expected_ep) = pinned_epoch {
-            if let Some(registry) = self.walrus_registry.as_ref() {
-                let live_ep = registry.get_namespace_epoch(&key.owner, &key.namespace).await?;
-                if live_ep != expected_ep {
-                    return Err(AppError::Conflict(format!(
-                        "namespace {:?} was reset before local write (epoch {expected_ep} -> {live_ep})",
-                        key.namespace
-                    )));
-                }
-            }
-            Some(expected_ep)
-        } else {
-            enforced_epoch
-        };
+        self.verify_write_epoch_under_lock(key, write_epoch).await?;
 
         let entry_arc = self.pool.get_or_open(key, &encoder).await?;
         let mut entry = entry_arc.lock().await;
-        if let Some(ep) = bind_epoch {
+        if let Some(ep) = write_epoch {
             Self::bind_local_epoch_if_unset(&dir, ep)?;
         }
 
@@ -388,6 +408,7 @@ impl TidepoolService {
         let encoder = self.build_encoder_for_texts(&dir, &candidate_texts).await?;
         let lc = self.pool.lifecycle_lock(key).await;
         let _lc_guard = lc.read().await;
+        self.verify_write_epoch_under_lock(key, enforced_epoch).await?;
         let entry_arc = self.pool.get_or_open(key, &encoder).await?;
         let mut entry = entry_arc.lock().await;
         if let Some(ep) = enforced_epoch {
@@ -478,8 +499,9 @@ impl TidepoolService {
             None
         };
 
+        let expected_epoch = self.enforce_namespace_epoch(key).await?;
         let record_summary = self
-            .record_text(key, owner, raw_text, shared_source_blob, occurred_at)
+            .record_text_with_epoch(key, owner, raw_text, shared_source_blob, occurred_at, expected_epoch)
             .await?;
         let source_node_hex = record_summary.source_node_id.clone();
         let mut shown_ids: Vec<NodeId> = Vec::new();
@@ -531,10 +553,13 @@ impl TidepoolService {
                 let _lc_guard = lc.read().await;
                 let dir = self.pool.store_dir(key);
                 let open_encoder = self.build_open_encoder(&dir);
-                let entry_arc = self.pool.get_or_open(key, &open_encoder).await?;
-                let entry = entry_arc.lock().await;
-                let reader = Reader::new(owner, Class::Private);
-                collect_recent_live_facts(entry.store.graph(), &reader, 15)
+                if let Some(entry_arc) = self.pool.get_if_exists(key, &open_encoder).await? {
+                    let entry = entry_arc.lock().await;
+                    let reader = Reader::new(owner, Class::Private);
+                    collect_recent_live_facts(entry.store.graph(), &reader, 15)
+                } else {
+                    Vec::new()
+                }
             };
             for (id, text) in recent_facts {
                 if seen_prior.insert(id) {
@@ -600,16 +625,23 @@ impl TidepoolService {
             let lc = self.pool.lifecycle_lock(key).await;
             let _lc_guard = lc.read().await;
             let open_encoder = self.build_open_encoder(&dir);
-            let entry_arc = self.pool.get_or_open(key, &open_encoder).await?;
-            let entry = entry_arc.lock().await;
-            collect_candidate_texts(&schema, entry.store.graph())
+            if let Some(entry_arc) = self.pool.get_if_exists(key, &open_encoder).await? {
+                let entry = entry_arc.lock().await;
+                collect_candidate_texts(&schema, entry.store.graph())
+            } else {
+                Vec::new()
+            }
         };
 
         let encoder = self.build_encoder_for_texts(&dir, &candidate_texts).await?;
         let lc = self.pool.lifecycle_lock(key).await;
         let _lc_guard = lc.read().await;
+        self.verify_write_epoch_under_lock(key, expected_epoch).await?;
         let entry_arc = self.pool.get_or_open(key, &encoder).await?;
         let mut entry = entry_arc.lock().await;
+        if let Some(ep) = expected_epoch {
+            Self::bind_local_epoch_if_unset(&dir, ep)?;
+        }
 
         let ctx = WriteContext::new(Principal::new(delegate_pk, Tier::Agent), "memwal", ts)
             .at_clearance(Class::Private)
@@ -694,21 +726,20 @@ impl TidepoolService {
         let server_cfg = self.server_config.as_deref().ok_or_else(|| {
             AppError::Internal("server config not wired for unified Tidepool extraction".into())
         })?;
+        let reset_epoch = self.enforce_namespace_epoch(key).await?;
 
         let mut shown_ids: Vec<NodeId> = Vec::new();
         let mut seen_prior: HashSet<NodeId> = HashSet::new();
         let mut prior_facts: Vec<(String, String)> = Vec::new();
 
-        if let Ok(prior_hits) = self.recall(key, owner, raw_text, 8, occurred_at).await {
-            for hit in prior_hits {
-                if hit.node_kind != "fact" {
-                    continue;
-                }
-                if let Ok(id) = hit.node_id.parse::<NodeId>() {
-                    if seen_prior.insert(id) {
-                        shown_ids.push(id);
-                        prior_facts.push((hit.node_id, hit.text));
-                    }
+        for hit in self.recall(key, owner, raw_text, 8, occurred_at).await? {
+            if hit.node_kind != "fact" {
+                continue;
+            }
+            if let Ok(id) = hit.node_id.parse::<NodeId>() {
+                if seen_prior.insert(id) {
+                    shown_ids.push(id);
+                    prior_facts.push((hit.node_id, hit.text));
                 }
             }
         }
@@ -789,6 +820,7 @@ impl TidepoolService {
             shown_ids,
             retries_used,
             extract_mode,
+            reset_epoch,
         })
     }
 
@@ -807,8 +839,12 @@ impl TidepoolService {
         occurred_at: Option<DateTime<Utc>>,
     ) -> Result<(TidepoolIngestSummary, Vec<String>), AppError> {
         let primary_blob = stored_pairs.first().map(|(_, b)| b.as_str());
+        let expected_epoch = match prepared.reset_epoch {
+            Some(ep) => Some(ep),
+            None => self.enforce_namespace_epoch(key).await?,
+        };
         let record_summary = self
-            .record_text(key, owner, raw_text, primary_blob, occurred_at)
+            .record_text_with_epoch(key, owner, raw_text, primary_blob, occurred_at, expected_epoch)
             .await?;
 
         let source_node_hex = record_summary.source_node_id.clone();
@@ -875,16 +911,23 @@ impl TidepoolService {
             let lc = self.pool.lifecycle_lock(key).await;
             let _lc_guard = lc.read().await;
             let open_encoder = self.build_open_encoder(&dir);
-            let entry_arc = self.pool.get_or_open(key, &open_encoder).await?;
-            let entry = entry_arc.lock().await;
-            collect_candidate_texts(&schema, entry.store.graph())
+            if let Some(entry_arc) = self.pool.get_if_exists(key, &open_encoder).await? {
+                let entry = entry_arc.lock().await;
+                collect_candidate_texts(&schema, entry.store.graph())
+            } else {
+                Vec::new()
+            }
         };
 
         let encoder = self.build_encoder_for_texts(&dir, &candidate_texts).await?;
         let lc = self.pool.lifecycle_lock(key).await;
         let _lc_guard = lc.read().await;
+        self.verify_write_epoch_under_lock(key, expected_epoch).await?;
         let entry_arc = self.pool.get_or_open(key, &encoder).await?;
         let mut entry = entry_arc.lock().await;
+        if let Some(ep) = expected_epoch {
+            Self::bind_local_epoch_if_unset(&dir, ep)?;
+        }
 
         let ctx = WriteContext::new(Principal::new(delegate_pk, Tier::Agent), "memwal", ts)
             .at_clearance(Class::Private)
@@ -1848,6 +1891,7 @@ impl TidepoolService {
             ));
         };
 
+        let enforced_epoch = self.enforce_namespace_epoch(target_key).await?;
         let downloaded = download_brain_bundle(
             transport,
             &target_key.owner,
@@ -1857,9 +1901,10 @@ impl TidepoolService {
         )
         .await?;
 
-        let enforced_epoch = self.enforce_namespace_epoch(target_key).await?;
         let lc = self.pool.lifecycle_lock(target_key).await;
         let _lc_guard = lc.read().await;
+        self.verify_write_epoch_under_lock(target_key, enforced_epoch)
+            .await?;
         let dir = self.pool.store_dir(target_key);
         let encoder = self.build_open_encoder(&dir);
         let entry_arc = self.pool.get_or_open(target_key, &encoder).await?;
@@ -3706,55 +3751,68 @@ mod tests {
         );
 
         // Case C: Post-forget empty recall -> write -> recall MUST NOT lose the new write,
-        // and cross-pod warm reads (`recall`, `fetch_provenance`, `publish_brain`) + epochless
-        // pre-reset journals on `checkpoint`/`compact` MUST reject/invalidate stale state!
+        // three INDEPENDENT warm pods prove `recall`, `fetch_provenance`, and `publish_brain`
+        // each invalidate stale state on their own, AND epochless pre-reset journals fail with 409!
         let ns_post = format!("test-post-forget-{}", uuid::Uuid::new_v4().simple());
         let key_post = StoreKey::new("0xpauseowner", &ns_post);
         let tmp_c1 = TempDir::new("post-forget-pod-1");
-        let tmp_c2 = TempDir::new("post-forget-pod-2");
-        let svc_c1 = TidepoolService::new(make_cfg(&tmp_c1.path), None, reqwest::Client::new(), None)
-            .with_walrus(
+        let tmp_c2a = TempDir::new("post-forget-pod-2a");
+        let tmp_c2b = TempDir::new("post-forget-pod-2b");
+        let tmp_c2c = TempDir::new("post-forget-pod-2c");
+        let make_pod = |p: &Path| {
+            TidepoolService::new(make_cfg(p), None, reqwest::Client::new(), None).with_walrus(
                 Arc::new(crate::tidepool::transport::InMemoryWalrusTransport::new()),
                 Some(registry.clone()),
-            );
-        let svc_c2 = TidepoolService::new(make_cfg(&tmp_c2.path), None, reqwest::Client::new(), None)
-            .with_walrus(
-                Arc::new(crate::tidepool::transport::InMemoryWalrusTransport::new()),
-                Some(registry.clone()),
-            );
+            )
+        };
+        let svc_c1 = make_pod(&tmp_c1.path);
+        let svc_c2_recall = make_pod(&tmp_c2a.path);
+        let svc_c2_prov = make_pod(&tmp_c2b.path);
+        let svc_c2_brain = make_pod(&tmp_c2c.path);
 
-        // Seed warm Pod 2 at epoch 1 with an offloaded provenance stub, then run forget on Pod 1 (epoch 2).
-        let (ing_c2, _) = svc_c2
+        // Seed all 3 independent warm pods at epoch 1, then run forget on Pod 1 (epoch 2).
+        svc_c2_recall
+            .record_text(&key_post, "0xpauseowner", "STALE_POD2A_SECRET_MEMORY", None, None)
+            .await
+            .unwrap();
+        let (ing_c2b, _) = svc_c2_prov
             .record_with_provenance_offload(
                 &key_post,
                 "0xacct",
-                "STALE_POD2_SECRET_MEMORY_BEFORE_FORGET",
+                "STALE_POD2B_SECRET_PROVENANCE_BEFORE_FORGET",
                 true,
                 None,
             )
             .await
             .unwrap();
-        let stale_node_c2 = ing_c2.source_node_id.unwrap();
+        let stale_node_c2b = ing_c2b.source_node_id.unwrap();
+        svc_c2_brain
+            .record_text(&key_post, "0xpauseowner", "STALE_POD2C_SECRET_BRAIN_TOPIC", None, None)
+            .await
+            .unwrap();
         svc_c1.reset_namespace(&key_post).await.unwrap();
 
-        // Warm Pod 2's direct `recall` (used by `/api/ask`), `fetch_provenance`, and `publish_brain`
-        // MUST all invalidate the stale local store without needing `ensure_hydrated_if_missing`!
-        let stale_recall = svc_c2
-            .recall(&key_post, "0xpauseowner", "STALE_POD2_SECRET", 5, None)
+        // Each independent warm pod invalidates its own stale store on first access:
+        let stale_recall = svc_c2_recall
+            .recall(&key_post, "0xpauseowner", "STALE_POD2A_SECRET", 5, None)
             .await
             .unwrap();
         assert!(stale_recall.is_empty(), "warm pod recall after cross-pod forget must be empty");
-        assert!(!svc_c2.pool.has_local_journal(&key_post));
+        assert!(!svc_c2_recall.pool.has_local_journal(&key_post));
+
         assert!(matches!(
-            svc_c2.fetch_provenance(&key_post, Some(&stale_node_c2), None, &auth).await,
+            svc_c2_prov.fetch_provenance(&key_post, Some(&stale_node_c2b), None, &auth).await,
             Err(AppError::BlobNotFound(_))
         ));
+        assert!(!svc_c2_prov.pool.has_local_journal(&key_post));
+
         assert!(matches!(
-            svc_c2
-                .publish_brain(&key_post, "0xacct", "STALE", "Stale", Class::Private, true)
+            svc_c2_brain
+                .publish_brain(&key_post, "0xacct", "STALE_POD2C", "Stale", Class::Private, true)
                 .await,
             Err(AppError::BlobNotFound(_))
         ));
+        assert!(!svc_c2_brain.pool.has_local_journal(&key_post));
 
         // On Pod 1 (at epoch 2): empty recall must NOT bootstrap an epochless journal,
         // subsequent `record_text` binds to epoch 2, and following recall keeps the new write!
@@ -3795,5 +3853,81 @@ mod tests {
             svc_c1.compact_namespace(&key_post, &auth, &[], true).await,
             Err(AppError::Conflict(_))
         ));
+
+        // Case D: Delayed ordinary write paused mid-embedding at epoch 1 MUST return 409 Conflict
+        // after reset + a fresh epoch-2 write (never appending pre-forget text to the epoch-2 store)!
+        struct PausedEmbedder {
+            entered: Arc<tokio::sync::Notify>,
+            resume: Arc<tokio::sync::Notify>,
+            pause_once: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl Embedder for PausedEmbedder {
+            async fn embed(&self, _text: &str) -> Result<Vec<f32>, AppError> {
+                if self.pause_once.swap(false, Ordering::SeqCst) {
+                    self.entered.notify_one();
+                    self.resume.notified().await;
+                }
+                Ok(vec![0.1; 16])
+            }
+        }
+
+        let ns_emb = format!("test-pause-embed-{}", uuid::Uuid::new_v4().simple());
+        let key_emb = StoreKey::new("0xpauseowner", &ns_emb);
+        let tmp_d = TempDir::new("pause-embed-pod");
+        let emb_entered = Arc::new(tokio::sync::Notify::new());
+        let emb_resume = Arc::new(tokio::sync::Notify::new());
+        let emb_cfg = TidepoolConfig {
+            enabled: true,
+            data_dir: tmp_d.path.clone(),
+            encoder: EncoderKind::CachedOpenAi,
+            ranking: RankingKind::Hybrid,
+            walrus_checkpoint_enabled: true,
+            ..Default::default()
+        };
+        let paused_embedder: Arc<dyn Embedder> = Arc::new(PausedEmbedder {
+            entered: emb_entered.clone(),
+            resume: emb_resume.clone(),
+            pause_once: std::sync::atomic::AtomicBool::new(true),
+        });
+        let svc_d = Arc::new(
+            TidepoolService::new(emb_cfg, Some(paused_embedder), reqwest::Client::new(), None)
+                .with_walrus(
+                    Arc::new(crate::tidepool::transport::InMemoryWalrusTransport::new()),
+                    Some(registry.clone()),
+                ),
+        );
+
+        let svc_d_task = svc_d.clone();
+        let key_emb_task = key_emb.clone();
+        let delayed_write = tokio::spawn(async move {
+            svc_d_task
+                .record_text(&key_emb_task, "0xpauseowner", "STALE_EPOCH1_PRE_FORGET_TEXT", None, None)
+                .await
+        });
+        emb_entered.notified().await;
+
+        // While epoch-1 write is paused mid-embedding: run forget (epoch 2) AND commit a fresh epoch-2 write!
+        svc_d.reset_namespace(&key_emb).await.unwrap();
+        svc_d
+            .record_text(&key_emb, "0xpauseowner", "FRESH_EPOCH2_CLEAN_TEXT", None, None)
+            .await
+            .unwrap();
+
+        // Resume paused epoch-1 write: MUST be rejected with 409 Conflict and NOT corrupt epoch-2 store!
+        emb_resume.notify_one();
+        let delayed_res = delayed_write.await.unwrap();
+        assert!(
+            matches!(delayed_res, Err(AppError::Conflict(_))),
+            "delayed ordinary write paused across reset+recreate must return 409 Conflict: {delayed_res:?}"
+        );
+        let journal_d =
+            std::fs::read_to_string(svc_d.pool.store_dir(&key_emb).join("journal.jsonl")).unwrap();
+        let stale_bytes = serde_json::to_string(b"STALE_EPOCH1_PRE_FORGET_TEXT".as_slice())
+            .unwrap();
+        assert!(
+            !journal_d.contains(stale_bytes.trim_matches(|c| c == '[' || c == ']')),
+            "stale epoch-1 text must never be written to epoch-2 journal"
+        );
     }
 }
