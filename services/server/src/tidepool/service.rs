@@ -41,8 +41,8 @@ use super::extractor::{
 };
 use super::pool::{peek_cached_encoder_id, TidepoolStorePool};
 use super::provenance::{
-    fetch_offloaded_provenance, offload_heavy_provenance, parse_stub_ref, FetchedProvenance,
-    OffloadedProvenance,
+    fetch_offloaded_provenance, parse_stub_ref, prepare_provenance_offload,
+    upload_prepared_provenance, FetchedProvenance, OffloadedProvenance,
 };
 use super::registry::{PublishedBrainRecord, TidepoolWalrusRegistry};
 use super::transport::WalrusBlobTransport;
@@ -50,6 +50,7 @@ use super::{
     chrono_to_jiff, EncoderKind, ExtractMode, StoreKey, TidepoolConfig, TidepoolIngestSummary,
     TidepoolRecallHit, TidepoolStoreStats,
 };
+use crate::rate_limit::StorageQuotaEnforcer;
 use crate::services::embedder::{Embedder, EMBEDDING_DIMS, EMBEDDING_MODEL};
 use crate::services::extractor::ExtractedFact;
 use crate::types::{AppError, AuthInfo, Config};
@@ -77,6 +78,10 @@ pub struct UnifiedPreparedTurn {
     pub reset_epoch: Option<i64>,
 }
 
+/// Conservative Seal IBE envelope overhead added to gzipped payloads when reserving
+/// storage quota before encryption (measured 292 B across devstack E2E/bench runs).
+const SEAL_ENVELOPE_OVERHEAD_BYTES: usize = 320;
+
 /// Async facade over per-tenant embedded Tidepool stores.
 pub struct TidepoolService {
     config: TidepoolConfig,
@@ -88,6 +93,7 @@ pub struct TidepoolService {
     cached_dims: AtomicUsize,
     walrus_transport: Option<Arc<dyn WalrusBlobTransport>>,
     walrus_registry: Option<TidepoolWalrusRegistry>,
+    quota: Option<StorageQuotaEnforcer>,
 }
 
 impl TidepoolService {
@@ -108,6 +114,7 @@ impl TidepoolService {
             cached_dims: AtomicUsize::new(0),
             walrus_transport: None,
             walrus_registry: None,
+            quota: None,
         }
     }
 
@@ -120,6 +127,35 @@ impl TidepoolService {
         self.walrus_transport = Some(transport);
         self.walrus_registry = registry;
         self
+    }
+
+    /// Attach per-owner storage quota enforcement for all paid Walrus write operations.
+    pub fn with_quota(mut self, quota: StorageQuotaEnforcer) -> Self {
+        self.quota = Some(quota);
+        self
+    }
+
+    async fn reserve_walrus_quota(
+        &self,
+        owner: &str,
+        kind: &str,
+        gzip_bytes: usize,
+    ) -> Result<Option<String>, AppError> {
+        let Some(quota) = self.quota.as_ref().filter(|q| q.is_enabled()) else {
+            return Ok(None);
+        };
+        let estimated = gzip_bytes
+            .saturating_add(SEAL_ENVELOPE_OVERHEAD_BYTES)
+            .min(i64::MAX as usize) as i64;
+        let id = format!("tp:{kind}:{}", uuid::Uuid::new_v4());
+        quota.reserve_one(owner, id.clone(), estimated).await?;
+        Ok(Some(id))
+    }
+
+    async fn release_walrus_quota(&self, reservation_id: Option<String>) {
+        if let (Some(quota), Some(id)) = (self.quota.as_ref(), reservation_id) {
+            quota.release_one(&id).await;
+        }
     }
 
     fn require_walrus_transport(&self) -> Result<&dyn WalrusBlobTransport, AppError> {
@@ -1377,59 +1413,68 @@ impl TidepoolService {
             (state, expected_epoch, new_gen, pos, packed, snapshot_key)
         };
 
-        // Network phase: ZERO store or lifecycle locks held while Seal-encrypting & uploading to Walrus
-        // (`/api/recall` and writes stay unblocked; `publication_lock` serializes concurrent compact/checkpoint).
-        let summary = upload_packed_checkpoint(
-            packed,
-            head_pos,
-            transport,
-            &key.owner,
-            account_id,
-            &key.namespace,
-        )
-        .await?;
+        // Network phase: reserve storage quota BEFORE Seal-encrypting & uploading to Walrus
+        // (ZERO store or lifecycle locks held during upload; reservation released AFTER commit or on error).
+        let reservation_id = self
+            .reserve_walrus_quota(&key.owner, "checkpoint", packed.gzip_bytes.len())
+            .await?;
+        let upload_and_commit: Result<CheckpointSummary, AppError> = async {
+            let summary = upload_packed_checkpoint(
+                packed,
+                head_pos,
+                transport,
+                &key.owner,
+                account_id,
+                &key.namespace,
+            )
+            .await?;
 
-        if let Some(registry) = self.walrus_registry.as_ref() {
-            if state.pending_compaction {
-                registry
-                    .commit_compaction_and_sync_provenance(
-                        &key.owner,
-                        &key.namespace,
-                        &summary.checkpoint_blob_id,
-                        summary.head_pos,
-                        summary.raw_bytes,
-                        summary.gzip_bytes,
-                        summary.ciphertext_bytes,
-                        &summary.payload_sha256,
-                        summary.includes_f16,
-                        expected_epoch,
-                        state.generation,
-                        state.base_blob_id.as_deref(),
-                        new_generation,
-                        &state.pending_pruned_blobs,
-                        &state.pending_remapped_nodes,
-                    )
-                    .await?;
-            } else {
-                registry
-                    .upsert_checkpoint(
-                        &key.owner,
-                        &key.namespace,
-                        &summary.checkpoint_blob_id,
-                        summary.head_pos,
-                        summary.raw_bytes,
-                        summary.gzip_bytes,
-                        summary.ciphertext_bytes,
-                        &summary.payload_sha256,
-                        summary.includes_f16,
-                        expected_epoch,
-                        state.generation,
-                        state.base_blob_id.as_deref(),
-                        new_generation,
-                    )
-                    .await?;
+            if let Some(registry) = self.walrus_registry.as_ref() {
+                if state.pending_compaction {
+                    registry
+                        .commit_compaction_and_sync_provenance(
+                            &key.owner,
+                            &key.namespace,
+                            &summary.checkpoint_blob_id,
+                            summary.head_pos,
+                            summary.raw_bytes,
+                            summary.gzip_bytes,
+                            summary.ciphertext_bytes,
+                            &summary.payload_sha256,
+                            summary.includes_f16,
+                            expected_epoch,
+                            state.generation,
+                            state.base_blob_id.as_deref(),
+                            new_generation,
+                            &state.pending_pruned_blobs,
+                            &state.pending_remapped_nodes,
+                        )
+                        .await?;
+                } else {
+                    registry
+                        .upsert_checkpoint(
+                            &key.owner,
+                            &key.namespace,
+                            &summary.checkpoint_blob_id,
+                            summary.head_pos,
+                            summary.raw_bytes,
+                            summary.gzip_bytes,
+                            summary.ciphertext_bytes,
+                            &summary.payload_sha256,
+                            summary.includes_f16,
+                            expected_epoch,
+                            state.generation,
+                            state.base_blob_id.as_deref(),
+                            new_generation,
+                        )
+                        .await?;
+                }
             }
+            Ok(summary)
         }
+        .await;
+        self.release_walrus_quota(reservation_id).await;
+        let summary = upload_and_commit?;
 
         // Advance local checkpoint lineage AFTER Postgres CAS succeeds ONLY IF the local
         // store identity (`key` + `checkpoint_state.json`) was NOT replaced while uploading.
@@ -1638,55 +1683,69 @@ impl TidepoolService {
         if should_offload {
             let transport = self.require_walrus_transport()?;
             let expected_epoch = self.enforce_namespace_epoch(key).await?.unwrap_or(1);
-            let offloaded = offload_heavy_provenance(
-                transport,
-                &key.owner,
-                account_id,
-                &key.namespace,
-                text,
-            )
-            .await?;
-
-            let summary = self
-                .record_text_with_epoch(
-                    key,
-                    &key.owner,
-                    &offloaded.stub_text,
-                    Some(&offloaded.walrus_blob_id),
-                    occurred_at,
-                    Some(expected_epoch),
-                )
+            let prepared = prepare_provenance_offload(text)?;
+            let reservation_id = self
+                .reserve_walrus_quota(&key.owner, "provenance", prepared.gzip_bytes.len())
                 .await?;
-            if let (Some(registry), Some(node_id)) =
-                (self.walrus_registry.as_ref(), summary.source_node_id.as_deref())
-            {
-                if let Err(err) = registry
-                    .upsert_provenance_blob(
+            let offload_and_commit: Result<(TidepoolIngestSummary, OffloadedProvenance), AppError> =
+                async {
+                    let offloaded = upload_prepared_provenance(
+                        prepared,
+                        transport,
                         &key.owner,
+                        account_id,
                         &key.namespace,
-                        node_id,
-                        &offloaded.walrus_blob_id,
-                        &offloaded.content_sha256,
-                        offloaded.raw_bytes,
-                        offloaded.gzip_bytes,
-                        &offloaded.preview_text,
-                        expected_epoch,
                     )
-                    .await
-                {
-                    // If `/api/forget` raced between `record_text` and `upsert_provenance_blob`,
-                    // erase the stale local store so the forgotten preview cannot survive locally.
-                    if matches!(err, AppError::Conflict(_)) {
-                        let lc = self.pool.lifecycle_lock(key).await;
-                        let _guard = lc.write().await;
-                        let cur_ep = read_checkpoint_state(&self.pool.store_dir(key)).reset_epoch;
-                        if cur_ep.is_none() || cur_ep == Some(expected_epoch) {
-                            self.pool.reset(key).await?;
+                    .await?;
+
+                    let summary = self
+                        .record_text_with_epoch(
+                            key,
+                            &key.owner,
+                            &offloaded.stub_text,
+                            Some(&offloaded.walrus_blob_id),
+                            occurred_at,
+                            Some(expected_epoch),
+                        )
+                        .await?;
+                    if let (Some(registry), Some(node_id)) = (
+                        self.walrus_registry.as_ref(),
+                        summary.source_node_id.as_deref(),
+                    ) {
+                        if let Err(err) = registry
+                            .upsert_provenance_blob(
+                                &key.owner,
+                                &key.namespace,
+                                node_id,
+                                &offloaded.walrus_blob_id,
+                                &offloaded.content_sha256,
+                                offloaded.raw_bytes,
+                                offloaded.gzip_bytes,
+                                offloaded.ciphertext_bytes,
+                                &offloaded.preview_text,
+                                expected_epoch,
+                            )
+                            .await
+                        {
+                            // If `/api/forget` raced between `record_text` and `upsert_provenance_blob`,
+                            // erase the stale local store so the forgotten preview cannot survive locally.
+                            if matches!(err, AppError::Conflict(_)) {
+                                let lc = self.pool.lifecycle_lock(key).await;
+                                let _guard = lc.write().await;
+                                let cur_ep =
+                                    read_checkpoint_state(&self.pool.store_dir(key)).reset_epoch;
+                                if cur_ep.is_none() || cur_ep == Some(expected_epoch) {
+                                    self.pool.reset(key).await?;
+                                }
+                            }
+                            return Err(err);
                         }
                     }
-                    return Err(err);
+                    Ok((summary, offloaded))
                 }
-            }
+                .await;
+            self.release_walrus_quota(reservation_id).await;
+            let (summary, offloaded) = offload_and_commit?;
             return Ok((summary, Some(offloaded)));
         }
 
@@ -1830,34 +1889,42 @@ impl TidepoolService {
                 include_evidence,
             )?
         };
-        let published = upload_prepared_brain(
-            prepared,
-            transport,
-            &key.owner,
-            account_id,
-            &key.namespace,
-        )
-        .await?;
-        if let Some(registry) = self.walrus_registry.as_ref() {
-            registry
-                .insert_brain(
-                    &published.brain_id,
-                    &key.owner,
-                    &key.namespace,
-                    &published.topic,
-                    &published.title,
-                    &published.walrus_blob_id,
-                    &published.fingerprint,
-                    published.node_count,
-                    published.edge_count,
-                    published.raw_bytes,
-                    published.gzip_bytes,
-                    published.ciphertext_bytes,
-                    &published.payload_sha256,
-                )
-                .await?;
+        let reservation_id = self
+            .reserve_walrus_quota(&key.owner, "brain", prepared.gzip_bytes.len())
+            .await?;
+        let publish_and_commit: Result<PublishedBrain, AppError> = async {
+            let published = upload_prepared_brain(
+                prepared,
+                transport,
+                &key.owner,
+                account_id,
+                &key.namespace,
+            )
+            .await?;
+            if let Some(registry) = self.walrus_registry.as_ref() {
+                registry
+                    .insert_brain(
+                        &published.brain_id,
+                        &key.owner,
+                        &key.namespace,
+                        &published.topic,
+                        &published.title,
+                        &published.walrus_blob_id,
+                        &published.fingerprint,
+                        published.node_count,
+                        published.edge_count,
+                        published.raw_bytes,
+                        published.gzip_bytes,
+                        published.ciphertext_bytes,
+                        &published.payload_sha256,
+                    )
+                    .await?;
+            }
+            Ok(published)
         }
-        Ok(published)
+        .await;
+        self.release_walrus_quota(reservation_id).await;
+        publish_and_commit
     }
 
     /// Use Case 3: Download, Seal-decrypt, review, and additively accept a
@@ -2104,51 +2171,62 @@ impl TidepoolService {
                     return Err(e);
                 }
             };
-            let ckpt = match upload_packed_checkpoint(
-                packed,
-                staged_head_pos,
-                transport,
-                &key.owner,
-                &auth.account_id,
-                &key.namespace,
-            )
-            .await
+            let reservation_id = match self
+                .reserve_walrus_quota(&key.owner, "compact", packed.gzip_bytes.len())
+                .await
             {
+                Ok(id) => id,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Err(e);
+                }
+            };
+            let upload_and_commit: Result<CheckpointSummary, AppError> = async {
+                let ckpt = upload_packed_checkpoint(
+                    packed,
+                    staged_head_pos,
+                    transport,
+                    &key.owner,
+                    &auth.account_id,
+                    &key.namespace,
+                )
+                .await?;
+
+                // Atomically CAS-advance Postgres checkpoint pointer AND sync provenance in ONE tx.
+                // If CAS fails (e.g. concurrent reset/write/compaction), `staging` is discarded and
+                // BOTH local `dir` and Postgres provenance remain 100% untouched!
+                if let Some(registry) = self.walrus_registry.as_ref() {
+                    registry
+                        .commit_compaction_and_sync_provenance(
+                            &key.owner,
+                            &key.namespace,
+                            &ckpt.checkpoint_blob_id,
+                            ckpt.head_pos,
+                            ckpt.raw_bytes,
+                            ckpt.gzip_bytes,
+                            ckpt.ciphertext_bytes,
+                            &ckpt.payload_sha256,
+                            ckpt.includes_f16,
+                            expected_epoch,
+                            state.generation,
+                            state.base_blob_id.as_deref(),
+                            new_generation,
+                            &combined_pruned_blobs,
+                            &combined_remapped,
+                        )
+                        .await?;
+                }
+                Ok(ckpt)
+            }
+            .await;
+            self.release_walrus_quota(reservation_id).await;
+            let ckpt = match upload_and_commit {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = std::fs::remove_dir_all(&staging);
                     return Err(e);
                 }
             };
-
-            // Atomically CAS-advance Postgres checkpoint pointer AND sync provenance in ONE tx.
-            // If CAS fails (e.g. concurrent reset/write/compaction), `staging` is discarded and
-            // BOTH local `dir` and Postgres provenance remain 100% untouched!
-            if let Some(registry) = self.walrus_registry.as_ref() {
-                if let Err(e) = registry
-                    .commit_compaction_and_sync_provenance(
-                        &key.owner,
-                        &key.namespace,
-                        &ckpt.checkpoint_blob_id,
-                        ckpt.head_pos,
-                        ckpt.raw_bytes,
-                        ckpt.gzip_bytes,
-                        ckpt.ciphertext_bytes,
-                        &ckpt.payload_sha256,
-                        ckpt.includes_f16,
-                        expected_epoch,
-                        state.generation,
-                        state.base_blob_id.as_deref(),
-                        new_generation,
-                        &combined_pruned_blobs,
-                        &combined_remapped,
-                    )
-                    .await
-                {
-                    let _ = std::fs::remove_dir_all(&staging);
-                    return Err(e);
-                }
-            }
 
             if let Err(err) = write_checkpoint_state(
                 &staging,
@@ -3479,6 +3557,7 @@ mod tests {
                 "deadbeef",
                 42,
                 20,
+                312,
                 "concurrent preview",
                 epoch_before_reset,
             )
@@ -3567,6 +3646,7 @@ mod tests {
                 "deadbeef",
                 42,
                 20,
+                312,
                 "delayed secret preview",
                 epoch_before_reset,
             )
@@ -3929,5 +4009,190 @@ mod tests {
             !journal_d.contains(stale_bytes.trim_matches(|c| c == '[' || c == ']')),
             "stale epoch-1 text must never be written to epoch-2 journal"
         );
+    }
+
+    #[tokio::test]
+    async fn walrus_upload_quota_enforced_across_all_four_write_paths() {
+        let db_url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://memwal:memwal_secret@127.0.0.1:5432/memwal".into());
+        let Ok(pg_pool) = sqlx::PgPool::connect(&db_url).await else {
+            return;
+        };
+        let db = Arc::new(crate::storage::db::VectorDb::from_pool(pg_pool));
+        let registry = TidepoolWalrusRegistry::new(db.pool().clone());
+        let owner = format!("0xquotaowner{}", uuid::Uuid::new_v4().simple());
+        let ns = "quota-ns";
+        let key = StoreKey::new(&owner, ns);
+        let auth = AuthInfo {
+            owner: owner.clone(),
+            account_id: "0xacct".into(),
+            public_key: "pk".into(),
+            delegate_key: None,
+            seal_session: None,
+        };
+
+        // 1. Tight quota (100 bytes): EVERY paid Walrus write path MUST return 402 QuotaExceeded
+        //    BEFORE calling WalrusBlobTransport::encrypt_and_upload (0 uploaded blobs, 0 leaked reservations)!
+        let tmp_tight = TempDir::new("quota-tight");
+        let transport_tight = Arc::new(crate::tidepool::transport::InMemoryWalrusTransport::new());
+        let cfg_tight = TidepoolConfig {
+            enabled: true,
+            data_dir: tmp_tight.path.clone(),
+            encoder: EncoderKind::HashedTrigrams,
+            ranking: RankingKind::Hybrid,
+            walrus_checkpoint_enabled: true,
+            provenance_offload_bytes: 16,
+            ..Default::default()
+        };
+        let svc_tight = TidepoolService::new(cfg_tight, None, reqwest::Client::new(), None)
+            .with_walrus(transport_tight.clone(), Some(registry.clone()))
+            .with_quota(StorageQuotaEnforcer::new(db.clone(), 100));
+
+        // Seed inline local text (no Walrus upload) so checkpoint/brain/compact have a store.
+        svc_tight
+            .record_text(&key, &owner, "Alice studies Rust and Move semantics", None, None)
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            svc_tight.checkpoint_namespace(&key, "0xacct", Some(false)).await,
+            Err(AppError::QuotaExceeded(_))
+        ));
+        assert!(matches!(
+            svc_tight
+                .record_with_provenance_offload(&key, "0xacct", "heavy provenance payload", true, None)
+                .await,
+            Err(AppError::QuotaExceeded(_))
+        ));
+        assert!(matches!(
+            svc_tight
+                .publish_brain(&key, "0xacct", "Alice", "Alice Brain", Class::Private, true)
+                .await,
+            Err(AppError::QuotaExceeded(_))
+        ));
+        assert!(matches!(
+            svc_tight.compact_namespace(&key, &auth, &[], true).await,
+            Err(AppError::QuotaExceeded(_))
+        ));
+        // Local-only compaction (upload_checkpoint = false) makes ZERO Walrus uploads and still works!
+        svc_tight.compact_namespace(&key, &auth, &[], false).await.unwrap();
+        assert_eq!(
+            transport_tight.blob_count().await,
+            0,
+            "over-quota rejections must NEVER invoke Walrus upload"
+        );
+        let leaked_tight: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*)::BIGINT FROM storage_reservations WHERE owner = $1",
+        )
+        .bind(&owner)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(leaked_tight.0, 0, "no quota reservations may leak after rejections");
+        drop(svc_tight);
+
+        // 2. Generous-for-one-upload quota: admit provenance + checkpoint, then verify committed
+        //    ciphertext bytes block another upload AND `/api/forget` frees quota cleanly!
+        let svc_fit = TidepoolService::new(
+            TidepoolConfig {
+                enabled: true,
+                data_dir: tmp_tight.path.clone(),
+                encoder: EncoderKind::HashedTrigrams,
+                ranking: RankingKind::Hybrid,
+                walrus_checkpoint_enabled: true,
+                provenance_offload_bytes: 16,
+                ..Default::default()
+            },
+            None,
+            reqwest::Client::new(),
+            None,
+        )
+        .with_walrus(transport_tight.clone(), Some(registry.clone()))
+        .with_quota(StorageQuotaEnforcer::new(db.clone(), 8_192));
+
+        let (_, off) = svc_fit
+            .record_with_provenance_offload(
+                &key,
+                "0xacct",
+                "offloaded provenance entry counted in storage quota",
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(off.is_some());
+        let ckpt = svc_fit
+            .checkpoint_namespace(&key, "0xacct", Some(false))
+            .await
+            .unwrap();
+        assert!(ckpt.ciphertext_bytes > 0);
+
+        // With committed checkpoint + provenance bytes already consuming most of a tight cap,
+        // a second service configured at `committed + 200` bytes MUST reject a new Brain publish!
+        let used_after_commit: (i64,) = sqlx::query_as(
+            "SELECT
+                (SELECT COALESCE(SUM(ciphertext_bytes)::BIGINT, 0) FROM tidepool_checkpoints WHERE owner = $1)
+              + (SELECT COALESCE(SUM(GREATEST(ciphertext_bytes, gzip_bytes))::BIGINT, 0) FROM tidepool_provenance_blobs WHERE owner = $1)",
+        )
+        .bind(&owner)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert!(used_after_commit.0 > 0);
+        drop(svc_fit);
+
+        let svc_cap = TidepoolService::new(
+            TidepoolConfig {
+                enabled: true,
+                data_dir: tmp_tight.path.clone(),
+                encoder: EncoderKind::HashedTrigrams,
+                ranking: RankingKind::Hybrid,
+                walrus_checkpoint_enabled: true,
+                provenance_offload_bytes: 16,
+                ..Default::default()
+            },
+            None,
+            reqwest::Client::new(),
+            None,
+        )
+        .with_walrus(transport_tight.clone(), Some(registry.clone()))
+        .with_quota(StorageQuotaEnforcer::new(db.clone(), used_after_commit.0 + 200));
+
+        assert!(matches!(
+            svc_cap
+                .publish_brain(&key, "0xacct", "Alice", "Alice Brain", Class::Private, true)
+                .await,
+            Err(AppError::QuotaExceeded(_))
+        ));
+
+        // Reset namespace (`/api/forget`) frees committed checkpoint & provenance bytes!
+        svc_cap.reset_namespace(&key).await.unwrap();
+        svc_cap
+            .record_text(&key, &owner, "Fresh memory after forget frees quota", None, None)
+            .await
+            .unwrap();
+        svc_cap
+            .publish_brain(&key, "0xacct", "Fresh", "Fresh Brain", Class::Private, true)
+            .await
+            .unwrap();
+
+        let leaked_end: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*)::BIGINT FROM storage_reservations WHERE owner = $1",
+        )
+        .bind(&owner)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(leaked_end.0, 0, "all reservations must be released after commits");
+
+        // Clean up test brain row in Postgres.
+        let _ = sqlx::query("DELETE FROM tidepool_brains WHERE owner = $1")
+            .bind(&owner)
+            .execute(db.pool())
+            .await;
+        let _ = sqlx::query("DELETE FROM tidepool_namespace_epochs WHERE owner = $1")
+            .bind(&owner)
+            .execute(db.pool())
+            .await;
     }
 }

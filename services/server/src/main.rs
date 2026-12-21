@@ -3335,6 +3335,10 @@ async fn main() {
                     Arc::clone(&config),
                 ));
             let walrus_registry = tidepool::TidepoolWalrusRegistry::new(db.pool().clone());
+            let quota_enforcer = rate_limit::StorageQuotaEnforcer::new(
+                Arc::clone(&db),
+                config.rate_limit.max_storage_bytes,
+            );
             Some(Arc::new(
                 tidepool::TidepoolService::new(
                     tp_cfg,
@@ -3342,7 +3346,8 @@ async fn main() {
                     http_client.clone(),
                     Some(Arc::clone(&config)),
                 )
-                .with_walrus(walrus_transport, Some(walrus_registry)),
+                .with_walrus(walrus_transport, Some(walrus_registry))
+                .with_quota(quota_enforcer),
             ))
         } else {
             tracing::info!(

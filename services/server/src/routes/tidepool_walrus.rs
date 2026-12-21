@@ -21,7 +21,7 @@ use crate::tidepool::{
     OffloadedProvenance, PublishedBrain, PublishedBrainRecord, StoreKey, TidepoolIngestSummary,
     TidepoolService,
 };
-use crate::types::{AppError, AppState, AuthInfo};
+use crate::types::{reject_if_writes_paused, AppError, AppState, AuthInfo};
 
 fn default_namespace() -> String {
     "default".to_owned()
@@ -59,6 +59,7 @@ pub async fn tidepool_checkpoint(
     Extension(auth): Extension<AuthInfo>,
     Json(req): Json<CheckpointRequest>,
 ) -> Result<Json<CheckpointSummary>, AppError> {
+    reject_if_writes_paused(state.config.writes_paused)?;
     let tp = require_tidepool(&state)?;
     let key = StoreKey::new(&auth.owner, &req.namespace);
     let summary = tp
@@ -115,6 +116,7 @@ pub async fn tidepool_provenance_ingest(
     Extension(auth): Extension<AuthInfo>,
     Json(req): Json<ProvenanceIngestRequest>,
 ) -> Result<Json<ProvenanceIngestResponse>, AppError> {
+    reject_if_writes_paused(state.config.writes_paused)?;
     if req.text.trim().is_empty() {
         return Err(AppError::BadRequest("text must not be empty".into()));
     }
@@ -167,6 +169,7 @@ pub async fn tidepool_brain_publish(
     Extension(auth): Extension<AuthInfo>,
     Json(req): Json<BrainPublishRequest>,
 ) -> Result<Json<PublishedBrain>, AppError> {
+    reject_if_writes_paused(state.config.writes_paused)?;
     if req.topic.trim().is_empty() {
         return Err(AppError::BadRequest("topic must not be empty".into()));
     }
@@ -208,6 +211,7 @@ pub async fn tidepool_brain_import(
     Extension(auth): Extension<AuthInfo>,
     Json(req): Json<BrainImportRequest>,
 ) -> Result<Json<ImportedBrain>, AppError> {
+    reject_if_writes_paused(state.config.writes_paused)?;
     let tp = require_tidepool(&state)?;
     let target_key = StoreKey::new(&auth.owner, &req.namespace);
     let max_class = parse_class(req.max_class.as_deref())?;
@@ -256,6 +260,7 @@ pub async fn tidepool_compact(
     Extension(auth): Extension<AuthInfo>,
     Json(req): Json<CompactRequest>,
 ) -> Result<Json<CompactionSummary>, AppError> {
+    reject_if_writes_paused(state.config.writes_paused)?;
     let tp = require_tidepool(&state)?;
     let key = StoreKey::new(&auth.owner, &req.namespace);
     let summary = tp

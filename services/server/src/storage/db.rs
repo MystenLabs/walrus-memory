@@ -178,6 +178,7 @@ const MIGRATIONS_AFTER_INDEX_RECOVERY: &[Migration] = &[
     migration!("033_tidepool_walrus.sql"),
     migration!("034_tidepool_checkpoint_generation.sql"),
     migration!("035_tidepool_namespace_epochs.sql"),
+    migration!("036_tidepool_provenance_ciphertext_bytes.sql"),
 ];
 
 /// Every migration the pipeline applies, in the order it applies them.
@@ -608,6 +609,7 @@ mod tests {
             migration_sql("033_tidepool_walrus.sql"),
             migration_sql("034_tidepool_checkpoint_generation.sql"),
             migration_sql("035_tidepool_namespace_epochs.sql"),
+            migration_sql("036_tidepool_provenance_ciphertext_bytes.sql"),
         ] {
             execute_idempotent_migration(&pool, migration).await;
         }
@@ -4456,7 +4458,11 @@ impl VectorDb {
             })?;
 
         let committed: (i64,) = sqlx::query_as(
-            "SELECT COALESCE(SUM(blob_size_bytes)::BIGINT, 0) FROM vector_entries WHERE owner = $1",
+            "SELECT
+                (SELECT COALESCE(SUM(blob_size_bytes)::BIGINT, 0) FROM vector_entries WHERE owner = $1)
+              + (SELECT COALESCE(SUM(ciphertext_bytes)::BIGINT, 0) FROM tidepool_checkpoints WHERE owner = $1)
+              + (SELECT COALESCE(SUM(GREATEST(ciphertext_bytes, gzip_bytes))::BIGINT, 0) FROM tidepool_provenance_blobs WHERE owner = $1)
+              + (SELECT COALESCE(SUM(ciphertext_bytes)::BIGINT, 0) FROM tidepool_brains WHERE owner = $1)",
         )
         .bind(owner)
         .fetch_one(&mut *tx)

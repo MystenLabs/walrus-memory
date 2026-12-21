@@ -31,6 +31,7 @@ pub struct ProvenanceBlobRecord {
     pub content_sha256: String,
     pub raw_bytes: i64,
     pub gzip_bytes: i64,
+    pub ciphertext_bytes: i64,
     pub preview_text: String,
     pub created_at: DateTime<Utc>,
 }
@@ -422,6 +423,7 @@ impl TidepoolWalrusRegistry {
         content_sha256: &str,
         raw_bytes: usize,
         gzip_bytes: usize,
+        ciphertext_bytes: usize,
         preview_text: &str,
         expected_reset_epoch: i64,
     ) -> Result<(), AppError> {
@@ -435,15 +437,16 @@ impl TidepoolWalrusRegistry {
             r#"
             INSERT INTO tidepool_provenance_blobs (
                 owner, namespace, node_id, walrus_blob_id,
-                content_sha256, raw_bytes, gzip_bytes, preview_text
+                content_sha256, raw_bytes, gzip_bytes, ciphertext_bytes, preview_text
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             ON CONFLICT (owner, namespace, node_id) DO UPDATE SET
-                walrus_blob_id = EXCLUDED.walrus_blob_id,
-                content_sha256 = EXCLUDED.content_sha256,
-                raw_bytes      = EXCLUDED.raw_bytes,
-                gzip_bytes     = EXCLUDED.gzip_bytes,
-                preview_text   = EXCLUDED.preview_text
+                walrus_blob_id   = EXCLUDED.walrus_blob_id,
+                content_sha256   = EXCLUDED.content_sha256,
+                raw_bytes        = EXCLUDED.raw_bytes,
+                gzip_bytes       = EXCLUDED.gzip_bytes,
+                ciphertext_bytes = EXCLUDED.ciphertext_bytes,
+                preview_text     = EXCLUDED.preview_text
             "#,
         )
         .bind(owner)
@@ -453,6 +456,7 @@ impl TidepoolWalrusRegistry {
         .bind(content_sha256)
         .bind(raw_bytes as i64)
         .bind(gzip_bytes as i64)
+        .bind(ciphertext_bytes as i64)
         .bind(preview_text)
         .execute(&mut *tx)
         .await
@@ -472,7 +476,8 @@ impl TidepoolWalrusRegistry {
         sqlx::query_as::<_, ProvenanceBlobRecord>(
             r#"
             SELECT owner, namespace, node_id, walrus_blob_id,
-                   content_sha256, raw_bytes, gzip_bytes, preview_text, created_at
+                   content_sha256, raw_bytes, gzip_bytes, ciphertext_bytes,
+                   preview_text, created_at
             FROM tidepool_provenance_blobs
             WHERE owner = $1 AND namespace = $2 AND node_id = $3
             "#,

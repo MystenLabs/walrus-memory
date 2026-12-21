@@ -76,13 +76,18 @@ pub fn parse_stub_ref(text: &str) -> Option<(String, String, usize)> {
     Some((blob_id.to_owned(), sha256.to_owned(), size.parse().ok()?))
 }
 
-pub async fn offload_heavy_provenance(
-    transport: &dyn WalrusBlobTransport,
-    owner: &str,
-    account_id: &str,
-    namespace: &str,
-    raw_text: &str,
-) -> Result<OffloadedProvenance, AppError> {
+/// Pre-compressed provenance payload ready for quota reservation and Walrus upload.
+#[derive(Debug, Clone)]
+pub struct PreparedProvenance {
+    pub content_sha256: String,
+    pub raw_bytes: usize,
+    pub gzip_bytes: Vec<u8>,
+    pub preview_text: String,
+}
+
+/// Step 1 of provenance offload (sync): validate size, hash, gzip, and build preview
+/// so callers know exact compressed byte size for storage quota admission BEFORE uploading.
+pub fn prepare_provenance_offload(raw_text: &str) -> Result<PreparedProvenance, AppError> {
     if raw_text.len() > MAX_RAW_BYTES {
         return Err(AppError::BadRequest("provenance exceeds 32 MiB".into()));
     }
@@ -91,30 +96,56 @@ pub async fn offload_heavy_provenance(
     encoder
         .write_all(raw_text.as_bytes())
         .map_err(|e| AppError::Internal(format!("gzip provenance: {e}")))?;
-    let gzip = encoder
+    let gzip_bytes = encoder
         .finish()
         .map_err(|e| AppError::Internal(format!("finish gzip provenance: {e}")))?;
+    Ok(PreparedProvenance {
+        content_sha256,
+        raw_bytes: raw_text.len(),
+        gzip_bytes,
+        preview_text: preview_text(raw_text),
+    })
+}
+
+/// Step 2 of provenance offload (async): Seal-encrypt and upload the prepared gzip payload.
+pub async fn upload_prepared_provenance(
+    prepared: PreparedProvenance,
+    transport: &dyn WalrusBlobTransport,
+    owner: &str,
+    account_id: &str,
+    namespace: &str,
+) -> Result<OffloadedProvenance, AppError> {
     let upload = transport
-        .encrypt_and_upload(owner, account_id, namespace, &gzip)
+        .encrypt_and_upload(owner, account_id, namespace, &prepared.gzip_bytes)
         .await?;
-    let preview_text = preview_text(raw_text);
     let stub_text = build_stub_text(
         &upload.blob_id,
-        &content_sha256,
-        raw_text.len(),
-        &preview_text,
+        &prepared.content_sha256,
+        prepared.raw_bytes,
+        &prepared.preview_text,
     );
     Ok(OffloadedProvenance {
         walrus_blob_id: upload.blob_id,
-        content_sha256,
-        raw_bytes: raw_text.len(),
-        gzip_bytes: gzip.len(),
+        content_sha256: prepared.content_sha256,
+        raw_bytes: prepared.raw_bytes,
+        gzip_bytes: prepared.gzip_bytes.len(),
         ciphertext_bytes: upload.ciphertext_bytes,
-        preview_text,
+        preview_text: prepared.preview_text,
         stub_text,
         seal_encrypt_ms: upload.seal_encrypt_ms,
         walrus_upload_ms: upload.walrus_upload_ms,
     })
+}
+
+pub async fn offload_heavy_provenance(
+    transport: &dyn WalrusBlobTransport,
+    owner: &str,
+    account_id: &str,
+    namespace: &str,
+    raw_text: &str,
+) -> Result<OffloadedProvenance, AppError> {
+    let prepared = prepare_provenance_offload(raw_text)?;
+    upload_prepared_provenance(prepared, transport, owner, account_id, namespace).await
 }
 
 pub async fn fetch_offloaded_provenance(
