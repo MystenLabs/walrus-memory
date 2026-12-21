@@ -84,9 +84,9 @@ function round4(n: number): number {
 function percentile(values: number[], p: number): number {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
-  const idx = Math.min(
-    sorted.length - 1,
-    Math.floor((sorted.length - 1) * p),
+  const idx = Math.max(
+    0,
+    Math.min(sorted.length - 1, Math.ceil(sorted.length * p) - 1),
   );
   return sorted[idx];
 }
@@ -624,16 +624,15 @@ async function main() {
     sui_mist_30_facts: baseline30SuiMist,
     wal_frost_per_fact: round4(walFrostPerFactExact),
     sui_mist_per_fact: round2(suiMistPerFactExact),
-    wal_per_fact: round4(walFrostPerFactExact / FROST_PER_WAL),
+    wal_per_fact: walFrostPerFactExact / FROST_PER_WAL,
     sui_per_fact: round4(suiMistPerFactExact / MIST_PER_SUI),
     // Projected per 1,000 turns at exact 500-turn corpus density (2.83 facts/turn)
     blobs_per_1k_turns_at_corpus_density: round2(corpus500FactsPerTurn * 1000),
     wal_frost_per_1k_turns_at_corpus_density: round2(
       walFrostPerFactExact * corpus500FactsPerTurn * 1000,
     ),
-    wal_per_1k_turns_at_corpus_density: round4(
+    wal_per_1k_turns_at_corpus_density:
       (walFrostPerFactExact * corpus500FactsPerTurn * 1000) / FROST_PER_WAL,
-    ),
     sui_per_1k_turns_at_corpus_density: round4(
       (suiMistPerFactExact * corpus500FactsPerTurn * 1000) / MIST_PER_SUI,
     ),
@@ -776,7 +775,7 @@ async function main() {
         sdk_total_cost_frost: Number(r.sdkTotalCostFrost),
         blobs_per_1k_turns: round2(blobsPer1kExact),
         wal_frost_per_1k_turns: round2(walFrostPer1kExact),
-        wal_per_1k_turns: round4(walFrostPer1kExact / FROST_PER_WAL),
+        wal_per_1k_turns: walFrostPer1kExact / FROST_PER_WAL,
         sui_per_1k_turns: round4(suiMistPer1kExact / MIST_PER_SUI),
         matched_baseline_wal_frost_per_1k_turns: round2(
           matchedBaselineWalFrostPer1kExact,
@@ -1162,12 +1161,14 @@ async function main() {
       sessionKey,
       txBytes: approveTxBytes,
     });
-    const sealDecMs = performance.now() - tDec0;
+    const sealDecDirectMs = performance.now() - tDec0;
+    const tDecAgg0 = performance.now();
     const decRawAgg = await sealClient.decrypt({
       data: dlRawAgg.bytes,
       sessionKey,
       txBytes: approveTxBytes,
     });
+    const sealDecAggMs = performance.now() - tDecAgg0;
     if (
       sha256Hex(decRawDirect) !== upRaw.plaintextSha256 ||
       sha256Hex(decRawAgg) !== upRaw.plaintextSha256
@@ -1189,17 +1190,18 @@ async function main() {
       raw_total_write_ms: round2(upRaw.totalWriteMs),
       raw_walrus_direct_read_ms: round2(dlRawDirect.ms),
       raw_walrus_agg_read_ms: round2(dlRawAgg.ms),
-      raw_seal_decrypt_warm_ms: round2(sealDecMs),
-      raw_total_read_direct_ms: round2(dlRawDirect.ms + sealDecMs),
-      raw_total_read_agg_ms: round2(dlRawAgg.ms + sealDecMs),
+      raw_seal_decrypt_warm_ms: round2(sealDecDirectMs),
+      raw_seal_decrypt_agg_warm_ms: round2(sealDecAggMs),
+      raw_total_read_direct_ms: round2(dlRawDirect.ms + sealDecDirectMs),
+      raw_total_read_agg_ms: round2(dlRawAgg.ms + sealDecAggMs),
       raw_wal_frost: Number(upRaw.walFrostDelta),
-      raw_wal: round4(Number(upRaw.walFrostDelta) / FROST_PER_WAL),
+      raw_wal: Number(upRaw.walFrostDelta) / FROST_PER_WAL,
       raw_sui_mist: Number(upRaw.suiMistDelta),
       raw_sui: round4(Number(upRaw.suiMistDelta) / MIST_PER_SUI),
       gzip_compress_ms: round2(compressMs),
       gzip_total_write_ms: round2(compressMs + upGz.totalWriteMs),
       gzip_wal_frost: Number(upGz.walFrostDelta),
-      gzip_wal: round4(Number(upGz.walFrostDelta) / FROST_PER_WAL),
+      gzip_wal: Number(upGz.walFrostDelta) / FROST_PER_WAL,
       gzip_sui_mist: Number(upGz.suiMistDelta),
       gzip_sui: round4(Number(upGz.suiMistDelta) / MIST_PER_SUI),
       raw_blob_id: upRaw.blobId,
@@ -1208,7 +1210,7 @@ async function main() {
     };
     heavyResults.push(row);
     console.log(
-      `  [heavy ${sz.label.padEnd(5)}] raw: enc=${round2(upRaw.sealEncryptMs)}ms up=${round2(upRaw.walrusUploadMs)}ms rd_dir=${round2(dlRawDirect.ms)}ms rd_agg=${round2(dlRawAgg.ms)}ms dec=${round2(sealDecMs)}ms WAL=${row.raw_wal_frost}F SUI=${row.raw_sui} | gzip(${(gz.length / 1024).toFixed(0)}KB): up=${round2(upGz.totalWriteMs)}ms WAL=${row.gzip_wal_frost}F`,
+      `  [heavy ${sz.label.padEnd(5)}] raw: enc=${round2(upRaw.sealEncryptMs)}ms up=${round2(upRaw.walrusUploadMs)}ms rd_dir=${round2(dlRawDirect.ms)}ms rd_agg=${round2(dlRawAgg.ms)}ms dec=${round2(sealDecDirectMs)}ms WAL=${row.raw_wal_frost}F SUI=${row.raw_sui} | gzip(${(gz.length / 1024).toFixed(0)}KB): up=${round2(upGz.totalWriteMs)}ms WAL=${row.gzip_wal_frost}F`,
     );
   }
 
