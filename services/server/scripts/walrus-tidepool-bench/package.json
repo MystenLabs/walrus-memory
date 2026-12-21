@@ -1,0 +1,12 @@
+{
+  "name": "walrus-tidepool-devstack-bench",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@mysten-incubation/devstack": "^0.9.0",
+    "@mysten/seal": "^1.1.0",
+    "@mysten/sui": "^2.35.0",
+    "@mysten/walrus": "^1.2.34",
+    "tsx": "^4.19.0"
+  }
+}
