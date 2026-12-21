@@ -1372,6 +1372,7 @@ mod tests {
             include_str!("../../migrations/030_memory_sync_xid.sql"),
             include_str!("../../migrations/031_vector_entries_updated_xid_index.sql"),
             include_str!("../../migrations/032_memory_tombstones_deleted_xid_index.sql"),
+            include_str!("../../migrations/033_memory_expiry_reason.sql"),
         ] {
             sqlx::raw_sql(migration).execute(&pool).await.unwrap();
         }
@@ -2858,6 +2859,7 @@ mod tests {
                 include_str!("../../migrations/030_memory_sync_xid.sql"),
                 include_str!("../../migrations/031_vector_entries_updated_xid_index.sql"),
                 include_str!("../../migrations/032_memory_tombstones_deleted_xid_index.sql"),
+                include_str!("../../migrations/033_memory_expiry_reason.sql"),
             ] {
                 sqlx::raw_sql(migration).execute(&pool).await.unwrap();
             }
@@ -3985,6 +3987,7 @@ mod tests {
             include_str!("../../migrations/030_memory_sync_xid.sql"),
             include_str!("../../migrations/031_vector_entries_updated_xid_index.sql"),
             include_str!("../../migrations/032_memory_tombstones_deleted_xid_index.sql"),
+            include_str!("../../migrations/033_memory_expiry_reason.sql"),
         ] {
             sqlx::raw_sql(migration).execute(&pool).await.unwrap();
         }
@@ -4040,6 +4043,7 @@ mod tests {
             include_str!("../../migrations/030_memory_sync_xid.sql"),
             include_str!("../../migrations/031_vector_entries_updated_xid_index.sql"),
             include_str!("../../migrations/032_memory_tombstones_deleted_xid_index.sql"),
+            include_str!("../../migrations/033_memory_expiry_reason.sql"),
         ] {
             sqlx::raw_sql(migration).execute(&pool).await.unwrap();
         }

@@ -174,6 +174,7 @@ const MIGRATIONS_AFTER_INDEX_RECOVERY: &[Migration] = &[
     // CONCURRENTLY, own files -- see 031/032 headers.
     migration!("031_vector_entries_updated_xid_index.sql"),
     migration!("032_memory_tombstones_deleted_xid_index.sql"),
+    migration!("033_memory_expiry_reason.sql"),
 ];
 
 /// Every migration the pipeline applies, in the order it applies them.
@@ -601,6 +602,7 @@ mod tests {
             migration_sql("030_memory_sync_xid.sql"),
             migration_sql("031_vector_entries_updated_xid_index.sql"),
             migration_sql("032_memory_tombstones_deleted_xid_index.sql"),
+            migration_sql("033_memory_expiry_reason.sql"),
         ] {
             execute_idempotent_migration(&pool, migration).await;
         }
@@ -4320,7 +4322,8 @@ impl VectorDb {
     ) -> Result<(), AppError> {
         sqlx::query(
             "UPDATE vector_entries
-             SET end_epoch = GREATEST(COALESCE(end_epoch, $1), $1),
+             SET expiry_reason = NULL,
+                 end_epoch = GREATEST(COALESCE(end_epoch, $1), $1),
                  expires_at = CASE
                      WHEN end_epoch IS NULL OR end_epoch <= $1
                      THEN $2

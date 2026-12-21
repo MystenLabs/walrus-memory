@@ -234,7 +234,6 @@ struct QueryBlobStorageLeasesResponse {
     total: usize,
     #[serde(rename = "currentEpoch")]
     current_epoch: i32,
-    #[allow(dead_code)]
     #[serde(rename = "nonexistentBlobIds", default)]
     nonexistent_blob_ids: Vec<String>,
 }
@@ -246,6 +245,7 @@ struct QueryBlobStorageLeasesResponse {
 /// `expires_at_from_epoch` formula, scoped to the exact same lease-lookup
 /// response `storage_end_epoch` came from.
 pub struct BlobStorageLeases {
+    pub nonexistent_blob_ids: Vec<String>,
     pub blobs: Vec<BlobStorageLease>,
     pub current_epoch: i32,
 }
@@ -1293,6 +1293,7 @@ pub async fn query_blob_storage_leases(
     );
 
     Ok(BlobStorageLeases {
+        nonexistent_blob_ids: result.nonexistent_blob_ids,
         blobs: result.blobs,
         current_epoch: result.current_epoch,
     })
