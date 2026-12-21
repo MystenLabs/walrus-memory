@@ -13,6 +13,7 @@ pub struct CheckpointRecord {
     pub namespace: String,
     pub checkpoint_blob_id: String,
     pub head_pos: i64,
+    pub generation: i64,
     pub raw_bytes: i64,
     pub gzip_bytes: i64,
     pub ciphertext_bytes: i64,
@@ -75,48 +76,65 @@ impl TidepoolWalrusRegistry {
         ciphertext_bytes: usize,
         payload_sha256: &str,
         includes_f16: bool,
-        allow_head_reset: bool,
+        expected_generation: i64,
+        new_generation: i64,
     ) -> Result<Option<String>, AppError> {
         let prev = self
             .get_checkpoint(owner, namespace)
             .await?
             .map(|r| r.checkpoint_blob_id);
 
-        // Guard against out-of-order stale checkpoint uploads overwriting a newer head_pos
-        // (allow_head_reset=true is used exclusively by compaction, which resets journal pos).
-        sqlx::query(
+        // Monotonic `(generation, head_pos)` CAS fencing:
+        // - Compaction increments `new_generation > expected_generation`, fencing out all
+        //   stale pre-compaction uploads from other pods even if their old `head_pos` is higher.
+        // - Normal checkpoints require matching `generation` and non-decreasing `head_pos`.
+        // - Zero affected rows returns `AppError::Conflict` (409) instead of silent success.
+        let res = sqlx::query(
             r#"
             INSERT INTO tidepool_checkpoints (
-                owner, namespace, checkpoint_blob_id, head_pos,
+                owner, namespace, checkpoint_blob_id, head_pos, generation,
                 raw_bytes, gzip_bytes, ciphertext_bytes, payload_sha256,
                 includes_f16, updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
             ON CONFLICT (owner, namespace) DO UPDATE SET
                 checkpoint_blob_id = EXCLUDED.checkpoint_blob_id,
                 head_pos           = EXCLUDED.head_pos,
+                generation         = EXCLUDED.generation,
                 raw_bytes          = EXCLUDED.raw_bytes,
                 gzip_bytes         = EXCLUDED.gzip_bytes,
                 ciphertext_bytes   = EXCLUDED.ciphertext_bytes,
                 payload_sha256     = EXCLUDED.payload_sha256,
                 includes_f16       = EXCLUDED.includes_f16,
                 updated_at         = NOW()
-            WHERE $10 OR EXCLUDED.head_pos >= tidepool_checkpoints.head_pos
+            WHERE tidepool_checkpoints.generation = $11
+              AND (
+                    EXCLUDED.generation > tidepool_checkpoints.generation
+                    OR EXCLUDED.head_pos >= tidepool_checkpoints.head_pos
+                  )
             "#,
         )
         .bind(owner)
         .bind(namespace)
         .bind(checkpoint_blob_id)
         .bind(head_pos as i64)
+        .bind(new_generation)
         .bind(raw_bytes as i64)
         .bind(gzip_bytes as i64)
         .bind(ciphertext_bytes as i64)
         .bind(payload_sha256)
         .bind(includes_f16)
-        .bind(allow_head_reset)
+        .bind(expected_generation)
         .execute(&self.pool)
         .await
         .map_err(|e| AppError::Internal(format!("upsert tidepool_checkpoints: {e}")))?;
+
+        if res.rows_affected() == 0 {
+            return Err(AppError::Conflict(format!(
+                "stale checkpoint rejected for namespace {:?} (expected generation={}, new_generation={}, head_pos={})",
+                namespace, expected_generation, new_generation, head_pos
+            )));
+        }
 
         Ok(prev)
     }
@@ -128,7 +146,7 @@ impl TidepoolWalrusRegistry {
     ) -> Result<Option<CheckpointRecord>, AppError> {
         sqlx::query_as::<_, CheckpointRecord>(
             r#"
-            SELECT owner, namespace, checkpoint_blob_id, head_pos,
+            SELECT owner, namespace, checkpoint_blob_id, head_pos, generation,
                    raw_bytes, gzip_bytes, ciphertext_bytes, payload_sha256,
                    includes_f16, updated_at
             FROM tidepool_checkpoints

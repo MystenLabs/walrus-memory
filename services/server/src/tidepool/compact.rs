@@ -197,9 +197,19 @@ pub fn compact_store_into_staging(
         }
     }
 
-    // Pass 2: Replay surviving non-vocabulary Live Fact nodes (preserving subject, predicate, object, validity, citations).
-    let mut fact_ops: Vec<serde_json::Value> = Vec::new();
-    let mut fact_labels: Vec<(String, NodeId)> = Vec::new();
+    // Pass 2: Replay surviving non-vocabulary Live Fact nodes (preserving subject,
+    // predicate, object, validity, citations, folded Class, AND original writer/channel
+    // so delegate Tier::Agent assertions are never promoted to Tier::Trusted and
+    // Public/Private facts are never tainted up to Secret by ctx.shown).
+    struct FactReplay {
+        writer: Principal,
+        channel: Option<Channel>,
+        class: Class,
+        label: String,
+        old_id: NodeId,
+        op: serde_json::Value,
+    }
+    let mut fact_replays: Vec<FactReplay> = Vec::new();
     let mut shown: Vec<NodeId> = id_map.values().copied().collect();
 
     for (idx, &old_id) in live_node_ids.iter().enumerate() {
@@ -244,8 +254,12 @@ pub fn compact_store_into_staging(
             }
         };
 
-        // Pick latest assertion metadata (citations + validity) if available.
+        // Pick latest assertion metadata (writer, channel, citations, validity).
         let latest = rec.assertions.last();
+        let writer = latest
+            .map(|st| st.assertion.writer.clone())
+            .unwrap_or_else(|| Principal::new(owner, Tier::Agent));
+        let channel = latest.and_then(|st| st.assertion.channel);
         let cites: Vec<String> = latest
             .map(|st| {
                 st.assertion
@@ -285,20 +299,55 @@ pub fn compact_store_into_staging(
                     .insert("valid".to_owned(), serde_json::Value::Object(vobj));
             }
         }
-        fact_ops.push(op);
-        fact_labels.push((label, old_id));
+        fact_replays.push(FactReplay {
+            writer,
+            channel,
+            class,
+            label,
+            old_id,
+            op,
+        });
     }
 
-    if !fact_ops.is_empty() {
-        let schema: Schema = serde_json::from_value(json!({ "ops": fact_ops }))
+    // Group fact replays by original `(writer, channel, class)` so both integrity tiers
+    // and confidentiality lattice classes are preserved without Secret tainting.
+    let mut fact_groups: Vec<(
+        Principal,
+        Option<Channel>,
+        Class,
+        Vec<(String, NodeId)>,
+        Vec<serde_json::Value>,
+    )> = Vec::new();
+    for item in fact_replays {
+        if let Some(group) = fact_groups
+            .iter_mut()
+            .find(|(w, ch, cl, _, _)| w == &item.writer && ch == &item.channel && *cl == item.class)
+        {
+            group.3.push((item.label, item.old_id));
+            group.4.push(item.op);
+        } else {
+            fact_groups.push((
+                item.writer,
+                item.channel,
+                item.class,
+                vec![(item.label, item.old_id)],
+                vec![item.op],
+            ));
+        }
+    }
+
+    for (writer, channel, class, labels, ops) in fact_groups {
+        let schema: Schema = serde_json::from_value(json!({ "ops": ops }))
             .map_err(|e| AppError::Internal(format!("build compact facts schema: {e}")))?;
-        let ctx = WriteContext::new(Principal::new(owner, Tier::Trusted), "compaction", boot_ts)
-            .on_channel(Channel::Operator)
-            .at_clearance(Class::Secret)
-            .shown(Class::Secret, shown.clone());
+        let mut ctx = WriteContext::new(writer, "compaction", boot_ts)
+            .at_clearance(class)
+            .shown(class, shown.clone());
+        if let Some(ch) = channel {
+            ctx = ctx.on_channel(ch);
+        }
         let out = tidepool_compiler::commit(&mut dst, ctx, schema, encoder)
             .map_err(|e| AppError::Internal(format!("commit compacted facts: {e}")))?;
-        for (label, old_id) in fact_labels {
+        for (label, old_id) in labels {
             if let Some(&new_id) = out.delta.labelled.get(&label) {
                 id_map.insert(old_id, new_id);
                 shown.push(new_id);
@@ -306,8 +355,12 @@ pub fn compact_store_into_staging(
         }
     }
 
-    // Pass 3: Replay surviving Live edges between surviving mapped nodes (preserving class).
-    let mut edge_ops: Vec<serde_json::Value> = Vec::new();
+    // Pass 3: Replay surviving Live edges between surviving mapped nodes
+    // (preserving folded Class via WriteContext clearance/shown AND original writer/channel).
+    // Note: `tidepool_schema::Op::Edge` does not take a `"class"` JSON field; edge class is
+    // determined by `ctx.shown` / `ctx.clearance`.
+    let mut edge_groups: Vec<(Principal, Option<Channel>, Class, Vec<serde_json::Value>)> =
+        Vec::new();
     for eid in src.edge_ids() {
         let Some(erec) = src.edge(eid) else {
             continue;
@@ -326,27 +379,55 @@ pub fn compact_store_into_staging(
         let Some(kind_name) = src.kind(erec.kind).map(|k| k.name.to_string()) else {
             continue;
         };
+        let latest = erec.assertions.last();
+        let writer = latest
+            .map(|st| st.assertion.writer.clone())
+            .unwrap_or_else(|| Principal::new(owner, Tier::Agent));
+        let channel = latest.and_then(|st| st.assertion.channel);
+        let cites: Vec<String> = latest
+            .map(|st| {
+                st.assertion
+                    .cites
+                    .iter()
+                    .filter_map(|cid| id_map.get(cid).map(|nid| nid.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let eclass = src.edge_class_of(eid, &reader).unwrap_or(Class::Private);
-        edge_ops.push(json!({
+        let mut eop = json!({
             "op": "edge",
             "kind": kind_name,
             "from": { "id": new_from.to_string() },
             "to": { "id": new_to.to_string() },
-            "class": class_to_str(eclass),
-        }));
+        });
+        if !cites.is_empty() {
+            eop.as_object_mut()
+                .unwrap()
+                .insert("cites".to_owned(), json!(cites));
+        }
+        if let Some(group) = edge_groups
+            .iter_mut()
+            .find(|(w, ch, cl, _)| w == &writer && ch == &channel && *cl == eclass)
+        {
+            group.3.push(eop);
+        } else {
+            edge_groups.push((writer, channel, eclass, vec![eop]));
+        }
     }
 
     let mut surviving_edges = 0usize;
-    if !edge_ops.is_empty() {
-        let schema: Schema = serde_json::from_value(json!({ "ops": edge_ops }))
+    for (writer, channel, eclass, ops) in edge_groups {
+        let schema: Schema = serde_json::from_value(json!({ "ops": ops }))
             .map_err(|e| AppError::Internal(format!("build compacted edges schema: {e}")))?;
-        let ctx = WriteContext::new(Principal::new(owner, Tier::Trusted), "compaction", boot_ts)
-            .on_channel(Channel::Operator)
-            .at_clearance(Class::Secret)
-            .shown(Class::Secret, shown);
+        let mut ctx = WriteContext::new(writer, "compaction", boot_ts)
+            .at_clearance(eclass)
+            .shown(eclass, shown.clone());
+        if let Some(ch) = channel {
+            ctx = ctx.on_channel(ch);
+        }
         let out = tidepool_compiler::commit(&mut dst, ctx, schema, encoder)
             .map_err(|e| AppError::Internal(format!("commit compacted edges: {e}")))?;
-        surviving_edges = out.delta.edges.len();
+        surviving_edges += out.delta.edges.len();
     }
 
     dst.flush()
@@ -575,7 +656,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compaction_preserves_fact_and_blob_security_classes() {
+    async fn compaction_preserves_fact_and_blob_security_classes_and_integrity_tiers() {
         let root = std::env::temp_dir().join(format!(
             "walm-compact-class-test-{}",
             uuid::Uuid::new_v4().simple()
@@ -588,7 +669,22 @@ mod tests {
         let mut entry = entry_arc.lock().await;
         let ts = jiff::Timestamp::now();
 
-        let schema: Schema = serde_json::from_value(json!({
+        // 1. Private Blob written by Trusted operator.
+        let blob_ctx = WriteContext::new(Principal::new("0xalice", Tier::Trusted), "memwal", ts)
+            .on_channel(Channel::Operator)
+            .at_clearance(Class::Private);
+        let blob_out = tidepool_compiler::record(
+            &mut entry.store,
+            blob_ctx,
+            BlobKind::TranscriptSpan,
+            "private transcript span about sui grpc",
+            &enc,
+        )
+        .unwrap();
+        let span_id = blob_out.delta.new_nodes[0];
+
+        // 2. Trusted owner Private + Secret facts.
+        let owner_schema: Schema = serde_json::from_value(json!({
             "ops": [
                 {
                     "op": "fact",
@@ -609,10 +705,37 @@ mod tests {
             ]
         }))
         .unwrap();
-        let ctx = WriteContext::new(Principal::new("0xalice", Tier::Trusted), "memwal", ts)
+        let owner_ctx = WriteContext::new(Principal::new("0xalice", Tier::Trusted), "memwal", ts)
             .on_channel(Channel::Operator)
             .at_clearance(Class::Secret);
-        tidepool_compiler::commit(&mut entry.store, ctx, schema, &enc).unwrap();
+        tidepool_compiler::commit(&mut entry.store, owner_ctx, owner_schema, &enc).unwrap();
+
+        // 3. Delegate Agent fact + edge (MUST stay Tier::Agent after compaction, NOT Trusted!).
+        let agent_schema: Schema = serde_json::from_value(json!({
+            "ops": [
+                {
+                    "op": "fact",
+                    "as": "agent_f",
+                    "subject": "alice",
+                    "predicate": "memory",
+                    "object": { "text": "delegate inferred grpc preference" },
+                    "cites": [span_id.to_string()],
+                    "class": "private"
+                },
+                {
+                    "op": "edge",
+                    "kind": "grounds",
+                    "from": { "ref": "agent_f" },
+                    "to": { "id": span_id.to_string() },
+                    "cites": [span_id.to_string()]
+                }
+            ]
+        }))
+        .unwrap();
+        let agent_ctx = WriteContext::new(Principal::new("delegate-pk", Tier::Agent), "memwal", ts)
+            .at_clearance(Class::Private)
+            .shown(Class::Private, vec![span_id]);
+        tidepool_compiler::commit(&mut entry.store, agent_ctx, agent_schema, &enc).unwrap();
         entry.store.flush().unwrap();
 
         let staging = entry
@@ -629,12 +752,13 @@ mod tests {
         let private_reader = Reader::new("0xalice", Class::Private);
         let secret_reader = Reader::new("0xalice", Class::Secret);
 
-        let q = Query::text("classified vault seed phrase", 2048);
+        // Verify Secret fact stays hidden from Private reader and visible to Secret reader.
+        let q_sec = Query::text("classified vault seed phrase", 2048);
         let priv_view = tidepool_query::recall::with_ranking(
             reopened.graph(),
             &private_reader,
             &enc,
-            &q,
+            &q_sec,
             Ranking::Hybrid,
         )
         .unwrap();
@@ -642,7 +766,7 @@ mod tests {
             reopened.graph(),
             &secret_reader,
             &enc,
-            &q,
+            &q_sec,
             Ranking::Hybrid,
         )
         .unwrap();
@@ -668,6 +792,62 @@ mod tests {
             sec_texts.iter().any(|t| t.contains("classified vault seed phrase")),
             "Secret fact missing from Secret reader after compaction: {sec_texts:?}"
         );
+
+        // Verify Private Blob stays visible to Private reader (not promoted to Secret).
+        let q_blob = Query::text("private transcript span about sui grpc", 2048);
+        let blob_view = tidepool_query::recall::with_ranking(
+            reopened.graph(),
+            &private_reader,
+            &enc,
+            &q_blob,
+            Ranking::Hybrid,
+        )
+        .unwrap();
+        let blob_found = blob_view.nodes.iter().any(|n| {
+            reopened.graph().record(n.id).is_some_and(|r| {
+                matches!(&r.node, Node::Blob { bytes, .. } if String::from_utf8_lossy(bytes).contains("private transcript span"))
+            })
+        });
+        assert!(blob_found, "Private Blob must remain visible to Private reader after compaction");
+
+        // Verify Delegate Agent fact and edge stayed Tier::Agent (NOT promoted to Tier::Trusted!).
+        let agent_fact_id = reopened
+            .graph()
+            .node_ids()
+            .find(|&id| {
+                reopened.graph().record(id).is_some_and(|r| {
+                    matches!(
+                        &r.node,
+                        Node::Fact { object: Value::Lit(Literal::Text(t)), .. }
+                        if t.as_str().contains("delegate inferred grpc preference")
+                    )
+                })
+            })
+            .expect("compacted delegate agent fact must exist");
+        assert_eq!(
+            reopened.graph().class_of(agent_fact_id, &secret_reader),
+            Some(Class::Private),
+            "delegate Private fact must NOT be tainted to Secret after compaction"
+        );
+        assert_eq!(
+            reopened.graph().integrity(agent_fact_id, &secret_reader),
+            Some(Tier::Agent),
+            "delegate fact must retain Tier::Agent integrity after compaction"
+        );
+        let agent_edges: Vec<_> = reopened.graph().edges_from(agent_fact_id).collect();
+        assert!(!agent_edges.is_empty(), "delegate grounds edge must survive compaction");
+        for (eid, _) in agent_edges {
+            assert_eq!(
+                reopened.graph().edge_class_of(eid, &secret_reader),
+                Some(Class::Private),
+                "delegate Private edge must NOT be tainted to Secret after compaction"
+            );
+            assert_eq!(
+                reopened.graph().edge_integrity(eid, &secret_reader),
+                Some(Tier::Agent),
+                "delegate edge must retain Tier::Agent integrity after compaction"
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

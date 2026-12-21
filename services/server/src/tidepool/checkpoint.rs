@@ -194,9 +194,26 @@ fn export_f16_vectors(store_dir: &Path) -> Result<(Vec<u8>, usize), AppError> {
     Ok((out, map.len()))
 }
 
+/// Read the local monotonic checkpoint generation from `<store_dir>/generation`
+/// (defaults to `1` for stores that have never been compacted).
+pub fn read_local_generation(store_dir: &Path) -> i64 {
+    fs::read_to_string(store_dir.join("generation"))
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&g| g >= 1)
+        .unwrap_or(1)
+}
+
+/// Persist the monotonic checkpoint generation to `<store_dir>/generation`.
+pub fn write_local_generation(store_dir: &Path, generation: i64) -> Result<(), AppError> {
+    let path = store_dir.join("generation");
+    fs::write(&path, format!("{generation}\n"))
+        .map_err(|e| AppError::Internal(format!("write {}: {e}", path.display())))
+}
+
 /// Pack `<store_dir>` (`key`, `config.json`, `journal.jsonl`, optional
-/// `walrus_refs.jsonl`, and optional `vectors_f16.bin`) into a deterministic
-/// gzipped archive.
+/// `walrus_refs.jsonl`, optional `generation`, and optional `vectors_f16.bin`)
+/// into a deterministic gzipped archive.
 pub fn pack_store_checkpoint(
     store_dir: &Path,
     include_f16: bool,
@@ -214,11 +231,13 @@ pub fn pack_store_checkpoint(
         parts.push((required.to_owned(), data));
     }
 
-    let refs_path = store_dir.join("walrus_refs.jsonl");
-    if refs_path.exists() {
-        let data = fs::read(&refs_path)
-            .map_err(|e| AppError::Internal(format!("read {}: {e}", refs_path.display())))?;
-        parts.push(("walrus_refs.jsonl".to_owned(), data));
+    for optional in ["walrus_refs.jsonl", "generation"] {
+        let opt_path = store_dir.join(optional);
+        if opt_path.exists() {
+            let data = fs::read(&opt_path)
+                .map_err(|e| AppError::Internal(format!("read {}: {e}", opt_path.display())))?;
+            parts.push((optional.to_owned(), data));
+        }
     }
 
     let mut vector_count = 0usize;
@@ -445,11 +464,26 @@ pub fn swap_staging_preserving_backup(
 }
 
 /// Restore `backup` over `dest_dir` if reopening a swapped store fails.
-pub fn rollback_swap_backup(dest_dir: &Path, backup: Option<&Path>) {
-    let _ = fs::remove_dir_all(dest_dir);
-    if let Some(bak) = backup {
-        let _ = fs::rename(bak, dest_dir);
+/// Surfaces rollback failures explicitly instead of swallowing them.
+pub fn rollback_swap_backup(dest_dir: &Path, backup: Option<&Path>) -> Result<(), AppError> {
+    if dest_dir.exists() {
+        fs::remove_dir_all(dest_dir).map_err(|e| {
+            AppError::Internal(format!(
+                "rollback failed removing broken {}: {e}",
+                dest_dir.display()
+            ))
+        })?;
     }
+    if let Some(bak) = backup {
+        fs::rename(bak, dest_dir).map_err(|e| {
+            AppError::Internal(format!(
+                "rollback failed restoring {} -> {}: {e}",
+                bak.display(),
+                dest_dir.display()
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 /// Verify, gunzip, and unpack a checkpoint archive into `dest_dir` (convenience wrapper).

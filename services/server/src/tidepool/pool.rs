@@ -17,7 +17,7 @@ use tidepool_memory::id::NodeId;
 use tidepool_memory::lattice::Tier;
 use tidepool_memory::store::Store;
 use tidepool_schema::Schema;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 use super::StoreKey;
 use crate::types::AppError;
@@ -164,7 +164,7 @@ pub(crate) fn peek_cached_encoder_id(dir: &Path) -> Option<String> {
 struct PoolInner {
     entries: HashMap<StoreKey, Arc<Mutex<StoreEntry>>>,
     lru: VecDeque<StoreKey>,
-    lifecycle_locks: HashMap<StoreKey, Arc<Mutex<()>>>,
+    lifecycle_locks: HashMap<StoreKey, Arc<RwLock<()>>>,
 }
 
 impl PoolInner {
@@ -267,20 +267,42 @@ impl TidepoolStorePool {
         Ok(entry)
     }
 
+    /// Open an existing local store ONLY if `<store_dir>/journal.jsonl` already
+    /// exists on disk (or it is already open in memory). Returns `Ok(None)` without
+    /// creating or bootstrapping a directory when no local store exists.
+    pub async fn get_if_exists(
+        &self,
+        key: &StoreKey,
+        encoder: &(dyn Encoder + Sync),
+    ) -> Result<Option<Arc<Mutex<StoreEntry>>>, AppError> {
+        {
+            let mut guard = self.inner.lock().await;
+            if let Some(existing) = guard.entries.get(key).cloned() {
+                guard.touch(key);
+                return Ok(Some(existing));
+            }
+        }
+        if !self.has_local_journal(key) {
+            return Ok(None);
+        }
+        self.get_or_open(key, encoder).await.map(Some)
+    }
+
     /// Return true if `<store_dir>/journal.jsonl` already exists locally on disk.
     pub fn has_local_journal(&self, key: &StoreKey) -> bool {
         key.store_dir(&self.root).join("journal.jsonl").exists()
     }
 
-    /// Return a per-`(owner, namespace)` async mutex used to serialize directory-level
-    /// lifecycle operations (`checkpoint`, `hydrate`, `compact`, `reset`).
-    pub async fn lifecycle_lock(&self, key: &StoreKey) -> Arc<Mutex<()>> {
+    /// Return a per-`(owner, namespace)` async `RwLock` used to coordinate store access:
+    /// ordinary reads/writes acquire a shared `.read()` guard while directory-swapping
+    /// lifecycle operations (`checkpoint`, `hydrate`, `compact`, `reset`) acquire `.write()`.
+    pub async fn lifecycle_lock(&self, key: &StoreKey) -> Arc<RwLock<()>> {
         let mut guard = self.inner.lock().await;
         Arc::clone(
             guard
                 .lifecycle_locks
                 .entry(key.clone())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
+                .or_insert_with(|| Arc::new(RwLock::new(()))),
         )
     }
 
@@ -292,6 +314,7 @@ impl TidepoolStorePool {
             if let Some(pos) = guard.lru.iter().position(|k| k == key) {
                 guard.lru.remove(pos);
             }
+            guard.lifecycle_locks.retain(|_, lock| Arc::strong_count(lock) > 1);
             guard.entries.remove(key)
         };
         drop(removed);
@@ -304,6 +327,7 @@ impl TidepoolStorePool {
             if let Some(pos) = guard.lru.iter().position(|k| k == key) {
                 guard.lru.remove(pos);
             }
+            guard.lifecycle_locks.retain(|_, lock| Arc::strong_count(lock) > 1);
             guard.entries.remove(key)
         };
         // Drop handle before removing directory so the exclusive `<dir>/lock` is released.

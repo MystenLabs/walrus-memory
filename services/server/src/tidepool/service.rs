@@ -25,8 +25,9 @@ use super::brain::{
     ImportedBrain, PublishedBrain,
 };
 use super::checkpoint::{
-    download_checkpoint_to_staging, pack_store_checkpoint, rollback_swap_backup,
-    swap_staging_preserving_backup, upload_packed_checkpoint, CheckpointSummary, HydrationSummary,
+    download_checkpoint_to_staging, pack_store_checkpoint, read_local_generation,
+    rollback_swap_backup, swap_staging_preserving_backup, upload_packed_checkpoint,
+    write_local_generation, CheckpointSummary, HydrationSummary,
 };
 use super::compact::{
     compact_store_into_staging, swap_compacted_preserving_backup, CompactionSummary,
@@ -229,6 +230,8 @@ impl TidepoolService {
         let rendered = format!("{}: {text}", BlobKind::TranscriptSpan);
         let encoder = self.build_encoder_for_texts(&dir, &[rendered]).await?;
 
+        let lc = self.pool.lifecycle_lock(key).await;
+        let _lc_guard = lc.read().await;
         let entry_arc = self.pool.get_or_open(key, &encoder).await?;
         let mut entry = entry_arc.lock().await;
 
@@ -299,6 +302,8 @@ impl TidepoolService {
         // Collect candidate texts against the existing graph without holding the
         // store lock across async embedding calls.
         let candidate_texts = {
+            let lc = self.pool.lifecycle_lock(key).await;
+            let _lc_guard = lc.read().await;
             let open_encoder = self.build_open_encoder(&dir);
             let entry_arc = self.pool.get_or_open(key, &open_encoder).await?;
             let entry = entry_arc.lock().await;
@@ -306,6 +311,8 @@ impl TidepoolService {
         };
 
         let encoder = self.build_encoder_for_texts(&dir, &candidate_texts).await?;
+        let lc = self.pool.lifecycle_lock(key).await;
+        let _lc_guard = lc.read().await;
         let entry_arc = self.pool.get_or_open(key, &encoder).await?;
         let mut entry = entry_arc.lock().await;
 
@@ -442,6 +449,8 @@ impl TidepoolService {
             // live facts in `prior_facts` and `shown_ids`, Tidepool's I10 check
             // prevents any edge targeting them.
             let recent_facts = {
+                let lc = self.pool.lifecycle_lock(key).await;
+                let _lc_guard = lc.read().await;
                 let dir = self.pool.store_dir(key);
                 let open_encoder = self.build_open_encoder(&dir);
                 let entry_arc = self.pool.get_or_open(key, &open_encoder).await?;
@@ -510,6 +519,8 @@ impl TidepoolService {
         let dir = self.pool.store_dir(key);
 
         let candidate_texts = {
+            let lc = self.pool.lifecycle_lock(key).await;
+            let _lc_guard = lc.read().await;
             let open_encoder = self.build_open_encoder(&dir);
             let entry_arc = self.pool.get_or_open(key, &open_encoder).await?;
             let entry = entry_arc.lock().await;
@@ -517,6 +528,8 @@ impl TidepoolService {
         };
 
         let encoder = self.build_encoder_for_texts(&dir, &candidate_texts).await?;
+        let lc = self.pool.lifecycle_lock(key).await;
+        let _lc_guard = lc.read().await;
         let entry_arc = self.pool.get_or_open(key, &encoder).await?;
         let mut entry = entry_arc.lock().await;
 
@@ -623,6 +636,8 @@ impl TidepoolService {
         }
 
         let recent_facts = {
+            let lc = self.pool.lifecycle_lock(key).await;
+            let _lc_guard = lc.read().await;
             let dir = self.pool.store_dir(key);
             let open_encoder = self.build_open_encoder(&dir);
             let entry_arc = self.pool.get_or_open(key, &open_encoder).await?;
@@ -776,6 +791,8 @@ impl TidepoolService {
         let dir = self.pool.store_dir(key);
 
         let candidate_texts = {
+            let lc = self.pool.lifecycle_lock(key).await;
+            let _lc_guard = lc.read().await;
             let open_encoder = self.build_open_encoder(&dir);
             let entry_arc = self.pool.get_or_open(key, &open_encoder).await?;
             let entry = entry_arc.lock().await;
@@ -783,6 +800,8 @@ impl TidepoolService {
         };
 
         let encoder = self.build_encoder_for_texts(&dir, &candidate_texts).await?;
+        let lc = self.pool.lifecycle_lock(key).await;
+        let _lc_guard = lc.read().await;
         let entry_arc = self.pool.get_or_open(key, &encoder).await?;
         let mut entry = entry_arc.lock().await;
 
@@ -856,6 +875,8 @@ impl TidepoolService {
             .build_encoder_for_texts(&dir, &[query.to_owned()])
             .await?;
 
+        let lc = self.pool.lifecycle_lock(key).await;
+        let _lc_guard = lc.read().await;
         let entry_arc = self.pool.get_or_open(key, &encoder).await?;
         let entry = entry_arc.lock().await;
         let graph = entry.store.graph();
@@ -984,33 +1005,46 @@ impl TidepoolService {
         blob_id: &str,
         reason: &str,
     ) -> Result<usize, AppError> {
+        let lc = self.pool.lifecycle_lock(key).await;
+        let _lc_guard = lc.read().await;
+        self.forget_by_blob_id_locked(key, owner, blob_id, reason)
+            .await
+    }
+
+    async fn forget_by_blob_id_locked(
+        &self,
+        key: &StoreKey,
+        owner: &str,
+        blob_id: &str,
+        reason: &str,
+    ) -> Result<usize, AppError> {
         let dir = self.pool.store_dir(key);
         let encoder = self.build_open_encoder(&dir);
-        let entry_arc = self.pool.get_or_open(key, &encoder).await?;
-        let mut entry = entry_arc.lock().await;
-
-        let node_ids = entry.nodes_for_blob(blob_id);
-        let by = Principal::new(owner, Tier::Trusted);
         let mut pruned = 0usize;
 
-        for node_id in node_ids {
-            match entry.store.prune(&by, node_id, reason) {
-                Ok(_) => pruned += 1,
-                Err(OpError::LivenessUnchanged(_)) => {}
-                Err(e) => {
-                    return Err(AppError::Internal(format!(
-                        "tidepool prune failed for {node_id}: {e}"
-                    )));
+        if let Some(entry_arc) = self.pool.get_if_exists(key, &encoder).await? {
+            let mut entry = entry_arc.lock().await;
+            let node_ids = entry.nodes_for_blob(blob_id);
+            let by = Principal::new(owner, Tier::Trusted);
+
+            for node_id in node_ids {
+                match entry.store.prune(&by, node_id, reason) {
+                    Ok(_) => pruned += 1,
+                    Err(OpError::LivenessUnchanged(_)) => {}
+                    Err(e) => {
+                        return Err(AppError::Internal(format!(
+                            "tidepool prune failed for {node_id}: {e}"
+                        )));
+                    }
                 }
             }
-        }
 
-        if pruned > 0 {
-            entry.store.flush().map_err(|e| {
-                AppError::Internal(format!("tidepool flush after prune failed: {e}"))
-            })?;
+            if pruned > 0 {
+                entry.store.flush().map_err(|e| {
+                    AppError::Internal(format!("tidepool flush after prune failed: {e}"))
+                })?;
+            }
         }
-        drop(entry);
 
         if let Some(registry) = self.walrus_registry.as_ref() {
             registry
@@ -1023,14 +1057,25 @@ impl TidepoolService {
 
     /// Evict and delete the on-disk Tidepool store for `key`.
     pub async fn reset_namespace(&self, key: &StoreKey) -> Result<(), AppError> {
+        let lc = self.pool.lifecycle_lock(key).await;
+        let _lc_guard = lc.write().await;
         self.pool.reset(key).await
     }
 
-    /// Read store statistics for `key`.
+    /// Read store statistics for `key` without creating an empty local store if none exists.
     pub async fn stats(&self, key: &StoreKey) -> Result<TidepoolStoreStats, AppError> {
+        let lc = self.pool.lifecycle_lock(key).await;
+        let _lc_guard = lc.read().await;
         let dir = self.pool.store_dir(key);
         let encoder = self.build_open_encoder(&dir);
-        let entry_arc = self.pool.get_or_open(key, &encoder).await?;
+        let Some(entry_arc) = self.pool.get_if_exists(key, &encoder).await? else {
+            return Ok(TidepoolStoreStats {
+                total_nodes: 0,
+                live_nodes: 0,
+                journal_len: 0,
+                walrus_ref_count: 0,
+            });
+        };
         let entry = entry_arc.lock().await;
         let graph = entry.store.graph();
 
@@ -1072,7 +1117,7 @@ impl TidepoolService {
             return Ok(None);
         };
         let lock = self.pool.lifecycle_lock(key).await;
-        let _guard = lock.lock().await;
+        let _guard = lock.write().await;
         if self.pool.has_local_journal(key) {
             return Ok(None);
         }
@@ -1084,6 +1129,7 @@ impl TidepoolService {
                 key,
                 Some(&rec.checkpoint_blob_id),
                 Some(&rec.payload_sha256),
+                Some(rec.generation),
                 auth,
             )
             .await?;
@@ -1091,7 +1137,7 @@ impl TidepoolService {
     }
 
     /// Use Case 1: Flush `(owner, namespace)`, pack `key` + `config.json` +
-    /// `journal.jsonl` (+ optional `walrus_refs.jsonl` and binary `f16` vectors)
+    /// `journal.jsonl` (+ optional `walrus_refs.jsonl`, `generation`, and binary `f16` vectors)
     /// while holding the store lock for snapshot consistency, then release the
     /// store lock before Seal-encrypting, uploading to Walrus, and updating Postgres.
     pub async fn checkpoint_namespace(
@@ -1101,7 +1147,7 @@ impl TidepoolService {
         include_f16_override: Option<bool>,
     ) -> Result<CheckpointSummary, AppError> {
         let lock = self.pool.lifecycle_lock(key).await;
-        let _guard = lock.lock().await;
+        let _guard = lock.write().await;
 
         if !self.pool.has_local_journal(key) {
             if let Some(registry) = self.walrus_registry.as_ref() {
@@ -1114,7 +1160,9 @@ impl TidepoolService {
             }
         }
 
-        self.checkpoint_namespace_locked(key, account_id, include_f16_override, false)
+        let dir = self.pool.store_dir(key);
+        let local_gen = read_local_generation(&dir);
+        self.checkpoint_namespace_locked(key, account_id, include_f16_override, local_gen, local_gen)
             .await
     }
 
@@ -1123,7 +1171,8 @@ impl TidepoolService {
         key: &StoreKey,
         account_id: &str,
         include_f16_override: Option<bool>,
-        allow_head_reset: bool,
+        expected_generation: i64,
+        new_generation: i64,
     ) -> Result<CheckpointSummary, AppError> {
         let transport = self.require_walrus_transport()?;
         let dir = self.pool.store_dir(key);
@@ -1136,6 +1185,7 @@ impl TidepoolService {
                 .store
                 .flush()
                 .map_err(|e| AppError::Internal(format!("flush store before checkpoint: {e}")))?;
+            write_local_generation(&dir, new_generation)?;
             let pos = entry.store.journal().next_pos().0;
             let packed = pack_store_checkpoint(&dir, include_f16)?;
             (pos, packed)
@@ -1163,7 +1213,8 @@ impl TidepoolService {
                     summary.ciphertext_bytes,
                     &summary.payload_sha256,
                     summary.includes_f16,
-                    allow_head_reset,
+                    expected_generation,
+                    new_generation,
                 )
                 .await?;
         }
@@ -1181,9 +1232,15 @@ impl TidepoolService {
         auth: &AuthInfo,
     ) -> Result<HydrationSummary, AppError> {
         let lock = self.pool.lifecycle_lock(key).await;
-        let _guard = lock.lock().await;
-        self.hydrate_namespace_locked(key, blob_id_override, expected_sha256_override, auth)
-            .await
+        let _guard = lock.write().await;
+        self.hydrate_namespace_locked(
+            key,
+            blob_id_override,
+            expected_sha256_override,
+            None,
+            auth,
+        )
+        .await
     }
 
     async fn hydrate_namespace_locked(
@@ -1191,11 +1248,16 @@ impl TidepoolService {
         key: &StoreKey,
         blob_id_override: Option<&str>,
         expected_sha256_override: Option<&str>,
+        generation_override: Option<i64>,
         auth: &AuthInfo,
     ) -> Result<HydrationSummary, AppError> {
         let transport = self.require_walrus_transport()?;
-        let (blob_id, expected_sha256) = match blob_id_override {
-            Some(id) => (id.to_owned(), expected_sha256_override.map(str::to_owned)),
+        let (blob_id, expected_sha256, remote_generation) = match blob_id_override {
+            Some(id) => (
+                id.to_owned(),
+                expected_sha256_override.map(str::to_owned),
+                generation_override,
+            ),
             None => {
                 let registry = self.walrus_registry.as_ref().ok_or_else(|| {
                     AppError::BadRequest(
@@ -1212,7 +1274,11 @@ impl TidepoolService {
                             key.namespace
                         ))
                     })?;
-                (rec.checkpoint_blob_id, Some(rec.payload_sha256))
+                (
+                    rec.checkpoint_blob_id,
+                    Some(rec.payload_sha256),
+                    Some(rec.generation),
+                )
             }
         };
 
@@ -1228,6 +1294,9 @@ impl TidepoolService {
             auth,
         )
         .await?;
+        if let Some(gen) = remote_generation {
+            write_local_generation(&staging, gen)?;
+        }
 
         self.pool.evict(key).await;
         let backup = swap_staging_preserving_backup(&dir, &staging)?;
@@ -1242,7 +1311,11 @@ impl TidepoolService {
                 arc
             }
             Err(err) => {
-                rollback_swap_backup(&dir, backup.as_deref());
+                if let Err(rb_err) = rollback_swap_backup(&dir, backup.as_deref()) {
+                    return Err(AppError::Internal(format!(
+                        "hydrate reopen failed ({err}); rollback also failed ({rb_err})"
+                    )));
+                }
                 return Err(err);
             }
         };
@@ -1363,9 +1436,16 @@ impl TidepoolService {
         let nid: NodeId = node_id_hex
             .parse()
             .map_err(|_| AppError::BadRequest(format!("invalid node_id {node_id_hex:?}")))?;
+        let lc = self.pool.lifecycle_lock(key).await;
+        let _lc_guard = lc.read().await;
         let dir = self.pool.store_dir(key);
         let encoder = self.build_open_encoder(&dir);
-        let entry_arc = self.pool.get_or_open(key, &encoder).await?;
+        // Never create/bootstrap an empty local store on a cold read-miss.
+        let Some(entry_arc) = self.pool.get_if_exists(key, &encoder).await? else {
+            return Err(AppError::BlobNotFound(format!(
+                "node {node_id_hex} not found"
+            )));
+        };
         let entry = entry_arc.lock().await;
         let rec = entry
             .store
@@ -1400,8 +1480,15 @@ impl TidepoolService {
         let encoder = self
             .build_encoder_for_texts(&dir, &[topic.to_owned()])
             .await?;
-        let entry_arc = self.pool.get_or_open(key, &encoder).await?;
         let prepared = {
+            let lc = self.pool.lifecycle_lock(key).await;
+            let _lc_guard = lc.read().await;
+            let Some(entry_arc) = self.pool.get_if_exists(key, &encoder).await? else {
+                return Err(AppError::BlobNotFound(format!(
+                    "no local Tidepool store exists for namespace {:?}",
+                    key.namespace
+                )));
+            };
             let entry = entry_arc.lock().await;
             prepare_brain_offer(
                 &entry.store,
@@ -1483,6 +1570,8 @@ impl TidepoolService {
         )
         .await?;
 
+        let lc = self.pool.lifecycle_lock(target_key).await;
+        let _lc_guard = lc.read().await;
         let dir = self.pool.store_dir(target_key);
         let encoder = self.build_open_encoder(&dir);
         let entry_arc = self.pool.get_or_open(target_key, &encoder).await?;
@@ -1504,7 +1593,8 @@ impl TidepoolService {
     /// Use Case 4 (wrapper for TP-4): Rebuild `(owner, namespace)` with ONLY
     /// `Liveness::Live` nodes and edges so retired/forgotten plaintext is
     /// physically erased from `journal.jsonl` and `tidepool_provenance_blobs`,
-    /// then optionally upload a fresh Seal-encrypted compacted checkpoint to Walrus.
+    /// then optionally upload a fresh Seal-encrypted compacted checkpoint to Walrus
+    /// with an incremented monotonic `generation` (fencing stale pre-compaction pods).
     pub async fn compact_namespace(
         &self,
         key: &StoreKey,
@@ -1513,7 +1603,7 @@ impl TidepoolService {
         upload_checkpoint: bool,
     ) -> Result<CompactionSummary, AppError> {
         let lock = self.pool.lifecycle_lock(key).await;
-        let _guard = lock.lock().await;
+        let _guard = lock.write().await;
 
         if !self.pool.has_local_journal(key) {
             if let Some(registry) = self.walrus_registry.as_ref() {
@@ -1523,6 +1613,7 @@ impl TidepoolService {
                             key,
                             Some(&rec.checkpoint_blob_id),
                             Some(&rec.payload_sha256),
+                            Some(rec.generation),
                             auth,
                         )
                         .await?;
@@ -1536,12 +1627,28 @@ impl TidepoolService {
             }
         }
 
+        let dir = self.pool.store_dir(key);
+        let old_generation = read_local_generation(&dir);
+        let old_checkpoint_rec = if let Some(registry) = self.walrus_registry.as_ref() {
+            registry.get_checkpoint(&key.owner, &key.namespace).await?
+        } else {
+            None
+        };
+        if let Some(rec) = &old_checkpoint_rec {
+            if old_generation != rec.generation {
+                return Err(AppError::Conflict(format!(
+                    "local store generation ({old_generation}) does not match remote checkpoint generation ({}) for namespace {:?}; hydrate before compacting",
+                    rec.generation, key.namespace
+                )));
+            }
+        }
+        let new_generation = old_generation + 1;
+
         for blob_id in prune_blob_ids {
-            self.forget_by_blob_id(key, &auth.owner, blob_id, "compact prune")
+            self.forget_by_blob_id_locked(key, &auth.owner, blob_id, "compact prune")
                 .await?;
         }
 
-        let dir = self.pool.store_dir(key);
         let encoder = self.build_open_encoder(&dir);
         let entry_arc = self.pool.get_or_open(key, &encoder).await?;
 
@@ -1561,6 +1668,7 @@ impl TidepoolService {
                 .map_err(|e| AppError::Internal(format!("flush before compact: {e}")))?;
             compact_store_into_staging(&entry, &staging, &key.owner, &encoder)?
         };
+        write_local_generation(&staging, new_generation)?;
 
         // Drop open lock before atomically swapping store directory with rollback protection.
         drop(entry_arc);
@@ -1574,7 +1682,11 @@ impl TidepoolService {
                 let _ = std::fs::remove_dir_all(&backup);
             }
             Err(err) => {
-                rollback_swap_backup(&dir, Some(&backup));
+                if let Err(rb_err) = rollback_swap_backup(&dir, Some(&backup)) {
+                    return Err(AppError::Internal(format!(
+                        "compaction reopen failed ({err}); rollback also failed ({rb_err})"
+                    )));
+                }
                 return Err(err);
             }
         }
@@ -1590,18 +1702,17 @@ impl TidepoolService {
                 .await?;
         }
 
-        let old_checkpoint_blob_id = if let Some(registry) = self.walrus_registry.as_ref() {
-            registry
-                .get_checkpoint(&key.owner, &key.namespace)
-                .await?
-                .map(|r| r.checkpoint_blob_id)
-        } else {
-            None
-        };
+        let old_checkpoint_blob_id = old_checkpoint_rec.map(|r| r.checkpoint_blob_id);
 
         let new_checkpoint_blob_id = if upload_checkpoint && self.walrus_transport.is_some() {
             let ckpt = self
-                .checkpoint_namespace_locked(key, &auth.account_id, None, true)
+                .checkpoint_namespace_locked(
+                    key,
+                    &auth.account_id,
+                    None,
+                    old_generation,
+                    new_generation,
+                )
                 .await?;
             Some(ckpt.checkpoint_blob_id)
         } else {
@@ -2553,6 +2664,102 @@ mod tests {
         assert!(
             hits.iter().any(|h| h.text.contains("live local memory before hydrate")),
             "live store must remain readable after failed hydrate: {hits:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hydrate_rollback_restores_live_store_when_open_fails_after_swap() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let tmp = TempDir::new("hydrate-post-swap-rollback");
+        let key = StoreKey::new("0xowner", "default");
+        let transport = Arc::new(crate::tidepool::transport::InMemoryWalrusTransport::new());
+        let svc = make_service(&tmp.path, EncoderKind::HashedTrigrams, RankingKind::Hybrid)
+            .with_walrus(transport.clone(), None);
+
+        svc.record_text(&key, "0xowner", "precious original live memory", None, None)
+            .await
+            .unwrap();
+
+        // Build a syntactically valid checkpoint archive whose `journal.jsonl` is corrupt JSON
+        // so download + decrypt + SHA-256 + unpack + swap ALL succeed, and ONLY `Store::open` fails!
+        let parts: Vec<(&str, &[u8])> = vec![
+            ("key", b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            ("config.json", b"{}"),
+            ("journal.jsonl", b"{not valid json\n"),
+        ];
+        let meta: Vec<serde_json::Value> = parts
+            .iter()
+            .map(|(n, b)| serde_json::json!({ "name": n, "bytes": b.len() }))
+            .collect();
+        let header = serde_json::to_vec(&meta).unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&((header.len() + 1) as u32).to_le_bytes());
+        raw.extend_from_slice(&header);
+        raw.push(b'\n');
+        for (_, b) in &parts {
+            raw.extend_from_slice(b);
+        }
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(&raw).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+
+        let uploaded = transport
+            .encrypt_and_upload("0xowner", "0xacct", "default", &gz_bytes)
+            .await
+            .unwrap();
+        let auth = AuthInfo {
+            owner: "0xowner".into(),
+            account_id: "0xacct".into(),
+            public_key: "pk".into(),
+            delegate_key: None,
+            seal_session: None,
+        };
+
+        let err = svc
+            .hydrate_namespace(&key, Some(&uploaded.blob_id), None, &auth)
+            .await;
+        assert!(err.is_err(), "corrupt journal must fail Store::open");
+
+        let hits = svc
+            .recall(&key, "0xowner", "precious original live memory", 5, None)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.text.contains("precious original live memory")),
+            "post-swap rollback must restore original live store: {hits:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_provenance_miss_does_not_bootstrap_empty_journal() {
+        let tmp = TempDir::new("cold-miss-no-bootstrap");
+        let key = StoreKey::new("0xowner", "cold-ns");
+        let transport = Arc::new(crate::tidepool::transport::InMemoryWalrusTransport::new());
+        let svc = make_service(&tmp.path, EncoderKind::HashedTrigrams, RankingKind::Hybrid)
+            .with_walrus(transport, None);
+        let auth = AuthInfo {
+            owner: "0xowner".into(),
+            account_id: "0xacct".into(),
+            public_key: "pk".into(),
+            delegate_key: None,
+            seal_session: None,
+        };
+
+        let fake_node = "0000000000000000000000000000000000000000000000000000000000000000";
+        let res = svc.fetch_provenance(&key, Some(fake_node), None, &auth).await;
+        assert!(matches!(res, Err(AppError::BlobNotFound(_))));
+        assert!(
+            !svc.pool.has_local_journal(&key),
+            "cold provenance 404 must NOT create or bootstrap an empty local journal.jsonl"
+        );
+        let st = svc.stats(&key).await.unwrap();
+        assert_eq!(st.total_nodes, 0);
+        assert!(
+            !svc.pool.has_local_journal(&key),
+            "cold stats() must NOT create or bootstrap an empty local journal.jsonl"
         );
     }
 }
