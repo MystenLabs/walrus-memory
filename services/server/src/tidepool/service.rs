@@ -227,6 +227,15 @@ impl TidepoolService {
             .transpose()?
             .unwrap_or_else(jiff::Timestamp::now);
         let dir = self.pool.store_dir(key);
+        let init_epoch = if !self.pool.has_local_journal(key) {
+            if let Some(registry) = self.walrus_registry.as_ref() {
+                Some(registry.get_namespace_epoch(&key.owner, &key.namespace).await?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let rendered = format!("{}: {text}", BlobKind::TranscriptSpan);
         let encoder = self.build_encoder_for_texts(&dir, &[rendered]).await?;
 
@@ -234,6 +243,13 @@ impl TidepoolService {
         let _lc_guard = lc.read().await;
         let entry_arc = self.pool.get_or_open(key, &encoder).await?;
         let mut entry = entry_arc.lock().await;
+        if let Some(ep) = init_epoch {
+            let mut st = read_checkpoint_state(&dir);
+            if st.reset_epoch.is_none() {
+                st.reset_epoch = Some(ep);
+                write_checkpoint_state(&dir, &st)?;
+            }
+        }
 
         let ctx = WriteContext::new(Principal::new(owner, Tier::Trusted), "memwal", at)
             .on_channel(Channel::Operator)
@@ -1114,19 +1130,46 @@ impl TidepoolService {
     // WALM-1148 Walrus × Tidepool Use Cases (Checkpoints, Provenance, Brains, Compaction)
     // =========================================================================
 
-    /// Automatically hydrate `(owner, namespace)` from its latest Walrus checkpoint
-    /// when local `TIDEPOOL_DATA_DIR` has no `journal.jsonl` yet (stateless pod / TEE boot).
+    /// Automatically invalidate a stale local store after a cross-pod `/api/forget`
+    /// (`local reset_epoch < remote reset_epoch`), and hydrate `(owner, namespace)`
+    /// from its latest Walrus checkpoint when local `TIDEPOOL_DATA_DIR` has no
+    /// `journal.jsonl` yet (stateless pod / TEE boot).
     pub async fn ensure_hydrated_if_missing(
         &self,
         key: &StoreKey,
         auth: &AuthInfo,
     ) -> Result<Option<HydrationSummary>, AppError> {
-        if self.pool.has_local_journal(key) || !self.config.walrus_checkpoint_enabled {
-            return Ok(None);
-        }
         let Some(registry) = self.walrus_registry.as_ref() else {
             return Ok(None);
         };
+
+        // Warm-pod cross-pod forget check: if another pod incremented `reset_epoch`,
+        // evict and delete the stale local store so warm reads never serve forgotten data.
+        if self.pool.has_local_journal(key) {
+            let dir = self.pool.store_dir(key);
+            let local_ep = read_checkpoint_state(&dir).reset_epoch;
+            let remote_ep = registry.get_namespace_epoch(&key.owner, &key.namespace).await?;
+            let is_stale = match local_ep {
+                Some(ep) => ep < remote_ep,
+                None => remote_ep > 1,
+            };
+            if is_stale {
+                let lock = self.pool.lifecycle_lock(key).await;
+                let _guard = lock.write().await;
+                let recheck_ep = read_checkpoint_state(&dir).reset_epoch;
+                let still_stale = match recheck_ep {
+                    Some(ep) => ep < remote_ep,
+                    None => remote_ep > 1,
+                };
+                if self.pool.has_local_journal(key) && still_stale {
+                    self.pool.reset(key).await?;
+                }
+            }
+        }
+
+        if self.pool.has_local_journal(key) || !self.config.walrus_checkpoint_enabled {
+            return Ok(None);
+        }
         let lock = self.pool.lifecycle_lock(key).await;
         let _guard = lock.write().await;
         if self.pool.has_local_journal(key) {
@@ -1141,6 +1184,7 @@ impl TidepoolService {
                 Some(&rec.checkpoint_blob_id),
                 Some(&rec.payload_sha256),
                 Some(rec.generation),
+                true,
                 auth,
             )
             .await?;
@@ -1334,6 +1378,7 @@ impl TidepoolService {
             blob_id_override,
             expected_sha256_override,
             None,
+            blob_id_override.is_none(),
             auth,
         )
         .await
@@ -1345,9 +1390,15 @@ impl TidepoolService {
         blob_id_override: Option<&str>,
         expected_sha256_override: Option<&str>,
         generation_override: Option<i64>,
+        verify_registry_pointer: bool,
         auth: &AuthInfo,
     ) -> Result<HydrationSummary, AppError> {
         let transport = self.require_walrus_transport()?;
+        let pre_epoch = if let Some(registry) = self.walrus_registry.as_ref() {
+            Some(registry.get_namespace_epoch(&key.owner, &key.namespace).await?)
+        } else {
+            None
+        };
         let (blob_id, expected_sha256, remote_generation) = match blob_id_override {
             Some(id) => (
                 id.to_owned(),
@@ -1390,18 +1441,51 @@ impl TidepoolService {
             auth,
         )
         .await?;
-        let effective_generation = remote_generation
-            .unwrap_or_else(|| read_checkpoint_state(&staging).generation);
-        let current_epoch = if let Some(registry) = self.walrus_registry.as_ref() {
-            Some(registry.get_namespace_epoch(&key.owner, &key.namespace).await?)
-        } else {
-            read_checkpoint_state(&staging).reset_epoch
-        };
+
+        let staged_state = read_checkpoint_state(&staging);
+        // Re-validate durable `reset_epoch` (and registry checkpoint identity when applicable)
+        // BEFORE installing `staging`, so a concurrent `/api/forget` during download can never
+        // have a pre-forget checkpoint stamped with the post-forget epoch!
+        if let (Some(registry), Some(expected_ep)) = (self.walrus_registry.as_ref(), pre_epoch) {
+            if let Some(archive_ep) = staged_state.reset_epoch {
+                if archive_ep != expected_ep {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Err(AppError::Conflict(format!(
+                        "checkpoint archive reset_epoch ({archive_ep}) does not match current namespace reset_epoch ({expected_ep}) for namespace {:?}",
+                        key.namespace
+                    )));
+                }
+            }
+            let post_ep = registry.get_namespace_epoch(&key.owner, &key.namespace).await?;
+            if post_ep != expected_ep {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(AppError::Conflict(format!(
+                    "namespace {:?} was reset during hydration (epoch {expected_ep} -> {post_ep})",
+                    key.namespace
+                )));
+            }
+            if verify_registry_pointer {
+                let current_rec = registry.get_checkpoint(&key.owner, &key.namespace).await?;
+                if current_rec
+                    .as_ref()
+                    .map(|r| r.checkpoint_blob_id.as_str())
+                    != Some(blob_id.as_str())
+                {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Err(AppError::Conflict(format!(
+                        "checkpoint pointer changed during hydration for namespace {:?}",
+                        key.namespace
+                    )));
+                }
+            }
+        }
+
+        let effective_generation = remote_generation.unwrap_or(staged_state.generation);
         write_checkpoint_state(
             &staging,
             &LocalCheckpointState {
                 generation: effective_generation,
-                reset_epoch: current_epoch,
+                reset_epoch: pre_epoch.or(staged_state.reset_epoch),
                 base_blob_id: Some(blob_id.clone()),
                 pending_compaction: false,
                 pending_pruned_blobs: Vec::new(),
@@ -1473,6 +1557,20 @@ impl TidepoolService {
                 text,
             )
             .await?;
+
+            // Re-verify `reset_epoch` AFTER the Walrus upload and BEFORE creating/mutating the
+            // local Tidepool store so a concurrent `/api/forget` never gets undone locally!
+            if let Some(registry) = self.walrus_registry.as_ref() {
+                let post_upload_epoch =
+                    registry.get_namespace_epoch(&key.owner, &key.namespace).await?;
+                if post_upload_epoch != expected_epoch {
+                    return Err(AppError::Conflict(format!(
+                        "namespace {:?} was reset during provenance offload (epoch {expected_epoch} -> {post_upload_epoch})",
+                        key.namespace
+                    )));
+                }
+            }
+
             let summary = self
                 .record_text(
                     key,
@@ -1485,7 +1583,7 @@ impl TidepoolService {
             if let (Some(registry), Some(node_id)) =
                 (self.walrus_registry.as_ref(), summary.source_node_id.as_deref())
             {
-                registry
+                if let Err(err) = registry
                     .upsert_provenance_blob(
                         &key.owner,
                         &key.namespace,
@@ -1497,7 +1595,20 @@ impl TidepoolService {
                         &offloaded.preview_text,
                         expected_epoch,
                     )
-                    .await?;
+                    .await
+                {
+                    // If `/api/forget` raced between `record_text` and `upsert_provenance_blob`,
+                    // erase the stale local store so the forgotten preview cannot survive locally.
+                    if matches!(err, AppError::Conflict(_)) {
+                        let lc = self.pool.lifecycle_lock(key).await;
+                        let _guard = lc.write().await;
+                        let cur_ep = read_checkpoint_state(&self.pool.store_dir(key)).reset_epoch;
+                        if cur_ep.is_none() || cur_ep == Some(expected_epoch) {
+                            self.pool.reset(key).await?;
+                        }
+                    }
+                    return Err(err);
+                }
             }
             return Ok((summary, Some(offloaded)));
         }
@@ -1763,6 +1874,7 @@ impl TidepoolService {
                             Some(&rec.checkpoint_blob_id),
                             Some(&rec.payload_sha256),
                             Some(rec.generation),
+                            true,
                             auth,
                         )
                         .await?;
@@ -2020,7 +2132,12 @@ impl TidepoolService {
         let reopen_encoder = self.build_open_encoder(&dir);
         match self.pool.get_or_open(key, &reopen_encoder).await {
             Ok(_) => {
-                let _ = std::fs::remove_dir_all(&backup);
+                std::fs::remove_dir_all(&backup).map_err(|e| {
+                    AppError::Internal(format!(
+                        "compacted store reopened but failed to erase pre-compaction backup {}: {e}",
+                        backup.display()
+                    ))
+                })?;
             }
             Err(err) => {
                 if let Some(committed_blob) = &new_checkpoint_blob_id {
@@ -3377,5 +3494,171 @@ mod tests {
             svc.fetch_provenance(&key, Some(&keep_new_node), None, &auth).await,
             Err(AppError::BlobNotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn real_paused_service_uploads_fenced_by_concurrent_reset_and_warm_pod_invalidation() {
+        use crate::tidepool::transport::{DownloadedBlob, UploadedBlob};
+
+        struct PausedUploadTransport {
+            inner: crate::tidepool::transport::InMemoryWalrusTransport,
+            entered: Arc<tokio::sync::Notify>,
+            resume: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl WalrusBlobTransport for PausedUploadTransport {
+            async fn encrypt_and_upload(
+                &self,
+                owner: &str,
+                account_id: &str,
+                namespace: &str,
+                plaintext: &[u8],
+            ) -> Result<UploadedBlob, AppError> {
+                self.entered.notify_one();
+                self.resume.notified().await;
+                self.inner
+                    .encrypt_and_upload(owner, account_id, namespace, plaintext)
+                    .await
+            }
+
+            async fn download_and_decrypt(
+                &self,
+                owner: &str,
+                blob_id: &str,
+                auth: &AuthInfo,
+            ) -> Result<DownloadedBlob, AppError> {
+                self.inner.download_and_decrypt(owner, blob_id, auth).await
+            }
+        }
+
+        let db_url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://memwal:memwal_secret@127.0.0.1:5432/memwal".into());
+        let Ok(pg_pool) = sqlx::PgPool::connect(&db_url).await else {
+            return;
+        };
+        let registry = TidepoolWalrusRegistry::new(pg_pool);
+        let auth = AuthInfo {
+            owner: "0xpauseowner".into(),
+            account_id: "0xacct".into(),
+            public_key: "pk".into(),
+            delegate_key: None,
+            seal_session: None,
+        };
+
+        // Case A: Pause `checkpoint_namespace` mid-upload while `reset_namespace` executes!
+        let ns_ckpt = format!("test-pause-ckpt-{}", uuid::Uuid::new_v4().simple());
+        let key_ckpt = StoreKey::new("0xpauseowner", &ns_ckpt);
+        let tmp_a = TempDir::new("pause-ckpt-pod-a");
+        let tmp_b = TempDir::new("pause-ckpt-pod-b");
+        let entered_a = Arc::new(tokio::sync::Notify::new());
+        let resume_a = Arc::new(tokio::sync::Notify::new());
+        let paused_a = Arc::new(PausedUploadTransport {
+            inner: crate::tidepool::transport::InMemoryWalrusTransport::new(),
+            entered: entered_a.clone(),
+            resume: resume_a.clone(),
+        });
+        let make_cfg = |p: &Path| TidepoolConfig {
+            enabled: true,
+            data_dir: p.to_path_buf(),
+            encoder: EncoderKind::HashedTrigrams,
+            ranking: RankingKind::Hybrid,
+            walrus_checkpoint_enabled: true,
+            provenance_offload_bytes: 16,
+            ..Default::default()
+        };
+        let svc_a = Arc::new(
+            TidepoolService::new(make_cfg(&tmp_a.path), None, reqwest::Client::new(), None)
+                .with_walrus(paused_a, Some(registry.clone())),
+        );
+        let svc_b = Arc::new(
+            TidepoolService::new(make_cfg(&tmp_b.path), None, reqwest::Client::new(), None)
+                .with_walrus(
+                    Arc::new(crate::tidepool::transport::InMemoryWalrusTransport::new()),
+                    Some(registry.clone()),
+                ),
+        );
+
+        // Seed both Pod A and Pod B in epoch 1.
+        svc_a
+            .record_text(&key_ckpt, "0xpauseowner", "secret before forget", None, None)
+            .await
+            .unwrap();
+        svc_b
+            .record_text(&key_ckpt, "0xpauseowner", "warm pod b cached secret", None, None)
+            .await
+            .unwrap();
+
+        let svc_a_task = svc_a.clone();
+        let key_ckpt_task = key_ckpt.clone();
+        let ckpt_handle = tokio::spawn(async move {
+            svc_a_task
+                .checkpoint_namespace(&key_ckpt_task, "0xacct", Some(false))
+                .await
+        });
+
+        // Wait until Pod A has packed the store and is paused mid-Walrus-upload.
+        entered_a.notified().await;
+        // Run real `/api/forget` (`reset_namespace`) while Pod A's upload is paused!
+        svc_a.reset_namespace(&key_ckpt).await.unwrap();
+        // Resume Pod A's paused upload: Postgres epoch fencing MUST reject it with 409!
+        resume_a.notify_one();
+        let ckpt_res = ckpt_handle.await.unwrap();
+        assert!(
+            matches!(ckpt_res, Err(AppError::Conflict(_))),
+            "paused checkpoint finishing after reset must return 409 Conflict: {ckpt_res:?}"
+        );
+        assert!(registry.get_checkpoint("0xpauseowner", &ns_ckpt).await.unwrap().is_none());
+        assert!(!svc_a.pool.has_local_journal(&key_ckpt));
+
+        // Warm Pod B MUST detect the cross-pod reset_epoch bump on `ensure_hydrated_if_missing`
+        // and wipe its stale local store instead of serving forgotten data!
+        assert!(svc_b.pool.has_local_journal(&key_ckpt));
+        svc_b.ensure_hydrated_if_missing(&key_ckpt, &auth).await.unwrap();
+        assert!(
+            !svc_b.pool.has_local_journal(&key_ckpt),
+            "warm pod must evict & clear stale local store after cross-pod reset_epoch bump"
+        );
+
+        // Case B: Pause `record_with_provenance_offload` mid-upload while `reset_namespace` executes!
+        let ns_prov = format!("test-pause-prov-{}", uuid::Uuid::new_v4().simple());
+        let key_prov = StoreKey::new("0xpauseowner", &ns_prov);
+        let tmp_p = TempDir::new("pause-prov-pod");
+        let entered_p = Arc::new(tokio::sync::Notify::new());
+        let resume_p = Arc::new(tokio::sync::Notify::new());
+        let paused_p = Arc::new(PausedUploadTransport {
+            inner: crate::tidepool::transport::InMemoryWalrusTransport::new(),
+            entered: entered_p.clone(),
+            resume: resume_p.clone(),
+        });
+        let svc_p = Arc::new(
+            TidepoolService::new(make_cfg(&tmp_p.path), None, reqwest::Client::new(), None)
+                .with_walrus(paused_p, Some(registry.clone())),
+        );
+        let svc_p_task = svc_p.clone();
+        let key_prov_task = key_prov.clone();
+        let prov_handle = tokio::spawn(async move {
+            svc_p_task
+                .record_with_provenance_offload(
+                    &key_prov_task,
+                    "0xacct",
+                    "TOP_SECRET_PAUSED_OFFLOAD_PAYLOAD",
+                    true,
+                    None,
+                )
+                .await
+        });
+        entered_p.notified().await;
+        svc_p.reset_namespace(&key_prov).await.unwrap();
+        resume_p.notify_one();
+        let prov_res = prov_handle.await.unwrap();
+        assert!(
+            matches!(prov_res, Err(AppError::Conflict(_))),
+            "paused provenance offload finishing after reset must return 409 Conflict: {prov_res:?}"
+        );
+        assert!(
+            !svc_p.pool.has_local_journal(&key_prov),
+            "paused provenance offload rejected after reset must NOT recreate a local journal"
+        );
     }
 }
