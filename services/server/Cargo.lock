@@ -3520,6 +3520,7 @@ dependencies = [
 [[package]]
 name = "tidepool-brain"
 version = "0.1.0"
+source = "git+https://github.com/MystenLabs/tidepool.git?rev=d8c45b9#d8c45b9ade49d126cafd15b87d6b94b8e2982e49"
 dependencies = [
  "blake3",
  "jiff",
@@ -3536,6 +3537,7 @@ dependencies = [
 [[package]]
 name = "tidepool-compaction"
 version = "0.1.0"
+source = "git+https://github.com/MystenLabs/tidepool.git?rev=d8c45b9#d8c45b9ade49d126cafd15b87d6b94b8e2982e49"
 dependencies = [
  "blake3",
  "serde",
@@ -3549,6 +3551,7 @@ dependencies = [
 [[package]]
 name = "tidepool-compiler"
 version = "0.1.0"
+source = "git+https://github.com/MystenLabs/tidepool.git?rev=d8c45b9#d8c45b9ade49d126cafd15b87d6b94b8e2982e49"
 dependencies = [
  "jiff",
  "serde",
@@ -3562,6 +3565,7 @@ dependencies = [
 [[package]]
 name = "tidepool-knowledge"
 version = "0.1.0"
+source = "git+https://github.com/MystenLabs/tidepool.git?rev=d8c45b9#d8c45b9ade49d126cafd15b87d6b94b8e2982e49"
 dependencies = [
  "serde",
  "serde_json",
@@ -3572,6 +3576,7 @@ dependencies = [
 [[package]]
 name = "tidepool-memory"
 version = "0.1.0"
+source = "git+https://github.com/MystenLabs/tidepool.git?rev=d8c45b9#d8c45b9ade49d126cafd15b87d6b94b8e2982e49"
 dependencies = [
  "blake3",
  "hex",
@@ -3585,6 +3590,7 @@ dependencies = [
 [[package]]
 name = "tidepool-query"
 version = "0.1.0"
+source = "git+https://github.com/MystenLabs/tidepool.git?rev=d8c45b9#d8c45b9ade49d126cafd15b87d6b94b8e2982e49"
 dependencies = [
  "jiff",
  "serde",
@@ -3596,6 +3602,7 @@ dependencies = [
 [[package]]
 name = "tidepool-schema"
 version = "0.1.0"
+source = "git+https://github.com/MystenLabs/tidepool.git?rev=d8c45b9#d8c45b9ade49d126cafd15b87d6b94b8e2982e49"
 dependencies = [
  "serde",
  "serde_json",

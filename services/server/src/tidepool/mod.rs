@@ -167,14 +167,14 @@ impl Default for TidepoolConfig {
             encoder: EncoderKind::HashedTrigrams,
             ranking: RankingKind::Hybrid,
             max_open_stores: 64,
-            default_budget: 512,
-            default_depth: 4,
-            default_seeds: 3,
+            default_budget: 2048,
+            default_depth: 2,
+            default_seeds: 10,
             llm_extract: false,
             unified_extract: false,
             extract_mode: ExtractMode::Unified,
             extract_model: "openai/gpt-4o-mini".to_string(),
-            allow_fallback: true,
+            allow_fallback: false,
             extract_retries: 2,
             walrus_checkpoint_enabled: false,
             walrus_checkpoint_only: false,
@@ -487,8 +487,10 @@ mod tests {
         assert_eq!(cfg.ranking, RankingKind::Hybrid);
         assert!(!cfg.llm_extract);
         assert_eq!(cfg.max_open_stores, 64);
-        assert_eq!(cfg.default_budget, 512);
-        assert_eq!(cfg.default_depth, 4);
+        assert_eq!(cfg.default_budget, 2048);
+        assert_eq!(cfg.default_depth, 2);
+        assert_eq!(cfg.default_seeds, 10);
+        assert!(!cfg.allow_fallback);
         assert!(!cfg.walrus_checkpoint_enabled);
         assert_eq!(cfg.checkpoint_every_turns, 50);
         assert_eq!(cfg.checkpoint_idle_secs, 300);
