@@ -1,24 +1,9 @@
+use super::expiry::*;
 use super::*;
 
 #[tokio::test]
 async fn expiry_verified_absence() {
-    let Ok(url) = std::env::var("DATABASE_URL") else {
-        return;
-    };
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .after_connect(|conn, _| {
-            Box::pin(async move {
-                sqlx::query("SET search_path = pg_temp")
-                    .execute(conn)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect(&url)
-        .await
-        .unwrap();
-    sqlx::query("CREATE TEMP TABLE vector_entries (id text PRIMARY KEY, blob_id text, expiry_reason text, end_epoch integer, expires_at timestamptz, updated_at timestamptz, updated_xid xid8)").execute(&pool).await.unwrap();
+    let Some(pool) = fixture().await else { return };
     sqlx::query(
         "INSERT INTO vector_entries(id,blob_id) VALUES ('a','gone'), ('b','unknown'), ('c','live')",
     )
@@ -73,7 +58,7 @@ async fn expiry_verified_absence() {
             ]
         );
     }
-    record_expiry_reason(&db, &["b".into(), "c".into()], "lookup_failed").await;
+    record_expiry_reason(&db, &["a".into(), "b".into(), "c".into()], "lookup_failed").await;
     let reasons: Vec<Option<String>> =
         sqlx::query_scalar("SELECT expiry_reason FROM vector_entries ORDER BY id")
             .fetch_all(db.pool())
@@ -83,7 +68,7 @@ async fn expiry_verified_absence() {
         reasons,
         vec![
             Some("nonexistent".into()),
-            Some("lookup_failed".into()),
+            Some("no_verified_lease".into()),
             None
         ]
     );
@@ -97,4 +82,59 @@ async fn expiry_verified_absence() {
             .unwrap();
     assert_eq!(recovered, (None, 52));
     server.abort();
+}
+
+async fn fixture() -> Option<sqlx::PgPool> {
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        return None;
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET search_path = pg_temp")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TEMP TABLE vector_entries (id text PRIMARY KEY, blob_id text, expiry_reason text, end_epoch integer, expires_at timestamptz, updated_at timestamptz, updated_xid xid8)").execute(&pool).await.unwrap();
+
+    Some(pool)
+}
+
+#[tokio::test]
+async fn expiry_large_owner_isolates_failed_chunk() {
+    let Some(pool) = fixture().await else { return };
+    sqlx::query("INSERT INTO vector_entries(id,blob_id) SELECT i::text,i::text FROM generate_series(0,99) i").execute(&pool).await.unwrap();
+    let db = VectorDb::from_pool(pool);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app=axum::Router::new().route("/walrus/query-blobs", axum::routing::post(|axum::Json(body):axum::Json<serde_json::Value>| async move {
+ let ids=body["blobIds"].as_array().unwrap();
+ if ids.len()>8 || ids[0]=="0" { return Err(axum::http::StatusCode::GATEWAY_TIMEOUT); }
+ Ok(axum::Json(serde_json::json!({"blobs":[],"total":0,"currentEpoch":42,"nonexistentBlobIds":ids})))
+ }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let pairs: Vec<_> = (0..100).map(|i| (i.to_string(), i.to_string())).collect();
+    let schedule = sui::WalrusEpochSchedule {
+        epoch_duration_ms: 1000,
+        first_epoch_start_ms: 0,
+    };
+    refresh_owner(
+        &db,
+        &schedule,
+        &reqwest::Client::new(),
+        &url,
+        None,
+        "owner",
+        &pairs,
+    )
+    .await;
+    server.abort();
+    let counts:(i64,i64)=sqlx::query_as("SELECT count(*) FILTER (WHERE expiry_reason='lookup_failed'),count(*) FILTER (WHERE expiry_reason='nonexistent') FROM vector_entries").fetch_one(db.pool()).await.unwrap();
+    assert_eq!(counts, (8, 92));
 }

@@ -1237,7 +1237,12 @@ pub async fn query_blob_storage_leases(
         "limit": blob_ids.len(),
     });
 
-    let mut req = client.post(&url).json(&body);
+    // Four 30s status waves plus headroom for owner listing and provenance.
+    // Bound total time even if the sidecar retries individual RPCs.
+    let mut req = client
+        .post(&url)
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(150));
     if let Some(secret) = sidecar_secret {
         req = req.header("authorization", format!("Bearer {}", secret));
     }

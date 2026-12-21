@@ -1340,6 +1340,13 @@ mod tests {
             .bind(format!("{}-c", owner)).bind(&owner).bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
             .execute(db.pool()).await.unwrap();
 
+        // Only verified absence gets the weekly recheck interval.
+        sqlx::query("INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes, expiry_reason, expiry_synced_at)
+            SELECT $1 || suffix, $1, 'ns', suffix, $2, 1, 'nonexistent', NOW() - age
+            FROM (VALUES ('gone-recent', INTERVAL '2 days'), ('gone-stale', INTERVAL '8 days')) AS fixtures(suffix, age)")
+            .bind(&owner).bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+            .execute(db.pool()).await.unwrap();
+
         // This shared local test database accumulates NULL/stale
         // expiry_synced_at rows across many prior test runs (thousands, in
         // practice), and ties among NULL values are unordered in Postgres.
@@ -1356,6 +1363,8 @@ mod tests {
         assert!(blob_ids.contains("blob-a"));
         assert!(blob_ids.contains("blob-c"));
         assert!(!blob_ids.contains("blob-b"));
+        assert!(!blob_ids.contains("gone-recent"));
+        assert!(blob_ids.contains("gone-stale"));
 
         let _ = sqlx::query("DELETE FROM vector_entries WHERE owner = $1")
             .bind(&owner)
@@ -4264,7 +4273,8 @@ impl VectorDb {
         Ok(rows + orphaned_rows)
     }
 
-    /// Rows whose expiry data has never been synced, or was synced more
+    /// Confirmed missing blobs requalify after seven days. Other rows
+    /// qualify if never synced or synced more
     /// than 24h ago. Returns (owner, id, blob_id) tuples — the minimum a
     /// caller needs to look up on-chain data and write it back. Stamps
     /// nothing itself; the caller must call `mark_expiry_scheduled` before
@@ -4276,7 +4286,11 @@ impl VectorDb {
     ) -> Result<Vec<(String, String, String)>, AppError> {
         sqlx::query_as(
             "SELECT owner, id, blob_id FROM vector_entries
-             WHERE expiry_synced_at IS NULL OR expiry_synced_at < NOW() - INTERVAL '24 hours'
+             WHERE expiry_synced_at IS NULL OR (
+                 expiry_synced_at < NOW() - INTERVAL '24 hours'
+                 AND (end_epoch IS NOT NULL OR expiry_reason IS DISTINCT FROM 'nonexistent'
+                      OR expiry_synced_at < NOW() - INTERVAL '7 days')
+             )
              ORDER BY expiry_synced_at ASC NULLS FIRST
              LIMIT $1",
         )

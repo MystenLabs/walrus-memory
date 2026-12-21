@@ -6,7 +6,8 @@ pub(super) async fn record_expiry_reason(db: &VectorDb, ids: &[String], reason: 
     }
     if let Err(e) = sqlx::query(
         "UPDATE vector_entries SET expiry_reason = $1
-        WHERE id = ANY($2) AND end_epoch IS NULL AND expiry_reason IS DISTINCT FROM $1",
+        WHERE id = ANY($2) AND end_epoch IS NULL AND expiry_reason IS DISTINCT FROM $1
+          AND ($1 <> 'lookup_failed' OR expiry_reason IS NULL)",
     )
     .bind(reason)
     .bind(ids)
@@ -56,4 +57,38 @@ pub(super) async fn apply_expiry(
     }
     record_expiry_reason(db, &missing, "nonexistent").await;
     record_expiry_reason(db, &unverified, "no_verified_lease").await;
+}
+
+pub(super) async fn refresh_owner(
+    db: &VectorDb,
+    schedule: &sui::WalrusEpochSchedule,
+    client: &reqwest::Client,
+    url: &str,
+    secret: Option<&str>,
+    owner: &str,
+    pairs: &[(String, String)],
+) {
+    // The sidecar checks two missing blobs concurrently. Limit each request
+    // to four waves and isolate timeouts to that chunk.
+    for id_blob_pairs in pairs.chunks(8) {
+        let blob_ids: Vec<String> = id_blob_pairs
+            .iter()
+            .map(|(_, blob_id)| blob_id.clone())
+            .collect();
+        let leases = match crate::storage::walrus::query_blob_storage_leases(
+            client, url, secret, owner, &blob_ids,
+        )
+        .await
+        {
+            Ok(leases) => leases,
+            Err(e) => {
+                tracing::warn!(owner = %owner, "Expiry refresh sweep: on-chain lease lookup failed: {}", e);
+                let failed: Vec<_> = id_blob_pairs.iter().map(|(id, _)| id.clone()).collect();
+                record_expiry_reason(db, &failed, "lookup_failed").await;
+                continue;
+            }
+        };
+
+        apply_expiry(db, schedule, id_blob_pairs.to_vec(), leases).await;
+    }
 }

@@ -2750,7 +2750,6 @@ fn reduce_storage_leases(
 }
 
 mod expiry;
-use expiry::{apply_expiry, record_expiry_reason};
 
 #[cfg(test)]
 mod expiry_test;
@@ -3919,7 +3918,7 @@ async fn main() {
     //
     // Populates `end_epoch`/`expires_at` on `vector_entries` rows so the
     // owner-scoped memory listing API never needs a live chain read.
-    // Batches by owner so each owner needs one sidecar query-blobs call
+    // Batches by owner in bounded sidecar query-blobs calls
     // (with `includeStorageLease: true`) rather than one per row. The
     // epoch schedule (`epoch_duration_ms`) is fetched ONCE per tick,
     // shared across every owner in that tick's batch.
@@ -3979,8 +3978,7 @@ async fn main() {
                 continue;
             }
 
-            // Group by owner so each owner needs only one on-chain query
-            // rather than one RPC per row.
+            // Group by owner before splitting the sidecar requests.
             let mut by_owner: std::collections::HashMap<String, Vec<(String, String)>> =
                 std::collections::HashMap::new();
             for (owner, id, blob_id) in rows {
@@ -3988,29 +3986,16 @@ async fn main() {
             }
 
             for (owner, id_blob_pairs) in by_owner {
-                let blob_ids: Vec<String> = id_blob_pairs
-                    .iter()
-                    .map(|(_, blob_id)| blob_id.clone())
-                    .collect();
-                let leases = match crate::storage::walrus::query_blob_storage_leases(
+                expiry::refresh_owner(
+                    &expiry_state.db,
+                    &schedule,
                     &expiry_state.http_client,
                     &expiry_state.config.sidecar_url,
                     expiry_state.config.sidecar_secret.as_deref(),
                     &owner,
-                    &blob_ids,
+                    &id_blob_pairs,
                 )
-                .await
-                {
-                    Ok(leases) => leases,
-                    Err(e) => {
-                        tracing::warn!(owner = %owner, "Expiry refresh sweep: on-chain lease lookup failed: {}", e);
-                        let failed: Vec<_> = id_blob_pairs.into_iter().map(|(id, _)| id).collect();
-                        record_expiry_reason(&expiry_state.db, &failed, "lookup_failed").await;
-                        continue;
-                    }
-                };
-
-                apply_expiry(&expiry_state.db, &schedule, id_blob_pairs, leases).await;
+                .await;
             }
         }
     });
