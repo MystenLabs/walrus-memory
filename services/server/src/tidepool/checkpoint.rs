@@ -204,6 +204,8 @@ fn export_f16_vectors(store_dir: &Path) -> Result<(Vec<u8>, usize), AppError> {
 pub struct LocalCheckpointState {
     pub generation: i64,
     #[serde(default)]
+    pub reset_epoch: Option<i64>,
+    #[serde(default)]
     pub base_blob_id: Option<String>,
     #[serde(default)]
     pub pending_compaction: bool,
@@ -217,6 +219,7 @@ impl Default for LocalCheckpointState {
     fn default() -> Self {
         Self {
             generation: 1,
+            reset_epoch: None,
             base_blob_id: None,
             pending_compaction: false,
             pending_pruned_blobs: Vec::new(),
@@ -245,6 +248,7 @@ pub fn read_checkpoint_state(store_dir: &Path) -> LocalCheckpointState {
         .unwrap_or(1);
     LocalCheckpointState {
         generation: gen,
+        reset_epoch: None,
         base_blob_id: None,
         pending_compaction: false,
         pending_pruned_blobs: Vec::new(),

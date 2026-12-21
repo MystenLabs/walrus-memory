@@ -64,6 +64,79 @@ impl TidepoolWalrusRegistry {
         Self { pool }
     }
 
+    /// Return the current durable `reset_epoch` for `(owner, namespace)` (creating a row
+    /// at `1` if none exists yet so row-level locking fences first inserts against `/api/forget`).
+    pub async fn get_namespace_epoch(
+        &self,
+        owner: &str,
+        namespace: &str,
+    ) -> Result<i64, AppError> {
+        sqlx::query(
+            r#"
+            INSERT INTO tidepool_namespace_epochs (owner, namespace, reset_epoch)
+            VALUES ($1, $2, 1)
+            ON CONFLICT (owner, namespace) DO NOTHING
+            "#,
+        )
+        .bind(owner)
+        .bind(namespace)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("ensure tidepool_namespace_epochs: {e}")))?;
+
+        let epoch: i64 = sqlx::query_scalar(
+            "SELECT reset_epoch FROM tidepool_namespace_epochs WHERE owner = $1 AND namespace = $2",
+        )
+        .bind(owner)
+        .bind(namespace)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("select tidepool_namespace_epochs: {e}")))?;
+        Ok(epoch)
+    }
+
+    async fn lock_and_verify_epoch(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        owner: &str,
+        namespace: &str,
+        expected_reset_epoch: i64,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            r#"
+            INSERT INTO tidepool_namespace_epochs (owner, namespace, reset_epoch)
+            VALUES ($1, $2, 1)
+            ON CONFLICT (owner, namespace) DO NOTHING
+            "#,
+        )
+        .bind(owner)
+        .bind(namespace)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AppError::Internal(format!("ensure namespace epoch in tx: {e}")))?;
+
+        let current_epoch: i64 = sqlx::query_scalar(
+            r#"
+            SELECT reset_epoch
+            FROM tidepool_namespace_epochs
+            WHERE owner = $1 AND namespace = $2
+            FOR SHARE
+            "#,
+        )
+        .bind(owner)
+        .bind(namespace)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| AppError::Internal(format!("lock namespace epoch in tx: {e}")))?;
+
+        if current_epoch != expected_reset_epoch {
+            return Err(AppError::Conflict(format!(
+                "stale publication rejected for namespace {:?}: expected reset_epoch={expected_reset_epoch}, current={current_epoch}",
+                namespace
+            )));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn upsert_checkpoint(
         &self,
@@ -76,6 +149,7 @@ impl TidepoolWalrusRegistry {
         ciphertext_bytes: usize,
         payload_sha256: &str,
         includes_f16: bool,
+        expected_reset_epoch: i64,
         expected_generation: i64,
         expected_base_blob_id: Option<&str>,
         new_generation: i64,
@@ -85,13 +159,16 @@ impl TidepoolWalrusRegistry {
             .await?
             .map(|r| r.checkpoint_blob_id);
 
-        // Monotonic `(generation, base_blob_id, head_pos)` CAS fencing:
-        // - If no row exists yet, INSERT succeeds unconditionally.
-        // - If a row already exists, UPDATE requires matching BOTH `generation = $11` AND
-        //   `checkpoint_blob_id = $12` (so an unhydrated pod with `expected_base_blob_id = None`
-        //   or a stale same-generation pod based on an older blob can NEVER overwrite a newer
-        //   remote checkpoint, even during compaction).
-        // - Zero affected rows returns `AppError::Conflict` (409).
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AppError::Internal(format!("begin checkpoint upsert tx: {e}")))?;
+
+        // Fence ALL checkpoint publications (including first INSERT after `/api/forget`!)
+        // against the durable `tidepool_namespace_epochs.reset_epoch` row under `FOR SHARE`.
+        Self::lock_and_verify_epoch(&mut tx, owner, namespace, expected_reset_epoch).await?;
+
         let res = sqlx::query(
             r#"
             INSERT INTO tidepool_checkpoints (
@@ -131,7 +208,7 @@ impl TidepoolWalrusRegistry {
         .bind(includes_f16)
         .bind(expected_generation)
         .bind(expected_base_blob_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Internal(format!("upsert tidepool_checkpoints: {e}")))?;
 
@@ -142,13 +219,16 @@ impl TidepoolWalrusRegistry {
             )));
         }
 
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Internal(format!("commit checkpoint upsert tx: {e}")))?;
+
         Ok(prev)
     }
 
-    /// Atomically publish a compacted checkpoint pointer (fenced by `(expected_generation,
-    /// expected_base_blob_id)`) AND prune/remap only the exact `pruned_blob_ids` and
-    /// `remapped_nodes` inside ONE PostgreSQL transaction so a rejected CAS NEVER mutates
-    /// provenance rows and concurrent new provenance inserts are never deleted.
+    /// Atomically publish a compacted checkpoint pointer (fenced by `expected_reset_epoch`,
+    /// `expected_generation`, and `expected_base_blob_id`) AND prune/remap only the exact
+    /// `pruned_blob_ids` and `remapped_nodes` inside ONE PostgreSQL transaction.
     #[allow(clippy::too_many_arguments)]
     pub async fn commit_compaction_and_sync_provenance(
         &self,
@@ -161,6 +241,7 @@ impl TidepoolWalrusRegistry {
         ciphertext_bytes: usize,
         payload_sha256: &str,
         includes_f16: bool,
+        expected_reset_epoch: i64,
         expected_generation: i64,
         expected_base_blob_id: Option<&str>,
         new_generation: i64,
@@ -172,6 +253,8 @@ impl TidepoolWalrusRegistry {
             .begin()
             .await
             .map_err(|e| AppError::Internal(format!("begin compaction tx: {e}")))?;
+
+        Self::lock_and_verify_epoch(&mut tx, owner, namespace, expected_reset_epoch).await?;
 
         let res = sqlx::query(
             r#"
@@ -261,19 +344,35 @@ impl TidepoolWalrusRegistry {
         Ok(())
     }
 
-    /// Delete all checkpoint and provenance metadata rows for `(owner, namespace)`
-    /// inside ONE transaction (called by `/api/forget` -> `reset_namespace` so
-    /// forgotten data is never resurrected by cold auto-hydration or node fetch).
+    /// Atomically increment the durable `reset_epoch` AND delete all checkpoint and
+    /// provenance metadata rows for `(owner, namespace)` inside ONE transaction.
+    /// The incremented `reset_epoch` stays durably in Postgres so any in-flight
+    /// checkpoint or provenance publication from before `/api/forget` is rejected with 409.
     pub async fn delete_namespace_state(
         &self,
         owner: &str,
         namespace: &str,
-    ) -> Result<(), AppError> {
+    ) -> Result<i64, AppError> {
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| AppError::Internal(format!("begin delete namespace state tx: {e}")))?;
+        let new_epoch: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO tidepool_namespace_epochs (owner, namespace, reset_epoch, updated_at)
+            VALUES ($1, $2, 2, NOW())
+            ON CONFLICT (owner, namespace) DO UPDATE SET
+                reset_epoch = tidepool_namespace_epochs.reset_epoch + 1,
+                updated_at  = NOW()
+            RETURNING reset_epoch
+            "#,
+        )
+        .bind(owner)
+        .bind(namespace)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| AppError::Internal(format!("bump tidepool_namespace_epochs: {e}")))?;
         sqlx::query("DELETE FROM tidepool_checkpoints WHERE owner = $1 AND namespace = $2")
             .bind(owner)
             .bind(namespace)
@@ -289,7 +388,7 @@ impl TidepoolWalrusRegistry {
         tx.commit()
             .await
             .map_err(|e| AppError::Internal(format!("commit delete namespace state tx: {e}")))?;
-        Ok(())
+        Ok(new_epoch)
     }
 
     pub async fn get_checkpoint(
@@ -324,7 +423,14 @@ impl TidepoolWalrusRegistry {
         raw_bytes: usize,
         gzip_bytes: usize,
         preview_text: &str,
+        expected_reset_epoch: i64,
     ) -> Result<(), AppError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AppError::Internal(format!("begin provenance upsert tx: {e}")))?;
+        Self::lock_and_verify_epoch(&mut tx, owner, namespace, expected_reset_epoch).await?;
         sqlx::query(
             r#"
             INSERT INTO tidepool_provenance_blobs (
@@ -348,9 +454,12 @@ impl TidepoolWalrusRegistry {
         .bind(raw_bytes as i64)
         .bind(gzip_bytes as i64)
         .bind(preview_text)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Internal(format!("upsert tidepool_provenance_blobs: {e}")))?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Internal(format!("commit provenance upsert tx: {e}")))?;
         Ok(())
     }
 

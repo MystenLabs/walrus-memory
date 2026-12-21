@@ -165,6 +165,7 @@ struct PoolInner {
     entries: HashMap<StoreKey, Arc<Mutex<StoreEntry>>>,
     lru: VecDeque<StoreKey>,
     lifecycle_locks: HashMap<StoreKey, Arc<RwLock<()>>>,
+    publication_locks: HashMap<StoreKey, Arc<Mutex<()>>>,
 }
 
 impl PoolInner {
@@ -311,6 +312,24 @@ impl TidepoolStorePool {
         )
     }
 
+    /// Return a per-`(owner, namespace)` async mutex serializing remote checkpoint
+    /// publications (`checkpoint_namespace` vs `compact_namespace`) without blocking
+    /// concurrent `/api/recall` or ordinary store reads/writes during Walrus uploads.
+    pub async fn publication_lock(&self, key: &StoreKey) -> Arc<Mutex<()>> {
+        let mut guard = self.inner.lock().await;
+        if guard.publication_locks.len() > self.max_open_stores.saturating_mul(2) {
+            guard
+                .publication_locks
+                .retain(|k, lock| k == key || Arc::strong_count(lock) > 1);
+        }
+        Arc::clone(
+            guard
+                .publication_locks
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
     /// Evict `key` from the in-memory LRU pool without deleting its files on disk
     /// (releases `<dir>/lock` so cold hydration or compaction can swap the directory).
     pub async fn evict(&self, key: &StoreKey) {
@@ -320,6 +339,7 @@ impl TidepoolStorePool {
                 guard.lru.remove(pos);
             }
             guard.lifecycle_locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            guard.publication_locks.retain(|_, lock| Arc::strong_count(lock) > 1);
             guard.entries.remove(key)
         };
         drop(removed);
@@ -333,6 +353,7 @@ impl TidepoolStorePool {
                 guard.lru.remove(pos);
             }
             guard.lifecycle_locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            guard.publication_locks.retain(|_, lock| Arc::strong_count(lock) > 1);
             guard.entries.remove(key)
         };
         // Drop handle before removing directory so the exclusive `<dir>/lock` is released.

@@ -177,6 +177,7 @@ const MIGRATIONS_AFTER_INDEX_RECOVERY: &[Migration] = &[
     // WALM-1148: Walrus checkpoints, offloaded provenance blobs, and published Tidepool brains.
     migration!("033_tidepool_walrus.sql"),
     migration!("034_tidepool_checkpoint_generation.sql"),
+    migration!("035_tidepool_namespace_epochs.sql"),
 ];
 
 /// Every migration the pipeline applies, in the order it applies them.
@@ -606,6 +607,7 @@ mod tests {
             migration_sql("032_memory_tombstones_deleted_xid_index.sql"),
             migration_sql("033_tidepool_walrus.sql"),
             migration_sql("034_tidepool_checkpoint_generation.sql"),
+            migration_sql("035_tidepool_namespace_epochs.sql"),
         ] {
             execute_idempotent_migration(&pool, migration).await;
         }
