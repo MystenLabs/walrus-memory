@@ -198,8 +198,8 @@ fn export_f16_vectors(store_dir: &Path) -> Result<(Vec<u8>, usize), AppError> {
 ///
 /// Tracks the monotonic compaction `generation`, the remote `base_blob_id` this local store
 /// was hydrated from or last checkpointed to (used for CAS fencing so stale/unhydrated pods
-/// cannot overwrite newer remote checkpoints), and whether a local compaction is pending
-/// publication (`upload_checkpoint = false`).
+/// cannot overwrite newer remote checkpoints), and deferred compaction metadata when
+/// `compact_namespace` ran with `upload_checkpoint = false`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LocalCheckpointState {
     pub generation: i64,
@@ -207,6 +207,10 @@ pub struct LocalCheckpointState {
     pub base_blob_id: Option<String>,
     #[serde(default)]
     pub pending_compaction: bool,
+    #[serde(default)]
+    pub pending_pruned_blobs: Vec<String>,
+    #[serde(default)]
+    pub pending_remapped_nodes: Vec<(String, String)>,
 }
 
 impl Default for LocalCheckpointState {
@@ -215,6 +219,8 @@ impl Default for LocalCheckpointState {
             generation: 1,
             base_blob_id: None,
             pending_compaction: false,
+            pending_pruned_blobs: Vec::new(),
+            pending_remapped_nodes: Vec::new(),
         }
     }
 }
@@ -241,6 +247,8 @@ pub fn read_checkpoint_state(store_dir: &Path) -> LocalCheckpointState {
         generation: gen,
         base_blob_id: None,
         pending_compaction: false,
+        pending_pruned_blobs: Vec::new(),
+        pending_remapped_nodes: Vec::new(),
     }
 }
 
@@ -258,10 +266,12 @@ pub fn write_checkpoint_state(
 
 /// Pack `<store_dir>` (`key`, `config.json`, `journal.jsonl`, optional
 /// `walrus_refs.jsonl`, optional `checkpoint_state.json`, and optional `vectors_f16.bin`)
-/// into a deterministic gzipped archive.
-pub fn pack_store_checkpoint(
+/// into a deterministic gzipped archive. When `state_override` is `Some`, its serialized
+/// bytes are packed as `checkpoint_state.json` without mutating `<store_dir>` on disk.
+pub fn pack_store_checkpoint_with_state(
     store_dir: &Path,
     include_f16: bool,
+    state_override: Option<&LocalCheckpointState>,
 ) -> Result<PackedCheckpoint, AppError> {
     let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
 
@@ -276,12 +286,23 @@ pub fn pack_store_checkpoint(
         parts.push((required.to_owned(), data));
     }
 
-    for optional in ["walrus_refs.jsonl", CHECKPOINT_STATE_FILE] {
-        let opt_path = store_dir.join(optional);
-        if opt_path.exists() {
-            let data = fs::read(&opt_path)
-                .map_err(|e| AppError::Internal(format!("read {}: {e}", opt_path.display())))?;
-            parts.push((optional.to_owned(), data));
+    let refs_path = store_dir.join("walrus_refs.jsonl");
+    if refs_path.exists() {
+        let data = fs::read(&refs_path)
+            .map_err(|e| AppError::Internal(format!("read {}: {e}", refs_path.display())))?;
+        parts.push(("walrus_refs.jsonl".to_owned(), data));
+    }
+
+    if let Some(st) = state_override {
+        let data = serde_json::to_vec_pretty(st)
+            .map_err(|e| AppError::Internal(format!("serialize checkpoint state override: {e}")))?;
+        parts.push((CHECKPOINT_STATE_FILE.to_owned(), data));
+    } else {
+        let state_path = store_dir.join(CHECKPOINT_STATE_FILE);
+        if state_path.exists() {
+            let data = fs::read(&state_path)
+                .map_err(|e| AppError::Internal(format!("read {}: {e}", state_path.display())))?;
+            parts.push((CHECKPOINT_STATE_FILE.to_owned(), data));
         }
     }
 
@@ -344,6 +365,14 @@ pub fn pack_store_checkpoint(
         file_names: parts.into_iter().map(|(n, _)| n).collect(),
         compress_ms,
     })
+}
+
+/// Convenience wrapper packing `<store_dir>` using its on-disk `checkpoint_state.json`.
+pub fn pack_store_checkpoint(
+    store_dir: &Path,
+    include_f16: bool,
+) -> Result<PackedCheckpoint, AppError> {
+    pack_store_checkpoint_with_state(store_dir, include_f16, None)
 }
 
 /// Unpack a verified checkpoint archive into a fresh staging directory under

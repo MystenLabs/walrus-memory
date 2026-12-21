@@ -74,18 +74,21 @@ pub struct StagedCompaction {
     pub surviving_live_nodes: usize,
     pub pruned_nodes: usize,
     pub surviving_edges: usize,
-    pub surviving_walrus_blobs: Vec<String>,
+    pub pruned_walrus_blobs: Vec<String>,
     pub remapped_node_ids: Vec<(String, String)>,
 }
 
 /// Rebuild a clean Tidepool store at `staging_dir` containing ONLY surviving
-/// `Liveness::Live` nodes and edges from `entry.store`, remapping surviving
-/// `walrus_refs.jsonl` entries to the new store's `NodeId`s.
+/// `Liveness::Live` nodes and edges from `entry.store` (excluding any nodes linked
+/// to `exclude_blob_ids`), remapping surviving `walrus_refs.jsonl` entries to the
+/// new store's `NodeId`s. Completely read-only on `entry.store` so a failed upload
+/// or Postgres CAS leaves the live store untouched.
 pub fn compact_store_into_staging(
     entry: &StoreEntry,
     staging_dir: &Path,
     owner: &str,
     encoder: &dyn Encoder,
+    exclude_blob_ids: &[String],
 ) -> Result<StagedCompaction, AppError> {
     if staging_dir.exists() {
         fs::remove_dir_all(staging_dir).map_err(|e| {
@@ -159,6 +162,10 @@ pub fn compact_store_into_staging(
 
     let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
     let mut live_node_ids: BTreeSet<NodeId> = BTreeSet::new();
+    let excluded_nodes: BTreeSet<NodeId> = exclude_blob_ids
+        .iter()
+        .flat_map(|bid| entry.nodes_for_blob(bid))
+        .collect();
     let reader = Reader::new(owner, Class::Secret);
 
     // Pass 1: Replay surviving Live Blob nodes (transcript spans, provenance stubs).
@@ -166,7 +173,7 @@ pub fn compact_store_into_staging(
         let Some(rec) = src.record(old_id) else {
             continue;
         };
-        if rec.liveness != Liveness::Live {
+        if rec.liveness != Liveness::Live || excluded_nodes.contains(&old_id) {
             continue;
         }
         live_node_ids.insert(old_id);
@@ -435,21 +442,29 @@ pub fn compact_store_into_staging(
     let surviving_live_nodes = dst.graph().node_ids().count();
     drop(dst);
 
-    // Preserve only surviving walrus_refs.jsonl mappings, remapped to new NodeIds.
+    // Preserve only surviving walrus_refs.jsonl mappings, remapped to new NodeIds,
+    // and collect the exact set of pruned Walrus blob IDs (so Postgres deletion only
+    // removes pruned snapshot blobs and never deletes concurrently inserted rows).
     let mut surviving_refs: Vec<String> = Vec::new();
-    let mut surviving_walrus_blobs: Vec<String> = Vec::new();
+    let mut surviving_blobs_set: BTreeSet<String> = BTreeSet::new();
+    let mut all_known_blobs: BTreeSet<String> = exclude_blob_ids.iter().cloned().collect();
     let mut remapped_node_ids: Vec<(String, String)> = Vec::new();
     for (old_hex, blob_id) in &entry.refs_by_node {
+        all_known_blobs.insert(blob_id.clone());
         if let Ok(old_nid) = old_hex.parse::<NodeId>() {
             if let Some(&new_nid) = id_map.get(&old_nid) {
                 let new_hex = new_nid.to_string();
                 surviving_refs
                     .push(json!({ "node_id": new_hex, "blob_id": blob_id }).to_string());
-                surviving_walrus_blobs.push(blob_id.clone());
+                surviving_blobs_set.insert(blob_id.clone());
                 remapped_node_ids.push((old_hex.clone(), new_hex));
             }
         }
     }
+    let pruned_walrus_blobs: Vec<String> = all_known_blobs
+        .difference(&surviving_blobs_set)
+        .cloned()
+        .collect();
     if !surviving_refs.is_empty() {
         let refs_body = format!("{}\n", surviving_refs.join("\n"));
         fs::write(staging_dir.join("walrus_refs.jsonl"), refs_body)
@@ -462,7 +477,7 @@ pub fn compact_store_into_staging(
         surviving_live_nodes,
         pruned_nodes,
         surviving_edges,
-        surviving_walrus_blobs,
+        pruned_walrus_blobs,
         remapped_node_ids,
     })
 }
@@ -609,7 +624,7 @@ mod tests {
             .parent()
             .unwrap()
             .join(format!(".compact-staging-{}", uuid::Uuid::new_v4().simple()));
-        let staged = compact_store_into_staging(&entry, &staging, "0xalice", &enc).unwrap();
+        let staged = compact_store_into_staging(&entry, &staging, "0xalice", &enc, &[]).unwrap();
         assert!(
             staged.pruned_nodes >= 2,
             "expected >=2 pruned nodes (old={}, live={})",
@@ -747,7 +762,7 @@ mod tests {
             .parent()
             .unwrap()
             .join(format!(".compact-staging-{}", uuid::Uuid::new_v4().simple()));
-        compact_store_into_staging(&entry, &staging, "0xalice", &enc).unwrap();
+        compact_store_into_staging(&entry, &staging, "0xalice", &enc, &[]).unwrap();
         let dir = entry.dir.clone();
         drop(entry);
         swap_compacted_dir(&dir, &staging).unwrap();

@@ -146,8 +146,9 @@ impl TidepoolWalrusRegistry {
     }
 
     /// Atomically publish a compacted checkpoint pointer (fenced by `(expected_generation,
-    /// expected_base_blob_id)`) AND prune/remap `tidepool_provenance_blobs` inside ONE
-    /// PostgreSQL transaction so a rejected CAS NEVER mutates provenance rows.
+    /// expected_base_blob_id)`) AND prune/remap only the exact `pruned_blob_ids` and
+    /// `remapped_nodes` inside ONE PostgreSQL transaction so a rejected CAS NEVER mutates
+    /// provenance rows and concurrent new provenance inserts are never deleted.
     #[allow(clippy::too_many_arguments)]
     pub async fn commit_compaction_and_sync_provenance(
         &self,
@@ -163,7 +164,7 @@ impl TidepoolWalrusRegistry {
         expected_generation: i64,
         expected_base_blob_id: Option<&str>,
         new_generation: i64,
-        surviving_blob_ids: &[String],
+        pruned_blob_ids: &[String],
         remapped_nodes: &[(String, String)],
     ) -> Result<(), AppError> {
         let mut tx = self
@@ -219,26 +220,17 @@ impl TidepoolWalrusRegistry {
             )));
         }
 
-        if surviving_blob_ids.is_empty() {
-            sqlx::query(
-                "DELETE FROM tidepool_provenance_blobs WHERE owner = $1 AND namespace = $2",
-            )
-            .bind(owner)
-            .bind(namespace)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| AppError::Internal(format!("purge tidepool_provenance_blobs: {e}")))?;
-        } else {
+        if !pruned_blob_ids.is_empty() {
             sqlx::query(
                 r#"
                 DELETE FROM tidepool_provenance_blobs
                 WHERE owner = $1 AND namespace = $2
-                  AND NOT (walrus_blob_id = ANY($3))
+                  AND walrus_blob_id = ANY($3)
                 "#,
             )
             .bind(owner)
             .bind(namespace)
-            .bind(surviving_blob_ids)
+            .bind(pruned_blob_ids)
             .execute(&mut *tx)
             .await
             .map_err(|e| AppError::Internal(format!("prune tidepool_provenance_blobs: {e}")))?;
@@ -266,6 +258,37 @@ impl TidepoolWalrusRegistry {
         tx.commit()
             .await
             .map_err(|e| AppError::Internal(format!("commit compaction tx: {e}")))?;
+        Ok(())
+    }
+
+    /// Delete all checkpoint and provenance metadata rows for `(owner, namespace)`
+    /// inside ONE transaction (called by `/api/forget` -> `reset_namespace` so
+    /// forgotten data is never resurrected by cold auto-hydration or node fetch).
+    pub async fn delete_namespace_state(
+        &self,
+        owner: &str,
+        namespace: &str,
+    ) -> Result<(), AppError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AppError::Internal(format!("begin delete namespace state tx: {e}")))?;
+        sqlx::query("DELETE FROM tidepool_checkpoints WHERE owner = $1 AND namespace = $2")
+            .bind(owner)
+            .bind(namespace)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Internal(format!("delete tidepool_checkpoints: {e}")))?;
+        sqlx::query("DELETE FROM tidepool_provenance_blobs WHERE owner = $1 AND namespace = $2")
+            .bind(owner)
+            .bind(namespace)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Internal(format!("delete tidepool_provenance_blobs: {e}")))?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Internal(format!("commit delete namespace state tx: {e}")))?;
         Ok(())
     }
 
@@ -375,36 +398,28 @@ impl TidepoolWalrusRegistry {
         Ok(res.rows_affected())
     }
 
-    /// After compaction, delete any provenance rows whose `walrus_blob_id` did not survive,
-    /// and remap surviving `node_id`s to their new compacted `NodeId`s.
+    /// After local-only compaction (no remote checkpoint), delete ONLY the exact
+    /// `pruned_blob_ids` and remap surviving `node_id`s without touching concurrent inserts.
     pub async fn sync_provenance_after_compaction(
         &self,
         owner: &str,
         namespace: &str,
-        surviving_blob_ids: &[String],
+        pruned_blob_ids: &[String],
         remapped_nodes: &[(String, String)],
     ) -> Result<u64, AppError> {
-        let deleted = if surviving_blob_ids.is_empty() {
-            sqlx::query(
-                "DELETE FROM tidepool_provenance_blobs WHERE owner = $1 AND namespace = $2",
-            )
-            .bind(owner)
-            .bind(namespace)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| AppError::Internal(format!("purge tidepool_provenance_blobs: {e}")))?
-            .rows_affected()
+        let deleted = if pruned_blob_ids.is_empty() {
+            0
         } else {
             sqlx::query(
                 r#"
                 DELETE FROM tidepool_provenance_blobs
                 WHERE owner = $1 AND namespace = $2
-                  AND NOT (walrus_blob_id = ANY($3))
+                  AND walrus_blob_id = ANY($3)
                 "#,
             )
             .bind(owner)
             .bind(namespace)
-            .bind(surviving_blob_ids)
+            .bind(pruned_blob_ids)
             .execute(&self.pool)
             .await
             .map_err(|e| AppError::Internal(format!("prune tidepool_provenance_blobs: {e}")))?
