@@ -77,6 +77,7 @@ impl TidepoolWalrusRegistry {
         payload_sha256: &str,
         includes_f16: bool,
         expected_generation: i64,
+        expected_base_blob_id: Option<&str>,
         new_generation: i64,
     ) -> Result<Option<String>, AppError> {
         let prev = self
@@ -84,11 +85,13 @@ impl TidepoolWalrusRegistry {
             .await?
             .map(|r| r.checkpoint_blob_id);
 
-        // Monotonic `(generation, head_pos)` CAS fencing:
-        // - Compaction increments `new_generation > expected_generation`, fencing out all
-        //   stale pre-compaction uploads from other pods even if their old `head_pos` is higher.
-        // - Normal checkpoints require matching `generation` and non-decreasing `head_pos`.
-        // - Zero affected rows returns `AppError::Conflict` (409) instead of silent success.
+        // Monotonic `(generation, base_blob_id, head_pos)` CAS fencing:
+        // - If no row exists yet, INSERT succeeds unconditionally.
+        // - If a row already exists, UPDATE requires matching BOTH `generation = $11` AND
+        //   `checkpoint_blob_id = $12` (so an unhydrated pod with `expected_base_blob_id = None`
+        //   or a stale same-generation pod based on an older blob can NEVER overwrite a newer
+        //   remote checkpoint, even during compaction).
+        // - Zero affected rows returns `AppError::Conflict` (409).
         let res = sqlx::query(
             r#"
             INSERT INTO tidepool_checkpoints (
@@ -108,6 +111,8 @@ impl TidepoolWalrusRegistry {
                 includes_f16       = EXCLUDED.includes_f16,
                 updated_at         = NOW()
             WHERE tidepool_checkpoints.generation = $11
+              AND $12::text IS NOT NULL
+              AND tidepool_checkpoints.checkpoint_blob_id = $12
               AND (
                     EXCLUDED.generation > tidepool_checkpoints.generation
                     OR EXCLUDED.head_pos >= tidepool_checkpoints.head_pos
@@ -125,18 +130,143 @@ impl TidepoolWalrusRegistry {
         .bind(payload_sha256)
         .bind(includes_f16)
         .bind(expected_generation)
+        .bind(expected_base_blob_id)
         .execute(&self.pool)
         .await
         .map_err(|e| AppError::Internal(format!("upsert tidepool_checkpoints: {e}")))?;
 
         if res.rows_affected() == 0 {
             return Err(AppError::Conflict(format!(
-                "stale checkpoint rejected for namespace {:?} (expected generation={}, new_generation={}, head_pos={})",
-                namespace, expected_generation, new_generation, head_pos
+                "stale checkpoint rejected for namespace {:?} (expected generation={}, base_blob={:?}, new_generation={}, head_pos={})",
+                namespace, expected_generation, expected_base_blob_id, new_generation, head_pos
             )));
         }
 
         Ok(prev)
+    }
+
+    /// Atomically publish a compacted checkpoint pointer (fenced by `(expected_generation,
+    /// expected_base_blob_id)`) AND prune/remap `tidepool_provenance_blobs` inside ONE
+    /// PostgreSQL transaction so a rejected CAS NEVER mutates provenance rows.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_compaction_and_sync_provenance(
+        &self,
+        owner: &str,
+        namespace: &str,
+        checkpoint_blob_id: &str,
+        head_pos: u64,
+        raw_bytes: usize,
+        gzip_bytes: usize,
+        ciphertext_bytes: usize,
+        payload_sha256: &str,
+        includes_f16: bool,
+        expected_generation: i64,
+        expected_base_blob_id: Option<&str>,
+        new_generation: i64,
+        surviving_blob_ids: &[String],
+        remapped_nodes: &[(String, String)],
+    ) -> Result<(), AppError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AppError::Internal(format!("begin compaction tx: {e}")))?;
+
+        let res = sqlx::query(
+            r#"
+            INSERT INTO tidepool_checkpoints (
+                owner, namespace, checkpoint_blob_id, head_pos, generation,
+                raw_bytes, gzip_bytes, ciphertext_bytes, payload_sha256,
+                includes_f16, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+            ON CONFLICT (owner, namespace) DO UPDATE SET
+                checkpoint_blob_id = EXCLUDED.checkpoint_blob_id,
+                head_pos           = EXCLUDED.head_pos,
+                generation         = EXCLUDED.generation,
+                raw_bytes          = EXCLUDED.raw_bytes,
+                gzip_bytes         = EXCLUDED.gzip_bytes,
+                ciphertext_bytes   = EXCLUDED.ciphertext_bytes,
+                payload_sha256     = EXCLUDED.payload_sha256,
+                includes_f16       = EXCLUDED.includes_f16,
+                updated_at         = NOW()
+            WHERE tidepool_checkpoints.generation = $11
+              AND $12::text IS NOT NULL
+              AND tidepool_checkpoints.checkpoint_blob_id = $12
+              AND EXCLUDED.generation > tidepool_checkpoints.generation
+            "#,
+        )
+        .bind(owner)
+        .bind(namespace)
+        .bind(checkpoint_blob_id)
+        .bind(head_pos as i64)
+        .bind(new_generation)
+        .bind(raw_bytes as i64)
+        .bind(gzip_bytes as i64)
+        .bind(ciphertext_bytes as i64)
+        .bind(payload_sha256)
+        .bind(includes_f16)
+        .bind(expected_generation)
+        .bind(expected_base_blob_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Internal(format!("upsert compacted tidepool_checkpoints: {e}")))?;
+
+        if res.rows_affected() == 0 {
+            return Err(AppError::Conflict(format!(
+                "stale compaction rejected for namespace {:?} (expected generation={}, base_blob={:?})",
+                namespace, expected_generation, expected_base_blob_id
+            )));
+        }
+
+        if surviving_blob_ids.is_empty() {
+            sqlx::query(
+                "DELETE FROM tidepool_provenance_blobs WHERE owner = $1 AND namespace = $2",
+            )
+            .bind(owner)
+            .bind(namespace)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Internal(format!("purge tidepool_provenance_blobs: {e}")))?;
+        } else {
+            sqlx::query(
+                r#"
+                DELETE FROM tidepool_provenance_blobs
+                WHERE owner = $1 AND namespace = $2
+                  AND NOT (walrus_blob_id = ANY($3))
+                "#,
+            )
+            .bind(owner)
+            .bind(namespace)
+            .bind(surviving_blob_ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Internal(format!("prune tidepool_provenance_blobs: {e}")))?;
+        }
+
+        for (old_nid, new_nid) in remapped_nodes {
+            if old_nid != new_nid {
+                sqlx::query(
+                    r#"
+                    UPDATE tidepool_provenance_blobs
+                    SET node_id = $4
+                    WHERE owner = $1 AND namespace = $2 AND node_id = $3
+                    "#,
+                )
+                .bind(owner)
+                .bind(namespace)
+                .bind(old_nid)
+                .bind(new_nid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| AppError::Internal(format!("remap tidepool_provenance_blobs: {e}")))?;
+            }
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Internal(format!("commit compaction tx: {e}")))?;
+        Ok(())
     }
 
     pub async fn get_checkpoint(

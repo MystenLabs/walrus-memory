@@ -295,9 +295,14 @@ impl TidepoolStorePool {
 
     /// Return a per-`(owner, namespace)` async `RwLock` used to coordinate store access:
     /// ordinary reads/writes acquire a shared `.read()` guard while directory-swapping
-    /// lifecycle operations (`checkpoint`, `hydrate`, `compact`, `reset`) acquire `.write()`.
+    /// lifecycle operations (`hydrate`, `compact`, `reset`) acquire `.write()`.
     pub async fn lifecycle_lock(&self, key: &StoreKey) -> Arc<RwLock<()>> {
         let mut guard = self.inner.lock().await;
+        if guard.lifecycle_locks.len() > self.max_open_stores.saturating_mul(2) {
+            guard
+                .lifecycle_locks
+                .retain(|k, lock| k == key || Arc::strong_count(lock) > 1);
+        }
         Arc::clone(
             guard
                 .lifecycle_locks

@@ -25,9 +25,9 @@ use super::brain::{
     ImportedBrain, PublishedBrain,
 };
 use super::checkpoint::{
-    download_checkpoint_to_staging, pack_store_checkpoint, read_local_generation,
+    download_checkpoint_to_staging, pack_store_checkpoint, read_checkpoint_state,
     rollback_swap_backup, swap_staging_preserving_backup, upload_packed_checkpoint,
-    write_local_generation, CheckpointSummary, HydrationSummary,
+    write_checkpoint_state, CheckpointSummary, HydrationSummary, LocalCheckpointState,
 };
 use super::compact::{
     compact_store_into_staging, swap_compacted_preserving_backup, CompactionSummary,
@@ -1007,7 +1007,7 @@ impl TidepoolService {
     ) -> Result<usize, AppError> {
         let lc = self.pool.lifecycle_lock(key).await;
         let _lc_guard = lc.read().await;
-        self.forget_by_blob_id_locked(key, owner, blob_id, reason)
+        self.forget_by_blob_id_locked(key, owner, blob_id, reason, true)
             .await
     }
 
@@ -1017,6 +1017,7 @@ impl TidepoolService {
         owner: &str,
         blob_id: &str,
         reason: &str,
+        delete_registry_provenance: bool,
     ) -> Result<usize, AppError> {
         let dir = self.pool.store_dir(key);
         let encoder = self.build_open_encoder(&dir);
@@ -1046,10 +1047,12 @@ impl TidepoolService {
             }
         }
 
-        if let Some(registry) = self.walrus_registry.as_ref() {
-            registry
-                .delete_provenance_by_blob(&key.owner, &key.namespace, blob_id)
-                .await?;
+        if delete_registry_provenance {
+            if let Some(registry) = self.walrus_registry.as_ref() {
+                registry
+                    .delete_provenance_by_blob(&key.owner, &key.namespace, blob_id)
+                    .await?;
+            }
         }
 
         Ok(pruned)
@@ -1137,60 +1140,68 @@ impl TidepoolService {
     }
 
     /// Use Case 1: Flush `(owner, namespace)`, pack `key` + `config.json` +
-    /// `journal.jsonl` (+ optional `walrus_refs.jsonl`, `generation`, and binary `f16` vectors)
-    /// while holding the store lock for snapshot consistency, then release the
-    /// store lock before Seal-encrypting, uploading to Walrus, and updating Postgres.
+    /// `journal.jsonl` (+ optional `walrus_refs.jsonl`, `checkpoint_state.json`, and
+    /// binary `f16` vectors) under a shared `.read()` lifecycle guard + store lock for
+    /// snapshot consistency, then release BOTH locks before Seal-encrypting, uploading
+    /// to Walrus, and CAS-updating Postgres on `(generation, base_blob_id, head_pos)`.
     pub async fn checkpoint_namespace(
         &self,
         key: &StoreKey,
         account_id: &str,
         include_f16_override: Option<bool>,
     ) -> Result<CheckpointSummary, AppError> {
-        let lock = self.pool.lifecycle_lock(key).await;
-        let _guard = lock.write().await;
+        let transport = self.require_walrus_transport()?;
+        let dir = self.pool.store_dir(key);
+        let include_f16 = include_f16_override.unwrap_or(self.config.checkpoint_include_f16);
 
-        if !self.pool.has_local_journal(key) {
-            if let Some(registry) = self.walrus_registry.as_ref() {
-                if registry.get_checkpoint(&key.owner, &key.namespace).await?.is_some() {
+        let remote_rec = if let Some(registry) = self.walrus_registry.as_ref() {
+            registry.get_checkpoint(&key.owner, &key.namespace).await?
+        } else {
+            None
+        };
+
+        // Snapshot phase: hold shared lifecycle `.read()` + store mutex ONLY while flushing & packing.
+        let (state, head_pos, packed, surviving_blobs) = {
+            let lock = self.pool.lifecycle_lock(key).await;
+            let _read_guard = lock.read().await;
+
+            if !self.pool.has_local_journal(key) && remote_rec.is_some() {
+                return Err(AppError::Conflict(format!(
+                    "namespace {:?} has an existing Walrus checkpoint and no local journal; hydrate before checkpointing",
+                    key.namespace
+                )));
+            }
+
+            let state = read_checkpoint_state(&dir);
+            if let Some(rec) = &remote_rec {
+                if state.generation != rec.generation
+                    || state.base_blob_id.as_deref() != Some(rec.checkpoint_blob_id.as_str())
+                {
                     return Err(AppError::Conflict(format!(
-                        "namespace {:?} has an existing Walrus checkpoint and no local journal; hydrate before checkpointing",
+                        "local store lineage (generation={}, base_blob={:?}) does not match remote checkpoint (generation={}, blob={}) for namespace {:?}; hydrate before checkpointing",
+                        state.generation,
+                        state.base_blob_id,
+                        rec.generation,
+                        rec.checkpoint_blob_id,
                         key.namespace
                     )));
                 }
             }
-        }
 
-        let dir = self.pool.store_dir(key);
-        let local_gen = read_local_generation(&dir);
-        self.checkpoint_namespace_locked(key, account_id, include_f16_override, local_gen, local_gen)
-            .await
-    }
-
-    async fn checkpoint_namespace_locked(
-        &self,
-        key: &StoreKey,
-        account_id: &str,
-        include_f16_override: Option<bool>,
-        expected_generation: i64,
-        new_generation: i64,
-    ) -> Result<CheckpointSummary, AppError> {
-        let transport = self.require_walrus_transport()?;
-        let dir = self.pool.store_dir(key);
-        let encoder = self.build_open_encoder(&dir);
-        let entry_arc = self.pool.get_or_open(key, &encoder).await?;
-        let include_f16 = include_f16_override.unwrap_or(self.config.checkpoint_include_f16);
-        let (head_pos, packed) = {
+            let encoder = self.build_open_encoder(&dir);
+            let entry_arc = self.pool.get_or_open(key, &encoder).await?;
             let mut entry = entry_arc.lock().await;
             entry
                 .store
                 .flush()
                 .map_err(|e| AppError::Internal(format!("flush store before checkpoint: {e}")))?;
-            write_local_generation(&dir, new_generation)?;
             let pos = entry.store.journal().next_pos().0;
+            let blobs: Vec<String> = entry.refs_by_node.values().cloned().collect();
             let packed = pack_store_checkpoint(&dir, include_f16)?;
-            (pos, packed)
+            (state, pos, packed, blobs)
         };
 
+        // Network phase: ZERO store or lifecycle locks held while Seal-encrypting & uploading to Walrus.
         let summary = upload_packed_checkpoint(
             packed,
             head_pos,
@@ -1201,23 +1212,68 @@ impl TidepoolService {
         )
         .await?;
 
+        let new_generation = if state.pending_compaction {
+            state.generation + 1
+        } else {
+            state.generation
+        };
+
         if let Some(registry) = self.walrus_registry.as_ref() {
-            registry
-                .upsert_checkpoint(
-                    &key.owner,
-                    &key.namespace,
-                    &summary.checkpoint_blob_id,
-                    summary.head_pos,
-                    summary.raw_bytes,
-                    summary.gzip_bytes,
-                    summary.ciphertext_bytes,
-                    &summary.payload_sha256,
-                    summary.includes_f16,
-                    expected_generation,
-                    new_generation,
-                )
-                .await?;
+            if state.pending_compaction {
+                registry
+                    .commit_compaction_and_sync_provenance(
+                        &key.owner,
+                        &key.namespace,
+                        &summary.checkpoint_blob_id,
+                        summary.head_pos,
+                        summary.raw_bytes,
+                        summary.gzip_bytes,
+                        summary.ciphertext_bytes,
+                        &summary.payload_sha256,
+                        summary.includes_f16,
+                        state.generation,
+                        state.base_blob_id.as_deref(),
+                        new_generation,
+                        &surviving_blobs,
+                        &[],
+                    )
+                    .await?;
+            } else {
+                registry
+                    .upsert_checkpoint(
+                        &key.owner,
+                        &key.namespace,
+                        &summary.checkpoint_blob_id,
+                        summary.head_pos,
+                        summary.raw_bytes,
+                        summary.gzip_bytes,
+                        summary.ciphertext_bytes,
+                        &summary.payload_sha256,
+                        summary.includes_f16,
+                        state.generation,
+                        state.base_blob_id.as_deref(),
+                        new_generation,
+                    )
+                    .await?;
+            }
         }
+
+        // Advance local checkpoint lineage AFTER Postgres CAS succeeds.
+        {
+            let lock = self.pool.lifecycle_lock(key).await;
+            let _write_guard = lock.write().await;
+            if self.pool.has_local_journal(key) {
+                write_checkpoint_state(
+                    &dir,
+                    &LocalCheckpointState {
+                        generation: new_generation,
+                        base_blob_id: Some(summary.checkpoint_blob_id.clone()),
+                        pending_compaction: false,
+                    },
+                )?;
+            }
+        }
+
         Ok(summary)
     }
 
@@ -1294,9 +1350,16 @@ impl TidepoolService {
             auth,
         )
         .await?;
-        if let Some(gen) = remote_generation {
-            write_local_generation(&staging, gen)?;
-        }
+        let effective_generation = remote_generation
+            .unwrap_or_else(|| read_checkpoint_state(&staging).generation);
+        write_checkpoint_state(
+            &staging,
+            &LocalCheckpointState {
+                generation: effective_generation,
+                base_blob_id: Some(blob_id.clone()),
+                pending_compaction: false,
+            },
+        )?;
 
         self.pool.evict(key).await;
         let backup = swap_staging_preserving_backup(&dir, &staging)?;
@@ -1452,6 +1515,11 @@ impl TidepoolService {
             .graph()
             .record(nid)
             .ok_or_else(|| AppError::BlobNotFound(format!("node {node_id_hex} not found")))?;
+        if rec.liveness != Liveness::Live {
+            return Err(AppError::BlobNotFound(format!(
+                "node {node_id_hex} has been retired"
+            )));
+        }
         if let Node::Blob { bytes, .. } = &rec.node {
             let text = String::from_utf8_lossy(bytes);
             if let Some((bid, sha, _bytes)) = parse_stub_ref(&text) {
@@ -1594,7 +1662,14 @@ impl TidepoolService {
     /// `Liveness::Live` nodes and edges so retired/forgotten plaintext is
     /// physically erased from `journal.jsonl` and `tidepool_provenance_blobs`,
     /// then optionally upload a fresh Seal-encrypted compacted checkpoint to Walrus
-    /// with an incremented monotonic `generation` (fencing stale pre-compaction pods).
+    /// with an incremented monotonic `generation` fenced on `(generation, base_blob_id)`.
+    ///
+    /// Publication order: verify base lineage -> stage & verify compacted store ->
+    /// upload compacted checkpoint (when requested) -> commit ONE atomic Postgres CAS +
+    /// provenance-sync transaction -> swap local store -> advance local lineage.
+    /// If `upload_checkpoint = false`, local lineage stays at `generation` with
+    /// `pending_compaction = true` so the next `checkpoint_namespace` cleanly CAS-advances
+    /// `(generation, base_blob_id) -> (generation + 1, new_blob_id)`.
     pub async fn compact_namespace(
         &self,
         key: &StoreKey,
@@ -1628,24 +1703,31 @@ impl TidepoolService {
         }
 
         let dir = self.pool.store_dir(key);
-        let old_generation = read_local_generation(&dir);
+        let state = read_checkpoint_state(&dir);
         let old_checkpoint_rec = if let Some(registry) = self.walrus_registry.as_ref() {
             registry.get_checkpoint(&key.owner, &key.namespace).await?
         } else {
             None
         };
         if let Some(rec) = &old_checkpoint_rec {
-            if old_generation != rec.generation {
+            if state.generation != rec.generation
+                || state.base_blob_id.as_deref() != Some(rec.checkpoint_blob_id.as_str())
+            {
                 return Err(AppError::Conflict(format!(
-                    "local store generation ({old_generation}) does not match remote checkpoint generation ({}) for namespace {:?}; hydrate before compacting",
-                    rec.generation, key.namespace
+                    "local store lineage (generation={}, base_blob={:?}) does not match remote checkpoint (generation={}, blob={}) for namespace {:?}; hydrate before compacting",
+                    state.generation,
+                    state.base_blob_id,
+                    rec.generation,
+                    rec.checkpoint_blob_id,
+                    key.namespace
                 )));
             }
         }
-        let new_generation = old_generation + 1;
 
+        // Prune requested blobs in the local store WITHOUT deleting Postgres provenance rows yet
+        // (Postgres provenance rows are pruned atomically with the checkpoint CAS transaction below).
         for blob_id in prune_blob_ids {
-            self.forget_by_blob_id_locked(key, &auth.owner, blob_id, "compact prune")
+            self.forget_by_blob_id_locked(key, &auth.owner, blob_id, "compact prune", false)
                 .await?;
         }
 
@@ -1668,10 +1750,115 @@ impl TidepoolService {
                 .map_err(|e| AppError::Internal(format!("flush before compact: {e}")))?;
             compact_store_into_staging(&entry, &staging, &key.owner, &encoder)?
         };
-        write_local_generation(&staging, new_generation)?;
-
-        // Drop open lock before atomically swapping store directory with rollback protection.
         drop(entry_arc);
+
+        // Verify staged compacted store opens cleanly BEFORE uploading or swapping live `dir`.
+        let staged_head_pos = {
+            let verify_encoder = self.build_open_encoder(&staging);
+            let verified = match tidepool_memory::store::Store::open(
+                &staging,
+                tidepool_memory::graph::Config::default(),
+                &verify_encoder,
+            ) {
+                Ok(store) => store,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Err(AppError::Internal(format!(
+                        "verify compacted staging store: {e}"
+                    )));
+                }
+            };
+            verified.journal().next_pos().0
+        };
+
+        let new_checkpoint_blob_id = if upload_checkpoint && self.walrus_transport.is_some() {
+            let transport = self.require_walrus_transport()?;
+            let new_generation = state.generation + 1;
+            let pre_upload_state = LocalCheckpointState {
+                generation: new_generation,
+                base_blob_id: state.base_blob_id.clone(),
+                pending_compaction: false,
+            };
+            if let Err(e) = write_checkpoint_state(&staging, &pre_upload_state) {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(e);
+            }
+            let packed = match pack_store_checkpoint(&staging, self.config.checkpoint_include_f16) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Err(e);
+                }
+            };
+            let ckpt = match upload_packed_checkpoint(
+                packed,
+                staged_head_pos,
+                transport,
+                &key.owner,
+                &auth.account_id,
+                &key.namespace,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Err(e);
+                }
+            };
+
+            // Atomically CAS-advance Postgres checkpoint pointer AND sync provenance in ONE tx.
+            // If CAS fails (e.g. concurrent write/compaction), `staging` is discarded and BOTH
+            // local `dir` and Postgres provenance remain untouched!
+            if let Some(registry) = self.walrus_registry.as_ref() {
+                if let Err(e) = registry
+                    .commit_compaction_and_sync_provenance(
+                        &key.owner,
+                        &key.namespace,
+                        &ckpt.checkpoint_blob_id,
+                        ckpt.head_pos,
+                        ckpt.raw_bytes,
+                        ckpt.gzip_bytes,
+                        ckpt.ciphertext_bytes,
+                        &ckpt.payload_sha256,
+                        ckpt.includes_f16,
+                        state.generation,
+                        state.base_blob_id.as_deref(),
+                        new_generation,
+                        &staged.surviving_walrus_blobs,
+                        &staged.remapped_node_ids,
+                    )
+                    .await
+                {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Err(e);
+                }
+            }
+
+            write_checkpoint_state(
+                &staging,
+                &LocalCheckpointState {
+                    generation: new_generation,
+                    base_blob_id: Some(ckpt.checkpoint_blob_id.clone()),
+                    pending_compaction: false,
+                },
+            )?;
+            Some(ckpt.checkpoint_blob_id)
+        } else {
+            // Keep local lineage at `state.generation` + `state.base_blob_id` with
+            // `pending_compaction = true` when a remote checkpoint exists so the next
+            // `POST /api/tidepool/checkpoint` cleanly CAS-advances `(G, base_blob) -> (G+1, new_blob)`.
+            write_checkpoint_state(
+                &staging,
+                &LocalCheckpointState {
+                    generation: state.generation,
+                    base_blob_id: state.base_blob_id.clone(),
+                    pending_compaction: old_checkpoint_rec.is_some(),
+                },
+            )?;
+            None
+        };
+
         self.pool.evict(key).await;
         let (old_journal_bytes, new_journal_bytes, backup) =
             swap_compacted_preserving_backup(&dir, &staging)?;
@@ -1691,33 +1878,21 @@ impl TidepoolService {
             }
         }
 
-        if let Some(registry) = self.walrus_registry.as_ref() {
-            registry
-                .sync_provenance_after_compaction(
-                    &key.owner,
-                    &key.namespace,
-                    &staged.surviving_walrus_blobs,
-                    &staged.remapped_node_ids,
-                )
-                .await?;
+        // If no remote checkpoint exists and upload was skipped, sync local provenance rows directly.
+        if new_checkpoint_blob_id.is_none() && old_checkpoint_rec.is_none() {
+            if let Some(registry) = self.walrus_registry.as_ref() {
+                registry
+                    .sync_provenance_after_compaction(
+                        &key.owner,
+                        &key.namespace,
+                        &staged.surviving_walrus_blobs,
+                        &staged.remapped_node_ids,
+                    )
+                    .await?;
+            }
         }
 
         let old_checkpoint_blob_id = old_checkpoint_rec.map(|r| r.checkpoint_blob_id);
-
-        let new_checkpoint_blob_id = if upload_checkpoint && self.walrus_transport.is_some() {
-            let ckpt = self
-                .checkpoint_namespace_locked(
-                    key,
-                    &auth.account_id,
-                    None,
-                    old_generation,
-                    new_generation,
-                )
-                .await?;
-            Some(ckpt.checkpoint_blob_id)
-        } else {
-            None
-        };
 
         Ok(CompactionSummary {
             owner: key.owner.clone(),
@@ -2761,5 +2936,99 @@ mod tests {
             !svc.pool.has_local_journal(&key),
             "cold stats() must NOT create or bootstrap an empty local journal.jsonl"
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_provenance_rejects_retired_stub_immediately_after_forget() {
+        let tmp = TempDir::new("retired-stub-404");
+        let key = StoreKey::new("0xowner", "default");
+        let transport = Arc::new(crate::tidepool::transport::InMemoryWalrusTransport::new());
+        let svc = make_service(&tmp.path, EncoderKind::HashedTrigrams, RankingKind::Hybrid)
+            .with_walrus(transport, None);
+        let auth = AuthInfo {
+            owner: "0xowner".into(),
+            account_id: "0xacct".into(),
+            public_key: "pk".into(),
+            delegate_key: None,
+            seal_session: None,
+        };
+
+        let (ingest, offloaded) = svc
+            .record_with_provenance_offload(
+                &key,
+                "0xacct",
+                "sensitive offloaded evidence payload to forget",
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        let node_id = ingest.source_node_id.expect("offloaded stub node_id");
+        let blob_id = offloaded.expect("offloaded blob").walrus_blob_id;
+
+        // Before forget: fetching by node_id succeeds.
+        let fetched = svc
+            .fetch_provenance(&key, Some(&node_id), None, &auth)
+            .await
+            .unwrap();
+        assert_eq!(fetched.content, "sensitive offloaded evidence payload to forget");
+
+        // Immediately after forget (even before compaction!): node_id fetch MUST return 404.
+        let pruned = svc
+            .forget_by_blob_id(&key, "0xowner", &blob_id, "user forget")
+            .await
+            .unwrap();
+        assert_eq!(pruned, 1);
+        let after = svc.fetch_provenance(&key, Some(&node_id), None, &auth).await;
+        assert!(
+            matches!(after, Err(AppError::BlobNotFound(_))),
+            "retired provenance stub must return BlobNotFound after forget: {after:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_without_upload_keeps_local_lineage_recoverable_for_next_checkpoint() {
+        let tmp = TempDir::new("compact-no-upload-lineage");
+        let key = StoreKey::new("0xowner", "default");
+        let transport = Arc::new(crate::tidepool::transport::InMemoryWalrusTransport::new());
+        let svc = make_service(&tmp.path, EncoderKind::HashedTrigrams, RankingKind::Hybrid)
+            .with_walrus(transport, None);
+        let auth = AuthInfo {
+            owner: "0xowner".into(),
+            account_id: "0xacct".into(),
+            public_key: "pk".into(),
+            delegate_key: None,
+            seal_session: None,
+        };
+
+        svc.record_text(&key, "0xowner", "keep this live fact", None, None)
+            .await
+            .unwrap();
+        let ckpt1 = svc
+            .checkpoint_namespace(&key, "0xacct", Some(false))
+            .await
+            .unwrap();
+        let st1 = read_checkpoint_state(&svc.pool.store_dir(&key));
+        assert_eq!(st1.generation, 1);
+        assert_eq!(st1.base_blob_id.as_deref(), Some(ckpt1.checkpoint_blob_id.as_str()));
+
+        // Compact WITHOUT uploading: local lineage MUST stay at generation 1 with same base_blob_id
+        // so the subsequent checkpoint can cleanly advance it.
+        let comp = svc.compact_namespace(&key, &auth, &[], false).await.unwrap();
+        assert!(comp.new_checkpoint_blob_id.is_none());
+        let st_mid = read_checkpoint_state(&svc.pool.store_dir(&key));
+        assert_eq!(st_mid.generation, 1);
+        assert_eq!(
+            st_mid.base_blob_id.as_deref(),
+            Some(ckpt1.checkpoint_blob_id.as_str())
+        );
+
+        let ckpt2 = svc
+            .checkpoint_namespace(&key, "0xacct", Some(false))
+            .await
+            .unwrap();
+        let st2 = read_checkpoint_state(&svc.pool.store_dir(&key));
+        assert_eq!(st2.base_blob_id.as_deref(), Some(ckpt2.checkpoint_blob_id.as_str()));
+        assert!(!st2.pending_compaction);
     }
 }

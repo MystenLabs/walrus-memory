@@ -482,10 +482,14 @@ pub fn swap_compacted_preserving_backup(
     fs::rename(store_dir, &backup)
         .map_err(|e| AppError::Internal(format!("backup store_dir: {e}")))?;
     if let Err(e) = fs::rename(staging_dir, store_dir) {
-        let _ = fs::rename(&backup, store_dir);
-        return Err(AppError::Internal(format!(
-            "swap compacted store_dir: {e}"
-        )));
+        let rb = fs::rename(&backup, store_dir);
+        return Err(match rb {
+            Ok(()) => AppError::Internal(format!("swap compacted store_dir: {e}")),
+            Err(rb_err) => AppError::Internal(format!(
+                "swap compacted store_dir failed ({e}); restoring backup {} also failed ({rb_err})",
+                backup.display()
+            )),
+        });
     }
     Ok((old_journal_bytes, new_journal_bytes, backup))
 }

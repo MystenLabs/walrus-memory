@@ -194,25 +194,70 @@ fn export_f16_vectors(store_dir: &Path) -> Result<(Vec<u8>, usize), AppError> {
     Ok((out, map.len()))
 }
 
-/// Read the local monotonic checkpoint generation from `<store_dir>/generation`
-/// (defaults to `1` for stores that have never been compacted).
-pub fn read_local_generation(store_dir: &Path) -> i64 {
-    fs::read_to_string(store_dir.join("generation"))
+/// Persistent local checkpoint lineage metadata stored at `<store_dir>/checkpoint_state.json`.
+///
+/// Tracks the monotonic compaction `generation`, the remote `base_blob_id` this local store
+/// was hydrated from or last checkpointed to (used for CAS fencing so stale/unhydrated pods
+/// cannot overwrite newer remote checkpoints), and whether a local compaction is pending
+/// publication (`upload_checkpoint = false`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalCheckpointState {
+    pub generation: i64,
+    #[serde(default)]
+    pub base_blob_id: Option<String>,
+    #[serde(default)]
+    pub pending_compaction: bool,
+}
+
+impl Default for LocalCheckpointState {
+    fn default() -> Self {
+        Self {
+            generation: 1,
+            base_blob_id: None,
+            pending_compaction: false,
+        }
+    }
+}
+
+const CHECKPOINT_STATE_FILE: &str = "checkpoint_state.json";
+
+/// Read local checkpoint lineage metadata from `<store_dir>/checkpoint_state.json`
+/// (falls back to legacy `<store_dir>/generation` or default `{ generation: 1, base_blob_id: None }`).
+pub fn read_checkpoint_state(store_dir: &Path) -> LocalCheckpointState {
+    if let Ok(text) = fs::read_to_string(store_dir.join(CHECKPOINT_STATE_FILE)) {
+        if let Ok(mut st) = serde_json::from_str::<LocalCheckpointState>(&text) {
+            if st.generation < 1 {
+                st.generation = 1;
+            }
+            return st;
+        }
+    }
+    let gen = fs::read_to_string(store_dir.join("generation"))
         .ok()
         .and_then(|s| s.trim().parse::<i64>().ok())
         .filter(|&g| g >= 1)
-        .unwrap_or(1)
+        .unwrap_or(1);
+    LocalCheckpointState {
+        generation: gen,
+        base_blob_id: None,
+        pending_compaction: false,
+    }
 }
 
-/// Persist the monotonic checkpoint generation to `<store_dir>/generation`.
-pub fn write_local_generation(store_dir: &Path, generation: i64) -> Result<(), AppError> {
-    let path = store_dir.join("generation");
-    fs::write(&path, format!("{generation}\n"))
+/// Persist local checkpoint lineage metadata to `<store_dir>/checkpoint_state.json`.
+pub fn write_checkpoint_state(
+    store_dir: &Path,
+    state: &LocalCheckpointState,
+) -> Result<(), AppError> {
+    let path = store_dir.join(CHECKPOINT_STATE_FILE);
+    let body = serde_json::to_vec_pretty(state)
+        .map_err(|e| AppError::Internal(format!("serialize {}: {e}", path.display())))?;
+    fs::write(&path, body)
         .map_err(|e| AppError::Internal(format!("write {}: {e}", path.display())))
 }
 
 /// Pack `<store_dir>` (`key`, `config.json`, `journal.jsonl`, optional
-/// `walrus_refs.jsonl`, optional `generation`, and optional `vectors_f16.bin`)
+/// `walrus_refs.jsonl`, optional `checkpoint_state.json`, and optional `vectors_f16.bin`)
 /// into a deterministic gzipped archive.
 pub fn pack_store_checkpoint(
     store_dir: &Path,
@@ -231,7 +276,7 @@ pub fn pack_store_checkpoint(
         parts.push((required.to_owned(), data));
     }
 
-    for optional in ["walrus_refs.jsonl", "generation"] {
+    for optional in ["walrus_refs.jsonl", CHECKPOINT_STATE_FILE] {
         let opt_path = store_dir.join(optional);
         if opt_path.exists() {
             let data = fs::read(&opt_path)
@@ -443,12 +488,16 @@ pub fn swap_staging_preserving_backup(
         fs::rename(dest_dir, &backup)
             .map_err(|e| AppError::Internal(format!("backup {}: {e}", dest_dir.display())))?;
         if let Err(e) = fs::rename(staging, dest_dir) {
-            let _ = fs::rename(&backup, dest_dir);
+            let rb = fs::rename(&backup, dest_dir);
             let _ = fs::remove_dir_all(staging);
-            return Err(AppError::Internal(format!(
-                "swap dir {}: {e}",
-                dest_dir.display()
-            )));
+            return Err(match rb {
+                Ok(()) => AppError::Internal(format!("swap dir {}: {e}", dest_dir.display())),
+                Err(rb_err) => AppError::Internal(format!(
+                    "swap dir {} failed ({e}); restoring backup {} also failed ({rb_err})",
+                    dest_dir.display(),
+                    backup.display()
+                )),
+            });
         }
         Ok(Some(backup))
     } else {
