@@ -174,6 +174,8 @@ const MIGRATIONS_AFTER_INDEX_RECOVERY: &[Migration] = &[
     // CONCURRENTLY, own files -- see 031/032 headers.
     migration!("031_vector_entries_updated_xid_index.sql"),
     migration!("032_memory_tombstones_deleted_xid_index.sql"),
+    // WALM-1148: Walrus checkpoints, offloaded provenance blobs, and published Tidepool brains.
+    migration!("033_tidepool_walrus.sql"),
 ];
 
 /// Every migration the pipeline applies, in the order it applies them.
@@ -601,6 +603,7 @@ mod tests {
             migration_sql("030_memory_sync_xid.sql"),
             migration_sql("031_vector_entries_updated_xid_index.sql"),
             migration_sql("032_memory_tombstones_deleted_xid_index.sql"),
+            migration_sql("033_tidepool_walrus.sql"),
         ] {
             execute_idempotent_migration(&pool, migration).await;
         }

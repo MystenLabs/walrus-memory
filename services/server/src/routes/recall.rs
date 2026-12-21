@@ -262,6 +262,18 @@ async fn recall_pipeline(
         stage::enter(RecallStage::VectorSearch);
         let t0 = std::time::Instant::now();
         let key = crate::tidepool::StoreKey::new(owner, namespace);
+        if let Some(hyd) = tp.ensure_hydrated_if_missing(&key, auth).await? {
+            tracing::info!(
+                owner = %owner,
+                namespace = %namespace,
+                blob_id = %hyd.checkpoint_blob_id,
+                restored_nodes = hyd.restored_nodes,
+                walrus_ms = hyd.walrus_download_ms,
+                seal_ms = hyd.seal_decrypt_ms,
+                open_ms = hyd.rust_open_ms,
+                "tidepool cold auto-hydration from Walrus checkpoint complete"
+            );
+        }
         let hits = tp.recall(&key, owner, &body.query, limit, None).await?;
         let results: Vec<RecallResult> = hits
             .into_iter()

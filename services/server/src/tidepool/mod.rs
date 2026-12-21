@@ -4,10 +4,16 @@
 //! `tidepool-compiler`, `tidepool-query`, `tidepool-schema`) behind an
 //! optional `tidepool` Cargo feature with zero modifications to Tidepool core.
 
+pub mod brain;
+pub mod checkpoint;
+pub mod compact;
 pub mod encoder;
 pub mod extractor;
 pub mod pool;
+pub mod provenance;
+pub mod registry;
 pub mod service;
+pub mod transport;
 
 use std::path::{Path, PathBuf};
 
@@ -17,9 +23,20 @@ use sha2::{Digest, Sha256};
 
 use crate::types::AppError;
 
+pub use brain::{ImportedBrain, PublishedBrain};
+pub use checkpoint::{CheckpointSummary, HydrationSummary};
+pub use compact::CompactionSummary;
 pub use encoder::BridgeEncoder;
 pub use pool::TidepoolStorePool;
+pub use provenance::{FetchedProvenance, OffloadedProvenance};
+pub use registry::{
+    CheckpointRecord, ProvenanceBlobRecord, PublishedBrainRecord, TidepoolWalrusRegistry,
+};
 pub use service::TidepoolService;
+pub use transport::{
+    DownloadedBlob, InMemoryWalrusTransport, SidecarWalrusTransport, UploadedBlob,
+    WalrusBlobTransport,
+};
 
 /// Embedding backend for Tidepool's synchronous `Encoder` trait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -132,6 +149,11 @@ pub struct TidepoolConfig {
     pub extract_model: String,
     pub allow_fallback: bool,
     pub extract_retries: usize,
+    pub walrus_checkpoint_enabled: bool,
+    pub walrus_checkpoint_only: bool,
+    pub checkpoint_every_turns: usize,
+    pub checkpoint_include_f16: bool,
+    pub provenance_offload_bytes: usize,
 }
 
 impl Default for TidepoolConfig {
@@ -151,6 +173,11 @@ impl Default for TidepoolConfig {
             extract_model: "openai/gpt-4o-mini".to_string(),
             allow_fallback: true,
             extract_retries: 2,
+            walrus_checkpoint_enabled: false,
+            walrus_checkpoint_only: false,
+            checkpoint_every_turns: 50,
+            checkpoint_include_f16: true,
+            provenance_offload_bytes: 4096,
         }
     }
 }
@@ -274,6 +301,43 @@ impl TidepoolConfig {
                 cfg.extract_retries = trimmed.parse::<usize>().map_err(|_| {
                     AppError::BadRequest(format!(
                         "invalid TIDEPOOL_EXTRACT_RETRIES {trimmed:?}; expected non-negative integer"
+                    ))
+                })?;
+            }
+        }
+        if let Some(raw) = lookup("TIDEPOOL_WALRUS_CHECKPOINT_ENABLED") {
+            cfg.walrus_checkpoint_enabled = parse_bool_env(&raw);
+        }
+        if let Some(raw) = lookup("TIDEPOOL_WALRUS_CHECKPOINT_ONLY") {
+            cfg.walrus_checkpoint_only = parse_bool_env(&raw);
+        }
+        if let Some(raw) = lookup("TIDEPOOL_CHECKPOINT_EVERY_TURNS") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let parsed = trimmed.parse::<usize>().map_err(|_| {
+                    AppError::BadRequest(format!(
+                        "invalid TIDEPOOL_CHECKPOINT_EVERY_TURNS {trimmed:?}; expected positive integer"
+                    ))
+                })?;
+                if parsed == 0 {
+                    return Err(AppError::BadRequest(
+                        "invalid TIDEPOOL_CHECKPOINT_EVERY_TURNS \"0\"; expected >= 1".into(),
+                    ));
+                }
+                cfg.checkpoint_every_turns = parsed;
+            }
+        }
+        if let Some(raw) = lookup("TIDEPOOL_CHECKPOINT_INCLUDE_F16") {
+            if !raw.trim().is_empty() {
+                cfg.checkpoint_include_f16 = parse_bool_env(&raw);
+            }
+        }
+        if let Some(raw) = lookup("TIDEPOOL_PROVENANCE_OFFLOAD_BYTES") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                cfg.provenance_offload_bytes = trimmed.parse::<usize>().map_err(|_| {
+                    AppError::BadRequest(format!(
+                        "invalid TIDEPOOL_PROVENANCE_OFFLOAD_BYTES {trimmed:?}; expected non-negative integer"
                     ))
                 })?;
             }

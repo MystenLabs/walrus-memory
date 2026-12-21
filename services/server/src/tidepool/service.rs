@@ -20,6 +20,11 @@ use tidepool_memory::store::OpError;
 use tidepool_query::recall::{Content, Query};
 use tidepool_schema::Schema;
 
+use super::brain::{import_brain_from_walrus, publish_brain_to_walrus, ImportedBrain, PublishedBrain};
+use super::checkpoint::{
+    download_and_unpack_checkpoint, upload_store_checkpoint, CheckpointSummary, HydrationSummary,
+};
+use super::compact::{compact_store_into_staging, swap_compacted_dir, CompactionSummary};
 use super::encoder::{pre_embed_texts, BridgeEncoder};
 use super::extractor::{
     collect_candidate_texts, compile_rich_graph_to_schema, compile_unified_to_schema,
@@ -28,13 +33,19 @@ use super::extractor::{
     RichGraphExtraction, UnifiedFact,
 };
 use super::pool::{peek_cached_encoder_id, TidepoolStorePool};
+use super::provenance::{
+    fetch_offloaded_provenance, offload_heavy_provenance, parse_stub_ref, FetchedProvenance,
+    OffloadedProvenance,
+};
+use super::registry::{PublishedBrainRecord, TidepoolWalrusRegistry};
+use super::transport::WalrusBlobTransport;
 use super::{
     chrono_to_jiff, EncoderKind, ExtractMode, StoreKey, TidepoolConfig, TidepoolIngestSummary,
     TidepoolRecallHit, TidepoolStoreStats,
 };
 use crate::services::embedder::{Embedder, EMBEDDING_DIMS, EMBEDDING_MODEL};
 use crate::services::extractor::ExtractedFact;
-use crate::types::{AppError, Config};
+use crate::types::{AppError, AuthInfo, Config};
 
 #[derive(Debug, Clone)]
 pub enum PreparedPayload {
@@ -67,6 +78,8 @@ pub struct TidepoolService {
     server_config: Option<Arc<Config>>,
     encoder_model_id: String,
     cached_dims: AtomicUsize,
+    walrus_transport: Option<Arc<dyn WalrusBlobTransport>>,
+    walrus_registry: Option<TidepoolWalrusRegistry>,
 }
 
 impl TidepoolService {
@@ -85,7 +98,28 @@ impl TidepoolService {
             server_config,
             encoder_model_id: EMBEDDING_MODEL.to_string(),
             cached_dims: AtomicUsize::new(0),
+            walrus_transport: None,
+            walrus_registry: None,
         }
+    }
+
+    /// Attach a Seal + Walrus binary transport and optional Postgres checkpoint registry.
+    pub fn with_walrus(
+        mut self,
+        transport: Arc<dyn WalrusBlobTransport>,
+        registry: Option<TidepoolWalrusRegistry>,
+    ) -> Self {
+        self.walrus_transport = Some(transport);
+        self.walrus_registry = registry;
+        self
+    }
+
+    fn require_walrus_transport(&self) -> Result<&dyn WalrusBlobTransport, AppError> {
+        self.walrus_transport.as_deref().ok_or_else(|| {
+            AppError::Internal(
+                "Tidepool Walrus transport is not configured on this server instance".into(),
+            )
+        })
     }
 
     pub fn config(&self) -> &TidepoolConfig {
@@ -1004,6 +1038,458 @@ impl TidepoolService {
             live_nodes,
             journal_len: entry.store.journal().len() as u64,
             walrus_ref_count: entry.refs_by_node.len(),
+        })
+    }
+
+    // =========================================================================
+    // WALM-1148 Walrus × Tidepool Use Cases (Checkpoints, Provenance, Brains, Compaction)
+    // =========================================================================
+
+    /// Automatically hydrate `(owner, namespace)` from its latest Walrus checkpoint
+    /// when local `TIDEPOOL_DATA_DIR` has no `journal.jsonl` yet (stateless pod / TEE boot).
+    pub async fn ensure_hydrated_if_missing(
+        &self,
+        key: &StoreKey,
+        auth: &AuthInfo,
+    ) -> Result<Option<HydrationSummary>, AppError> {
+        if self.pool.has_local_journal(key) {
+            return Ok(None);
+        }
+        if !self.config.walrus_checkpoint_enabled {
+            return Ok(None);
+        }
+        let Some(registry) = self.walrus_registry.as_ref() else {
+            return Ok(None);
+        };
+        let Some(rec) = registry.get_checkpoint(&key.owner, &key.namespace).await? else {
+            return Ok(None);
+        };
+        let summary = self
+            .hydrate_namespace(
+                key,
+                Some(&rec.checkpoint_blob_id),
+                Some(&rec.payload_sha256),
+                auth,
+            )
+            .await?;
+        Ok(Some(summary))
+    }
+
+    /// Use Case 1: Flush `(owner, namespace)`, pack `key` + `config.json` +
+    /// `journal.jsonl` (+ optional `walrus_refs.jsonl` and binary `f16` vectors),
+    /// gzip, Seal-encrypt, upload 1 batched blob to Walrus, and update Postgres.
+    pub async fn checkpoint_namespace(
+        &self,
+        key: &StoreKey,
+        account_id: &str,
+        include_f16_override: Option<bool>,
+    ) -> Result<CheckpointSummary, AppError> {
+        let transport = self.require_walrus_transport()?;
+        let dir = self.pool.store_dir(key);
+        let encoder = self.build_open_encoder(&dir);
+        let entry_arc = self.pool.get_or_open(key, &encoder).await?;
+        let head_pos = {
+            let mut entry = entry_arc.lock().await;
+            entry
+                .store
+                .flush()
+                .map_err(|e| AppError::Internal(format!("flush store before checkpoint: {e}")))?;
+            entry.store.journal().next_pos().0
+        };
+
+        let include_f16 = include_f16_override.unwrap_or(self.config.checkpoint_include_f16);
+        let summary = upload_store_checkpoint(
+            &dir,
+            head_pos,
+            include_f16,
+            transport,
+            &key.owner,
+            account_id,
+            &key.namespace,
+        )
+        .await?;
+
+        if let Some(registry) = self.walrus_registry.as_ref() {
+            registry
+                .upsert_checkpoint(
+                    &key.owner,
+                    &key.namespace,
+                    &summary.checkpoint_blob_id,
+                    summary.head_pos,
+                    summary.raw_bytes,
+                    summary.gzip_bytes,
+                    summary.ciphertext_bytes,
+                    &summary.payload_sha256,
+                    summary.includes_f16,
+                )
+                .await?;
+        }
+        Ok(summary)
+    }
+
+    /// Use Case 1: Download, Seal-decrypt, verify, and unpack a Walrus checkpoint
+    /// into `<store_dir>`, then reopen via Rust `Store::open_with(rebuild: true)`
+    /// (verifying Tidepool's keyed-BLAKE3 `AddressKey` and returning restored node count).
+    pub async fn hydrate_namespace(
+        &self,
+        key: &StoreKey,
+        blob_id_override: Option<&str>,
+        expected_sha256_override: Option<&str>,
+        auth: &AuthInfo,
+    ) -> Result<HydrationSummary, AppError> {
+        let transport = self.require_walrus_transport()?;
+        let (blob_id, expected_sha256) = match blob_id_override {
+            Some(id) => (id.to_owned(), expected_sha256_override.map(str::to_owned)),
+            None => {
+                let registry = self.walrus_registry.as_ref().ok_or_else(|| {
+                    AppError::BadRequest(
+                        "blob_id is required when no Postgres checkpoint registry is attached"
+                            .into(),
+                    )
+                })?;
+                let rec = registry
+                    .get_checkpoint(&key.owner, &key.namespace)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::BlobNotFound(format!(
+                            "no Walrus checkpoint registered for namespace {:?}",
+                            key.namespace
+                        ))
+                    })?;
+                (rec.checkpoint_blob_id, Some(rec.payload_sha256))
+            }
+        };
+
+        // Release any open `<dir>/lock` before swapping files on disk.
+        self.pool.evict(key).await;
+        let dir = self.pool.store_dir(key);
+        let mut summary = download_and_unpack_checkpoint(
+            &dir,
+            &blob_id,
+            expected_sha256.as_deref(),
+            transport,
+            &key.owner,
+            &key.namespace,
+            auth,
+        )
+        .await?;
+
+        let t_open = std::time::Instant::now();
+        let encoder = self.build_open_encoder(&dir);
+        let entry_arc = self.pool.get_or_open(key, &encoder).await?;
+        let restored_nodes = {
+            let entry = entry_arc.lock().await;
+            entry.store.graph().node_ids().count()
+        };
+        summary.rust_open_ms = t_open.elapsed().as_millis() as u64;
+        summary.restored_nodes = restored_nodes;
+        Ok(summary)
+    }
+
+    /// Use Case 2 (wrapper for TP-7): Offload raw text `>= provenance_offload_bytes`
+    /// onto a gzipped Seal-encrypted Walrus blob and record only a compact searchable
+    /// `[walrus-ref:walrus://<blob_id> ...] <preview>` stub in Tidepool's hot journal.
+    pub async fn record_with_provenance_offload(
+        &self,
+        key: &StoreKey,
+        account_id: &str,
+        text: &str,
+        force_offload: bool,
+        occurred_at: Option<DateTime<Utc>>,
+    ) -> Result<(TidepoolIngestSummary, Option<OffloadedProvenance>), AppError> {
+        let should_offload = force_offload
+            || (self.config.provenance_offload_bytes > 0
+                && text.len() >= self.config.provenance_offload_bytes);
+
+        if should_offload {
+            let transport = self.require_walrus_transport()?;
+            let offloaded = offload_heavy_provenance(
+                transport,
+                &key.owner,
+                account_id,
+                &key.namespace,
+                text,
+            )
+            .await?;
+            let summary = self
+                .record_text(
+                    key,
+                    &key.owner,
+                    &offloaded.stub_text,
+                    Some(&offloaded.walrus_blob_id),
+                    occurred_at,
+                )
+                .await?;
+            if let (Some(registry), Some(node_id)) =
+                (self.walrus_registry.as_ref(), summary.source_node_id.as_deref())
+            {
+                registry
+                    .upsert_provenance_blob(
+                        &key.owner,
+                        &key.namespace,
+                        node_id,
+                        &offloaded.walrus_blob_id,
+                        &offloaded.content_sha256,
+                        offloaded.raw_bytes,
+                        offloaded.gzip_bytes,
+                        &offloaded.preview_text,
+                    )
+                    .await?;
+            }
+            return Ok((summary, Some(offloaded)));
+        }
+
+        let summary = self
+            .record_text(key, &key.owner, text, None, occurred_at)
+            .await?;
+        Ok((summary, None))
+    }
+
+    /// Use Case 2: Lazily fetch, Seal-decrypt, gunzip, and SHA-256 verify an
+    /// offloaded provenance blob by Tidepool `node_id` or direct `walrus_blob_id`.
+    pub async fn fetch_provenance(
+        &self,
+        key: &StoreKey,
+        node_id: Option<&str>,
+        blob_id: Option<&str>,
+        auth: &AuthInfo,
+    ) -> Result<FetchedProvenance, AppError> {
+        let transport = self.require_walrus_transport()?;
+        let (resolved_blob_id, expected_sha256) = if let Some(bid) = blob_id {
+            (bid.to_owned(), None)
+        } else if let Some(nid) = node_id {
+            if let Some(registry) = self.walrus_registry.as_ref() {
+                if let Some(rec) = registry
+                    .get_provenance_by_node(&key.owner, &key.namespace, nid)
+                    .await?
+                {
+                    (rec.walrus_blob_id, Some(rec.content_sha256))
+                } else {
+                    self.resolve_stub_from_store(key, nid).await?
+                }
+            } else {
+                self.resolve_stub_from_store(key, nid).await?
+            }
+        } else {
+            return Err(AppError::BadRequest(
+                "either node_id or blob_id is required to fetch provenance".into(),
+            ));
+        };
+
+        fetch_offloaded_provenance(
+            transport,
+            &key.owner,
+            &resolved_blob_id,
+            expected_sha256.as_deref(),
+            auth,
+        )
+        .await
+    }
+
+    async fn resolve_stub_from_store(
+        &self,
+        key: &StoreKey,
+        node_id_hex: &str,
+    ) -> Result<(String, Option<String>), AppError> {
+        let nid: NodeId = node_id_hex
+            .parse()
+            .map_err(|_| AppError::BadRequest(format!("invalid node_id {node_id_hex:?}")))?;
+        let dir = self.pool.store_dir(key);
+        let encoder = self.build_open_encoder(&dir);
+        let entry_arc = self.pool.get_or_open(key, &encoder).await?;
+        let entry = entry_arc.lock().await;
+        let rec = entry
+            .store
+            .graph()
+            .record(nid)
+            .ok_or_else(|| AppError::BlobNotFound(format!("node {node_id_hex} not found")))?;
+        if let Node::Blob { bytes, .. } = &rec.node {
+            let text = String::from_utf8_lossy(bytes);
+            if let Some((bid, sha, _bytes)) = parse_stub_ref(&text) {
+                return Ok((bid, Some(sha)));
+            }
+        }
+        Err(AppError::BlobNotFound(format!(
+            "node {node_id_hex} has no offloaded Walrus provenance reference"
+        )))
+    }
+
+    /// Use Case 3: Publish a policy-bounded `tidepool-brain` portable `Bundle`
+    /// from `(owner, namespace)` as a gzipped Seal-encrypted Walrus blob.
+    pub async fn publish_brain(
+        &self,
+        key: &StoreKey,
+        account_id: &str,
+        topic: &str,
+        title: &str,
+        max_class: Class,
+        include_evidence: bool,
+    ) -> Result<PublishedBrain, AppError> {
+        let transport = self.require_walrus_transport()?;
+        let dir = self.pool.store_dir(key);
+        let encoder = self
+            .build_encoder_for_texts(&dir, &[topic.to_owned()])
+            .await?;
+        let entry_arc = self.pool.get_or_open(key, &encoder).await?;
+        let published = {
+            let entry = entry_arc.lock().await;
+            publish_brain_to_walrus(
+                &entry.store,
+                &encoder,
+                transport,
+                &key.owner,
+                account_id,
+                &key.namespace,
+                topic,
+                title,
+                max_class,
+                include_evidence,
+            )
+            .await?
+        };
+        if let Some(registry) = self.walrus_registry.as_ref() {
+            registry
+                .insert_brain(
+                    &published.brain_id,
+                    &key.owner,
+                    &key.namespace,
+                    &published.topic,
+                    &published.title,
+                    &published.walrus_blob_id,
+                    &published.fingerprint,
+                    published.node_count,
+                    published.edge_count,
+                    published.raw_bytes,
+                    published.gzip_bytes,
+                    published.ciphertext_bytes,
+                    &published.payload_sha256,
+                )
+                .await?;
+        }
+        Ok(published)
+    }
+
+    /// Use Case 3: Download, Seal-decrypt, review, and additively accept a
+    /// `tidepool-brain` pack from Walrus into `target_key`.
+    pub async fn import_brain(
+        &self,
+        target_key: &StoreKey,
+        brain_id: Option<&str>,
+        walrus_blob_id: Option<&str>,
+        max_class: Class,
+        auth: &AuthInfo,
+    ) -> Result<ImportedBrain, AppError> {
+        let transport = self.require_walrus_transport()?;
+        let (blob_id, expected_sha256) = if let Some(bid) = walrus_blob_id {
+            (bid.to_owned(), None)
+        } else if let Some(id) = brain_id {
+            let registry = self.walrus_registry.as_ref().ok_or_else(|| {
+                AppError::BadRequest(
+                    "walrus_blob_id is required when no Postgres brain registry is attached".into(),
+                )
+            })?;
+            let rec = registry
+                .get_brain(&target_key.owner, id)
+                .await?
+                .ok_or_else(|| AppError::BlobNotFound(format!("brain {id} not found")))?;
+            (rec.walrus_blob_id, Some(rec.payload_sha256))
+        } else {
+            return Err(AppError::BadRequest(
+                "either brain_id or walrus_blob_id is required".into(),
+            ));
+        };
+
+        let dir = self.pool.store_dir(target_key);
+        let encoder = self.build_open_encoder(&dir);
+        let entry_arc = self.pool.get_or_open(target_key, &encoder).await?;
+        let mut entry = entry_arc.lock().await;
+        import_brain_from_walrus(
+            &mut entry.store,
+            &encoder,
+            transport,
+            &target_key.owner,
+            &blob_id,
+            expected_sha256.as_deref(),
+            max_class,
+            auth,
+        )
+        .await
+    }
+
+    /// Use Case 3: List published `tidepool-brain` packs for `owner`.
+    pub async fn list_published_brains(
+        &self,
+        owner: &str,
+    ) -> Result<Vec<PublishedBrainRecord>, AppError> {
+        let Some(registry) = self.walrus_registry.as_ref() else {
+            return Ok(Vec::new());
+        };
+        registry.list_brains(owner).await
+    }
+
+    /// Use Case 4 (wrapper for TP-4): Rebuild `(owner, namespace)` with ONLY
+    /// `Liveness::Live` nodes and edges so retired/forgotten plaintext is
+    /// physically erased from `journal.jsonl`, then optionally upload a fresh
+    /// Seal-encrypted compacted checkpoint to Walrus.
+    pub async fn compact_namespace(
+        &self,
+        key: &StoreKey,
+        account_id: &str,
+        upload_checkpoint: bool,
+    ) -> Result<CompactionSummary, AppError> {
+        let dir = self.pool.store_dir(key);
+        let encoder = self.build_open_encoder(&dir);
+        let entry_arc = self.pool.get_or_open(key, &encoder).await?;
+
+        let parent = dir
+            .parent()
+            .ok_or_else(|| AppError::Internal("store_dir has no parent".into()))?;
+        let staging = parent.join(format!(
+            ".compact-staging-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+
+        let (old_total_nodes, surviving_live_nodes, pruned_nodes, surviving_edges) = {
+            let mut entry = entry_arc.lock().await;
+            entry
+                .store
+                .flush()
+                .map_err(|e| AppError::Internal(format!("flush before compact: {e}")))?;
+            compact_store_into_staging(&entry, &staging, &key.owner, &encoder)?
+        };
+
+        // Drop open lock before atomically swapping store directory.
+        drop(entry_arc);
+        self.pool.evict(key).await;
+        let (old_journal_bytes, new_journal_bytes) = swap_compacted_dir(&dir, &staging)?;
+
+        let old_checkpoint_blob_id = if let Some(registry) = self.walrus_registry.as_ref() {
+            registry
+                .get_checkpoint(&key.owner, &key.namespace)
+                .await?
+                .map(|r| r.checkpoint_blob_id)
+        } else {
+            None
+        };
+
+        let new_checkpoint_blob_id = if upload_checkpoint && self.walrus_transport.is_some() {
+            let ckpt = self.checkpoint_namespace(key, account_id, None).await?;
+            Some(ckpt.checkpoint_blob_id)
+        } else {
+            None
+        };
+
+        Ok(CompactionSummary {
+            owner: key.owner.clone(),
+            namespace: key.namespace.clone(),
+            old_total_nodes,
+            surviving_live_nodes,
+            pruned_nodes,
+            surviving_edges,
+            old_journal_bytes,
+            new_journal_bytes,
+            old_checkpoint_blob_id,
+            new_checkpoint_blob_id,
         })
     }
 }

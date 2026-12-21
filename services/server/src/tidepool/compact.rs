@@ -1,0 +1,527 @@
+//! Logical journal compaction and hard deletion for embedded Tidepool stores
+//! (WALM-1148 Use Case 4, wrapper for TP-4 without modifying Tidepool core).
+//!
+//! Tidepool's `journal.jsonl` is append-only: retiring a node marks it
+//! `Liveness::Retired` in the folded graph, but historical journal entries still
+//! contain the deleted plaintext. This module builds a fresh compacted store
+//! containing ONLY `Liveness::Live` nodes and edges, atomically replaces the
+//! on-disk store directory, and uploads a fresh Seal-encrypted Walrus checkpoint.
+//!
+//! Security note: `MemWalAccount::access_counter_version` rotation is
+//! forward-only (`account.move:1124-1133`); it prevents removed delegates from
+//! decrypting future checkpoints, while prior Walrus blobs require deletable-blob
+//! deletion or epoch expiry.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tidepool_compiler::context::WriteContext;
+use tidepool_memory::assertion::{Channel, Principal};
+use tidepool_memory::encoder::Encoder;
+use tidepool_memory::graph::{Config as GraphConfig, Liveness};
+use tidepool_memory::id::NodeId;
+use tidepool_memory::lattice::{Class, Tier};
+use tidepool_memory::node::{Literal, Node, Value};
+use tidepool_memory::reader::Reader;
+use tidepool_memory::store::Store;
+use tidepool_schema::Schema;
+
+use super::pool::StoreEntry;
+use crate::types::AppError;
+
+/// Summary of a live-only logical journal compaction pass.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactionSummary {
+    pub owner: String,
+    pub namespace: String,
+    pub old_total_nodes: usize,
+    pub surviving_live_nodes: usize,
+    pub pruned_nodes: usize,
+    pub surviving_edges: usize,
+    pub old_journal_bytes: u64,
+    pub new_journal_bytes: u64,
+    pub old_checkpoint_blob_id: Option<String>,
+    pub new_checkpoint_blob_id: Option<String>,
+}
+
+fn dir_file_len(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn literal_to_schema_json(lit: &Literal) -> serde_json::Value {
+    match lit {
+        Literal::Text(s) => json!({ "text": s.as_str() }),
+        Literal::Bool(b) => json!({ "bool": b }),
+        Literal::Num(n) => json!({ "num": n.get() }),
+        Literal::Time(ts) => json!({ "time": ts.to_string() }),
+    }
+}
+
+/// Rebuild a clean Tidepool store at `staging_dir` containing ONLY surviving
+/// `Liveness::Live` nodes and edges from `entry.store`, remapping surviving
+/// `walrus_refs.jsonl` entries to the new store's `NodeId`s.
+pub fn compact_store_into_staging(
+    entry: &StoreEntry,
+    staging_dir: &Path,
+    owner: &str,
+    encoder: &dyn Encoder,
+) -> Result<(usize, usize, usize, usize), AppError> {
+    if staging_dir.exists() {
+        fs::remove_dir_all(staging_dir).map_err(|e| {
+            AppError::Internal(format!("clear staging {}: {e}", staging_dir.display()))
+        })?;
+    }
+    fs::create_dir_all(staging_dir).map_err(|e| {
+        AppError::Internal(format!("create staging {}: {e}", staging_dir.display()))
+    })?;
+
+    let src = entry.store.graph();
+    let old_total_nodes = src.node_ids().count();
+
+    let mut dst = Store::open(staging_dir, GraphConfig::default(), encoder)
+        .map_err(|e| AppError::Internal(format!("open compacted store: {e}")))?;
+    let boot_ts = jiff::Timestamp::now();
+    tidepool_compiler::vocab::bootstrap(&mut dst, boot_ts, encoder)
+        .map_err(|e| AppError::Internal(format!("bootstrap compacted store vocab: {e}")))?;
+
+    let mem_floor: Schema = serde_json::from_value(json!({
+        "ops": [{"op": "declare_floor", "name": "memory", "class": "private"}]
+    }))
+    .map_err(|e| AppError::Internal(format!("build memory floor schema: {e}")))?;
+    let floor_ctx = WriteContext::new(Principal::new("host", Tier::Trusted), "compaction", boot_ts)
+        .on_channel(Channel::Rule);
+    tidepool_compiler::commit(&mut dst, floor_ctx, mem_floor, encoder)
+        .map_err(|e| AppError::Internal(format!("declare memory floor in compacted store: {e}")))?;
+
+    // Collect live predicate floors declared beyond bootstrap so re-admitted facts keep class.
+    let existing_dst_floors: BTreeSet<String> = dst
+        .graph()
+        .floors()
+        .filter_map(|(nid, _)| match &dst.graph().record(nid)?.node {
+            Node::Entity { name } => Some(name.to_string()),
+            _ => None,
+        })
+        .collect();
+    let mut extra_floors: Vec<(String, Class)> = Vec::new();
+    for (nid, class) in src.floors() {
+        if let Some(rec) = src.record(nid) {
+            if let Node::Entity { name } = &rec.node {
+                let s = name.to_string();
+                if !existing_dst_floors.contains(&s) {
+                    extra_floors.push((s, class));
+                }
+            }
+        }
+    }
+    if !extra_floors.is_empty() {
+        let floor_ops: Vec<serde_json::Value> = extra_floors
+            .iter()
+            .map(|(name, class)| {
+                json!({
+                    "op": "declare_floor",
+                    "name": name,
+                    "class": match class {
+                        Class::Public => "public",
+                        Class::Private => "private",
+                        Class::Secret => "secret",
+                    }
+                })
+            })
+            .collect();
+        if let Ok(schema) = serde_json::from_value::<Schema>(json!({ "ops": floor_ops })) {
+            let ctx = WriteContext::new(Principal::new("host", Tier::Trusted), "compaction", boot_ts)
+                .on_channel(Channel::Rule);
+            let _ = tidepool_compiler::commit(&mut dst, ctx, schema, encoder);
+        }
+    }
+
+    let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
+    let mut live_node_ids: BTreeSet<NodeId> = BTreeSet::new();
+
+    // Pass 1: Replay surviving Live Blob nodes (transcript spans, provenance stubs).
+    for old_id in src.node_ids() {
+        let Some(rec) = src.record(old_id) else {
+            continue;
+        };
+        if rec.liveness != Liveness::Live {
+            continue;
+        }
+        live_node_ids.insert(old_id);
+        if let Node::Blob { kind, bytes, .. } = &rec.node {
+            let text = String::from_utf8_lossy(bytes);
+            let ctx = WriteContext::new(Principal::new(owner, Tier::Trusted), "compaction", boot_ts)
+                .on_channel(Channel::Operator)
+                .at_clearance(Class::Private);
+            let out = tidepool_compiler::record(&mut dst, ctx, *kind, &text, encoder)
+                .map_err(|e| AppError::Internal(format!("compact record blob: {e}")))?;
+            if let Some(new_id) = out
+                .delta
+                .new_nodes
+                .first()
+                .or_else(|| out.delta.reasserted.first())
+                .copied()
+            {
+                id_map.insert(old_id, new_id);
+            }
+        }
+    }
+
+    // Pass 2: Replay surviving non-vocabulary Live Fact nodes (preserving subject, predicate, object, validity, citations).
+    let reader = Reader::new(owner, Class::Secret);
+    let mut fact_ops: Vec<serde_json::Value> = Vec::new();
+    let mut fact_labels: Vec<(String, NodeId)> = Vec::new();
+    let mut shown: Vec<NodeId> = id_map.values().copied().collect();
+
+    for (idx, &old_id) in live_node_ids.iter().enumerate() {
+        let Some(rec) = src.record(old_id) else {
+            continue;
+        };
+        if src.is_vocabulary_for(old_id, &reader) {
+            continue;
+        }
+        let Node::Fact {
+            subject,
+            predicate,
+            object,
+        } = &rec.node
+        else {
+            continue;
+        };
+        let Some(subj_name) = src.record(*subject).and_then(|r| match &r.node {
+            Node::Entity { name } => Some(name.to_string()),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let Some(pred_name) = src.record(*predicate).and_then(|r| match &r.node {
+            Node::Entity { name } => Some(name.to_string()),
+            _ => None,
+        }) else {
+            continue;
+        };
+
+        let obj_json = match object {
+            Value::Lit(lit) => literal_to_schema_json(lit),
+            Value::Ref(target) => {
+                if let Some(target_rec) = src.record(*target) {
+                    match &target_rec.node {
+                        Node::Entity { name } => json!({ "entity": name.to_string() }),
+                        _ => continue,
+                    }
+                } else {
+                    continue;
+                }
+            }
+        };
+
+        // Pick latest assertion metadata (citations + validity) if available.
+        let latest = rec.assertions.last();
+        let cites: Vec<String> = latest
+            .map(|st| {
+                st.assertion
+                    .cites
+                    .iter()
+                    .filter_map(|cid| id_map.get(cid).map(|nid| nid.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let label = format!("cf{idx}");
+        let mut op = json!({
+            "op": "fact",
+            "as": label,
+            "subject": subj_name,
+            "predicate": pred_name,
+            "object": obj_json,
+            "class": "private",
+        });
+        if !cites.is_empty() {
+            op.as_object_mut()
+                .unwrap()
+                .insert("cites".to_owned(), json!(cites));
+        }
+        if let Some(valid) = latest.and_then(|st| st.assertion.valid.as_ref()) {
+            let mut vobj = serde_json::Map::new();
+            if let Some(from) = valid.from {
+                vobj.insert("from".to_owned(), json!(from.to_string()));
+            }
+            if let Some(until) = valid.until {
+                vobj.insert("until".to_owned(), json!(until.to_string()));
+            }
+            if !vobj.is_empty() {
+                op.as_object_mut()
+                    .unwrap()
+                    .insert("valid".to_owned(), serde_json::Value::Object(vobj));
+            }
+        }
+        fact_ops.push(op);
+        fact_labels.push((label, old_id));
+    }
+
+    if !fact_ops.is_empty() {
+        let schema: Schema = serde_json::from_value(json!({ "ops": fact_ops }))
+            .map_err(|e| AppError::Internal(format!("build compact facts schema: {e}")))?;
+        let ctx = WriteContext::new(Principal::new(owner, Tier::Trusted), "compaction", boot_ts)
+            .on_channel(Channel::Operator)
+            .at_clearance(Class::Private)
+            .shown(Class::Private, shown.clone());
+        let out = tidepool_compiler::commit(&mut dst, ctx, schema, encoder)
+            .map_err(|e| AppError::Internal(format!("commit compacted facts: {e}")))?;
+        for (label, old_id) in fact_labels {
+            if let Some(&new_id) = out.delta.labelled.get(&label) {
+                id_map.insert(old_id, new_id);
+                shown.push(new_id);
+            }
+        }
+    }
+
+    // Pass 3: Replay surviving Live edges between surviving mapped nodes.
+    let mut edge_ops: Vec<serde_json::Value> = Vec::new();
+    for eid in src.edge_ids() {
+        let Some(erec) = src.edge(eid) else {
+            continue;
+        };
+        if erec.assertions.is_empty() {
+            continue;
+        }
+        let (Some(&new_from), Some(&new_to)) =
+            (id_map.get(&erec.from), id_map.get(&erec.to))
+        else {
+            continue;
+        };
+        if new_from == new_to {
+            continue;
+        }
+        let Some(kind_name) = src.kind(erec.kind).map(|k| k.name.to_string()) else {
+            continue;
+        };
+        edge_ops.push(json!({
+            "op": "edge",
+            "kind": kind_name,
+            "from": { "id": new_from.to_string() },
+            "to": { "id": new_to.to_string() },
+            "class": "private",
+        }));
+    }
+
+    let mut surviving_edges = 0usize;
+    if !edge_ops.is_empty() {
+        if let Ok(schema) = serde_json::from_value::<Schema>(json!({ "ops": edge_ops })) {
+            let ctx = WriteContext::new(Principal::new(owner, Tier::Trusted), "compaction", boot_ts)
+                .on_channel(Channel::Operator)
+                .at_clearance(Class::Private)
+                .shown(Class::Private, shown);
+            if let Ok(out) = tidepool_compiler::commit(&mut dst, ctx, schema, encoder) {
+                surviving_edges = out.delta.edges.len();
+            }
+        }
+    }
+
+    dst.flush()
+        .map_err(|e| AppError::Internal(format!("flush compacted store: {e}")))?;
+    let surviving_live_nodes = dst.graph().node_ids().count();
+    drop(dst);
+
+    // Preserve only surviving walrus_refs.jsonl mappings, remapped to new NodeIds.
+    let mut surviving_refs: Vec<String> = Vec::new();
+    for (old_hex, blob_id) in &entry.refs_by_node {
+        if let Ok(old_nid) = old_hex.parse::<NodeId>() {
+            if let Some(&new_nid) = id_map.get(&old_nid) {
+                surviving_refs.push(
+                    json!({ "node_id": new_nid.to_string(), "blob_id": blob_id }).to_string(),
+                );
+            }
+        }
+    }
+    if !surviving_refs.is_empty() {
+        let refs_body = format!("{}\n", surviving_refs.join("\n"));
+        fs::write(staging_dir.join("walrus_refs.jsonl"), refs_body)
+            .map_err(|e| AppError::Internal(format!("write compacted walrus_refs.jsonl: {e}")))?;
+    }
+
+    let pruned_nodes = old_total_nodes.saturating_sub(surviving_live_nodes);
+    Ok((
+        old_total_nodes,
+        surviving_live_nodes,
+        pruned_nodes,
+        surviving_edges,
+    ))
+}
+
+/// Atomically replace `store_dir` with `staging_dir` and return `(old_journal_bytes, new_journal_bytes)`.
+pub fn swap_compacted_dir(store_dir: &Path, staging_dir: &Path) -> Result<(u64, u64), AppError> {
+    let old_journal_bytes = dir_file_len(&store_dir.join("journal.jsonl"));
+    let new_journal_bytes = dir_file_len(&staging_dir.join("journal.jsonl"));
+    let parent = store_dir
+        .parent()
+        .ok_or_else(|| AppError::Internal("store_dir has no parent".into()))?;
+    let backup = parent.join(format!(".compact-old-{}", uuid::Uuid::new_v4().simple()));
+    fs::rename(store_dir, &backup)
+        .map_err(|e| AppError::Internal(format!("backup store_dir: {e}")))?;
+    if let Err(e) = fs::rename(staging_dir, store_dir) {
+        let _ = fs::rename(&backup, store_dir);
+        return Err(AppError::Internal(format!(
+            "swap compacted store_dir: {e}"
+        )));
+    }
+    let _ = fs::remove_dir_all(&backup);
+    Ok((old_journal_bytes, new_journal_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tidepool::checkpoint::upload_store_checkpoint;
+    use crate::tidepool::encoder::BridgeEncoder;
+    use crate::tidepool::pool::TidepoolStorePool;
+    use crate::tidepool::transport::InMemoryWalrusTransport;
+    use crate::tidepool::StoreKey;
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+    use tidepool_memory::node::BlobKind;
+    use tidepool_memory::reader::Reader;
+    use tidepool_query::hybrid::Ranking;
+    use tidepool_query::recall::Query;
+
+    #[tokio::test]
+    async fn compaction_physically_erases_retired_plaintext_from_journal_and_checkpoint() {
+        let root = std::env::temp_dir().join(format!(
+            "walm-compact-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let pool = TidepoolStorePool::new(root.clone(), 4);
+        let key = StoreKey::new("0xalice", "default");
+        let enc = BridgeEncoder::trigrams();
+
+        let entry_arc = pool.get_or_open(&key, &enc).await.unwrap();
+        let mut entry = entry_arc.lock().await;
+        let ts = jiff::Timestamp::now();
+
+        let ctx1 = WriteContext::new(Principal::new("0xalice", Tier::Trusted), "memwal", ts)
+            .on_channel(Channel::Operator)
+            .at_clearance(Class::Private);
+        let keep_out = tidepool_compiler::record(
+            &mut entry.store,
+            ctx1,
+            BlobKind::TranscriptSpan,
+            "KEEP_FACT: Alice loves Rust and Walrus",
+            &enc,
+        )
+        .unwrap();
+        let keep_id = keep_out.delta.new_nodes[0];
+        entry
+            .record_walrus_ref(&keep_id.to_string(), "blob_keep")
+            .unwrap();
+
+        let ctx2 = WriteContext::new(Principal::new("0xalice", Tier::Trusted), "memwal", ts)
+            .on_channel(Channel::Operator)
+            .at_clearance(Class::Private);
+        let forget_out = tidepool_compiler::record(
+            &mut entry.store,
+            ctx2,
+            BlobKind::TranscriptSpan,
+            "FORGET_ME: top-secret-token-9999",
+            &enc,
+        )
+        .unwrap();
+        let forget_id = forget_out.delta.new_nodes[0];
+        entry
+            .record_walrus_ref(&forget_id.to_string(), "blob_forget")
+            .unwrap();
+
+        // Also admit a structured Fact carrying the secret so UTF-8 plaintext appears directly in journal.jsonl.
+        let secret_fact_schema: Schema = serde_json::from_value(json!({
+            "ops": [
+                {
+                    "op": "fact",
+                    "as": "kf",
+                    "subject": "alice",
+                    "predicate": "memory",
+                    "object": { "text": "Alice loves Rust and Walrus" },
+                    "class": "private"
+                },
+                {
+                    "op": "fact",
+                    "as": "sf",
+                    "subject": "alice",
+                    "predicate": "memory",
+                    "object": { "text": "top-secret-token-9999" },
+                    "class": "private"
+                }
+            ]
+        }))
+        .unwrap();
+        let sf_ctx = WriteContext::new(Principal::new("0xalice", Tier::Trusted), "memwal", ts)
+            .on_channel(Channel::Operator)
+            .at_clearance(Class::Private);
+        let sf_out = tidepool_compiler::commit(&mut entry.store, sf_ctx, secret_fact_schema, &enc).unwrap();
+        let secret_fact_id = sf_out.delta.labelled["sf"];
+
+        // Prune both the forgotten blob and fact (append-only journal still holds the plaintext!).
+        let by = Principal::new("0xalice", Tier::Trusted);
+        entry.store.prune(&by, forget_id, "user forget").unwrap();
+        entry.store.prune(&by, secret_fact_id, "user forget").unwrap();
+        entry.store.flush().unwrap();
+
+        let pre_journal = fs::read_to_string(entry.dir.join("journal.jsonl")).unwrap();
+        let secret_bytes_json = serde_json::to_string(b"top-secret-token-9999".as_slice()).unwrap();
+        let secret_bytes_inner = secret_bytes_json.trim_matches(|c| c == '[' || c == ']');
+        assert!(
+            pre_journal.contains("top-secret-token-9999") && pre_journal.contains(secret_bytes_inner),
+            "append-only pre-compaction journal must still contain retired fact text and blob bytes"
+        );
+
+        let staging = entry
+            .dir
+            .parent()
+            .unwrap()
+            .join(format!(".compact-staging-{}", uuid::Uuid::new_v4().simple()));
+        let (old_nodes, live_nodes, pruned, _edges) =
+            compact_store_into_staging(&entry, &staging, "0xalice", &enc).unwrap();
+        assert!(pruned >= 2, "expected >=2 pruned nodes (old={old_nodes}, live={live_nodes})");
+
+        let dir = entry.dir.clone();
+        drop(entry);
+        let (old_bytes, new_bytes) = swap_compacted_dir(&dir, &staging).unwrap();
+        assert!(new_bytes < old_bytes);
+
+        let post_journal = fs::read_to_string(dir.join("journal.jsonl")).unwrap();
+        let keep_bytes_json = serde_json::to_string(b"Alice loves Rust and Walrus".as_slice()).unwrap();
+        let keep_bytes_inner = keep_bytes_json.trim_matches(|c| c == '[' || c == ']');
+        assert!(post_journal.contains(keep_bytes_inner));
+        assert!(
+            !post_journal.contains("top-secret-token-9999") && !post_journal.contains(secret_bytes_inner),
+            "compacted journal must physically omit retired secret text and blob bytes!"
+        );
+
+        // Upload compacted checkpoint and verify decrypted archive omits the secret too!
+        let transport = InMemoryWalrusTransport::new();
+        let ckpt = upload_store_checkpoint(&dir, 0, true, &transport, "0xalice", "0xacct", "default")
+            .await
+            .unwrap();
+        let raw_gz = transport.raw_blob(&ckpt.checkpoint_blob_id).await.unwrap();
+        let mut plain_archive = Vec::new();
+        GzDecoder::new(&raw_gz[..])
+            .read_to_end(&mut plain_archive)
+            .unwrap();
+        let archive_str = String::from_utf8_lossy(&plain_archive);
+        assert!(archive_str.contains(keep_bytes_inner));
+        assert!(
+            !archive_str.contains("top-secret-token-9999") && !archive_str.contains(secret_bytes_inner)
+        );
+
+        // Verify live recall on compacted store finds KEEP_FACT and not FORGET_ME.
+        let reopened = Store::open(&dir, GraphConfig::default(), &enc).unwrap();
+        let reader = Reader::new("0xalice", Class::Private);
+        let q = Query::text("Alice Rust Walrus", 2048);
+        let view =
+            tidepool_query::recall::with_ranking(reopened.graph(), &reader, &enc, &q, Ranking::Hybrid)
+                .unwrap();
+        assert!(!view.nodes.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

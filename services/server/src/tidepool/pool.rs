@@ -266,6 +266,24 @@ impl TidepoolStorePool {
         Ok(entry)
     }
 
+    /// Return true if `<store_dir>/journal.jsonl` already exists locally on disk.
+    pub fn has_local_journal(&self, key: &StoreKey) -> bool {
+        key.store_dir(&self.root).join("journal.jsonl").exists()
+    }
+
+    /// Evict `key` from the in-memory LRU pool without deleting its files on disk
+    /// (releases `<dir>/lock` so cold hydration or compaction can swap the directory).
+    pub async fn evict(&self, key: &StoreKey) {
+        let removed = {
+            let mut guard = self.inner.lock().await;
+            if let Some(pos) = guard.lru.iter().position(|k| k == key) {
+                guard.lru.remove(pos);
+            }
+            guard.entries.remove(key)
+        };
+        drop(removed);
+    }
+
     /// Evict `key` from the pool and delete its store directory on disk if present.
     pub async fn reset(&self, key: &StoreKey) -> Result<(), AppError> {
         let removed = {

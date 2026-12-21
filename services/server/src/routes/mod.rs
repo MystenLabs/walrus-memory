@@ -37,6 +37,8 @@ mod recall;
 mod remember;
 pub mod security_delete;
 mod sponsor;
+#[cfg(feature = "tidepool")]
+mod tidepool_walrus;
 
 // Re-export every handler so `main.rs` keeps using `routes::<name>`
 // without having to know which submodule each handler lives in.
@@ -51,6 +53,11 @@ pub use remember::{
     remember, remember_bulk, remember_bulk_status, remember_manual, remember_status,
 };
 pub use sponsor::{sponsor_execute_proxy, sponsor_proxy};
+#[cfg(feature = "tidepool")]
+pub use tidepool_walrus::{
+    tidepool_brain_import, tidepool_brain_list, tidepool_brain_publish, tidepool_checkpoint,
+    tidepool_compact, tidepool_hydrate, tidepool_provenance_fetch, tidepool_provenance_ingest,
+};
 
 use futures::stream::{self, StreamExt};
 

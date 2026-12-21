@@ -14,6 +14,7 @@ tidepool = [
     "dep:tidepool-compiler",
     "dep:tidepool-query",
     "dep:tidepool-schema",
+    "dep:tidepool-brain",
     "dep:jiff",
 ]
 
@@ -97,6 +98,7 @@ chrono = "0.4"
 base64 = "0.22"
 bcs = "0.1"
 percent-encoding = "2"
+flate2 = "1"
 
 # Embedded Tidepool crates (optional, behind `tidepool` feature)
 tidepool-memory = { path = "/Users/daniellam258/Developer/mysten/tidepool/crates/tidepool-memory", optional = true }
@@ -104,4 +106,5 @@ tidepool-knowledge = { path = "/Users/daniellam258/Developer/mysten/tidepool/cra
 tidepool-compiler = { path = "/Users/daniellam258/Developer/mysten/tidepool/crates/tidepool-compiler", optional = true }
 tidepool-query = { path = "/Users/daniellam258/Developer/mysten/tidepool/crates/tidepool-query", optional = true }
 tidepool-schema = { path = "/Users/daniellam258/Developer/mysten/tidepool/crates/tidepool-schema", optional = true }
+tidepool-brain = { path = "/Users/daniellam258/Developer/mysten/tidepool/crates/tidepool-brain", optional = true }
 jiff = { version = "0.2", features = ["serde"], optional = true }

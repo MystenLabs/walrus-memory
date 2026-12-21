@@ -3328,12 +3328,22 @@ async fn main() {
                 default_depth = tp_cfg.default_depth,
                 "  tidepool: enabled (embedded knowledge-graph engine)"
             );
-            Some(Arc::new(tidepool::TidepoolService::new(
-                tp_cfg,
-                Some(Arc::clone(&embedder)),
-                http_client.clone(),
-                Some(Arc::clone(&config)),
-            )))
+            let walrus_transport: Arc<dyn tidepool::WalrusBlobTransport> =
+                Arc::new(tidepool::SidecarWalrusTransport::new(
+                    http_client.clone(),
+                    Arc::clone(&key_pool),
+                    Arc::clone(&config),
+                ));
+            let walrus_registry = tidepool::TidepoolWalrusRegistry::new(db.pool().clone());
+            Some(Arc::new(
+                tidepool::TidepoolService::new(
+                    tp_cfg,
+                    Some(Arc::clone(&embedder)),
+                    http_client.clone(),
+                    Some(Arc::clone(&config)),
+                )
+                .with_walrus(walrus_transport, Some(walrus_registry)),
+            ))
         } else {
             tracing::info!(
                 "  tidepool: compiled in, disabled (set TIDEPOOL_ENABLED=true to enable)"
@@ -4145,7 +4155,33 @@ async fn main() {
         // delegate key resolves to. Must stay inside this authed group; the
         // account_id it returns is deliberately withheld from the public
         // /api/accounts/{owner}/exists route. See routes::whoami.
-        .route("/api/whoami", get(routes::whoami))
+        .route("/api/whoami", get(routes::whoami));
+
+    #[cfg(feature = "tidepool")]
+    let protected_routes = protected_routes
+        .route("/api/tidepool/checkpoint", post(routes::tidepool_checkpoint))
+        .route("/api/tidepool/hydrate", post(routes::tidepool_hydrate))
+        .route(
+            "/api/tidepool/provenance",
+            post(routes::tidepool_provenance_ingest)
+                .layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route(
+            "/api/tidepool/provenance/fetch",
+            post(routes::tidepool_provenance_fetch),
+        )
+        .route(
+            "/api/tidepool/brains/publish",
+            post(routes::tidepool_brain_publish),
+        )
+        .route(
+            "/api/tidepool/brains/import",
+            post(routes::tidepool_brain_import),
+        )
+        .route("/api/tidepool/brains", get(routes::tidepool_brain_list))
+        .route("/api/tidepool/compact", post(routes::tidepool_compact));
+
+    let protected_routes = protected_routes
         // Router::layer runs middleware bottom-to-top (last added runs first).
         // Keep auth outer so AuthInfo is in request extensions before rate limiting reads it,
         // and place `signed_preauth_rate_limit_middleware` outermost so source-IP
