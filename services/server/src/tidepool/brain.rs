@@ -44,19 +44,39 @@ pub struct ImportedBrain {
     pub seal_decrypt_ms: u64,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn publish_brain_to_walrus(
+/// In-memory prepared `tidepool-brain` offer ready for lock-free Seal + Walrus upload.
+#[derive(Debug, Clone)]
+pub struct PreparedBrain {
+    pub topic: String,
+    pub title: String,
+    pub fingerprint: String,
+    pub node_count: usize,
+    pub edge_count: usize,
+    pub root_count: usize,
+    pub raw_bytes: usize,
+    pub gzip_bytes: Vec<u8>,
+    pub payload_sha256: String,
+}
+
+/// Downloaded and SHA-256-verified `tidepool-brain` bundle ready for synchronous store accept.
+pub struct DownloadedBrain {
+    pub walrus_blob_id: String,
+    pub bundle: Bundle,
+    pub walrus_download_ms: u64,
+    pub seal_decrypt_ms: u64,
+}
+
+/// Step 1 of Brain publishing (sync, runs while holding the store lock):
+/// export policy-bounded `Bundle`, serialize, hash, and gzip.
+pub fn prepare_brain_offer(
     store: &Store,
     encoder: &(dyn Encoder + Sync),
-    transport: &dyn WalrusBlobTransport,
     owner: &str,
-    account_id: &str,
-    namespace: &str,
     topic: &str,
     title: &str,
     max_class: Class,
     include_evidence: bool,
-) -> Result<PublishedBrain, AppError> {
+) -> Result<PreparedBrain, AppError> {
     let graph = store.graph();
     let reader = Reader::new(owner, max_class);
     let mut policy = ExportPolicy {
@@ -87,12 +107,7 @@ pub async fn publish_brain_to_walrus(
     let compressed = gzip
         .finish()
         .map_err(|e| AppError::Internal(format!("finish gzip brain: {e}")))?;
-    let upload = transport
-        .encrypt_and_upload(owner, account_id, namespace, &compressed)
-        .await?;
-    Ok(PublishedBrain {
-        brain_id: uuid::Uuid::new_v4().to_string(),
-        walrus_blob_id: upload.blob_id,
+    Ok(PreparedBrain {
         topic: bundle.topic,
         title: title.to_owned(),
         fingerprint,
@@ -100,25 +115,67 @@ pub async fn publish_brain_to_walrus(
         edge_count: bundle.edges.len(),
         root_count: bundle.manifest.roots.len(),
         raw_bytes: raw.len(),
-        gzip_bytes: compressed.len(),
-        ciphertext_bytes: upload.ciphertext_bytes,
+        gzip_bytes: compressed,
         payload_sha256,
+    })
+}
+
+/// Step 2 of Brain publishing (async, runs AFTER releasing the store lock):
+/// Seal-encrypt and upload the prepared gzipped bundle to Walrus.
+pub async fn upload_prepared_brain(
+    prepared: PreparedBrain,
+    transport: &dyn WalrusBlobTransport,
+    owner: &str,
+    account_id: &str,
+    namespace: &str,
+) -> Result<PublishedBrain, AppError> {
+    let upload = transport
+        .encrypt_and_upload(owner, account_id, namespace, &prepared.gzip_bytes)
+        .await?;
+    Ok(PublishedBrain {
+        brain_id: uuid::Uuid::new_v4().to_string(),
+        walrus_blob_id: upload.blob_id,
+        topic: prepared.topic,
+        title: prepared.title,
+        fingerprint: prepared.fingerprint,
+        node_count: prepared.node_count,
+        edge_count: prepared.edge_count,
+        root_count: prepared.root_count,
+        raw_bytes: prepared.raw_bytes,
+        gzip_bytes: prepared.gzip_bytes.len(),
+        ciphertext_bytes: upload.ciphertext_bytes,
+        payload_sha256: prepared.payload_sha256,
         seal_encrypt_ms: upload.seal_encrypt_ms,
         walrus_upload_ms: upload.walrus_upload_ms,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn import_brain_from_walrus(
-    store: &mut Store,
+pub async fn publish_brain_to_walrus(
+    store: &Store,
     encoder: &(dyn Encoder + Sync),
+    transport: &dyn WalrusBlobTransport,
+    owner: &str,
+    account_id: &str,
+    namespace: &str,
+    topic: &str,
+    title: &str,
+    max_class: Class,
+    include_evidence: bool,
+) -> Result<PublishedBrain, AppError> {
+    let prepared = prepare_brain_offer(store, encoder, owner, topic, title, max_class, include_evidence)?;
+    upload_prepared_brain(prepared, transport, owner, account_id, namespace).await
+}
+
+/// Step 1 of Brain import (async, runs BEFORE acquiring the store lock):
+/// download from Walrus, Seal-decrypt, gunzip, SHA-256 verify, and parse `Bundle`.
+pub async fn download_brain_bundle(
     transport: &dyn WalrusBlobTransport,
     owner: &str,
     walrus_blob_id: &str,
     expected_sha256: Option<&str>,
-    max_class: Class,
     auth: &AuthInfo,
-) -> Result<ImportedBrain, AppError> {
+) -> Result<DownloadedBrain, AppError> {
     const MAX_RAW_BYTES: usize = tidepool_brain::MAX_BYTES * 2;
     let download = transport
         .download_and_decrypt(owner, walrus_blob_id, auth)
@@ -138,24 +195,62 @@ pub async fn import_brain_from_walrus(
     }
     let bundle =
         Bundle::read(&raw[..]).map_err(|e| AppError::Internal(format!("read brain: {e}")))?;
-    let review = tidepool_brain::review(store, &bundle, max_class, encoder)
+    Ok(DownloadedBrain {
+        walrus_blob_id: walrus_blob_id.to_owned(),
+        bundle,
+        walrus_download_ms: download.walrus_download_ms,
+        seal_decrypt_ms: download.seal_decrypt_ms,
+    })
+}
+
+/// Step 2 of Brain import (sync, runs while holding the store lock):
+/// review, additively accept into `store`, and flush.
+pub fn accept_downloaded_brain(
+    store: &mut Store,
+    encoder: &(dyn Encoder + Sync),
+    downloaded: DownloadedBrain,
+    max_class: Class,
+) -> Result<ImportedBrain, AppError> {
+    let review = tidepool_brain::review(store, &downloaded.bundle, max_class, encoder)
         .map_err(|e| AppError::Internal(format!("review brain: {e}")))?;
-    let accepted = tidepool_brain::accept(store, &bundle, &review.fingerprint, max_class, encoder)
-        .map_err(|e| AppError::Internal(format!("accept brain: {e}")))?;
+    let accepted = tidepool_brain::accept(
+        store,
+        &downloaded.bundle,
+        &review.fingerprint,
+        max_class,
+        encoder,
+    )
+    .map_err(|e| AppError::Internal(format!("accept brain: {e}")))?;
     store
         .flush()
         .map_err(|e| AppError::Internal(format!("flush imported brain: {e}")))?;
     Ok(ImportedBrain {
-        walrus_blob_id: walrus_blob_id.to_owned(),
-        topic: bundle.topic,
+        walrus_blob_id: downloaded.walrus_blob_id,
+        topic: downloaded.bundle.topic,
         fingerprint: accepted.fingerprint,
         new_nodes: accepted.new_nodes,
         new_edges: accepted.new_edges,
         new_assertions: accepted.new_assertions,
         duplicate_assertions: accepted.duplicate_assertions,
-        walrus_download_ms: download.walrus_download_ms,
-        seal_decrypt_ms: download.seal_decrypt_ms,
+        walrus_download_ms: downloaded.walrus_download_ms,
+        seal_decrypt_ms: downloaded.seal_decrypt_ms,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn import_brain_from_walrus(
+    store: &mut Store,
+    encoder: &(dyn Encoder + Sync),
+    transport: &dyn WalrusBlobTransport,
+    owner: &str,
+    walrus_blob_id: &str,
+    expected_sha256: Option<&str>,
+    max_class: Class,
+    auth: &AuthInfo,
+) -> Result<ImportedBrain, AppError> {
+    let downloaded =
+        download_brain_bundle(transport, owner, walrus_blob_id, expected_sha256, auth).await?;
+    accept_downloaded_brain(store, encoder, downloaded, max_class)
 }
 
 #[cfg(test)]

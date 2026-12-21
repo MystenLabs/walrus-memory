@@ -75,12 +75,15 @@ impl TidepoolWalrusRegistry {
         ciphertext_bytes: usize,
         payload_sha256: &str,
         includes_f16: bool,
+        allow_head_reset: bool,
     ) -> Result<Option<String>, AppError> {
         let prev = self
             .get_checkpoint(owner, namespace)
             .await?
             .map(|r| r.checkpoint_blob_id);
 
+        // Guard against out-of-order stale checkpoint uploads overwriting a newer head_pos
+        // (allow_head_reset=true is used exclusively by compaction, which resets journal pos).
         sqlx::query(
             r#"
             INSERT INTO tidepool_checkpoints (
@@ -98,6 +101,7 @@ impl TidepoolWalrusRegistry {
                 payload_sha256     = EXCLUDED.payload_sha256,
                 includes_f16       = EXCLUDED.includes_f16,
                 updated_at         = NOW()
+            WHERE $10 OR EXCLUDED.head_pos >= tidepool_checkpoints.head_pos
             "#,
         )
         .bind(owner)
@@ -109,6 +113,7 @@ impl TidepoolWalrusRegistry {
         .bind(ciphertext_bytes as i64)
         .bind(payload_sha256)
         .bind(includes_f16)
+        .bind(allow_head_reset)
         .execute(&self.pool)
         .await
         .map_err(|e| AppError::Internal(format!("upsert tidepool_checkpoints: {e}")))?;
@@ -198,6 +203,85 @@ impl TidepoolWalrusRegistry {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| AppError::Internal(format!("select tidepool_provenance_blobs: {e}")))
+    }
+
+    /// Delete provenance metadata & plaintext preview rows for a forgotten Walrus blob.
+    pub async fn delete_provenance_by_blob(
+        &self,
+        owner: &str,
+        namespace: &str,
+        walrus_blob_id: &str,
+    ) -> Result<u64, AppError> {
+        let res = sqlx::query(
+            r#"
+            DELETE FROM tidepool_provenance_blobs
+            WHERE owner = $1 AND namespace = $2 AND walrus_blob_id = $3
+            "#,
+        )
+        .bind(owner)
+        .bind(namespace)
+        .bind(walrus_blob_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("delete tidepool_provenance_blobs: {e}")))?;
+        Ok(res.rows_affected())
+    }
+
+    /// After compaction, delete any provenance rows whose `walrus_blob_id` did not survive,
+    /// and remap surviving `node_id`s to their new compacted `NodeId`s.
+    pub async fn sync_provenance_after_compaction(
+        &self,
+        owner: &str,
+        namespace: &str,
+        surviving_blob_ids: &[String],
+        remapped_nodes: &[(String, String)],
+    ) -> Result<u64, AppError> {
+        let deleted = if surviving_blob_ids.is_empty() {
+            sqlx::query(
+                "DELETE FROM tidepool_provenance_blobs WHERE owner = $1 AND namespace = $2",
+            )
+            .bind(owner)
+            .bind(namespace)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("purge tidepool_provenance_blobs: {e}")))?
+            .rows_affected()
+        } else {
+            sqlx::query(
+                r#"
+                DELETE FROM tidepool_provenance_blobs
+                WHERE owner = $1 AND namespace = $2
+                  AND NOT (walrus_blob_id = ANY($3))
+                "#,
+            )
+            .bind(owner)
+            .bind(namespace)
+            .bind(surviving_blob_ids)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("prune tidepool_provenance_blobs: {e}")))?
+            .rows_affected()
+        };
+
+        for (old_nid, new_nid) in remapped_nodes {
+            if old_nid != new_nid {
+                sqlx::query(
+                    r#"
+                    UPDATE tidepool_provenance_blobs
+                    SET node_id = $4
+                    WHERE owner = $1 AND namespace = $2 AND node_id = $3
+                    "#,
+                )
+                .bind(owner)
+                .bind(namespace)
+                .bind(old_nid)
+                .bind(new_nid)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| AppError::Internal(format!("remap tidepool_provenance_blobs: {e}")))?;
+            }
+        }
+        Ok(deleted)
     }
 
     #[allow(clippy::too_many_arguments)]

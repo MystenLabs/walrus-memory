@@ -164,6 +164,7 @@ pub(crate) fn peek_cached_encoder_id(dir: &Path) -> Option<String> {
 struct PoolInner {
     entries: HashMap<StoreKey, Arc<Mutex<StoreEntry>>>,
     lru: VecDeque<StoreKey>,
+    lifecycle_locks: HashMap<StoreKey, Arc<Mutex<()>>>,
 }
 
 impl PoolInner {
@@ -269,6 +270,18 @@ impl TidepoolStorePool {
     /// Return true if `<store_dir>/journal.jsonl` already exists locally on disk.
     pub fn has_local_journal(&self, key: &StoreKey) -> bool {
         key.store_dir(&self.root).join("journal.jsonl").exists()
+    }
+
+    /// Return a per-`(owner, namespace)` async mutex used to serialize directory-level
+    /// lifecycle operations (`checkpoint`, `hydrate`, `compact`, `reset`).
+    pub async fn lifecycle_lock(&self, key: &StoreKey) -> Arc<Mutex<()>> {
+        let mut guard = self.inner.lock().await;
+        Arc::clone(
+            guard
+                .lifecycle_locks
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
     }
 
     /// Evict `key` from the in-memory LRU pool without deleting its files on disk

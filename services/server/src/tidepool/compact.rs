@@ -60,6 +60,24 @@ fn literal_to_schema_json(lit: &Literal) -> serde_json::Value {
     }
 }
 
+fn class_to_str(class: Class) -> &'static str {
+    match class {
+        Class::Public => "public",
+        Class::Private => "private",
+        Class::Secret => "secret",
+    }
+}
+
+/// Output of rebuilding a compacted store into a staging directory.
+pub struct StagedCompaction {
+    pub old_total_nodes: usize,
+    pub surviving_live_nodes: usize,
+    pub pruned_nodes: usize,
+    pub surviving_edges: usize,
+    pub surviving_walrus_blobs: Vec<String>,
+    pub remapped_node_ids: Vec<(String, String)>,
+}
+
 /// Rebuild a clean Tidepool store at `staging_dir` containing ONLY surviving
 /// `Liveness::Live` nodes and edges from `entry.store`, remapping surviving
 /// `walrus_refs.jsonl` entries to the new store's `NodeId`s.
@@ -68,7 +86,7 @@ pub fn compact_store_into_staging(
     staging_dir: &Path,
     owner: &str,
     encoder: &dyn Encoder,
-) -> Result<(usize, usize, usize, usize), AppError> {
+) -> Result<StagedCompaction, AppError> {
     if staging_dir.exists() {
         fs::remove_dir_all(staging_dir).map_err(|e| {
             AppError::Internal(format!("clear staging {}: {e}", staging_dir.display()))
@@ -131,15 +149,17 @@ pub fn compact_store_into_staging(
                 })
             })
             .collect();
-        if let Ok(schema) = serde_json::from_value::<Schema>(json!({ "ops": floor_ops })) {
-            let ctx = WriteContext::new(Principal::new("host", Tier::Trusted), "compaction", boot_ts)
-                .on_channel(Channel::Rule);
-            let _ = tidepool_compiler::commit(&mut dst, ctx, schema, encoder);
-        }
+        let schema: Schema = serde_json::from_value(json!({ "ops": floor_ops }))
+            .map_err(|e| AppError::Internal(format!("build extra floors schema: {e}")))?;
+        let ctx = WriteContext::new(Principal::new("host", Tier::Trusted), "compaction", boot_ts)
+            .on_channel(Channel::Rule);
+        tidepool_compiler::commit(&mut dst, ctx, schema, encoder)
+            .map_err(|e| AppError::Internal(format!("commit extra floors during compaction: {e}")))?;
     }
 
     let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
     let mut live_node_ids: BTreeSet<NodeId> = BTreeSet::new();
+    let reader = Reader::new(owner, Class::Secret);
 
     // Pass 1: Replay surviving Live Blob nodes (transcript spans, provenance stubs).
     for old_id in src.node_ids() {
@@ -152,9 +172,17 @@ pub fn compact_store_into_staging(
         live_node_ids.insert(old_id);
         if let Node::Blob { kind, bytes, .. } = &rec.node {
             let text = String::from_utf8_lossy(bytes);
-            let ctx = WriteContext::new(Principal::new(owner, Tier::Trusted), "compaction", boot_ts)
-                .on_channel(Channel::Operator)
-                .at_clearance(Class::Private);
+            let latest = rec.assertions.last();
+            let class = src.class_of(old_id, &reader).unwrap_or(Class::Private);
+            let writer = latest
+                .map(|s| s.assertion.writer.clone())
+                .unwrap_or_else(|| Principal::new(owner, Tier::Trusted));
+            let channel = latest
+                .and_then(|s| s.assertion.channel)
+                .unwrap_or(Channel::Operator);
+            let ctx = WriteContext::new(writer, "compaction", boot_ts)
+                .on_channel(channel)
+                .at_clearance(class);
             let out = tidepool_compiler::record(&mut dst, ctx, *kind, &text, encoder)
                 .map_err(|e| AppError::Internal(format!("compact record blob: {e}")))?;
             if let Some(new_id) = out
@@ -170,7 +198,6 @@ pub fn compact_store_into_staging(
     }
 
     // Pass 2: Replay surviving non-vocabulary Live Fact nodes (preserving subject, predicate, object, validity, citations).
-    let reader = Reader::new(owner, Class::Secret);
     let mut fact_ops: Vec<serde_json::Value> = Vec::new();
     let mut fact_labels: Vec<(String, NodeId)> = Vec::new();
     let mut shown: Vec<NodeId> = id_map.values().copied().collect();
@@ -229,6 +256,7 @@ pub fn compact_store_into_staging(
             })
             .unwrap_or_default();
 
+        let class = src.class_of(old_id, &reader).unwrap_or(Class::Private);
         let label = format!("cf{idx}");
         let mut op = json!({
             "op": "fact",
@@ -236,7 +264,7 @@ pub fn compact_store_into_staging(
             "subject": subj_name,
             "predicate": pred_name,
             "object": obj_json,
-            "class": "private",
+            "class": class_to_str(class),
         });
         if !cites.is_empty() {
             op.as_object_mut()
@@ -266,8 +294,8 @@ pub fn compact_store_into_staging(
             .map_err(|e| AppError::Internal(format!("build compact facts schema: {e}")))?;
         let ctx = WriteContext::new(Principal::new(owner, Tier::Trusted), "compaction", boot_ts)
             .on_channel(Channel::Operator)
-            .at_clearance(Class::Private)
-            .shown(Class::Private, shown.clone());
+            .at_clearance(Class::Secret)
+            .shown(Class::Secret, shown.clone());
         let out = tidepool_compiler::commit(&mut dst, ctx, schema, encoder)
             .map_err(|e| AppError::Internal(format!("commit compacted facts: {e}")))?;
         for (label, old_id) in fact_labels {
@@ -278,7 +306,7 @@ pub fn compact_store_into_staging(
         }
     }
 
-    // Pass 3: Replay surviving Live edges between surviving mapped nodes.
+    // Pass 3: Replay surviving Live edges between surviving mapped nodes (preserving class).
     let mut edge_ops: Vec<serde_json::Value> = Vec::new();
     for eid in src.edge_ids() {
         let Some(erec) = src.edge(eid) else {
@@ -298,26 +326,27 @@ pub fn compact_store_into_staging(
         let Some(kind_name) = src.kind(erec.kind).map(|k| k.name.to_string()) else {
             continue;
         };
+        let eclass = src.edge_class_of(eid, &reader).unwrap_or(Class::Private);
         edge_ops.push(json!({
             "op": "edge",
             "kind": kind_name,
             "from": { "id": new_from.to_string() },
             "to": { "id": new_to.to_string() },
-            "class": "private",
+            "class": class_to_str(eclass),
         }));
     }
 
     let mut surviving_edges = 0usize;
     if !edge_ops.is_empty() {
-        if let Ok(schema) = serde_json::from_value::<Schema>(json!({ "ops": edge_ops })) {
-            let ctx = WriteContext::new(Principal::new(owner, Tier::Trusted), "compaction", boot_ts)
-                .on_channel(Channel::Operator)
-                .at_clearance(Class::Private)
-                .shown(Class::Private, shown);
-            if let Ok(out) = tidepool_compiler::commit(&mut dst, ctx, schema, encoder) {
-                surviving_edges = out.delta.edges.len();
-            }
-        }
+        let schema: Schema = serde_json::from_value(json!({ "ops": edge_ops }))
+            .map_err(|e| AppError::Internal(format!("build compacted edges schema: {e}")))?;
+        let ctx = WriteContext::new(Principal::new(owner, Tier::Trusted), "compaction", boot_ts)
+            .on_channel(Channel::Operator)
+            .at_clearance(Class::Secret)
+            .shown(Class::Secret, shown);
+        let out = tidepool_compiler::commit(&mut dst, ctx, schema, encoder)
+            .map_err(|e| AppError::Internal(format!("commit compacted edges: {e}")))?;
+        surviving_edges = out.delta.edges.len();
     }
 
     dst.flush()
@@ -327,12 +356,16 @@ pub fn compact_store_into_staging(
 
     // Preserve only surviving walrus_refs.jsonl mappings, remapped to new NodeIds.
     let mut surviving_refs: Vec<String> = Vec::new();
+    let mut surviving_walrus_blobs: Vec<String> = Vec::new();
+    let mut remapped_node_ids: Vec<(String, String)> = Vec::new();
     for (old_hex, blob_id) in &entry.refs_by_node {
         if let Ok(old_nid) = old_hex.parse::<NodeId>() {
             if let Some(&new_nid) = id_map.get(&old_nid) {
-                surviving_refs.push(
-                    json!({ "node_id": new_nid.to_string(), "blob_id": blob_id }).to_string(),
-                );
+                let new_hex = new_nid.to_string();
+                surviving_refs
+                    .push(json!({ "node_id": new_hex, "blob_id": blob_id }).to_string());
+                surviving_walrus_blobs.push(blob_id.clone());
+                remapped_node_ids.push((old_hex.clone(), new_hex));
             }
         }
     }
@@ -343,16 +376,22 @@ pub fn compact_store_into_staging(
     }
 
     let pruned_nodes = old_total_nodes.saturating_sub(surviving_live_nodes);
-    Ok((
+    Ok(StagedCompaction {
         old_total_nodes,
         surviving_live_nodes,
         pruned_nodes,
         surviving_edges,
-    ))
+        surviving_walrus_blobs,
+        remapped_node_ids,
+    })
 }
 
-/// Atomically replace `store_dir` with `staging_dir` and return `(old_journal_bytes, new_journal_bytes)`.
-pub fn swap_compacted_dir(store_dir: &Path, staging_dir: &Path) -> Result<(u64, u64), AppError> {
+/// Swap `staging_dir` over `store_dir`, returning `(old_journal_bytes, new_journal_bytes, backup_path)`
+/// so the caller only removes `backup_path` AFTER verifying the compacted store opens cleanly.
+pub fn swap_compacted_preserving_backup(
+    store_dir: &Path,
+    staging_dir: &Path,
+) -> Result<(u64, u64, std::path::PathBuf), AppError> {
     let old_journal_bytes = dir_file_len(&store_dir.join("journal.jsonl"));
     let new_journal_bytes = dir_file_len(&staging_dir.join("journal.jsonl"));
     let parent = store_dir
@@ -367,8 +406,14 @@ pub fn swap_compacted_dir(store_dir: &Path, staging_dir: &Path) -> Result<(u64, 
             "swap compacted store_dir: {e}"
         )));
     }
+    Ok((old_journal_bytes, new_journal_bytes, backup))
+}
+
+/// Atomically replace `store_dir` with `staging_dir` and return `(old_journal_bytes, new_journal_bytes)`.
+pub fn swap_compacted_dir(store_dir: &Path, staging_dir: &Path) -> Result<(u64, u64), AppError> {
+    let (old_b, new_b, backup) = swap_compacted_preserving_backup(store_dir, staging_dir)?;
     let _ = fs::remove_dir_all(&backup);
-    Ok((old_journal_bytes, new_journal_bytes))
+    Ok((old_b, new_b))
 }
 
 #[cfg(test)]
@@ -479,9 +524,13 @@ mod tests {
             .parent()
             .unwrap()
             .join(format!(".compact-staging-{}", uuid::Uuid::new_v4().simple()));
-        let (old_nodes, live_nodes, pruned, _edges) =
-            compact_store_into_staging(&entry, &staging, "0xalice", &enc).unwrap();
-        assert!(pruned >= 2, "expected >=2 pruned nodes (old={old_nodes}, live={live_nodes})");
+        let staged = compact_store_into_staging(&entry, &staging, "0xalice", &enc).unwrap();
+        assert!(
+            staged.pruned_nodes >= 2,
+            "expected >=2 pruned nodes (old={}, live={})",
+            staged.old_total_nodes,
+            staged.surviving_live_nodes
+        );
 
         let dir = entry.dir.clone();
         drop(entry);
@@ -521,6 +570,104 @@ mod tests {
             tidepool_query::recall::with_ranking(reopened.graph(), &reader, &enc, &q, Ranking::Hybrid)
                 .unwrap();
         assert!(!view.nodes.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn compaction_preserves_fact_and_blob_security_classes() {
+        let root = std::env::temp_dir().join(format!(
+            "walm-compact-class-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let pool = TidepoolStorePool::new(root.clone(), 4);
+        let key = StoreKey::new("0xalice", "default");
+        let enc = BridgeEncoder::trigrams();
+
+        let entry_arc = pool.get_or_open(&key, &enc).await.unwrap();
+        let mut entry = entry_arc.lock().await;
+        let ts = jiff::Timestamp::now();
+
+        let schema: Schema = serde_json::from_value(json!({
+            "ops": [
+                {
+                    "op": "fact",
+                    "as": "priv_f",
+                    "subject": "alice",
+                    "predicate": "memory",
+                    "object": { "text": "private note about rust" },
+                    "class": "private"
+                },
+                {
+                    "op": "fact",
+                    "as": "sec_f",
+                    "subject": "alice",
+                    "predicate": "memory",
+                    "object": { "text": "classified vault seed phrase" },
+                    "class": "secret"
+                }
+            ]
+        }))
+        .unwrap();
+        let ctx = WriteContext::new(Principal::new("0xalice", Tier::Trusted), "memwal", ts)
+            .on_channel(Channel::Operator)
+            .at_clearance(Class::Secret);
+        tidepool_compiler::commit(&mut entry.store, ctx, schema, &enc).unwrap();
+        entry.store.flush().unwrap();
+
+        let staging = entry
+            .dir
+            .parent()
+            .unwrap()
+            .join(format!(".compact-staging-{}", uuid::Uuid::new_v4().simple()));
+        compact_store_into_staging(&entry, &staging, "0xalice", &enc).unwrap();
+        let dir = entry.dir.clone();
+        drop(entry);
+        swap_compacted_dir(&dir, &staging).unwrap();
+
+        let reopened = Store::open(&dir, GraphConfig::default(), &enc).unwrap();
+        let private_reader = Reader::new("0xalice", Class::Private);
+        let secret_reader = Reader::new("0xalice", Class::Secret);
+
+        let q = Query::text("classified vault seed phrase", 2048);
+        let priv_view = tidepool_query::recall::with_ranking(
+            reopened.graph(),
+            &private_reader,
+            &enc,
+            &q,
+            Ranking::Hybrid,
+        )
+        .unwrap();
+        let sec_view = tidepool_query::recall::with_ranking(
+            reopened.graph(),
+            &secret_reader,
+            &enc,
+            &q,
+            Ranking::Hybrid,
+        )
+        .unwrap();
+
+        let priv_texts: Vec<String> = priv_view
+            .nodes
+            .iter()
+            .filter_map(|n| reopened.graph().record(n.id))
+            .map(|r| format!("{:?}", r.node))
+            .collect();
+        let sec_texts: Vec<String> = sec_view
+            .nodes
+            .iter()
+            .filter_map(|n| reopened.graph().record(n.id))
+            .map(|r| format!("{:?}", r.node))
+            .collect();
+
+        assert!(
+            !priv_texts.iter().any(|t| t.contains("classified vault seed phrase")),
+            "Secret fact leaked to Private reader after compaction: {priv_texts:?}"
+        );
+        assert!(
+            sec_texts.iter().any(|t| t.contains("classified vault seed phrase")),
+            "Secret fact missing from Secret reader after compaction: {sec_texts:?}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

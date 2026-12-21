@@ -258,12 +258,8 @@ pub async fn tidepool_compact(
 ) -> Result<Json<CompactionSummary>, AppError> {
     let tp = require_tidepool(&state)?;
     let key = StoreKey::new(&auth.owner, &req.namespace);
-    for blob_id in &req.prune_blob_ids {
-        tp.forget_by_blob_id(&key, &auth.owner, blob_id, "compact prune")
-            .await?;
-    }
     let summary = tp
-        .compact_namespace(&key, &auth.account_id, req.upload_checkpoint)
+        .compact_namespace(&key, &auth, &req.prune_blob_ids, req.upload_checkpoint)
         .await?;
     Ok(Json(summary))
 }

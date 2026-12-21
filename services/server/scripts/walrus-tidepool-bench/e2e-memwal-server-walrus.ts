@@ -445,6 +445,38 @@ async function main() {
     return { status: resp.status, data: JSON.parse(text) as T, ms };
   }
 
+  async function signedRequestRaw(
+    method: "GET" | "POST",
+    path: string,
+    bodyObj?: unknown,
+  ): Promise<{ status: number; text: string; ms: number }> {
+    const bodyStr = bodyObj !== undefined ? JSON.stringify(bodyObj) : "";
+    const ts = Math.floor(Date.now() / 1000).toString();
+    const nonce = randomUUID();
+    const bodyHash = sha256Hex(Buffer.from(bodyStr, "utf8"));
+    const canonical = `${ts}.${method}.${path}.${bodyHash}.${nonce}.${accountId}`;
+    const sig = await delegateKey.sign(Buffer.from(canonical, "utf8"));
+    const sigHex = toHex(sig);
+    const headers: Record<string, string> = {
+      "x-public-key": delegatePubHex,
+      "x-signature": sigHex,
+      "x-timestamp": ts,
+      "x-nonce": nonce,
+      "x-account-id": accountId!,
+      "x-seal-session": exportedSessionB64,
+    };
+    if (bodyObj !== undefined) {
+      headers["content-type"] = "application/json";
+    }
+    const t0 = performance.now();
+    const resp = await fetch(`http://127.0.0.1:${SERVER_PORT}${path}`, {
+      method,
+      headers,
+      body: bodyObj !== undefined ? bodyStr : undefined,
+    });
+    return { status: resp.status, text: await resp.text(), ms: performance.now() - t0 };
+  }
+
   let serverProc: Child | null = null;
   async function startMemwalServer(tidepoolDataDir: string) {
     if (serverProc) {
@@ -560,6 +592,18 @@ async function main() {
 
     // Boot a BRAND-NEW stateless memwal-server against an EMPTY TIDEPOOL_DATA_DIR!
     await startMemwalServer(coldDir);
+
+    // Guard check: checkpointing a cold pod that has an existing remote checkpoint MUST return 409 Conflict!
+    const coldCkptConflict = await signedRequestRaw("POST", "/api/tidepool/checkpoint", {
+      namespace: nsMain,
+      include_f16: true,
+    });
+    if (coldCkptConflict.status !== 409) {
+      throw new Error(
+        `Expected 409 Conflict for cold checkpoint over existing remote pointer, got ${coldCkptConflict.status}: ${coldCkptConflict.text}`,
+      );
+    }
+
     const autoHydrateRecall = await signedRequest<{
       results: Array<{ text: string }>;
     }>("POST", "/api/recall", {
@@ -739,6 +783,7 @@ async function main() {
     });
     const secretMarker = "TOP_SECRET_DELETE_ME_8821";
     const secretRes = await signedRequest<{
+      ingest: { source_node_id: string | null };
       offloaded: { walrus_blob_id: string } | null;
     }>("POST", "/api/tidepool/provenance", {
       namespace: nsCompact,
@@ -746,6 +791,7 @@ async function main() {
       force_offload: true,
     });
     const secretBlobId = secretRes.data.offloaded!.walrus_blob_id;
+    const secretNodeId = secretRes.data.ingest.source_node_id!;
 
     // Verify pre-compaction journal contains secretMarker (as Tidepool UTF-8 byte array).
     const compactStoreDir = join(coldDir, sha256Hex(benchUserAddr), sha256Hex(nsCompact));
@@ -784,6 +830,17 @@ async function main() {
     }
     if (!compactRes.data.new_checkpoint_blob_id) {
       throw new Error("Compaction did not upload new Walrus checkpoint");
+    }
+
+    // Verify Postgres tidepool_provenance_blobs was purged for the pruned secret node (must return 404!).
+    const prunedFetchRes = await signedRequestRaw("POST", "/api/tidepool/provenance/fetch", {
+      namespace: nsCompact,
+      node_id: secretNodeId,
+    });
+    if (prunedFetchRes.status !== 404) {
+      throw new Error(
+        `Expected 404 for pruned provenance node_id after compaction, got ${prunedFetchRes.status}: ${prunedFetchRes.text}`,
+      );
     }
 
     // Re-hydrate from the new compacted checkpoint into a wiped store and confirm secret stays gone!
@@ -845,6 +902,7 @@ async function main() {
           rust_open_ms: explicitHydrate.data.rust_open_ms,
         },
         restored_nodes: explicitHydrate.data.restored_nodes,
+        cold_checkpoint_conflict_409_verified: true,
       },
       use_case_2_heavy_provenance_offload: {
         walrus_blob_id: provIngest.data.offloaded.walrus_blob_id,
@@ -889,6 +947,7 @@ async function main() {
         compact_http_ms: round2(compactRes.ms),
         hydrated_restored_nodes: compactHydrate.data.restored_nodes,
         secret_physically_erased_local_and_walrus: true,
+        pruned_provenance_postgres_404_verified: true,
         surviving_fact_recalled: true,
         wal_frost: compactWalFrost,
         sui_mist: compactSuiMist,

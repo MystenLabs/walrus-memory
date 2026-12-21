@@ -251,6 +251,12 @@ pub fn pack_store_checkpoint(
     for (_, data) in &parts {
         raw.extend_from_slice(data);
     }
+    if raw.len() as u64 > MAX_CHECKPOINT_UNCOMPRESSED_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "checkpoint archive ({} bytes) exceeds maximum restorable size (128 MiB)",
+            raw.len()
+        )));
+    }
 
     let raw_sha256 = sha256_hex(&raw);
     let t_comp = Instant::now();
@@ -276,12 +282,14 @@ pub fn pack_store_checkpoint(
     })
 }
 
-/// Verify, gunzip, and atomically unpack a checkpoint archive into `dest_dir`.
-pub fn unpack_store_checkpoint(
+/// Unpack a verified checkpoint archive into a fresh staging directory under
+/// `dest_dir`'s parent (without mutating `dest_dir` yet). Returns
+/// `(staging_dir, unpacked_files, raw_bytes, payload_sha256)`.
+pub fn unpack_checkpoint_to_staging(
     gzip_bytes: &[u8],
     dest_dir: &Path,
     expected_gzip_sha256: Option<&str>,
-) -> Result<(Vec<String>, usize, String), AppError> {
+) -> Result<(std::path::PathBuf, Vec<String>, usize, String), AppError> {
     let actual_sha = sha256_hex(gzip_bytes);
     if let Some(expected) = expected_gzip_sha256 {
         if !expected.eq_ignore_ascii_case(&actual_sha) {
@@ -362,12 +370,25 @@ pub fn unpack_store_checkpoint(
                 )));
             }
             let out_path = staging.join(&entry.name);
-            fs::write(&out_path, &raw[offset..end])
-                .map_err(|e| AppError::Internal(format!("write {}: {e}", out_path.display())))?;
-            #[cfg(unix)]
             if entry.name == "key" {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(0o600));
+                // Create key file atomically with 0600 permissions so it is never world-readable.
+                let mut opts = fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let mut f = opts
+                    .open(&out_path)
+                    .map_err(|e| AppError::Internal(format!("create key {}: {e}", out_path.display())))?;
+                f.write_all(&raw[offset..end])
+                    .map_err(|e| AppError::Internal(format!("write key {}: {e}", out_path.display())))?;
+                f.sync_all()
+                    .map_err(|e| AppError::Internal(format!("sync key {}: {e}", out_path.display())))?;
+            } else {
+                fs::write(&out_path, &raw[offset..end])
+                    .map_err(|e| AppError::Internal(format!("write {}: {e}", out_path.display())))?;
             }
             written.push(entry.name.clone());
             offset = end;
@@ -386,41 +407,75 @@ pub fn unpack_store_checkpoint(
         return Err(err);
     }
 
+    Ok((staging, written, raw.len(), actual_sha))
+}
+
+/// Swap `staging` into `dest_dir`, returning an optional backup path that the
+/// caller MUST either remove (after `Store::open` succeeds) or roll back!
+pub fn swap_staging_preserving_backup(
+    dest_dir: &Path,
+    staging: &Path,
+) -> Result<Option<std::path::PathBuf>, AppError> {
+    let parent = dest_dir
+        .parent()
+        .ok_or_else(|| AppError::Internal("store_dir has no parent directory".into()))?;
     if dest_dir.exists() {
-        let backup = parent.join(format!(".hydrate-old-{}", uuid::Uuid::new_v4().simple()));
+        let backup = parent.join(format!(".swap-backup-{}", uuid::Uuid::new_v4().simple()));
         fs::rename(dest_dir, &backup)
             .map_err(|e| AppError::Internal(format!("backup {}: {e}", dest_dir.display())))?;
-        if let Err(e) = fs::rename(&staging, dest_dir) {
+        if let Err(e) = fs::rename(staging, dest_dir) {
             let _ = fs::rename(&backup, dest_dir);
-            let _ = fs::remove_dir_all(&staging);
+            let _ = fs::remove_dir_all(staging);
             return Err(AppError::Internal(format!(
-                "swap hydrated dir {}: {e}",
+                "swap dir {}: {e}",
                 dest_dir.display()
             )));
         }
-        let _ = fs::remove_dir_all(&backup);
-    } else if let Err(e) = fs::rename(&staging, dest_dir) {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(AppError::Internal(format!(
-            "move hydrated dir {}: {e}",
-            dest_dir.display()
-        )));
+        Ok(Some(backup))
+    } else {
+        if let Err(e) = fs::rename(staging, dest_dir) {
+            let _ = fs::remove_dir_all(staging);
+            return Err(AppError::Internal(format!(
+                "move dir {}: {e}",
+                dest_dir.display()
+            )));
+        }
+        Ok(None)
     }
-
-    Ok((written, raw.len(), actual_sha))
 }
 
-/// Pack, Seal-encrypt, and upload a Tidepool store checkpoint to Walrus.
-pub async fn upload_store_checkpoint(
-    store_dir: &Path,
+/// Restore `backup` over `dest_dir` if reopening a swapped store fails.
+pub fn rollback_swap_backup(dest_dir: &Path, backup: Option<&Path>) {
+    let _ = fs::remove_dir_all(dest_dir);
+    if let Some(bak) = backup {
+        let _ = fs::rename(bak, dest_dir);
+    }
+}
+
+/// Verify, gunzip, and unpack a checkpoint archive into `dest_dir` (convenience wrapper).
+pub fn unpack_store_checkpoint(
+    gzip_bytes: &[u8],
+    dest_dir: &Path,
+    expected_gzip_sha256: Option<&str>,
+) -> Result<(Vec<String>, usize, String), AppError> {
+    let (staging, written, raw_len, sha) =
+        unpack_checkpoint_to_staging(gzip_bytes, dest_dir, expected_gzip_sha256)?;
+    let backup = swap_staging_preserving_backup(dest_dir, &staging)?;
+    if let Some(bak) = backup {
+        let _ = fs::remove_dir_all(bak);
+    }
+    Ok((written, raw_len, sha))
+}
+
+/// Upload an already-packed checkpoint archive to Walrus (call AFTER releasing the store lock).
+pub async fn upload_packed_checkpoint(
+    packed: PackedCheckpoint,
     head_pos: u64,
-    include_f16: bool,
     transport: &dyn WalrusBlobTransport,
     owner: &str,
     account_id: &str,
     namespace: &str,
 ) -> Result<CheckpointSummary, AppError> {
-    let packed = pack_store_checkpoint(store_dir, include_f16)?;
     let uploaded = transport
         .encrypt_and_upload(owner, account_id, namespace, &packed.gzip_bytes)
         .await?;
@@ -441,6 +496,58 @@ pub async fn upload_store_checkpoint(
     })
 }
 
+/// Pack, Seal-encrypt, and upload a Tidepool store checkpoint to Walrus.
+pub async fn upload_store_checkpoint(
+    store_dir: &Path,
+    head_pos: u64,
+    include_f16: bool,
+    transport: &dyn WalrusBlobTransport,
+    owner: &str,
+    account_id: &str,
+    namespace: &str,
+) -> Result<CheckpointSummary, AppError> {
+    let packed = pack_store_checkpoint(store_dir, include_f16)?;
+    upload_packed_checkpoint(packed, head_pos, transport, owner, account_id, namespace).await
+}
+
+/// Download, Seal-decrypt, verify, and unpack into a staging dir (does NOT touch `dest_dir` yet!).
+pub async fn download_checkpoint_to_staging(
+    dest_dir: &Path,
+    checkpoint_blob_id: &str,
+    expected_sha256: Option<&str>,
+    transport: &dyn WalrusBlobTransport,
+    owner: &str,
+    namespace: &str,
+    auth: &AuthInfo,
+) -> Result<(std::path::PathBuf, HydrationSummary), AppError> {
+    let dl = transport
+        .download_and_decrypt(owner, checkpoint_blob_id, auth)
+        .await?;
+    let t_unp = Instant::now();
+    let (staging, unpacked_files, raw_bytes, payload_sha256) =
+        unpack_checkpoint_to_staging(&dl.plaintext, dest_dir, expected_sha256)?;
+    let gunzip_unpack_ms = t_unp.elapsed().as_millis() as u64;
+
+    Ok((
+        staging,
+        HydrationSummary {
+            owner: owner.to_owned(),
+            namespace: namespace.to_owned(),
+            checkpoint_blob_id: checkpoint_blob_id.to_owned(),
+            raw_bytes,
+            gzip_bytes: dl.plaintext.len(),
+            ciphertext_bytes: dl.ciphertext_bytes,
+            payload_sha256,
+            unpacked_files,
+            walrus_download_ms: dl.walrus_download_ms,
+            seal_decrypt_ms: dl.seal_decrypt_ms,
+            gunzip_unpack_ms,
+            rust_open_ms: 0,
+            restored_nodes: 0,
+        },
+    ))
+}
+
 /// Download, Seal-decrypt, verify, and unpack a Walrus checkpoint into `dest_dir`.
 pub async fn download_and_unpack_checkpoint(
     dest_dir: &Path,
@@ -451,29 +558,21 @@ pub async fn download_and_unpack_checkpoint(
     namespace: &str,
     auth: &AuthInfo,
 ) -> Result<HydrationSummary, AppError> {
-    let dl = transport
-        .download_and_decrypt(owner, checkpoint_blob_id, auth)
-        .await?;
-    let t_unp = Instant::now();
-    let (unpacked_files, raw_bytes, payload_sha256) =
-        unpack_store_checkpoint(&dl.plaintext, dest_dir, expected_sha256)?;
-    let gunzip_unpack_ms = t_unp.elapsed().as_millis() as u64;
-
-    Ok(HydrationSummary {
-        owner: owner.to_owned(),
-        namespace: namespace.to_owned(),
-        checkpoint_blob_id: checkpoint_blob_id.to_owned(),
-        raw_bytes,
-        gzip_bytes: dl.plaintext.len(),
-        ciphertext_bytes: dl.ciphertext_bytes,
-        payload_sha256,
-        unpacked_files,
-        walrus_download_ms: dl.walrus_download_ms,
-        seal_decrypt_ms: dl.seal_decrypt_ms,
-        gunzip_unpack_ms,
-        rust_open_ms: 0,
-        restored_nodes: 0,
-    })
+    let (staging, summary) = download_checkpoint_to_staging(
+        dest_dir,
+        checkpoint_blob_id,
+        expected_sha256,
+        transport,
+        owner,
+        namespace,
+        auth,
+    )
+    .await?;
+    let backup = swap_staging_preserving_backup(dest_dir, &staging)?;
+    if let Some(bak) = backup {
+        let _ = fs::remove_dir_all(bak);
+    }
+    Ok(summary)
 }
 
 #[cfg(test)]
@@ -601,6 +700,16 @@ mod tests {
         .unwrap();
         assert!(hyd.unpacked_files.contains(&"key".to_owned()));
         assert!(hyd.unpacked_files.contains(&"journal.jsonl".to_owned()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key_mode = fs::metadata(dst_dir.join("key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(key_mode, 0o600, "restored AddressKey file must be 0o600");
+        }
 
         let reopened = Store::open_with(
             &dst_dir,
