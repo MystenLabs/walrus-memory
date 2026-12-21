@@ -73,6 +73,17 @@ pub async fn forget(
 
     let deleted = state.db.delete_by_namespace(owner, namespace).await?;
 
+    #[cfg(feature = "tidepool")]
+    if let Some(ref tp) = state.tidepool {
+        let key = crate::tidepool::StoreKey::new(owner, namespace);
+        tp.reset_namespace(&key).await?;
+        tracing::info!(
+            "forget: reset tidepool store for owner={} ns={}",
+            owner,
+            namespace
+        );
+    }
+
     tracing::info!(
         "forget complete: deleted {} entries for owner={} ns={}",
         deleted,
@@ -579,73 +590,99 @@ pub async fn ask(
         "ask request"
     );
 
-    // F3 (structure-review): probe the SEAL credential up front. If the
-    // client is misconfigured (no exported SessionKey, no legacy delegate
-    // key, no server fallback) we want to return 500 immediately rather
-    // than running recall, getting zero (or some) hits, and then either
-    // returning a misleading 200 or surfacing the error from the *first*
-    // `fetch_one` call. `PlaintextEngine` no-ops this.
-    state.engine.require_read_credentials(&auth)?;
+    #[cfg(feature = "tidepool")]
+    let tidepool_memories: Option<Vec<RecallResult>> = if let Some(ref tp) = state.tidepool {
+        let key = crate::tidepool::StoreKey::new(owner, namespace);
+        let hits = tp.recall(&key, owner, &body.question, limit, None).await?;
+        Some(
+            hits.into_iter()
+                .map(|hit| RecallResult {
+                    blob_id: hit.blob_id,
+                    text: hit.text,
+                    distance: hit.distance,
+                    score: Some(f64::from(hit.relevance)),
+                    created_at: None,
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
+    #[cfg(not(feature = "tidepool"))]
+    let tidepool_memories: Option<Vec<RecallResult>> = None;
 
-    // Step 1: Recall relevant memories
-    let query_vector = state.embedder.embed(&body.question).await?;
-    let hits = state
-        .db
-        .search_similar(&query_vector, owner, namespace, limit)
-        .await?;
+    let memories: Vec<RecallResult> = if let Some(memories) = tidepool_memories {
+        memories
+    } else {
+        // F3 (structure-review): probe the SEAL credential up front. If the
+        // client is misconfigured (no exported SessionKey, no legacy delegate
+        // key, no server fallback) we want to return 500 immediately rather
+        // than running recall, getting zero (or some) hits, and then either
+        // returning a misleading 200 or surfacing the error from the *first*
+        // `fetch_one` call. `PlaintextEngine` no-ops this.
+        state.engine.require_read_credentials(&auth)?;
 
-    // Hydrate the hits through the storage engine, concurrently — same
-    // blob cache -> Walrus download -> SEAL decrypt -> UTF-8 path as
-    // recall, with reactive cleanup on Walrus 404. The engine derives the
-    // SEAL credential from `auth`; per-blob errors are logged inside it.
-    // We borrow `hits` for the fan-out so it's still around for the
-    // `zip_search_hit_fields_onto_hydrated` call below.
-    let fetch_tasks = hits.iter().map(|hit| {
-        let auth = &auth;
-        let engine = &state.engine;
-        let blob_id = hit.blob_id.clone();
-        let distance = hit.distance;
-        async move {
-            engine
-                .fetch_one(owner, namespace, &blob_id, distance, auth)
+        // Step 1: Recall relevant memories
+        let query_vector = state.embedder.embed(&body.question).await?;
+        let hits = state
+            .db
+            .search_similar(&query_vector, owner, namespace, limit)
+            .await?;
+
+        // Hydrate the hits through the storage engine, concurrently — same
+        // blob cache -> Walrus download -> SEAL decrypt -> UTF-8 path as
+        // recall, with reactive cleanup on Walrus 404. The engine derives the
+        // SEAL credential from `auth`; per-blob errors are logged inside it.
+        // We borrow `hits` for the fan-out so it's still around for the
+        // `zip_search_hit_fields_onto_hydrated` call below.
+        let fetch_tasks = hits.iter().map(|hit| {
+            let auth = &auth;
+            let engine = &state.engine;
+            let blob_id = hit.blob_id.clone();
+            let distance = hit.distance;
+            async move {
+                engine
+                    .fetch_one(owner, namespace, &blob_id, distance, auth)
+                    .await
+            }
+        });
+        let mut hydrated: Vec<crate::engine::HydratedMemory> =
+            futures::future::join_all(fetch_tasks)
                 .await
+                .into_iter()
+                // fetch_one returns Ok(None) for blobs that are gone / failed to
+                // decrypt; surface only the AppError (sidecar down, etc.).
+                .filter_map(|r| match r {
+                    Ok(Some(m)) => Some(Ok(m)),
+                    Ok(None) => None,
+                    Err(e) => Some(Err(e)),
+                })
+                .collect::<Result<Vec<_>, AppError>>()?;
+
+        // Zip created_at + importance onto hydrated memories. The engine returns
+        // None for both fields; the recall path is responsible for filling them
+        // before composite ranking.
+        super::zip_search_hit_fields_onto_hydrated(&mut hydrated, &hits);
+
+        if weights.is_ranker_active() {
+            tracing::info!(
+                owner = %owner,
+                semantic = weights.semantic,
+                recency = weights.recency,
+                half_life_days = weights.recency_half_life_days,
+                // include the importance weight in the breadcrumb so
+                // ordering bug reports can be triaged against the full vector
+                // of weights the client sent.
+                importance = weights.importance,
+                "ask: ranker active"
+            );
         }
-    });
-    let mut hydrated: Vec<crate::engine::HydratedMemory> = futures::future::join_all(fetch_tasks)
-        .await
-        .into_iter()
-        // fetch_one returns Ok(None) for blobs that are gone / failed to
-        // decrypt; surface only the AppError (sidecar down, etc.).
-        .filter_map(|r| match r {
-            Ok(Some(m)) => Some(Ok(m)),
-            Ok(None) => None,
-            Err(e) => Some(Err(e)),
-        })
-        .collect::<Result<Vec<_>, AppError>>()?;
 
-    // Zip created_at + importance onto hydrated memories. The engine returns
-    // None for both fields; the recall path is responsible for filling them
-    // before composite ranking.
-    super::zip_search_hit_fields_onto_hydrated(&mut hydrated, &hits);
+        // Composite re-rank — same contract as /api/recall.
+        let ranked = state.ranker.rank(hydrated, &weights, chrono::Utc::now());
 
-    if weights.is_ranker_active() {
-        tracing::info!(
-            owner = %owner,
-            semantic = weights.semantic,
-            recency = weights.recency,
-            half_life_days = weights.recency_half_life_days,
-            // include the importance weight in the breadcrumb so
-            // ordering bug reports can be triaged against the full vector
-            // of weights the client sent.
-            importance = weights.importance,
-            "ask: ranker active"
-        );
-    }
-
-    // Composite re-rank — same contract as /api/recall.
-    let ranked = state.ranker.rank(hydrated, &weights, chrono::Utc::now());
-
-    let memories: Vec<RecallResult> = super::recall_results_from_ranked(ranked);
+        super::recall_results_from_ranked(ranked)
+    };
 
     let memories_used = memories.len();
     tracing::info!("ask: {} memories found for context", memories_used);
@@ -1453,6 +1490,47 @@ async fn restore_unbounded(
         .collect();
 
     state.db.insert_vectors_atomic(&batch).await?;
+
+    #[cfg(feature = "tidepool")]
+    if let Some(ref tp) = state.tidepool {
+        let restored_blob_ids: std::collections::HashSet<&str> = results
+            .iter()
+            .map(|(blob_id, _)| blob_id.as_str())
+            .collect();
+        let key = crate::tidepool::StoreKey::new(owner, namespace);
+        let mut recorded = 0usize;
+        for (blob_id, text) in &decrypted_texts {
+            if !restored_blob_ids.contains(blob_id.as_str()) {
+                continue;
+            }
+            let created_at = on_chain_created_at.get(blob_id).copied();
+            match tp
+                .record_text(&key, owner, text, Some(blob_id), created_at)
+                .await
+            {
+                Ok(_) => recorded += 1,
+                Err(err) => {
+                    tracing::error!(
+                        owner = %owner,
+                        namespace = %namespace,
+                        blob_id = %blob_id,
+                        error = %err,
+                        "restore: failed to record restored blob into tidepool"
+                    );
+                }
+            }
+        }
+        if recorded > 0 {
+            tp.mark_dirty(&key, &auth.account_id, recorded);
+        }
+        tracing::info!(
+            owner = %owner,
+            namespace = %namespace,
+            recorded,
+            restored,
+            "restore: rebuilt tidepool store from restored Walrus blobs"
+        );
+    }
 
     tracing::info!(
         "restore complete: restored={} skipped={} failed={} total={} owner={} ns={}",

@@ -1572,6 +1572,74 @@ pub async fn release_storage_quota_one(state: &AppState, id: &str) {
     release_storage_quota(state, &ids).await;
 }
 
+/// Reusable storage quota gate backed by `VectorDb` and `max_storage_bytes`.
+/// Allows services outside Axum route handlers (such as `TidepoolService`) to
+/// enforce the exact same atomic admission & release contract as `/api/remember`.
+#[cfg_attr(not(feature = "tidepool"), allow(dead_code))]
+#[derive(Clone)]
+pub struct StorageQuotaEnforcer {
+    db: std::sync::Arc<crate::storage::db::VectorDb>,
+    max_storage_bytes: i64,
+}
+
+#[cfg_attr(not(feature = "tidepool"), allow(dead_code))]
+impl StorageQuotaEnforcer {
+    pub fn new(db: std::sync::Arc<crate::storage::db::VectorDb>, max_storage_bytes: i64) -> Self {
+        Self {
+            db,
+            max_storage_bytes,
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.max_storage_bytes > 0
+    }
+
+    pub async fn reserve_one(&self, owner: &str, id: String, bytes: i64) -> Result<(), AppError> {
+        if self.max_storage_bytes <= 0 || bytes <= 0 {
+            return Ok(());
+        }
+        let lock_key = stable_hash_i64(owner);
+        let req = [StorageReservationRequest { id, bytes }];
+        match self
+            .db
+            .admit_storage_reservations(
+                owner,
+                lock_key,
+                self.max_storage_bytes,
+                &req,
+                STORAGE_RESERVATION_TTL,
+            )
+            .await?
+        {
+            StorageAdmission::Admitted => Ok(()),
+            StorageAdmission::Rejected { used } => {
+                let used_mb = used as f64 / 1_048_576.0;
+                let max_mb = self.max_storage_bytes as f64 / 1_048_576.0;
+                tracing::warn!(
+                    "storage quota exceeded: owner={} used={:.1}MB + {:.1}MB > max={:.1}MB",
+                    owner,
+                    used_mb,
+                    bytes as f64 / 1_048_576.0,
+                    max_mb
+                );
+                Err(AppError::QuotaExceeded(format!(
+                    "Storage quota exceeded: {:.1}MB used of {:.1}MB allowed",
+                    used_mb, max_mb
+                )))
+            }
+        }
+    }
+
+    pub async fn release_one(&self, id: &str) {
+        if self.max_storage_bytes <= 0 {
+            return;
+        }
+        let ids = [id.to_string()];
+        self.db.release_storage_reservations(&ids).await;
+    }
+}
+
 /// Compute a stable i64 hash of a string for use as PG advisory lock key.
 /// Uses FNV-1a (no external dependency needed).
 pub(crate) fn stable_hash_i64(s: &str) -> i64 {

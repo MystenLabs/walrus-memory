@@ -404,7 +404,18 @@ pub async fn analyze(
         true
     });
 
-    let related_memories: Vec<crate::engine::HydratedMemory> = if !namespace_has_memories {
+    #[cfg(feature = "tidepool")]
+    let use_unified_tidepool = state
+        .tidepool
+        .as_ref()
+        .is_some_and(|tp| tp.config().unified_extract);
+    #[cfg(not(feature = "tidepool"))]
+    let use_unified_tidepool = false;
+
+    let related_memories: Vec<crate::engine::HydratedMemory> = if use_unified_tidepool {
+        pre_extract_status = "skipped_unified_tidepool";
+        Vec::new()
+    } else if !namespace_has_memories {
         pre_extract_status = "skipped_empty_namespace";
         Vec::new()
     } else if should_skip_pre_extract_embed(body.text.len()) {
@@ -596,12 +607,62 @@ pub async fn analyze(
     // references ("last Friday") to absolute dates *inside the extracted
     // fact text* (Architecture A — no metadata column, date flows into
     // the encrypted blob + embedding only).
-    let extracted = state
-        .extractor
-        .extract_with_context(&body.text, &related_texts, body.occurred_at)
-        .await?;
-    let raw_fact_count = extracted.raw_count;
-    let facts = extracted.facts;
+    #[cfg(feature = "tidepool")]
+    let mut tidepool_unified_prepared: Option<crate::tidepool::service::UnifiedPreparedTurn> = None;
+
+    let (raw_fact_count, facts) = if use_unified_tidepool {
+        #[cfg(feature = "tidepool")]
+        {
+            let tp = state.tidepool.as_ref().expect("checked above");
+            let key = crate::tidepool::StoreKey::new(owner, namespace);
+            match tp
+                .extract_unified(&key, owner, &body.text, body.occurred_at)
+                .await
+            {
+                Ok(prepared) => {
+                    let count = prepared.extracted_facts.len();
+                    let extracted_facts = prepared.extracted_facts.clone();
+                    tidepool_unified_prepared = Some(prepared);
+                    (count, extracted_facts)
+                }
+                Err(err) => {
+                    if tp.config().allow_fallback {
+                        tracing::warn!(
+                            error = %err,
+                            owner = %owner,
+                            namespace = %namespace,
+                            extract_mode = tp.config().extract_mode.as_str(),
+                            "Tidepool unified extraction failed; falling back to Walrus LlmExtractor"
+                        );
+                        let extracted = state
+                            .extractor
+                            .extract_with_context(&body.text, &related_texts, body.occurred_at)
+                            .await?;
+                        (extracted.raw_count, extracted.facts)
+                    } else {
+                        tracing::warn!(
+                            error = %err,
+                            owner = %owner,
+                            namespace = %namespace,
+                            extract_mode = tp.config().extract_mode.as_str(),
+                            "Tidepool extraction failed after retries; no fallback (TIDEPOOL_ALLOW_FALLBACK=false)"
+                        );
+                        (0, Vec::new())
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "tidepool"))]
+        {
+            unreachable!()
+        }
+    } else {
+        let extracted = state
+            .extractor
+            .extract_with_context(&body.text, &related_texts, body.occurred_at)
+            .await?;
+        (extracted.raw_count, extracted.facts)
+    };
     let reserved_additional_weight = rate_limit::analyze_additional_weight(facts.len());
     tracing::info!(
         "  → Extracted {} facts (accepted={} cap={})",
@@ -710,6 +771,61 @@ pub async fn analyze(
         let mut stored_facts: Vec<AnalyzeAcceptedFact> = Vec::with_capacity(store_results.len());
         for r in store_results {
             stored_facts.push(r?);
+        }
+
+        #[cfg(feature = "tidepool")]
+        if let Some(ref tp) = state.tidepool {
+            let flat_pairs: Vec<(String, String)> = stored_facts
+                .iter()
+                .map(|f| (f.text.clone(), f.id.clone()))
+                .collect();
+            let key = crate::tidepool::StoreKey::new(owner, namespace);
+            let _ = tp.ensure_hydrated_if_missing(&key, &auth).await?;
+            let (mut summary, retries_used, edge_kinds, extract_mode) =
+                if let Some(ref prepared) = tidepool_unified_prepared {
+                    let (s, ek) = tp
+                        .commit_unified(
+                            &key,
+                            owner,
+                            &auth.public_key,
+                            &body.text,
+                            prepared,
+                            &flat_pairs,
+                            body.occurred_at,
+                        )
+                        .await?;
+                    (s, prepared.retries_used, ek, prepared.extract_mode.as_str())
+                } else {
+                    let s = tp
+                        .ingest_analyzed(
+                            &key,
+                            owner,
+                            &auth.public_key,
+                            &body.text,
+                            &flat_pairs,
+                            body.occurred_at,
+                        )
+                        .await?;
+                    (s, 0usize, Vec::new(), "flat")
+                };
+            if use_unified_tidepool && tidepool_unified_prepared.is_none() {
+                summary.used_fallback = true;
+            }
+            tp.mark_dirty(&key, &auth.account_id, 1);
+            tracing::info!(
+                owner = %owner,
+                namespace = %namespace,
+                extract_mode = %extract_mode,
+                retries_used = retries_used,
+                edge_count = edge_kinds.len(),
+                edge_kinds = ?edge_kinds,
+                source_node_id = ?summary.source_node_id,
+                asserted_count = summary.asserted_node_ids.len(),
+                used_fallback = summary.used_fallback,
+                encoder_cache_misses = summary.encoder_cache_misses,
+                diagnostics = ?summary.diagnostics,
+                "tidepool ingest_analyzed (benchmark mode) complete"
+            );
         }
 
         let fact_count = stored_facts.len();
@@ -1293,6 +1409,77 @@ pub async fn analyze(
     }
 
     let fact_count = job_ids.len();
+
+    #[cfg(feature = "tidepool")]
+    if let Some(ref tp) = state.tidepool {
+        // Dual-write into Tidepool AFTER WalletJobs are durably enqueued.
+        // Errors here are logged rather than returned as 500 because the paid
+        // Walrus upload jobs are already in flight and `charge_tracker` has
+        // transferred their rate-limit slices to `jobs.rs`.
+        let flat_pairs: Vec<(String, String)> = accepted_facts
+            .iter()
+            .map(|f| (f.text.clone(), f.job_id.clone()))
+            .collect();
+        let key = crate::tidepool::StoreKey::new(owner, namespace);
+        if let Err(err) = tp.ensure_hydrated_if_missing(&key, &auth).await {
+            tracing::error!(
+                owner = %owner,
+                namespace = %namespace,
+                error = %err,
+                "tidepool cold auto-hydration before analyze commit failed"
+            );
+        }
+        let commit_res = if let Some(ref prepared) = tidepool_unified_prepared {
+            tp.commit_unified(
+                &key,
+                owner,
+                &auth.public_key,
+                &body.text,
+                prepared,
+                &flat_pairs,
+                body.occurred_at,
+            )
+            .await
+            .map(|(s, _)| s)
+        } else {
+            tp.ingest_analyzed(
+                &key,
+                owner,
+                &auth.public_key,
+                &body.text,
+                &flat_pairs,
+                body.occurred_at,
+            )
+            .await
+        };
+        match commit_res {
+            Ok(mut summary) => {
+                if use_unified_tidepool && tidepool_unified_prepared.is_none() {
+                    summary.used_fallback = true;
+                }
+                tp.mark_dirty(&key, &auth.account_id, 1);
+                tracing::info!(
+                    owner = %owner,
+                    namespace = %namespace,
+                    source_node_id = ?summary.source_node_id,
+                    asserted_count = summary.asserted_node_ids.len(),
+                    used_fallback = summary.used_fallback,
+                    encoder_cache_misses = summary.encoder_cache_misses,
+                    diagnostics = ?summary.diagnostics,
+                    "tidepool ingest_analyzed (async path) complete"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    owner = %owner,
+                    namespace = %namespace,
+                    error = %err,
+                    "tidepool ingest_analyzed failed after WalletJob enqueue; returning 202 to preserve queued Walrus jobs"
+                );
+            }
+        }
+    }
+
     tracing::info!(
         "analyze accepted: {} facts enqueued owner={} ns={}",
         fact_count,

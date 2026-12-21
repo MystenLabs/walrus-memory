@@ -7,6 +7,16 @@ edition = "2021"
 # Lets the HTTP-only GitHub Actions E2E boot before the new contract is
 # published. It only changes debug builds; release builds stay fail-closed.
 ci-offline-onchain = []
+# Embedded Tidepool knowledge-graph engine (WALM-1148 Shape B).
+tidepool = [
+    "dep:tidepool-memory",
+    "dep:tidepool-knowledge",
+    "dep:tidepool-compiler",
+    "dep:tidepool-query",
+    "dep:tidepool-schema",
+    "dep:tidepool-brain",
+    "dep:jiff",
+]
 
 [dependencies]
 # Web framework
@@ -88,3 +98,15 @@ chrono = "0.4"
 base64 = "0.22"
 bcs = "0.1"
 percent-encoding = "2"
+flate2 = "1"
+
+# Embedded Tidepool crates (optional, behind `tidepool` feature).
+# Pinned to `d8c45b9` until upstream Tidepool PRs #20-#29 merge; once merged,
+# bump `rev` and retire the spike workarounds in `src/tidepool/`.
+tidepool-memory = { git = "https://github.com/MystenLabs/tidepool.git", rev = "d8c45b9", optional = true }
+tidepool-knowledge = { git = "https://github.com/MystenLabs/tidepool.git", rev = "d8c45b9", optional = true }
+tidepool-compiler = { git = "https://github.com/MystenLabs/tidepool.git", rev = "d8c45b9", optional = true }
+tidepool-query = { git = "https://github.com/MystenLabs/tidepool.git", rev = "d8c45b9", optional = true }
+tidepool-schema = { git = "https://github.com/MystenLabs/tidepool.git", rev = "d8c45b9", optional = true }
+tidepool-brain = { git = "https://github.com/MystenLabs/tidepool.git", rev = "d8c45b9", optional = true }
+jiff = { version = "0.2", features = ["serde"], optional = true }

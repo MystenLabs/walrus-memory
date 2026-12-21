@@ -22,6 +22,8 @@ mod services;
 mod sidecar_saturation;
 mod storage;
 mod sui;
+#[cfg(feature = "tidepool")]
+mod tidepool;
 mod types;
 
 use axum::http::{header, HeaderValue, Method};
@@ -736,6 +738,32 @@ mod mcp_rate_limit_tests {
         pool: sqlx::PgPool,
         config: Config,
     ) -> Arc<AppState> {
+        test_state_with_inner(
+            redis,
+            pool,
+            config,
+            #[cfg(feature = "tidepool")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "tidepool")]
+    pub(super) fn test_state_with_tidepool(
+        redis: redis::aio::ConnectionManager,
+        config: Config,
+        tidepool: Arc<crate::tidepool::TidepoolService>,
+    ) -> Arc<AppState> {
+        let pool = sqlx::postgres::PgPool::connect_lazy("postgres://memwal@127.0.0.1/memwal")
+            .expect("lazy pool");
+        test_state_with_inner(redis, pool, config, Some(tidepool))
+    }
+
+    fn test_state_with_inner(
+        redis: redis::aio::ConnectionManager,
+        pool: sqlx::PgPool,
+        config: Config,
+        #[cfg(feature = "tidepool")] tidepool: Option<Arc<crate::tidepool::TidepoolService>>,
+    ) -> Arc<AppState> {
         let db = Arc::new(VectorDb::from_pool(pool.clone()));
         let http_client = reqwest::Client::new();
         let config = Arc::new(config);
@@ -792,6 +820,8 @@ mod mcp_rate_limit_tests {
             blob_cache_ttl: std::time::Duration::from_secs(DEFAULT_BLOB_CACHE_TTL_SECS),
             blob_cache_max_bytes: DEFAULT_BLOB_CACHE_MAX_BYTES,
             embedding_cache_ttl: std::time::Duration::from_secs(DEFAULT_EMBEDDING_CACHE_TTL_SECS),
+            #[cfg(feature = "tidepool")]
+            tidepool,
         })
     }
 
@@ -1700,6 +1730,8 @@ mod owner_token_active_check_tests {
             blob_cache_ttl: std::time::Duration::from_secs(DEFAULT_BLOB_CACHE_TTL_SECS),
             blob_cache_max_bytes: DEFAULT_BLOB_CACHE_MAX_BYTES,
             embedding_cache_ttl: std::time::Duration::from_secs(DEFAULT_EMBEDDING_CACHE_TTL_SECS),
+            #[cfg(feature = "tidepool")]
+            tidepool: None,
         });
 
         let read_api_routes = Router::new()
@@ -3281,6 +3313,53 @@ async fn main() {
     // CompositeRanker is stateless — one shared instance is fine.
     let ranker: Arc<dyn Ranker> = Arc::new(CompositeRanker);
 
+    #[cfg(feature = "tidepool")]
+    let tidepool: Option<Arc<tidepool::TidepoolService>> = {
+        let tp_cfg = tidepool::TidepoolConfig::from_env()
+            .unwrap_or_else(|e| panic!("invalid Tidepool configuration: {e}"));
+        if tp_cfg.enabled {
+            tracing::info!(
+                data_dir = %tp_cfg.data_dir.display(),
+                encoder = ?tp_cfg.encoder,
+                ranking = ?tp_cfg.ranking,
+                llm_extract = tp_cfg.llm_extract,
+                max_open_stores = tp_cfg.max_open_stores,
+                default_budget = tp_cfg.default_budget,
+                default_depth = tp_cfg.default_depth,
+                walrus_checkpoint_enabled = tp_cfg.walrus_checkpoint_enabled,
+                checkpoint_every_turns = tp_cfg.checkpoint_every_turns,
+                checkpoint_idle_secs = tp_cfg.checkpoint_idle_secs,
+                "  tidepool: enabled (embedded knowledge-graph engine)"
+            );
+            let walrus_transport: Arc<dyn tidepool::WalrusBlobTransport> =
+                Arc::new(tidepool::SidecarWalrusTransport::new(
+                    http_client.clone(),
+                    Arc::clone(&key_pool),
+                    Arc::clone(&config),
+                ));
+            let walrus_registry = tidepool::TidepoolWalrusRegistry::new(db.pool().clone());
+            let quota_enforcer = rate_limit::StorageQuotaEnforcer::new(
+                Arc::clone(&db),
+                config.rate_limit.max_storage_bytes,
+            );
+            Some(Arc::new(
+                tidepool::TidepoolService::new(
+                    tp_cfg,
+                    Some(Arc::clone(&embedder)),
+                    http_client.clone(),
+                    Some(Arc::clone(&config)),
+                )
+                .with_walrus(walrus_transport, Some(walrus_registry))
+                .with_quota(quota_enforcer),
+            ))
+        } else {
+            tracing::info!(
+                "  tidepool: compiled in, disabled (set TIDEPOOL_ENABLED=true to enable)"
+            );
+            None
+        }
+    };
+
     // General delegate-key verification and the boot-time SEAL policy check
     // share this independent gRPC client; security deletion owns a separate
     // quota-gated client below.
@@ -3484,6 +3563,8 @@ async fn main() {
         blob_cache_ttl,
         blob_cache_max_bytes,
         embedding_cache_ttl,
+        #[cfg(feature = "tidepool")]
+        tidepool,
     });
 
     jobs_security_delete::spawn_reconciler(Arc::clone(&state));
@@ -4028,6 +4109,27 @@ async fn main() {
         }
     });
 
+    #[cfg(feature = "tidepool")]
+    let tidepool_shutdown_service = state.tidepool.clone();
+
+    // Spawn automatic background Tidepool checkpointing when enabled.
+    // Signaled AFTER HTTP drain completes and BEFORE stopping the Walrus/Seal sidecar
+    // so pending dirty namespaces are flushed cleanly during graceful shutdown.
+    #[cfg(feature = "tidepool")]
+    let tidepool_checkpointer: Option<(
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<tidepool::FlushSummary>,
+    )> = state.tidepool.as_ref().and_then(|tp| {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let handle = tp.spawn_background_checkpointer(rx)?;
+        tracing::info!(
+            checkpoint_every_turns = tp.config().checkpoint_every_turns,
+            checkpoint_idle_secs = tp.config().checkpoint_idle_secs,
+            "  tidepool: background checkpointer spawned"
+        );
+        Some((tx, handle))
+    });
+
     // Spawn background task for proactive wallet balance monitoring
     {
         let balance_monitor_state = state.clone();
@@ -4082,7 +4184,33 @@ async fn main() {
         // delegate key resolves to. Must stay inside this authed group; the
         // account_id it returns is deliberately withheld from the public
         // /api/accounts/{owner}/exists route. See routes::whoami.
-        .route("/api/whoami", get(routes::whoami))
+        .route("/api/whoami", get(routes::whoami));
+
+    #[cfg(feature = "tidepool")]
+    let protected_routes = protected_routes
+        .route("/api/tidepool/checkpoint", post(routes::tidepool_checkpoint))
+        .route("/api/tidepool/hydrate", post(routes::tidepool_hydrate))
+        .route(
+            "/api/tidepool/provenance",
+            post(routes::tidepool_provenance_ingest)
+                .layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route(
+            "/api/tidepool/provenance/fetch",
+            post(routes::tidepool_provenance_fetch),
+        )
+        .route(
+            "/api/tidepool/brains/publish",
+            post(routes::tidepool_brain_publish),
+        )
+        .route(
+            "/api/tidepool/brains/import",
+            post(routes::tidepool_brain_import),
+        )
+        .route("/api/tidepool/brains", get(routes::tidepool_brain_list))
+        .route("/api/tidepool/compact", post(routes::tidepool_compact));
+
+    let protected_routes = protected_routes
         // Router::layer runs middleware bottom-to-top (last added runs first).
         // Keep auth outer so AuthInfo is in request extensions before rate limiting reads it,
         // and place `signed_preauth_rate_limit_middleware` outermost so source-IP
@@ -4524,9 +4652,350 @@ async fn main() {
         ),
     }
 
+    // Flush dirty Tidepool checkpoints AFTER HTTP drain finishes and BEFORE stopping the
+    // Walrus/Seal sidecar (which signs/encrypts and uploads the final checkpoint blobs).
+    #[cfg(feature = "tidepool")]
+    if let Some((tx, handle)) = tidepool_checkpointer {
+        let _ = tx.send(true);
+        let flush_timeout = std::time::Duration::from_secs(15);
+        match tokio::time::timeout(flush_timeout, handle).await {
+            Ok(Ok(summary)) => {
+                tracing::info!(
+                    attempted = summary.attempted,
+                    succeeded = summary.succeeded,
+                    failed = summary.failed,
+                    "tidepool shutdown checkpoint flush completed"
+                );
+            }
+            Ok(Err(join_err)) => {
+                tracing::error!(error = %join_err, "tidepool background checkpointer task panicked during shutdown");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    timeout_secs = flush_timeout.as_secs(),
+                    "tidepool shutdown checkpoint flush timed out; proceeding to stop sidecar"
+                );
+            }
+        }
+    } else if let Some(tp) = tidepool_shutdown_service.as_ref() {
+        if tp.config().walrus_checkpoint_enabled {
+            let flush_timeout = std::time::Duration::from_secs(15);
+            match tokio::time::timeout(flush_timeout, tp.flush_dirty_checkpoints()).await {
+                Ok(summary) if summary.attempted > 0 => {
+                    tracing::info!(
+                        attempted = summary.attempted,
+                        succeeded = summary.succeeded,
+                        failed = summary.failed,
+                        "tidepool shutdown checkpoint flush completed (0/0 trigger mode)"
+                    );
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    tracing::warn!(
+                        timeout_secs = flush_timeout.as_secs(),
+                        "tidepool shutdown checkpoint flush timed out (0/0 trigger mode)"
+                    );
+                }
+            }
+        }
+    }
+
     // Cleanup sidecar after shutdown. SIGTERM lets it stop the seal child;
     // SIGKILL would leave that child listening.
     stop_sidecar_child(&mut sidecar_child).await;
     tracing::info!("sidecar stopped");
     telemetry.shutdown();
+}
+
+#[cfg(all(test, feature = "tidepool"))]
+mod tidepool_http_tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+        Extension,
+    };
+    use std::path::PathBuf;
+    use tower::ServiceExt;
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "memwal-tidepool-http-{label}-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn auth_for(owner: &str) -> types::AuthInfo {
+        types::AuthInfo {
+            public_key: format!("delegate-{owner}"),
+            owner: owner.to_string(),
+            account_id: format!("account-{owner}"),
+            delegate_key: None,
+            seal_session: None,
+        }
+    }
+
+    fn make_tidepool_service(dir: &std::path::Path) -> Arc<tidepool::TidepoolService> {
+        let cfg = tidepool::TidepoolConfig {
+            enabled: true,
+            data_dir: dir.to_path_buf(),
+            encoder: tidepool::EncoderKind::HashedTrigrams,
+            ranking: tidepool::RankingKind::Hybrid,
+            ..tidepool::TidepoolConfig::default()
+        };
+        Arc::new(tidepool::TidepoolService::new(
+            cfg,
+            None,
+            reqwest::Client::new(),
+            None,
+        ))
+    }
+
+    async fn post_recall(
+        state: Arc<AppState>,
+        owner: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let app = Router::new()
+            .route("/api/recall", post(routes::recall))
+            .layer(Extension(auth_for(owner)))
+            .with_state(state);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/recall")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn tidepool_recall_route_matches_wire_contract_without_db_or_walrus() {
+        let tmp = TempDir::new("wire");
+        let tp = make_tidepool_service(&tmp.path);
+        let key = tidepool::StoreKey::new("0xalice", "default");
+        tp.ingest_analyzed(
+            &key,
+            "0xalice",
+            "delegate-0xalice",
+            "Alice spent the weekend doing astrophotography in Joshua Tree.",
+            &[(
+                "Alice loves astrophotography in Joshua Tree".to_string(),
+                "walrus-blob-astro-1".to_string(),
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let redis = mcp_rate_limit_tests::denying_redis().await;
+        let state = mcp_rate_limit_tests::test_state_with_tidepool(
+            redis,
+            mcp_rate_limit_tests::rate_limit_test_config(),
+            tp,
+        );
+
+        let (status, json) = post_recall(
+            state,
+            "0xalice",
+            serde_json::json!({
+                "query": "astrophotography",
+                "limit": 5,
+                "namespace": "default"
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        let results = json["results"].as_array().expect("results array");
+        assert!(!results.is_empty(), "expected tidepool recall hits");
+        assert_eq!(json["total"].as_u64().unwrap() as usize, results.len());
+        assert!(json.get("dropped_count").is_none());
+        assert!(json.get("degraded").is_none());
+
+        let first = &results[0];
+        assert!(first["blob_id"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(first["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("astrophotography")));
+        let distance = first["distance"].as_f64().expect("distance f64");
+        assert!((0.0..=1.0).contains(&distance));
+        assert!(first["score"].as_f64().is_some());
+        assert!(
+            results
+                .iter()
+                .any(|item| item["blob_id"].as_str() == Some("walrus-blob-astro-1")),
+            "expected Walrus blob_id link in recall results: {results:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tidepool_recall_route_enforces_multi_tenant_isolation() {
+        let tmp = TempDir::new("isolation");
+        let tp = make_tidepool_service(&tmp.path);
+
+        tp.ingest_analyzed(
+            &tidepool::StoreKey::new("0xalice", "default"),
+            "0xalice",
+            "delegate-0xalice",
+            "Alice collects rare meteorites from Atacama.",
+            &[(
+                "Alice collects Atacama meteorites".to_string(),
+                "blob-alice-default".to_string(),
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+
+        tp.ingest_analyzed(
+            &tidepool::StoreKey::new("0xalice", "work"),
+            "0xalice",
+            "delegate-0xalice",
+            "Alice benchmarks Tidepool Rust services.",
+            &[(
+                "Alice benchmarks Tidepool Rust services".to_string(),
+                "blob-alice-work".to_string(),
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+
+        tp.ingest_analyzed(
+            &tidepool::StoreKey::new("0xbob", "default"),
+            "0xbob",
+            "delegate-0xbob",
+            "Bob builds wooden sailboats in Maine.",
+            &[(
+                "Bob builds wooden sailboats".to_string(),
+                "blob-bob-default".to_string(),
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let redis = mcp_rate_limit_tests::denying_redis().await;
+        let state = mcp_rate_limit_tests::test_state_with_tidepool(
+            redis,
+            mcp_rate_limit_tests::rate_limit_test_config(),
+            tp,
+        );
+
+        let (status_bob, json_bob) = post_recall(
+            Arc::clone(&state),
+            "0xbob",
+            serde_json::json!({
+                "query": "Atacama meteorites",
+                "limit": 10,
+                "namespace": "default"
+            }),
+        )
+        .await;
+        assert_eq!(status_bob, StatusCode::OK);
+        for item in json_bob["results"].as_array().unwrap() {
+            assert!(
+                !item["text"].as_str().unwrap_or("").contains("meteorites"),
+                "Bob recalled Alice's memory: {item}"
+            );
+        }
+
+        let (status_work, json_work) = post_recall(
+            Arc::clone(&state),
+            "0xalice",
+            serde_json::json!({
+                "query": "Atacama meteorites",
+                "limit": 10,
+                "namespace": "work"
+            }),
+        )
+        .await;
+        assert_eq!(status_work, StatusCode::OK);
+        for item in json_work["results"].as_array().unwrap() {
+            assert!(
+                !item["text"].as_str().unwrap_or("").contains("meteorites"),
+                "Alice work namespace leaked default memory: {item}"
+            );
+        }
+
+        let (status_alice, json_alice) = post_recall(
+            state,
+            "0xalice",
+            serde_json::json!({
+                "query": "Atacama meteorites",
+                "limit": 10,
+                "namespace": "default"
+            }),
+        )
+        .await;
+        assert_eq!(status_alice, StatusCode::OK);
+        let alice_results = json_alice["results"].as_array().unwrap();
+        assert!(alice_results
+            .iter()
+            .any(|item| item["text"].as_str().unwrap_or("").contains("meteorites")));
+        assert!(!alice_results
+            .iter()
+            .any(|item| item["text"].as_str().unwrap_or("").contains("sailboats")));
+    }
+
+    #[tokio::test]
+    async fn tidepool_recall_route_is_stateless_across_repeated_calls() {
+        let tmp = TempDir::new("stateless");
+        let tp = make_tidepool_service(&tmp.path);
+        tp.ingest_analyzed(
+            &tidepool::StoreKey::new("0xalice", "default"),
+            "0xalice",
+            "delegate-0xalice",
+            "Alice prefers dark roast Ethiopian pour-over coffee.",
+            &[(
+                "Alice prefers Ethiopian pour-over coffee".to_string(),
+                "blob-coffee-1".to_string(),
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let redis = mcp_rate_limit_tests::denying_redis().await;
+        let state = mcp_rate_limit_tests::test_state_with_tidepool(
+            redis,
+            mcp_rate_limit_tests::rate_limit_test_config(),
+            tp,
+        );
+
+        let payload = serde_json::json!({
+            "query": "Ethiopian coffee",
+            "limit": 5,
+            "namespace": "default"
+        });
+
+        let (s1, r1) = post_recall(Arc::clone(&state), "0xalice", payload.clone()).await;
+        let (s2, r2) = post_recall(state, "0xalice", payload).await;
+
+        assert_eq!(s1, StatusCode::OK);
+        assert_eq!(s2, StatusCode::OK);
+        assert!(r1["total"].as_u64().unwrap() > 0);
+        assert_eq!(r1, r2, "repeated recall calls must return identical results");
+    }
 }
