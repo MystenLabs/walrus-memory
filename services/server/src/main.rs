@@ -2749,6 +2749,11 @@ fn reduce_storage_leases(
     by_blob_id
 }
 
+mod expiry;
+
+#[cfg(test)]
+mod expiry_test;
+
 #[cfg(test)]
 mod reduce_storage_leases_tests {
     use super::*;
@@ -2765,6 +2770,7 @@ mod reduce_storage_leases_tests {
     #[test]
     fn keeps_maximum_end_epoch_when_older_object_arrives_last() {
         let reduced = reduce_storage_leases(BlobStorageLeases {
+            nonexistent_blob_ids: vec![],
             current_epoch: 50,
             blobs: vec![
                 lease("blob-renewed", "0xnew", 65),
@@ -2783,6 +2789,7 @@ mod reduce_storage_leases_tests {
     #[test]
     fn keeps_maximum_end_epoch_across_arbitrary_order_and_multiple_blobs() {
         let reduced = reduce_storage_leases(BlobStorageLeases {
+            nonexistent_blob_ids: vec![],
             current_epoch: 52,
             blobs: vec![
                 lease("blob-a", "0xexpired", 40),
@@ -3911,7 +3918,7 @@ async fn main() {
     //
     // Populates `end_epoch`/`expires_at` on `vector_entries` rows so the
     // owner-scoped memory listing API never needs a live chain read.
-    // Batches by owner so each owner needs one sidecar query-blobs call
+    // Batches by owner in bounded sidecar query-blobs calls
     // (with `includeStorageLease: true`) rather than one per row. The
     // epoch schedule (`epoch_duration_ms`) is fetched ONCE per tick,
     // shared across every owner in that tick's batch.
@@ -3971,8 +3978,7 @@ async fn main() {
                 continue;
             }
 
-            // Group by owner so each owner needs only one on-chain query
-            // rather than one RPC per row.
+            // Group by owner before splitting the sidecar requests.
             let mut by_owner: std::collections::HashMap<String, Vec<(String, String)>> =
                 std::collections::HashMap::new();
             for (owner, id, blob_id) in rows {
@@ -3980,50 +3986,16 @@ async fn main() {
             }
 
             for (owner, id_blob_pairs) in by_owner {
-                let blob_ids: Vec<String> = id_blob_pairs
-                    .iter()
-                    .map(|(_, blob_id)| blob_id.clone())
-                    .collect();
-                let leases = match crate::storage::walrus::query_blob_storage_leases(
+                expiry::refresh_owner(
+                    &expiry_state.db,
+                    &schedule,
                     &expiry_state.http_client,
                     &expiry_state.config.sidecar_url,
                     expiry_state.config.sidecar_secret.as_deref(),
                     &owner,
-                    &blob_ids,
+                    &id_blob_pairs,
                 )
-                .await
-                {
-                    Ok(leases) => leases,
-                    Err(e) => {
-                        tracing::warn!(owner = %owner, "Expiry refresh sweep: on-chain lease lookup failed: {}", e);
-                        continue;
-                    }
-                };
-
-                // Reduce duplicate owned Blob objects for the same blob_id by
-                // keeping the maximum storage_end_epoch so an expiring/expired
-                // pre-renewal object never regresses a renewed memory's lease.
-                let by_blob_id = reduce_storage_leases(leases);
-
-                let now = chrono::Utc::now();
-                for (id, blob_id) in id_blob_pairs {
-                    let Some(lease) = by_blob_id.get(&blob_id) else {
-                        continue;
-                    };
-                    let expires_at = crate::sui::expires_at_from_epoch(
-                        crate::sui::WalrusEpoch(lease.storage_end_epoch as u64),
-                        crate::sui::WalrusEpoch(lease.current_epoch as u64),
-                        &schedule,
-                        now,
-                    );
-                    if let Err(e) = expiry_state
-                        .db
-                        .set_memory_expiry(&id, lease.storage_end_epoch, expires_at)
-                        .await
-                    {
-                        tracing::error!(id = %id, "Expiry refresh sweep: failed to write back: {}", e);
-                    }
-                }
+                .await;
             }
         }
     });
