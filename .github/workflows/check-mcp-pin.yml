@@ -25,7 +25,7 @@ on:
       - "scripts/check-mcp-pin.mjs"
       - ".github/workflows/check-mcp-pin.yml"
   push:
-    branches: [main, staging, dev]
+    branches: [main, dev]
     paths:
       - "packages/mcp/plugin/plugin.json"
       - "scripts/check-mcp-pin.mjs"
