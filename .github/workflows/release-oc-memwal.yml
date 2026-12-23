@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - staging
       - dev
     paths:
       - 'packages/openclaw-memory-memwal/**'
@@ -104,10 +103,6 @@ jobs:
               prerelease: false,
             });
 
-      # ── staging branch → release candidate (rc tag, auto-increment) ──
-      - name: Publish staging release candidate
-        if: github.ref == 'refs/heads/staging'
-        run: .github/scripts/publish-prerelease.sh packages/openclaw-memory-memwal @mysten-incubation/oc-memwal rc
 
       # ── dev branch → prerelease (dev tag, auto-increment) ──
       - name: Publish dev prerelease

@@ -3,7 +3,6 @@ name: Benchmark Live
 on:
   push:
     branches:
-      - staging
       - dev
   workflow_dispatch:
     inputs:
@@ -23,14 +22,6 @@ on:
         description: Trusted baseline commit or branch for SEAL A/B
         type: string
         default: dev
-      target_environment:
-        description: GitHub benchmark environment to use
-        required: true
-        type: choice
-        default: staging
-        options:
-          - dev
-          - staging
       server_url:
         description: Walrus Memory server URL. Empty uses BENCH_SERVER_URL environment variable.
         required: false
@@ -78,18 +69,12 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || !inputs.seal_ab
     runs-on: ubuntu-latest
     environment:
-      name: benchmark-${{ github.event_name == 'workflow_dispatch' && inputs.target_environment || (github.ref_name == 'staging' && 'staging' || 'dev') }}
+      name: benchmark-dev
     timeout-minutes: 30
 
-    # Serializes against the sdk-e2e job in test-sdk.yml and the e2e job in
-    # test-python-sdk.yml, which sign with this same BENCH_DELEGATE_KEY. The
-    # relayer rate-limits per delegate key and per account, so two suites
-    # running concurrently 429 each other. Group name must stay identical in
-    # all three workflows — byte-identical on purpose, including the `main`
-    # branch this workflow never runs on, so the three land in one group
-    # whatever the expression resolves to.
+    # Share the dev account lock with both SDK suites.
     concurrency:
-      group: bench-account-${{ github.event_name == 'workflow_dispatch' && inputs.target_environment || (github.ref_name == 'main' && 'production' || github.ref_name == 'staging' && 'staging' || 'dev') }}
+      group: bench-account-dev
       cancel-in-progress: false
 
     env:
@@ -203,9 +188,9 @@ jobs:
     permissions:
       contents: read
     environment:
-      name: benchmark-${{ inputs.target_environment }}
+      name: benchmark-dev
     concurrency:
-      group: bench-account-${{ inputs.target_environment }}
+      group: bench-account-dev
       cancel-in-progress: false
     steps:
       - name: Checkout candidate source

@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - staging
       - dev
     paths:
       - 'packages/python-sdk-memwal/**'
@@ -18,7 +17,6 @@ on:
         type: choice
         options:
           - dev
-          - staging
           - current
 
 concurrency: ${{ github.workflow }}-${{ github.ref }}
@@ -92,17 +90,10 @@ jobs:
               return list(payload.get("releases", {}).keys())
 
           versions = pypi_versions()
-          publish = branch in {"main", "staging", "dev"}
+          publish = branch in {"main", "dev"}
 
           if branch == "main":
               version = base_version
-          elif branch == "staging":
-              pattern = re.compile(rf"^{re.escape(base_version)}rc(\d+)$")
-              latest = max(
-                  (int(m.group(1)) for v in versions if (m := pattern.match(v))),
-                  default=-1,
-              )
-              version = f"{base_version}rc{latest + 1}"
           elif branch == "dev":
               pattern = re.compile(rf"^{re.escape(base_version)}\.dev(\d+)$")
               latest = max(

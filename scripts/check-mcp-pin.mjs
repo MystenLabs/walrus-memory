@@ -57,7 +57,6 @@ function expectedTag() {
     // matters is the one being merged INTO.
     const branch = process.env.GITHUB_BASE_REF || process.env.GITHUB_REF_NAME || "dev";
     if (branch === "main") return "latest";
-    if (branch === "staging") return "rc";
     return "dev";
 }
 
