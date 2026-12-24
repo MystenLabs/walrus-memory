@@ -1,0 +1,25 @@
+{
+  "name": "@memwal/internal-replay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "tsx --no-deprecation -- src/cli.ts",
+    "check:types": "tsc -b",
+    "typecheck": "tsc -b",
+    "test": "node --test --import tsx 'tests/*.test.ts'"
+  },
+  "dependencies": {
+    "@clack/prompts": "1.9.0",
+    "@memwal/tools-shared": "workspace:*",
+    "postgres": "3.4.8",
+    "tsx": "4.21.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.30",
+    "typescript": "^5.9.0"
+  }
+}

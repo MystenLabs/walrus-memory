@@ -174,6 +174,7 @@ const MIGRATIONS_AFTER_INDEX_RECOVERY: &[Migration] = &[
     // CONCURRENTLY, own files -- see 031/032 headers.
     migration!("031_vector_entries_updated_xid_index.sql"),
     migration!("032_memory_tombstones_deleted_xid_index.sql"),
+    migration!("033_memory_expiry_reason.sql"),
 ];
 
 /// Every migration the pipeline applies, in the order it applies them.
@@ -601,6 +602,7 @@ mod tests {
             migration_sql("030_memory_sync_xid.sql"),
             migration_sql("031_vector_entries_updated_xid_index.sql"),
             migration_sql("032_memory_tombstones_deleted_xid_index.sql"),
+            migration_sql("033_memory_expiry_reason.sql"),
         ] {
             execute_idempotent_migration(&pool, migration).await;
         }
@@ -1338,6 +1340,13 @@ mod tests {
             .bind(format!("{}-c", owner)).bind(&owner).bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
             .execute(db.pool()).await.unwrap();
 
+        // Only verified absence gets the weekly recheck interval.
+        sqlx::query("INSERT INTO vector_entries (id, owner, namespace, blob_id, embedding, blob_size_bytes, expiry_reason, expiry_synced_at)
+            SELECT $1 || suffix, $1, 'ns', suffix, $2, 1, 'nonexistent', NOW() - age
+            FROM (VALUES ('gone-recent', INTERVAL '2 days'), ('gone-stale', INTERVAL '8 days')) AS fixtures(suffix, age)")
+            .bind(&owner).bind(pgvector::Vector::from(vec![0.0_f32; 1536]))
+            .execute(db.pool()).await.unwrap();
+
         // This shared local test database accumulates NULL/stale
         // expiry_synced_at rows across many prior test runs (thousands, in
         // practice), and ties among NULL values are unordered in Postgres.
@@ -1354,6 +1363,8 @@ mod tests {
         assert!(blob_ids.contains("blob-a"));
         assert!(blob_ids.contains("blob-c"));
         assert!(!blob_ids.contains("blob-b"));
+        assert!(!blob_ids.contains("gone-recent"));
+        assert!(blob_ids.contains("gone-stale"));
 
         let _ = sqlx::query("DELETE FROM vector_entries WHERE owner = $1")
             .bind(&owner)
@@ -4262,7 +4273,8 @@ impl VectorDb {
         Ok(rows + orphaned_rows)
     }
 
-    /// Rows whose expiry data has never been synced, or was synced more
+    /// Confirmed missing blobs requalify after seven days. Other rows
+    /// qualify if never synced or synced more
     /// than 24h ago. Returns (owner, id, blob_id) tuples — the minimum a
     /// caller needs to look up on-chain data and write it back. Stamps
     /// nothing itself; the caller must call `mark_expiry_scheduled` before
@@ -4274,7 +4286,11 @@ impl VectorDb {
     ) -> Result<Vec<(String, String, String)>, AppError> {
         sqlx::query_as(
             "SELECT owner, id, blob_id FROM vector_entries
-             WHERE expiry_synced_at IS NULL OR expiry_synced_at < NOW() - INTERVAL '24 hours'
+             WHERE expiry_synced_at IS NULL OR (
+                 expiry_synced_at < NOW() - INTERVAL '24 hours'
+                 AND (end_epoch IS NOT NULL OR expiry_reason IS DISTINCT FROM 'nonexistent'
+                      OR expiry_synced_at < NOW() - INTERVAL '7 days')
+             )
              ORDER BY expiry_synced_at ASC NULLS FIRST
              LIMIT $1",
         )
@@ -4320,7 +4336,8 @@ impl VectorDb {
     ) -> Result<(), AppError> {
         sqlx::query(
             "UPDATE vector_entries
-             SET end_epoch = GREATEST(COALESCE(end_epoch, $1), $1),
+             SET expiry_reason = NULL,
+                 end_epoch = GREATEST(COALESCE(end_epoch, $1), $1),
                  expires_at = CASE
                      WHEN end_epoch IS NULL OR end_epoch <= $1
                      THEN $2
