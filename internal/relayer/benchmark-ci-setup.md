@@ -28,7 +28,7 @@ questions:
   - "What GitHub environments and secrets are needed for MemWal benchmarks?"
   - "How do I run a manual recall latency benchmark against the relayer?"
 answer: >-
-  The relayer benchmark CI consists of a smoke workflow (pull requests, no secrets needed) and a live workflow (pushes to dev/staging and weekly runs). Live benchmarks run against Railway-hosted relayer endpoints using GitHub Environment secrets for delegate keys and account IDs, and results are uploaded as GitHub Actions artifacts.
+  The relayer benchmark CI consists of a smoke workflow (pull requests, no secrets needed) and a live workflow (pushes to dev and weekly runs). Live benchmarks run against Railway-hosted relayer endpoints using GitHub Environment secrets for delegate keys and account IDs, and results are uploaded as GitHub Actions artifacts.
 ---
 
 # Benchmark CI Setup
@@ -50,12 +50,7 @@ deployment.
   - Does not need secrets and does not call Sui, Walrus, SEAL, or OpenAI.
 
 - `.github/workflows/benchmark-live.yml`
-  - Runs automatically on pushes to `dev` and `staging`.
-  - Maps push benchmarks to `benchmark-dev` and `benchmark-staging`.
-  - Runs manually via `workflow_dispatch` on a selected branch/ref and target environment.
-  - Also runs weekly on Monday at 09:00 UTC against the default branch environment.
-  - Uses one GitHub Environment per target: `benchmark-dev` or
-    `benchmark-staging`.
+  - Uses `benchmark-dev` on pushes to `dev`, manual runs and Mondays at 09:00 UTC.
   - Runs `bench-recall-latency.ts` against `POST /api/remember` and `POST /api/recall`.
   - Uses the `benchmark` namespace by default to isolate benchmark writes.
   - Uploads `benchmark-results/memory-api.json` as a GitHub Actions artifact.
@@ -66,37 +61,21 @@ deployment.
 | Target | Public relayer URL | Sui network |
 | --- | --- | --- |
 | dev | `https://relayer.dev.memwal.ai` | `testnet` |
-| staging | `https://relayer.dev.memwal.ai` | `testnet` |
-
-## Benchmark Test Accounts
-
-Do not commit account ids, public keys, or private keys. Store them in the
-GitHub Environment for that target (`benchmark-dev` or `benchmark-staging`),
-or in another secret manager.
 
 ## GitHub Environment Setup
 
-Create these GitHub Environments:
+Configure `benchmark-dev` with the variable `BENCH_SERVER_URL` set to
+`https://relayer.dev.memwal.ai`. Keep account IDs and keys out of git.
+Store these secrets in the same environment.
 
-- `benchmark-dev`
-- `benchmark-staging`
-
-For each environment, set this Variable:
-
-| Variable | dev | staging |
-| --- | --- | --- |
-| `BENCH_SERVER_URL` | `https://relayer.dev.memwal.ai` | `https://relayer.dev.memwal.ai` |
-
-For each environment, set these Secrets:
-
-| Secret | dev/staging value |
+| Secret | dev value |
 | --- | --- |
 | `BENCH_ACCOUNT_ID` | testnet account id, stored only as a secret |
 | `BENCH_DELEGATE_KEY` | testnet private key, stored only as a secret |
 
 ## Manual Run
 
-Remember and recall against staging:
+Remember and recall against dev:
 
 ```bash
 cd services/server/scripts

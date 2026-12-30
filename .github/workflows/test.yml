@@ -5,9 +5,9 @@ name: Tests
 
 on:
   pull_request:
-    branches: [main, staging, dev]
+    branches: [main, dev]
   push:
-    branches: [main, staging, dev]
+    branches: [main, dev]
   workflow_dispatch:
 
 concurrency:
@@ -527,13 +527,13 @@ jobs:
 
   openclaw-plugin-e2e:
     name: OpenClaw Plugin / E2E
-    # Merges to staging and main only, never per PR. The live half writes to
+    # Merges to main only, never per PR. The live half writes to
     # Walrus, which is append-only with no per-blob delete, so every run leaves
     # permanent data and costs gas plus storage. The mock-relayer half needs no
     # credentials and runs regardless.
     if: >-
       github.event_name == 'push' &&
-      (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')
+      github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -553,7 +553,7 @@ jobs:
       # they are not in the environment for pnpm install.
       - name: E2E (mock relayer always, live relayer when secrets are set)
         env:
-          # Always staging, even on a main merge: the suite stores real memories and
+          # Always dev, even on a main merge: the suite stores real memories and
           # there is no reason to put test data on mainnet.
           MEMWAL_SERVER_URL: https://relayer.dev.memwal.ai
           MEMWAL_PRIVATE_KEY: ${{ secrets.MEMWAL_E2E_PRIVATE_KEY }}

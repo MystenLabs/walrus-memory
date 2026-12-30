@@ -13,7 +13,7 @@ name: Test JS SDK
 
 on:
   push:
-    branches: [main, staging, dev]
+    branches: [main, dev]
     paths:
       - "packages/sdk/**"
       - ".github/workflows/test-sdk.yml"
@@ -28,7 +28,6 @@ on:
         default: dev
         options:
           - dev
-          - staging
           - production
   schedule:
     # Offset from benchmark-live.yml (0 9 * * 1) and test-python-sdk.yml
@@ -49,17 +48,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
-    # Byte-identical to benchmark-live.yml and test-python-sdk.yml so the three
-    # suites serialize on the shared BENCH_DELEGATE_KEY. Do not edit one copy.
+    # Dev runs share bench-account-dev with the Python SDK and live benchmarks.
     concurrency:
-      group: bench-account-${{ github.event_name == 'workflow_dispatch' && inputs.target_environment || (github.ref_name == 'main' && 'production' || github.ref_name == 'staging' && 'staging' || 'dev') }}
+      group: bench-account-${{ github.event_name == 'workflow_dispatch' && inputs.target_environment || (github.ref_name == 'main' && 'production' || 'dev') }}
       cancel-in-progress: false
 
     environment:
-      name: benchmark-${{ github.event_name == 'workflow_dispatch' && inputs.target_environment || (github.ref_name == 'main' && 'production' || github.ref_name == 'staging' && 'staging' || 'dev') }}
+      name: benchmark-${{ github.event_name == 'workflow_dispatch' && inputs.target_environment || (github.ref_name == 'main' && 'production' || 'dev') }}
 
     env:
-      ENVIRONMENT_NAME: benchmark-${{ github.event_name == 'workflow_dispatch' && inputs.target_environment || (github.ref_name == 'main' && 'production' || github.ref_name == 'staging' && 'staging' || 'dev') }}
+      ENVIRONMENT_NAME: benchmark-${{ github.event_name == 'workflow_dispatch' && inputs.target_environment || (github.ref_name == 'main' && 'production' || 'dev') }}
       MEMWAL_PRIVATE_KEY: ${{ secrets.BENCH_DELEGATE_KEY }}
       MEMWAL_ACCOUNT_ID: ${{ secrets.BENCH_ACCOUNT_ID }}
       MEMWAL_SERVER_URL: ${{ vars.BENCH_SERVER_URL }}
